@@ -10,7 +10,7 @@ import { WorktreeManager } from "@chorux/ultracode";
 
 const REPO = resolve(import.meta.dir, "..");
 const PORT = 4517 + Math.floor(Math.random() * 300);
-const DEMO_PORT = 4600 + Math.floor(Math.random() * 300);
+const DEMO_PORT = PORT + 300;
 const BASE = `http://127.0.0.1:${PORT}`;
 
 let dataDir = "";
@@ -485,7 +485,17 @@ describe("Acceptance: ultracode + live canvas", () => {
         body: JSON.stringify({ text: "Build an interactive dashboard and start a live preview.", effort: "high" }),
       });
 
-      await waitUntil(() => stream.events.find((e) => e.type === "preview.open"), 60_000, "preview.open");
+      const background = `/api/sessions/${session.id}/background`;
+      try {
+        await waitUntil(() => stream.events.find((e) => e.type === "preview.open"), 20_000, "preview.open");
+      } catch (error) {
+        const { tasks } = await api<{ tasks: Array<{ id: string; status: string }> }>(background);
+        const logs = await Promise.all(tasks.map(async (task) => {
+          const { log } = await api<{ log: string }>(`${background}/${task.id}/log?tail=12`);
+          return `${task.status}: ${log}`;
+        }));
+        throw new Error(`${String(error)}\nPreview port ${DEMO_PORT}. Background task logs:\n${logs.join("\n")}`);
+      }
       await waitUntil(() => stream.events.find((e) => e.type === "suggestions"), 60_000, "suggestions");
       await waitUntil(() => stream.events.find((e) => e.type === "turn.end" && e.reason === "done"), 60_000, "turn.end done");
 

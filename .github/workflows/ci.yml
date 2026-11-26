@@ -33,6 +33,11 @@ jobs:
       - name: Check shell syntax
         run: bash -n scripts/*.sh
 
+      - name: Set up Python for the preview fixture
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Install media test tools
         shell: bash
         run: |

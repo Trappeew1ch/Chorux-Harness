@@ -1136,7 +1136,7 @@ function demoTurn(req: LlmRequest, call: number): MockTurn {
   if (toolResults.length && !toolResults.some((t) => t.name === "Bash")) {
     return {
       text: "Files are written. Starting a local server so you can see it live.",
-      toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
+      toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --bind 127.0.0.1 --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
     };
   }
 
