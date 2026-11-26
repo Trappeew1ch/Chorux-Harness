@@ -59,3 +59,9 @@ bun test apps/server/test
 ```
 
 See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and the [MIT license](LICENSE).
+
+## Benchmarks
+
+See the [measured results](https://trappeew1ch.github.io/Chorux-Harness/en/#benchmarks) and [reproduction guide](bench/README.md) for chat latency, offline harness checks, and the shared-model pilot.
+
+[Fork the repository](https://github.com/Trappeew1ch/Chorux-Harness/fork) and open a pull request with the change and its checks. The [contribution guide](CONTRIBUTING.md) explains how maintainers review changes.

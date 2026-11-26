@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "date": "2026-11-26",
+  "fixture": "invoice-line-discounts",
+  "cases": 6,
+  "model": "nemotron-3.5-lightning-free",
+  "provider": "OpenCode Zen public",
+  "endpoint": "https://opencode.ai/inference/openai/v1/chat/completions",
+  "versions": {
+    "chorux": "d7a7ac24a3cdc4a6375ed0f68363c27cfcb24fe2",
+    "opencode": "1.19.0"
+  },
+  "repetitions": 3,
+  "limits": {
+    "totalRunSeconds": 120,
+    "maximumCalls": 8,
+    "maximumOutput": 8000
+  },
+  "environment": {
+    "platform": "darwin",
+    "architecture": "arm64",
+    "osRelease": "25.6.0",
+    "cpu": "Apple M5",
+    "bun": "1.4.4"
+  },
+  "results": [
+    {
+      "runner": "chorux",
+      "repetition": 1,
+      "outcome": "provider-error",
+      "elapsedMs": 119225,
+      "exitCode": 1,
+      "requests": 4,
+      "statuses": [
+        429,
+        429,
+        429,
+        429
+      ],
+      "input": null,
+      "output": null,
+      "cachedInput": null,
+      "samples": [
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        }
+      ]
+    },
+    {
+      "runner": "opencode",
+      "repetition": 1,
+      "outcome": "provider-error",
+      "elapsedMs": 73060,
+      "exitCode": 1,
+      "requests": 8,
+      "statuses": [
+        429,
+        429,
+        429,
+        429,
+        429,
+        429,
+        429,
+        429
+      ],
+      "input": null,
+      "output": null,
+      "cachedInput": null,
+      "samples": [
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        },
+        {
+          "status": 429,
+          "usage": null
+        }
+      ]
+    }
+  ],
+  "status": "provider-blocked",
+  "providerStatus": {
+    "http": 429,
+    "retryAfterSeconds": 23869,
+    "scope": "public direct Chat Completions route"
+  },
+  "nativeConnectivityPilot": {
+    "runner": "opencode",
+    "version": "1.19.0",
+    "model": "nemotron-3.5-lightning-free",
+    "outcome": "pass",
+    "scope": "short reply without tools; outside measured runs"
+  }
+}

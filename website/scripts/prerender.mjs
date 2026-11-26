@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createServer } from "vite";
 
@@ -36,6 +36,7 @@ try {
   await writeFile("dist/sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${sitemap}\n</urlset>\n`);
   await writeFile("dist/robots.txt", `User-agent: *\nAllow: /\nSitemap: ${new URL("sitemap.xml", SITE_URL).href}\n`);
   await writeFile("dist/404.html", template.replace('<title>Chorux</title>', '<title>Chorux</title><meta name="robots" content="noindex">'));
+  await cp("src/data/measurements", "dist/benchmarks", { recursive: true });
   console.log(`Prerendered ${paths.size} pages, ${canonical.size} sitemap URLs.`);
 } finally {
   await vite.close();

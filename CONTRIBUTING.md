@@ -38,10 +38,12 @@ Desktop builds require the Rust/Tauri prerequisites. Do not commit generated `di
 
 ## Making a change
 
+Fork [Chorux-Harness](https://github.com/Trappeew1ch/Chorux-Harness/fork), create a branch in your fork, and open a pull request against `main`. Maintainers review the diff and verification results before merging.
+
 1. Read [README.md](README.md), [TODO.md](TODO.md), and the relevant package before changing behavior.
 2. Keep changes focused. Do not mix refactors, dependency upgrades, and feature work in one pull request.
 3. Add or update tests for behavior changes. Never weaken a security check to make a test pass.
-4. Run the verification commands above. For fixture work, follow [Deterministic fixtures](docs/DETERMINISTIC-FIXTURES.md).
+4. Run the verification commands above. For fixture work, follow [Deterministic fixtures](docs/DETERMINISTIC-FIXTURES.md) and the [benchmark guide](bench/README.md).
 5. Open a pull request with the problem, approach, test evidence, screenshots for UI changes, and any security or migration impact.
 6. Keep commits reviewable and use a clear imperative subject, for example `fix: reject stale edits after re-anchoring`.
 

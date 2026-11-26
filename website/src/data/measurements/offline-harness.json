@@ -1,0 +1,795 @@
+{
+  "formatVersion": 2,
+  "source": {
+    "sha256": "2d946b56a5ea07eb58f030685edcdca1b010329816d8f39525f99438bca44a1a",
+    "files": 117
+  },
+  "fixtureSha256": "77950edde4b9f9b0d33b9a5537e395a5dad7c8be9011987ce4451dec945a9bf3",
+  "environment": {
+    "bun": "1.4.4",
+    "platform": "darwin",
+    "architecture": "arm64",
+    "osRelease": "25.6.0"
+  },
+  "provider": "eval-offline",
+  "passed": 15,
+  "total": 15,
+  "scenarios": [
+    {
+      "name": "A short question stays a single turn",
+      "passed": true,
+      "durationMs": 46,
+      "inputHash": "9a92af41a2bad1ae7b47008214c12fd625bf65b0a65db371f8f882ea11b293dd",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "text": "Answer."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 25,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "The tool persists plan progress",
+      "passed": true,
+      "durationMs": 218,
+      "inputHash": "c159079aa1128a62ee4fc93f09ea9f4d36b205a40562f7fa9ab40dfb43ed03a5",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "in_progress"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "completed"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Done."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "xhigh"
+        }
+      ],
+      "tokens": 305,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "An unfinished plan gets a continuation",
+      "passed": true,
+      "durationMs": 228,
+      "inputHash": "02c3f23a7502c2bd2cbcbb40c6537efd2d165cc536618ed1f29774fed336a874",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "pending"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Stopping early."
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "completed"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Done."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "xhigh"
+        }
+      ],
+      "tokens": 549,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "A failed check gets repaired and rerun",
+      "passed": true,
+      "durationMs": 525,
+      "inputHash": "19f6a14bc3d3bd40d2ab30008dc33d314ea87895a817ad5cc457dc1cdf0d7f0d",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "broken"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Failed."
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "fixed"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Passed."
+            }
+          ],
+          "checkCodes": [
+            1,
+            0
+          ],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 1282,
+      "questions": 0,
+      "state": "verified"
+    },
+    {
+      "name": "An edit invalidates the previous proof",
+      "passed": true,
+      "durationMs": 420,
+      "inputHash": "4a50099642c44b47145668be41f3bf99a7f0f99f0de1e9cf1fe55b77a55fb3cb",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "in_progress"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "fixed"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "completed"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Finished."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 867,
+      "questions": 0,
+      "state": "blocked"
+    },
+    {
+      "name": "A baseline failure carries its provenance",
+      "passed": true,
+      "durationMs": 395,
+      "inputHash": "6a2f8538bf0df338431eb38163918ea6cd340d7920139ccffb5dd212edb70fe1",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "fixed"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Blocked."
+            },
+            {
+              "text": "Still blocked."
+            }
+          ],
+          "checkCodes": [
+            1,
+            1
+          ],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        },
+        {
+          "effort": "high",
+          "reason": "The same verification failed twice"
+        }
+      ],
+      "tokens": 823,
+      "questions": 0,
+      "state": "blocked"
+    },
+    {
+      "name": "An interrupted task resumes with the same saved id",
+      "passed": true,
+      "durationMs": 138,
+      "inputHash": "0e642f16fb121359d95f4ed7bce28cf2ac8a1e789c5d2b5076768dedd3959fc0",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "completed"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Resumed and verified."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": true
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 139,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "Routine work uses no clarification card",
+      "passed": true,
+      "durationMs": 27,
+      "inputHash": "fe12eb3cb4a5c1687a3cc4524631a421e58ff9f9ae881bb016ef6b02898af94d",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "text": "Routine assumption documented."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 32,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "A blocked decision records one clarification",
+      "passed": true,
+      "durationMs": 50,
+      "inputHash": "364ec69a9f8207025894f98aa3e4fa6c4e8deb17217d065aa797e28aeaa42cce",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "AskUserQuestion",
+                  "input": {
+                    "question": "Which target?",
+                    "options": [
+                      {
+                        "label": "App"
+                      },
+                      {
+                        "label": "CLI"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Continuing on the chosen target."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 138,
+      "questions": 1,
+      "state": "done"
+    },
+    {
+      "name": "Repeated failed verification takes the recovery route",
+      "passed": true,
+      "durationMs": 625,
+      "inputHash": "bb0778f8e67526be31957a7f323612d834b26ceb6e09da60cf753795e20be9a9",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "broken"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Analyzing the failed result."
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "fixed"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Done."
+            }
+          ],
+          "checkCodes": [
+            1,
+            1,
+            0
+          ],
+          "options": {
+            "effort": "auto",
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        },
+        {
+          "effort": "high",
+          "reason": "The same verification failed twice"
+        }
+      ],
+      "tokens": 1761,
+      "questions": 0,
+      "state": "verified"
+    },
+    {
+      "name": "A blocked plan remains actionable after a verdict",
+      "passed": true,
+      "durationMs": 132,
+      "inputHash": "bf11f5ca3907a5405ae738d66c3bd90e8175b930de89a84503e76b498840992c",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "blocked"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Blocked by unavailable inputs."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "xhigh"
+        }
+      ],
+      "tokens": 139,
+      "questions": 0,
+      "state": "blocked"
+    },
+    {
+      "name": "Restart preserves usage already charged to the run",
+      "passed": true,
+      "durationMs": 26,
+      "inputHash": "8a8962ffb5c15cd2f003faae800110336f106875445c5fc4068267f9f033c01f",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "text": "Continued."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": true
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 1030,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "External edits make prior evidence stale on resume",
+      "passed": true,
+      "durationMs": 373,
+      "inputHash": "85bca85c5229eb9b916f837fc3b95fe743c013b599238aa3ecbf9dbf6cb72a88",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "Write",
+                  "input": {
+                    "file_path": "result.txt",
+                    "content": "fixed"
+                  }
+                }
+              ]
+            },
+            {
+              "toolCalls": [
+                {
+                  "name": "Bash",
+                  "input": {
+                    "command": "bun test"
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Verified."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        },
+        {
+          "turns": [
+            {
+              "text": "External modification observed."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": true
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "standard"
+        },
+        {
+          "effort": "standard"
+        }
+      ],
+      "tokens": 515,
+      "questions": 0,
+      "state": "blocked"
+    },
+    {
+      "name": "Archived work does not overwrite the latest plan",
+      "passed": true,
+      "durationMs": 156,
+      "inputHash": "3865aa7ff016b5abfd9730639b94da9de24c180203b094f8434b32a58249e922",
+      "inputs": [
+        {
+          "turns": [
+            {
+              "toolCalls": [
+                {
+                  "name": "UpdatePlan",
+                  "input": {
+                    "steps": [
+                      {
+                        "id": "verify",
+                        "title": "Verify requested change",
+                        "status": "completed"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "text": "Done."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        },
+        {
+          "turns": [
+            {
+              "text": "Separate request."
+            }
+          ],
+          "checkCodes": [],
+          "options": {
+            "resumeSavedWork": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "effort": "xhigh"
+        },
+        {
+          "effort": "xhigh"
+        }
+      ],
+      "tokens": 152,
+      "questions": 0,
+      "state": "done"
+    },
+    {
+      "name": "Project configuration changes refresh suggested checks",
+      "passed": true,
+      "durationMs": 1,
+      "inputHash": "0d878de68e07d20d5332418434b203a138818fd98ea9b0af190292bdd59daf7f",
+      "inputs": [],
+      "routes": [],
+      "tokens": 0,
+      "questions": 0
+    }
+  ]
+}

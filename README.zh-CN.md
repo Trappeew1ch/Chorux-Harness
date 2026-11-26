@@ -26,3 +26,9 @@ CHORUX_PROVIDER=mock bun run dev
 构建 macOS 桌面版需安装 Rust 和 Xcode 命令行工具。调试构建已在 macOS arm64 上验证。请查看[安装文档](https://trappeew1ch.github.io/Chorux-Harness/zh/docs/install/)或[仓库内的完整说明](docs/INSTALL.md)。
 
 [MIT 许可](LICENSE) · [提交问题](https://github.com/Trappeew1ch/Chorux-Harness/issues)
+
+## 性能测试与贡献
+
+可查看[实测数据](https://trappeew1ch.github.io/Chorux-Harness/zh/#benchmarks)、[复现方法及原始结果](bench/README.md)。
+
+欢迎[派生仓库](https://github.com/Trappeew1ch/Chorux-Harness/fork)，提交附有测试结果的拉取请求。详情见[贡献指南](CONTRIBUTING.md)。

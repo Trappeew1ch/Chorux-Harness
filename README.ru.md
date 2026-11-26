@@ -26,3 +26,9 @@ CHORUX_PROVIDER=mock bun run dev
 Для macOS понадобятся Rust и Xcode Command Line Tools. Полная инструкция доступна [на сайте](https://trappeew1ch.github.io/Chorux-Harness/ru/docs/install/) и [в репозитории](docs/INSTALL.md). Отладочная сборка проверена на macOS arm64.
 
 [Лицензия MIT](LICENSE) · [Сообщить о проблеме](https://github.com/Trappeew1ch/Chorux-Harness/issues)
+
+## Замеры и вклад в проект
+
+На сайте есть [фактические замеры](https://trappeew1ch.github.io/Chorux-Harness/ru/#benchmarks), а в репозитории — [методика и исходные данные](bench/README.md).
+
+Можно [сделать форк](https://github.com/Trappeew1ch/Chorux-Harness/fork) и прислать pull request с результатами проверок. Порядок описан в [инструкции для контрибьюторов](CONTRIBUTING.md).
