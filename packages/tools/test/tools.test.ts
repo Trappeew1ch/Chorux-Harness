@@ -164,26 +164,19 @@ describe("Bash persistent session", () => {
   }, 15_000);
 
   test("foreground commands open preview only for a reachable declared port", async () => {
-    const probe = Bun.serve({ port: 0, fetch: () => new Response("ok") });
-    const port = probe.port;
-    probe.stop(true);
-    const unusedProbe = Bun.serve({ port: 0, fetch: () => new Response("ok") });
-    const unusedPort = unusedProbe.port;
-    unusedProbe.stop(true);
-    writeFileSync(join(dir, "index.html"), "ok");
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
     const opened: string[] = [];
     ctx.openPreview = (url) => opened.push(url);
-    let pid = "";
     try {
-      await registry.execute("Bash", {
-        command: `python3 -u -m http.server ${port} --bind 127.0.0.1 --directory ${JSON.stringify(dir)} >/dev/null 2>&1 & echo $! > server.pid; sleep 0.5`,
-      }, ctx);
-      pid = readFileSync(join(dir, "server.pid"), "utf8").trim();
-      expect(opened).toEqual([`http://localhost:${port}`]);
+      await registry.execute("Bash", { command: `printf 'ready\\n' # --port ${probe.port}` }, ctx);
+      expect(opened).toEqual([`http://localhost:${probe.port}`]);
+      const unusedProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+      const unusedPort = unusedProbe.port;
+      unusedProbe.stop(true);
       await registry.execute("Bash", { command: `printf 'ready\\n' # --port ${unusedPort}` }, ctx);
-      expect(opened).toEqual([`http://localhost:${port}`]);
+      expect(opened).toEqual([`http://localhost:${probe.port}`]);
     } finally {
-      if (pid) process.kill(Number(pid), "SIGTERM");
+      probe.stop(true);
     }
   }, 15_000);
 
