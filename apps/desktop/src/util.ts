@@ -1,0 +1,135 @@
+import type { Effort } from "./types";
+
+export const EFFORT_INFO: Record<Effort, { label: string; short: string; description: string }> = {
+  auto: { label: "Auto", short: "Auto", description: "Harness picks the thinking budget from the request." },
+  standard: { label: "Standard", short: "Std", description: "Fast edits and answers (~6K thinking)." },
+  high: { label: "High · ultrathink", short: "High", description: "Deep edge-case analysis (~24K thinking)." },
+  xhigh: { label: "xHigh · max reasoning", short: "xHigh", description: "Maximum reasoning budget (~64K thinking)." },
+  ultracode: { label: "Ultracode · swarm", short: "Ultra", description: "xHigh reasoning plus a parallel worker fleet." },
+};
+
+export const RISK_LABEL: Record<string, string> = {
+  "read-only": "read",
+  "reversible-write": "write",
+  "destructive-exec": "exec",
+};
+
+export function toolRisk(name: string): "read-only" | "reversible-write" | "destructive-exec" {
+  if (["Write", "Edit", "NotebookEdit", "TaskCreate", "TaskUpdate", "TeamCreate", "SendMessage", "Skill"].includes(name)) return "reversible-write";
+  if (["Bash", "Task", "TaskStop", "TeamDelete"].includes(name)) return "destructive-exec";
+  return "read-only";
+}
+
+export function fmtTokens(n: number): string {
+  if (!n) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function fmtDuration(ms?: number): string {
+  if (ms === undefined) return "";
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1000)}s`;
+}
+
+/** Human countdown for plan windows: "2h 48m", "7d", "<1m". */
+export function fmtCountdown(ms?: number | null): string {
+  if (!ms || ms <= 0) return "";
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+export function timeAgo(ts: number): string {
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return "just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  return `${Math.floor(diff / 86_400_000)}d ago`;
+}
+
+export function baseName(path: string): string {
+  return path.split("/").filter(Boolean).pop() ?? path;
+}
+
+export function stringifyInput(input: unknown, max = 4000): string {
+  try {
+    const text = typeof input === "string" ? input : JSON.stringify(input, null, 2);
+    return text.length > max ? text.slice(0, max) + `\n… (${text.length - max} chars)` : text;
+  } catch {
+    return String(input);
+  }
+}
+
+/** [done, while running] — the live form makes an in-flight step readable. */
+const TOOL_VERBS: Record<string, [string, string]> = {
+  Read: ["Read", "Reading"],
+  Write: ["Wrote", "Writing"],
+  Edit: ["Edited", "Editing"],
+  NotebookEdit: ["Edited notebook", "Editing notebook"],
+  Bash: ["Ran", "Running"],
+  Grep: ["Searched", "Searching"],
+  Glob: ["Listed", "Listing"],
+  Task: ["Delegated", "Delegating"],
+  TaskOutput: ["Read output", "Reading output"],
+  TaskCreate: ["Created task", "Creating task"],
+  TaskGet: ["Read task", "Reading task"],
+  TaskList: ["Listed tasks", "Listing tasks"],
+  TaskUpdate: ["Updated task", "Updating task"],
+  TaskStop: ["Stopped task", "Stopping task"],
+  TeamCreate: ["Created team", "Creating team"],
+  TeamDelete: ["Deleted team", "Deleting team"],
+  SendMessage: ["Messaged", "Messaging"],
+  AskUserQuestion: ["Asked you", "Asking you"],
+  WebSearch: ["Searched the web", "Searching the web"],
+  WebFetch: ["Fetched", "Fetching"],
+  Skill: ["Loaded skill", "Loading skill"],
+  ToolSearch: ["Loaded tools", "Loading tools"],
+  InspectVideoFrames: ["Inspected video", "Inspecting video"],
+  EnterPlanMode: ["Entered plan mode", "Entering plan mode"],
+  ExitPlanMode: ["Proposed plan", "Proposing"],
+};
+
+export function toolVerb(name: string, live = false): string {
+  const pair = TOOL_VERBS[name];
+  if (!pair) return name;
+  return live ? pair[1] : pair[0];
+}
+
+export function toolSubject(name: string, input: unknown): string {
+  const i = input as Record<string, unknown> | undefined;
+  if (!i) return "";
+  if (typeof i.file_path === "string") return i.file_path;
+  if (typeof i.notebook_path === "string") return i.notebook_path;
+  if (typeof i.command === "string") return i.command.length > 120 ? i.command.slice(0, 120) + "…" : i.command;
+  if (typeof i.pattern === "string") return i.pattern;
+  if (typeof i.query === "string") return i.query;
+  if (typeof i.url === "string") return i.url;
+  if (typeof i.path === "string") return i.path;
+  if (typeof i.description === "string") return i.description;
+  if (typeof i.question === "string") return i.question.slice(0, 120);
+  return "";
+}
+
+export function estimateTokensClient(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
+
+export function classNames(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(" ");
+}
+
+export function formatDateTime(ts: number): string {
+  return new Date(ts).toLocaleString(undefined, {
+    year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+}

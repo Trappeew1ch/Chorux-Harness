@@ -1,0 +1,27 @@
+{
+  "name": "chorux-site",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "bun run build && vite preview --host 127.0.0.1 --port 5180 --strictPort",
+    "dev:hmr": "vite --host 127.0.0.1 --port 5180 --strictPort",
+    "build": "tsc --noEmit && vite build && node scripts/prerender.mjs",
+    "serve": "vite preview --host 127.0.0.1 --port 5180 --strictPort",
+    "preview": "vite preview --host 127.0.0.1 --port 5180 --strictPort"
+  },
+  "dependencies": {
+    "@lobehub/icons-static-svg": "1.106.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-router-dom": "^7.1.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.2",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.4"
+  }
+}

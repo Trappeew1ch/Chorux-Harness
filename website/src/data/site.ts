@@ -1,0 +1,315 @@
+import { REPOSITORY, REPOSITORY_URL } from "./github";
+
+export const SITE = {
+  name: "Chorux",
+  version: "0.1.0",
+  channel: "beta",
+  tagline: "The harness is the product.",
+  repo: REPOSITORY,
+  repoUrl: REPOSITORY_URL,
+  docsRepoUrl: `${REPOSITORY_URL}/tree/main/docs`,
+  issuesUrl: `${REPOSITORY_URL}/issues`,
+  releasesUrl: `${REPOSITORY_URL}/releases`,
+} as const;
+
+export const NAV = [
+  { label: "Docs", to: "/docs" },
+  { label: "Providers", to: "/providers" },
+  { label: "Ultracode", to: "/ultracode" },
+  { label: "Roadmap", to: "/roadmap" },
+  { label: "Changelog", to: "/changelog" },
+];
+
+export const PROVIDERS = [
+  {
+    label: "OpenCode Zen",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://opencode.ai/zen/v1",
+    defaultModel: "deepseek-v4.1-flash",
+    env: "OPENCODE_API_KEY",
+    note: "First-class preset. Auth is importable from a local OpenCode install.",
+  },
+  {
+    label: "Anthropic",
+    protocol: "Messages API",
+    baseUrl: "api.anthropic.com",
+    defaultModel: "claude-sonnet-5",
+    env: "ANTHROPIC_API_KEY",
+    note: "Native streaming, thinking blocks, two prompt-cache breakpoints.",
+  },
+  {
+    label: "OpenAI",
+    protocol: "Chat Completions",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-5.4",
+    env: "OPENAI_API_KEY",
+    note: "Responses API models are not wired yet.",
+  },
+  {
+    label: "OpenRouter",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "openai/gpt-5.4-mini",
+    env: "OPENROUTER_API_KEY",
+    note: "One key, most of the catalogue.",
+  },
+  {
+    label: "DeepSeek",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.deepseek.com",
+    defaultModel: "deepseek-v4-flash",
+    env: "DEEPSEEK_API_KEY",
+    note: "Cheap worker model for swarms.",
+  },
+  {
+    label: "Google Gemini",
+    protocol: "OpenAI-compatible",
+    baseUrl: "generativelanguage.googleapis.com/v1beta/openai",
+    defaultModel: "gemini-2.5-pro",
+    env: "GEMINI_API_KEY",
+    note: "Large context, useful for ingest-heavy sessions.",
+  },
+  {
+    label: "xAI",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.x.ai/v1",
+    defaultModel: "grok-4.5",
+    env: "XAI_API_KEY",
+    note: "",
+  },
+  {
+    label: "Groq",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.groq.com/openai/v1",
+    defaultModel: "openai/gpt-oss-120b",
+    env: "GROQ_API_KEY",
+    note: "Fast, open-weight workers.",
+  },
+  {
+    label: "Mistral",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.mistral.ai/v1",
+    defaultModel: "mistral-large-latest",
+    env: "MISTRAL_API_KEY",
+    note: "",
+  },
+  {
+    label: "Together AI",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.together.xyz/v1",
+    defaultModel: "deepseek-ai/DeepSeek-V4.1-Flash",
+    env: "TOGETHER_API_KEY",
+    note: "",
+  },
+  {
+    label: "Fireworks AI",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.fireworks.ai/inference/v1",
+    defaultModel: "deepseek-v4p1-flash",
+    env: "FIREWORKS_API_KEY",
+    note: "",
+  },
+  {
+    label: "Cerebras",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.cerebras.ai/v1",
+    defaultModel: "gpt-oss-120b",
+    env: "CEREBRAS_API_KEY",
+    note: "",
+  },
+  {
+    label: "NVIDIA NIM",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    defaultModel: "deepseek-v4.1-flash",
+    env: "NVIDIA_API_KEY",
+    note: "",
+  },
+  {
+    label: "Ollama",
+    protocol: "OpenAI-compatible",
+    baseUrl: "http://localhost:11434/v1",
+    defaultModel: "qwen3-coder:30b",
+    env: "OLLAMA_API_KEY",
+    note: "Local. No key required.",
+    local: true,
+  },
+  {
+    label: "LM Studio",
+    protocol: "OpenAI-compatible",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    defaultModel: "qwen/qwen3-coder-30b",
+    env: "LMSTUDIO_API_KEY",
+    note: "Local. No key required.",
+    local: true,
+  },
+  {
+    label: "Custom endpoint",
+    protocol: "OpenAI-compatible",
+    baseUrl: "any base URL",
+    defaultModel: "any model id",
+    env: "CUSTOM_API_KEY",
+    note: "Anything that speaks /chat/completions.",
+  },
+  {
+    label: "Offline demo",
+    protocol: "mock",
+    baseUrl: "in-process",
+    defaultModel: "mock-chorux-1",
+    env: "—",
+    note: "Deterministic provider for UI work and e2e.",
+    local: true,
+  },
+];
+
+export const LINEAGE = [
+  {
+    from: "Claude Code",
+    took: [
+      "The 24-tool surface and the golden-seven rule",
+      "Two-block prompt caching with an immutable prefix",
+      "Read-before-Edit with content hashes",
+      "Spill-to-file instead of head/tail truncation",
+      "Three-layer compaction with a nine-section digest",
+    ],
+    skipped: "The closed harness. No proprietary source was copied; the implementation is clean-room and tested against the wire protocol.",
+  },
+  {
+    from: "OpenCode",
+    took: [
+      "Bun + TypeScript monorepo with a local server and client split",
+      "SQLite for sessions and raw history",
+      "Tauri as the desktop shell",
+      "Provider configuration shape, and auth import from an existing install",
+    ],
+    skipped: "The TUI, and a system prompt that ships every tool schema on every turn.",
+  },
+  {
+    from: "Codex",
+    took: [
+      "A stateful server, so a run survives a closed window",
+      "A goal state machine with bounded autonomous loops",
+      "An independent verifier that can reject work",
+    ],
+    skipped: "Head/tail truncation of long tool output. We spill to a file and hand back head, tail and a structure map.",
+  },
+  {
+    from: "Pi",
+    took: [
+      "A small, legible loop you can read in one sitting",
+      "A minimal worker prompt, so a fleet starts instantly",
+    ],
+    skipped: "Its deliberate omissions. Checkpoints, permissions, compaction and orchestration are the job here.",
+  },
+];
+
+export const FAQ = [
+  {
+    q: "Is Chorux a fork of Claude Code?",
+    a: "No. It is an independent implementation written against public behaviour and observable wire formats. The parts that make Claude Code pleasant — the tool names, the read-before-edit law, the compaction strategy — are reimplemented and covered by our own tests. No proprietary source is vendored.",
+  },
+  {
+    q: "Do I need a Claude subscription?",
+    a: "No. Chorux talks to any provider you bring: Anthropic, OpenAI, OpenRouter, DeepSeek, Gemini, xAI, Groq, Mistral, Together, Fireworks, Cerebras, NVIDIA NIM, or a local Ollama or LM Studio endpoint. If you already use OpenCode, its saved credentials can be imported from Settings.",
+  },
+  {
+    q: "What is Ultracode?",
+    a: "An orchestration mode. Your turn becomes a small JavaScript script that runs in a capability-limited VM and spawns workers through spawnAgent, runTeam and verifyDiff. Workers run in parallel behind write-scope locks, isolated worktrees merge back, and a verifier is mandatory before the run reports success.",
+  },
+  {
+    q: "Why Tauri instead of Electron?",
+    a: "The shell only has to start a process and host a web view. Tauri 2 compiles to a small native binary that launches the bundled Bun server, waits for a health check, and loads the same-origin UI. Quitting the app stops the sidecar.",
+  },
+  {
+    q: "Does it work offline?",
+    a: "With Ollama or LM Studio, yes. There is also a deterministic mock provider (CHORUX_MOCK=1) that writes a small dashboard, serves it and opens the canvas — the e2e suite runs on it.",
+  },
+  {
+    q: "Is my code sent anywhere besides my provider?",
+    a: "No. The server binds to loopback, there is no telemetry and no account. Keys live in local SQLite inside a 0700 data directory and the API only ever returns hasKey, never the key itself.",
+  },
+  {
+    q: "Windows and Linux?",
+    a: "The macOS app is built and smoke-tested. The Rust shell and the Bun sidecar are cross-platform, but Windows and Linux bundles are not shipped yet; today the server runs on all three with bun run dev.",
+  },
+  {
+    q: "When does it go open source?",
+    a: "The source is public under MIT. The website reads the live count from GitHub.",
+  },
+];
+
+export const HONEST = [
+  { area: "Parallel workers", chorux: "Ultracode pool, 16 by default, hard cap 1,000", other: "Ask for it, or run two terminals" },
+  { area: "Verification", chorux: "Mandatory verifier per run, scoped diff review", other: "Rarely, if at all" },
+  { area: "Checkpoints", chorux: "Shadow-git snapshot before every write, one-click restore", other: "Manual git, or nothing" },
+  { area: "Long output", chorux: "Spilled to disk with head, tail and a structure map", other: "Truncated in the middle" },
+  { area: "Context pressure", chorux: "Micro, auto and full compaction, with a circuit breaker", other: "A warning, then an error" },
+  { area: "Desktop shell", chorux: "Tauri 2, native binary, bundled Bun sidecar", other: "Electron, or a terminal window" },
+  { area: "Vendor lock-in", chorux: "17 provider presets, custom base URL, local models", other: "One vendor" },
+  { area: "OS sandbox", chorux: "Not yet — dangerous commands ask first", other: "Varies; often the same gap" },
+];
+
+export const CHANGELOG = [
+  {
+    version: "0.1.0",
+    date: "2026-11-26",
+    tag: "beta",
+    items: [
+      "Tauri desktop shell with a bundled Bun sidecar and macOS arm64 debug build.",
+      "Task plans and verification evidence in chat and Canvas.",
+      "Ultracode routing by role, worker scopes, and isolated worktrees.",
+      "Provider settings, model discovery, and reasoning levels per connection.",
+      "Preview Canvas, file diffs, checkpoints, and local session storage.",
+      "Skills with supporting files, plugins, and MCP connections.",
+      "Source installation and a public website in English, Russian, and Simplified Chinese.",
+    ],
+  },
+];
+
+export const ROADMAP = [
+  {
+    state: "shipped",
+    title: "The harness",
+    items: [
+      "Agent loop, SSE streaming, golden-seven tool dispatch",
+      "Read-before-Edit with content hashes and stale-write refusal",
+      "Spill-to-file for large output",
+      "Three-layer compaction with a circuit breaker",
+      "Shadow-git checkpoints and restore",
+      "Plan mode, task tracker, teams, mailbox, skills",
+      "Lazy ToolSearch schemas",
+    ],
+  },
+  {
+    state: "shipped",
+    title: "Ultracode and goals",
+    items: [
+      "VM orchestration script with spawnAgent, runTeam, verifyDiff",
+      "Pool of 16, hard cap of 1,000 workers",
+      "Overlapping write scopes serialise; worktrees merge back",
+      "Goal controller with an evaluator and a turn/cost bound",
+      "Model routing: architect, worker, verifier, evaluator, advisor",
+    ],
+  },
+  {
+    state: "next",
+    title: "Release and compatibility work",
+    items: [
+      "Signed macOS installers and repeatable release verification",
+      "Desktop packaging and permission checks on more platforms",
+      "Provider compatibility tests across model capabilities",
+      "Shared workspace policies and clearer team handoffs",
+    ],
+  },
+  {
+    state: "never",
+    title: "Deliberately not building",
+    items: [
+      "Adapters for every third-party CLI agent. Ours is the engine.",
+      "A mobile app and a remote SSH fleet. Local-first, on purpose.",
+      "Computer use over the accessibility tree, and emulator bridges.",
+      "Split panes and a Chromium per worktree. One canvas is the design.",
+      "A cloud relay for chat integrations. A webhook trigger is enough.",
+    ],
+  },
+];

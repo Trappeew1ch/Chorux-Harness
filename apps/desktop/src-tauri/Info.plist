@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Chorux</string>
+    <key>CFBundleName</key>
+    <string>Chorux</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Chorux opens projects and files in Documents for your coding sessions.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Chorux opens projects and files you use on the Desktop.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Chorux opens project files and attachments you use from Downloads.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>Chorux opens projects on network volumes you use as workspaces.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Chorux opens projects on removable drives you use as workspaces.</string>
+</dict>
+</plist>

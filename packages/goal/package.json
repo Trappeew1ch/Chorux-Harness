@@ -1,0 +1,12 @@
+{
+  "name": "@chorux/goal",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@chorux/core": "workspace:*",
+    "@chorux/storage": "workspace:*",
+    "@chorux/engine": "workspace:*",
+    "@chorux/llm": "workspace:*"
+  }
+}

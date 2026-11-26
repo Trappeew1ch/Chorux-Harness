@@ -1,0 +1,70 @@
+import { Link } from "react-router-dom";
+import { SITE } from "../data/site";
+import { useI18n } from "../i18n/I18n";
+
+const PAGES = {
+  providers: {
+    title: "连接适合任务的模型",
+    description: "在设置中添加云端模型、本地模型或兼容服务，并在聊天输入区切换。",
+    sections: [
+      ["ChatGPT 登录", "适用时可通过受支持的账户登录流程连接 ChatGPT。可见模型和推理级别以账户返回的目录为准。"],
+      ["API 服务", "使用 Anthropic、OpenAI 或兼容服务的 API 密钥。按需配置端点；连接成功后可刷新模型目录。"],
+      ["本地与离线", "可以配置 Ollama 或 LM Studio。安装指南中的离线演示无需连接模型。"],
+    ],
+  },
+  ultracode: {
+    title: "用 Ultracode 协调复杂任务",
+    description: "让主代理分配范围明确的工作，在汇总前查看实现与验证结果。",
+    sections: [
+      ["规划", "把任务拆成可以验证的工作项，为实现和评审角色选择兼容模型。"],
+      ["实现", "开发代理在各自的工作范围内处理任务，降低并行修改相同文件的概率。"],
+      ["验证", "展开聊天和画布中的计划、模型路由与检查输出，审查交付证据。"],
+    ],
+  },
+  roadmap: {
+    title: "Chorux 路线图",
+    description: "开源测试版的后续工作。欢迎在 GitHub 提交可复现的问题和建议。",
+    sections: [
+      ["发布与安装", "完善 macOS 签名和发布流程，并验证更多桌面平台。"],
+      ["模型兼容性", "扩大连接测试覆盖范围，清晰展示供应商能力、模型限制和失败原因。"],
+      ["团队工作流", "继续完善可审查的任务记录、项目权限和协作体验。"],
+    ],
+  },
+  changelog: {
+    title: "更新记录",
+    description: "当前源码版本及公开发布记录。",
+    sections: [
+      ["0.1.0 · 开源测试版", "提供 Tauri 桌面外壳、Bun 本地运行框架、模型连接、任务计划、验证记录、检查点与预览画布。"],
+      ["网站和文档", "发布英语、俄语和简体中文页面，提供从源码安装的步骤与 GitHub 星标。"],
+    ],
+  },
+  about: {
+    title: "关于 Chorux",
+    description: "Chorux 是基于 Bun、React 和 Tauri 的开源编程智能体工作台。",
+    sections: [
+      ["可查看的工作过程", "工作台向用户展示任务计划、模型选择、文件改动和验证结果。"],
+      ["本地项目", "代理在用户选择的工作区中运行。外部模型和集成会收到完成请求所需的数据。"],
+      ["开源协作", "代码采用 MIT 许可。欢迎通过 GitHub 报告问题或参与开发。"],
+    ],
+  },
+};
+
+export function ProjectZh({ page }: { page: keyof typeof PAGES }) {
+  const { href } = useI18n();
+  const content = PAGES[page];
+  return (
+    <section className="section">
+      <div className="wrap">
+        <h1 className="display">{content.title}</h1>
+        <p className="lede" style={{ marginTop: 14 }}>{content.description}</p>
+        <div className="grid g3" style={{ margin: "32px 0" }}>
+          {content.sections.map(([title, text]) => <article className="card" key={title}><h2>{title}</h2><p>{text}</p></article>)}
+        </div>
+        <div className="hero-actions">
+          <Link className="btn btn-primary" to={href(page === "ultracode" ? "/docs/ultracode" : "/docs/install")}>阅读文档</Link>
+          <a className="btn btn-alt" href={page === "changelog" ? SITE.releasesUrl : page === "roadmap" ? SITE.issuesUrl : SITE.repoUrl}>GitHub</a>
+        </div>
+      </div>
+    </section>
+  );
+}

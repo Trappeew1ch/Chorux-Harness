@@ -1,0 +1,1098 @@
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { OperationJournal, readWork, Storage } from "@chorux/storage";
+import { QueryEngine } from "../src/engine";
+import { autoCompactAt, Compactor, totalTokens } from "../src/compaction";
+import { ShadowGit } from "../src/checkpoints";
+import { buildDynamicPrompt } from "../src/prompt";
+import { MockProvider, modelProfile, ProviderFailure, type LlmProvider, type LlmRequest, type LlmStreamEvent } from "@chorux/llm";
+import { BashTool, ToolRegistry, WriteTool, createToolRegistry } from "@chorux/tools";
+import { DEFAULT_PROJECT_POLICY, sha256, toolFailure, type ChatMessage, type ChoruxEvent } from "@chorux/core";
+
+let dir = "";
+let storage: Storage;
+let sessionId = "";
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "chorux-engine-"));
+  storage = new Storage(":memory:");
+  sessionId = storage.createSession({ cwd: dir, title: "engine test" }).id;
+});
+
+afterEach(() => {
+  storage.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function msg(role: "user" | "assistant", text: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    id: `m_${Math.random().toString(36).slice(2)}`, sessionId, role,
+    parts: [{ type: "text", text }], createdAt: Date.now(), ...extra,
+  };
+}
+
+describe("QueryEngine loop", () => {
+  test("executes writes, records checkpoints, streams results and suggests next actions", async () => {
+    writeFileSync(join(dir, "seed.txt"), "seed\n");
+    const provider = new MockProvider("mock-test", [
+      {
+        text: "Creating two files.",
+        toolCalls: [
+          { name: "Write", input: { file_path: "index.html", content: "<h1>A</h1>\n" } },
+          { name: "Write", input: { file_path: "app.js", content: "console.log(\"B\")\n" } },
+        ],
+      },
+      { text: "Both files are created and verified." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+
+    await engine.run(sessionId, "Create a small web page");
+
+    expect(readFileSync(join(dir, "index.html"), "utf8")).toBe("<h1>A</h1>\n");
+    expect(readFileSync(join(dir, "app.js"), "utf8")).toBe("console.log(\"B\")\n");
+    expect(events.some((e) => e.type === "checkpoint")).toBe(true);
+    expect(events.filter((e) => e.type === "tool.end").length).toBe(2);
+    expect(events.some((e) => e.type === "turn.end" && e.reason === "done")).toBe(true);
+    const suggestions = events.filter((e) => e.type === "suggestions").at(-1);
+    expect(suggestions && suggestions.type === "suggestions" && suggestions.suggestions.length).toBeGreaterThan(0);
+    const all = storage.listMessages(sessionId);
+    expect(all.some((m) => m.parts.some((p) => p.type === "tool_result" && p.name === "Write"))).toBe(true);
+    expect(all.filter((m) => m.role === "assistant").length).toBe(3);
+    expect(all.some((m) => m.meta?.kind === "verification")).toBe(true);
+    expect(readWork(storage, sessionId)?.state).toBe("blocked");
+    engine.dispose();
+  }, 20_000);
+
+  test("continues once after an edited file has a failed check and records the retry outcome", async () => {
+    let attempts = 0;
+    const registry = new ToolRegistry().register(WriteTool);
+    registry.register({
+      ...BashTool,
+      async execute() {
+        const exitCode = attempts++ === 0 ? 1 : 0;
+        return { content: "exit " + exitCode, isError: exitCode !== 0, metadata: { exitCode } };
+      },
+    });
+    const provider = new MockProvider("mock-verify", [
+      { toolCalls: [{ name: "Write", input: { file_path: "result.txt", content: "new" } }] },
+      { toolCalls: [{ name: "Bash", input: { command: "bun test" } }] },
+      { text: "Stopping early." },
+      { toolCalls: [{ name: "Write", input: { file_path: "result.txt", content: "corrected" } }] },
+      { toolCalls: [{ name: "Bash", input: { command: "bun test" } }] },
+      { text: "Verification completed." },
+    ]);
+    const engine = new QueryEngine({ storage, provider, registry });
+    try {
+      await engine.run(sessionId, "Make the change and verify it");
+      expect(attempts).toBe(2);
+      const summary = storage.getKV<{ checks: Array<{ passed: boolean }> }>(`run-summary:${sessionId}`, { checks: [] });
+      expect(summary.checks.map((check) => check.passed)).toEqual([true]);
+      expect(storage.listMessages(sessionId).filter((message) => message.meta?.kind === "verification")).toHaveLength(1);
+    } finally { engine.dispose(); }
+  }, 15_000);
+
+  test("binds a real foreground check to its source and environment", async () => {
+    writeFileSync(join(dir, "smoke.test.ts"), 'import { test, expect } from "bun:test"; test("fixture", () => expect(2 + 2).toBe(4));');
+    const provider = new MockProvider("fixture", [
+      { toolCalls: [{ name: "Bash", input: { command: "bun test" } }] },
+      { text: "The check passed." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(sessionId, "Verify this workspace");
+      const work = readWork(storage, sessionId);
+      expect(work?.state).toBe("verified");
+      expect(work?.evidence[0]?.check?.exitCode).toBe(0);
+      expect(work?.evidence[0]?.check?.basis?.digest).toHaveLength(64);
+      expect(work?.evidence[0]?.check?.basis?.environment).toHaveLength(64);
+    } finally { engine.dispose(); }
+  }, 12_000);
+
+  test("keeps a changing outcome on the same project snapshot visibly blocked", async () => {
+    const codes = [1, 0];
+    const registry = new ToolRegistry().register({
+      ...BashTool,
+      async execute() {
+        const exitCode = codes.shift() ?? 0;
+        return { content: `exit ${exitCode}`, isError: exitCode !== 0, metadata: { exitCode } };
+      },
+    });
+    const check = { toolCalls: [{ name: "Bash", input: { command: "bun test" } }] };
+    const engine = new QueryEngine({ storage, registry, provider: new MockProvider("fixture", [
+      check, check, { text: "A retry passed." },
+    ]) });
+    try {
+      await engine.run(sessionId, "Run the tests");
+      const work = readWork(storage, sessionId);
+      expect(work?.evidence.at(-1)?.status).toBe("flaky");
+      expect(work?.evidence.at(-1)?.check?.basis?.digest).toBe(work?.evidenceBasis?.digest);
+      expect(work?.state).toBe("blocked");
+    } finally { engine.dispose(); }
+  });
+
+  test("records a missing runner as blocked and keeps plain answers complete", async () => {
+    const registry = new ToolRegistry().register({
+      ...BashTool,
+      async execute() {
+        return { content: "runner missing", isError: true, metadata: { exitCode: 127 } };
+      },
+    });
+    const engine = new QueryEngine({ storage, registry, provider: new MockProvider("fixture", [
+      { toolCalls: [{ name: "Bash", input: { command: "bun test" } }] },
+      { text: "The runner is missing." },
+      { text: "A plain answer." },
+    ]) });
+    try {
+      await engine.run(sessionId, "Run tests");
+      expect(readWork(storage, sessionId)?.state).toBe("blocked");
+      expect(readWork(storage, sessionId)?.evidence[0]?.check?.reason).toBe("runner_unavailable");
+      await engine.run(sessionId, "What is Bun?");
+      expect(readWork(storage, sessionId)?.state).toBe("done");
+      expect(readWork(storage, sessionId)?.evidence).toEqual([]);
+    } finally { engine.dispose(); }
+  });
+
+  test("project rules beat Full access and reflect policy changes between runs", async () => {
+    storage.updateSession(sessionId, { meta: { permissions: "yolo" } });
+    const file = join(dir, "project-rule.txt");
+    const turns = [
+      { toolCalls: [{ name: "Write", input: { file_path: "project-rule.txt", content: "saved" } }] },
+      { text: "Write attempted." },
+    ];
+    let deniedTools = ["Writ*"];
+    const engine = new QueryEngine({ storage, provider: new MockProvider("fixture", turns),
+      projectPolicy: () => ({ ...DEFAULT_PROJECT_POLICY, deniedTools }),
+    });
+    try {
+      await engine.run(sessionId, "Write a project file", { verifyCompletion: false });
+      expect(existsSync(file)).toBe(false);
+      expect(storage.listToolCalls(sessionId).at(-1)?.output).toMatchObject({
+        failure: { code: "policy_blocked" }, content: "Denied: Project rule blocks Write (Writ*).",
+      });
+      deniedTools = [];
+      await engine.run(sessionId, "Write a project file", { provider: new MockProvider("fixture", turns), verifyCompletion: false });
+      expect(readFileSync(file, "utf8")).toBe("saved");
+    } finally { engine.dispose(); }
+  });
+
+  test("a spent token budget stops planning and dispatch before the next write", async () => {
+    const toolCall = { name: "Write", input: { file_path: "over-budget.txt", content: "stop" } };
+    let calls = 0;
+    const provider: LlmProvider = {
+      id: "fixture", model: "unpriced", supportsVision: false,
+      async *stream(request) {
+        calls++;
+        expect(request.maxTokens).toBeLessThan(30_000);
+        yield { type: "usage", inputTokens: 29_000, outputTokens: 1_200 };
+        yield { type: "tool_call", id: "write-over-budget", ...toolCall };
+        yield { type: "done", stopReason: "tool_use" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider,
+      projectPolicy: () => ({ ...DEFAULT_PROJECT_POLICY, runTokenLimit: 30_000 }),
+    });
+    try {
+      let result = await engine.run(sessionId, "Make the change");
+      expect(result.failure?.code).toBe("budget_exhausted");
+      expect(existsSync(join(dir, "over-budget.txt"))).toBe(false);
+      const work = readWork(storage, sessionId);
+      expect(work?.state).toBe("blocked");
+      result = await engine.run(sessionId, "Continue", { workId: work!.id });
+      expect(result.failure?.code).toBe("budget_exhausted");
+      expect(calls).toBe(1);
+      expect(storage.getKV(`run-summary:${sessionId}`, null)).toMatchObject({
+        usage: { tokens: 30_200, tokenLimit: 30_000, pricing: "unavailable" },
+      });
+    } finally { engine.dispose(); }
+  });
+
+  test("a review cannot execute a tool outside its run allowlist", async () => {
+    const provider = new MockProvider("mock-review", [
+      { toolCalls: [{ name: "Write", input: { file_path: "forbidden.txt", content: "write" } }] },
+      { text: "Review over." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(sessionId, "Review this workspace", { allowedTools: ["Read"] });
+      expect(existsSync(join(dir, "forbidden.txt"))).toBe(false);
+      const result = storage.listToolCalls(sessionId)[0];
+      expect(result?.status).toBe("denied");
+      expect(result?.output).toMatchObject({ failure: { code: "policy_blocked", recovery: "review_permissions" } });
+    } finally { engine.dispose(); }
+  });
+
+  test("blocks the fourth identical tool call instead of looping forever", async () => {
+    writeFileSync(join(dir, "x.txt"), "x\n");
+    const script: Array<{ text?: string; toolCalls?: Array<{ name: string; input: unknown }> }> = Array.from({ length: 4 }, () => ({
+      toolCalls: [{ name: "Read", input: { file_path: "x.txt" } }],
+    }));
+    script.push({ text: "Stopping after the repeat guard." });
+    const engine = new QueryEngine({ storage, provider: new MockProvider("mock-repeat", script) });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+    await engine.run(sessionId, "Read the same file repeatedly");
+    const blocked = events.filter((e): e is Extract<ChoruxEvent, { type: "tool.end" }> => e.type === "tool.end")
+      .find((e) => e.result.content.includes("Repeated identical tool call blocked"));
+    expect(blocked).toBeTruthy();
+    engine.dispose();
+  }, 20_000);
+
+  test("injects h2A steering at the next loop boundary", async () => {
+    class SlowProvider implements LlmProvider {
+      id = "slow"; model = "slow"; supportsVision = false;
+      calls = 0;
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        this.calls++;
+        if (this.calls === 1) {
+          yield { type: "text_delta", text: "Working." };
+          yield { type: "tool_call", id: "c1", name: "Write", input: { file_path: "work.txt", content: "1" } };
+          await new Promise((r) => setTimeout(r, 250));
+          yield { type: "done", stopReason: "tool_use" };
+          return;
+        }
+        const hasSteering = JSON.stringify(req.messages).includes("Also add a footer");
+        yield { type: "text_delta", text: hasSteering ? "Steering received; footer noted." : "No steering." };
+        yield { type: "done", stopReason: "stop" };
+      }
+    }
+    const engine = new QueryEngine({ storage, provider: new SlowProvider() });
+    const running = engine.run(sessionId, "Do the work");
+    await new Promise((r) => setTimeout(r, 60));
+    engine.steer(sessionId, "Also add a footer");
+    await running;
+    const msgs = storage.listMessages(sessionId);
+    expect(msgs.some((m) => m.meta?.kind === "steering" && JSON.stringify(m.parts).includes("footer"))).toBe(true);
+    engine.dispose();
+  }, 20_000);
+
+  test("AskUserQuestion resolves through the event bridge without racing", async () => {
+    const provider = new MockProvider("mock-ask", [
+      { toolCalls: [{ name: "AskUserQuestion", input: { question: "Pick a color", options: [{ label: "Blue" }, { label: "Green" }] } }] },
+      { text: "Blue it is." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    let pending: string | undefined;
+    engine.onEvent((e) => {
+      events.push(e);
+      if (e.type === "ask.request") {
+        pending = engine.pendingAsk(sessionId)?.question;
+        engine.answerQuestion(e.requestId, ["Blue"]);
+      }
+    });
+    await engine.run(sessionId, "Ask me something");
+    const result = events.find((e) => e.type === "tool.end" && e.name === "AskUserQuestion");
+    expect(result?.type === "tool.end" ? result.result.content : "").toContain("User answered: Blue");
+    expect(pending).toBe("Pick a color");
+    engine.dispose();
+  }, 15_000);
+
+  test("serializes two AskUserQuestion calls and never loses the second", async () => {
+    const provider = new MockProvider("mock-ask-serial", [
+      {
+        toolCalls: [
+          { name: "AskUserQuestion", input: { question: "First", options: [{ label: "A" }, { label: "B" }] } },
+          { name: "AskUserQuestion", input: { question: "Second", options: [{ label: "C" }, { label: "D" }] } },
+        ],
+      },
+      { text: "Both answers received." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    let open: string | null = null;
+    let overlap = false;
+    const asked: string[] = [];
+    engine.onEvent((e) => {
+      events.push(e);
+      if (e.type !== "ask.request") return;
+      if (open) overlap = true;
+      open = e.requestId;
+      asked.push(e.question);
+      engine.answerQuestion(e.requestId, [e.question === "First" ? "A" : "C"]);
+      open = null;
+    });
+    await engine.run(sessionId, "Ask me two things");
+    expect(overlap).toBe(false);
+    expect(asked).toEqual(["First", "Second"]);
+    const results = events.filter((e): e is Extract<ChoruxEvent, { type: "tool.end" }> =>
+      e.type === "tool.end" && e.name === "AskUserQuestion");
+    expect(results.length).toBe(2);
+    expect(results[0].result.content).toContain("A");
+    expect(results[1].result.content).toContain("C");
+    engine.dispose();
+  }, 20_000);
+
+  test("aborting a run resolves a pending question instead of leaving it stuck", async () => {
+    const provider = new MockProvider("mock-ask-abort", [
+      { toolCalls: [{ name: "AskUserQuestion", input: { question: "Pick one", options: [{ label: "A" }, { label: "B" }] } }] },
+      { text: "Never reached." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((e) => {
+      events.push(e);
+      if (e.type === "ask.request") engine.abort(sessionId);
+    });
+    await engine.run(sessionId, "Ask then stop");
+    const end = events.find((e) => e.type === "turn.end");
+    expect(end?.type === "turn.end" ? end.reason : "").toBe("aborted");
+    const result = events.find((e) => e.type === "tool.end" && e.name === "AskUserQuestion");
+    expect(result?.type === "tool.end" ? result.result.content : "").toContain("no selection");
+    engine.dispose();
+  }, 20_000);
+
+  test("asks for approval before a dangerous command and honors denial", async () => {
+    const provider = new MockProvider("mock-approval", [
+      { toolCalls: [{ name: "Bash", input: { command: "sudo echo should-not-run" } }] },
+      { text: "Understood, I will not run it." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    let pending: string | undefined;
+    engine.onEvent((e) => {
+      events.push(e);
+      if (e.type === "approval.request") {
+        pending = engine.pendingApproval(sessionId)?.title;
+        engine.answerApproval(e.requestId, false);
+      }
+    });
+    await engine.run(sessionId, "Try something dangerous");
+    const approval = events.find((e) => e.type === "approval.request");
+    expect(approval).toBeTruthy();
+    expect(pending).toContain("Dangerous");
+    const end = events.find((e) => e.type === "tool.end" && e.name === "Bash");
+    expect(end).toBeTruthy();
+    expect(end?.type === "tool.end" ? end.result.isError : false).toBe(true);
+    expect(end?.type === "tool.end" ? end.result.content : "").toContain("denied");
+    engine.dispose();
+  }, 20_000);
+
+  test("permission levels really gate the agent", async () => {
+    const askId = storage.createSession({ cwd: dir, title: "ask mode", meta: { permissions: "ask" } }).id;
+    const askEngine = new QueryEngine({ storage, provider: new MockProvider("mock-ask-mode", [
+      { toolCalls: [{ name: "Write", input: { file_path: "ask-mode.txt", content: "x\n" } }] },
+      { text: "Written after approval." },
+    ]) });
+    const askEvents: ChoruxEvent[] = [];
+    askEngine.onEvent((e) => {
+      askEvents.push(e);
+      if (e.type === "approval.request") askEngine.answerApproval(e.requestId, true);
+    });
+    await askEngine.run(askId, "Write a file");
+    expect(askEvents.some((e) => e.type === "approval.request" && e.title === "Edit file")).toBe(true);
+    expect(readFileSync(join(dir, "ask-mode.txt"), "utf8")).toBe("x\n");
+    askEngine.dispose();
+
+    const denyId = storage.createSession({ cwd: dir, title: "ask denied", meta: { permissions: "ask" } }).id;
+    const denyEngine = new QueryEngine({ storage, provider: new MockProvider("mock-ask-deny", [
+      { toolCalls: [{ name: "Write", input: { file_path: "denied.txt", content: "x\n" } }] },
+      { text: "Not written." },
+    ]) });
+    denyEngine.onEvent((e) => {
+      if (e.type === "approval.request") denyEngine.answerApproval(e.requestId, false);
+    });
+    await denyEngine.run(denyId, "Write a file");
+    expect(existsSync(join(dir, "denied.txt"))).toBe(false);
+    denyEngine.dispose();
+
+    const autoId = storage.createSession({ cwd: dir, title: "auto mode", meta: { permissions: "auto" } }).id;
+    const autoEngine = new QueryEngine({ storage, provider: new MockProvider("mock-auto-mode", [
+      {
+        toolCalls: [
+          { name: "Write", input: { file_path: "inside.txt", content: "in\n" } },
+          { name: "Write", input: { file_path: join(tmpdir(), `chorux-outside-${Date.now()}.txt`), content: "out\n" } },
+        ],
+      },
+      { text: "Done." },
+    ]) });
+    const autoEvents: ChoruxEvent[] = [];
+    autoEngine.onEvent((e) => {
+      autoEvents.push(e);
+      if (e.type === "approval.request") autoEngine.answerApproval(e.requestId, false);
+    });
+    await autoEngine.run(autoId, "Write inside and outside");
+    expect(existsSync(join(dir, "inside.txt"))).toBe(true);
+    expect(autoEvents.some((e) => e.type === "approval.request" && e.title === "Write outside workspace")).toBe(true);
+    autoEngine.dispose();
+
+    const yoloId = storage.createSession({ cwd: dir, title: "yolo", meta: { permissions: "yolo" } }).id;
+    const yoloEngine = new QueryEngine({ storage, provider: new MockProvider("mock-yolo-mode", [
+      { toolCalls: [{ name: "Bash", input: { command: "sudo echo yolo" } }] },
+      { text: "No questions asked." },
+    ]) });
+    const yoloEvents: ChoruxEvent[] = [];
+    yoloEngine.onEvent((e) => yoloEvents.push(e));
+    await yoloEngine.run(yoloId, "Run anything");
+    expect(yoloEvents.some((e) => e.type === "approval.request")).toBe(false);
+    yoloEngine.dispose();
+
+    const roId = storage.createSession({ cwd: dir, title: "readonly", meta: { permissions: "readonly" } }).id;
+    const roEngine = new QueryEngine({ storage, provider: new MockProvider("mock-ro-mode", [
+      { toolCalls: [
+        { name: "Write", input: { file_path: "ro.txt", content: "x\n" } },
+        { name: "WebFetch", input: { url: "https://example.com" } },
+      ] },
+      { text: "Blocked." },
+    ]) });
+    const roEvents: ChoruxEvent[] = [];
+    roEngine.onEvent((e) => roEvents.push(e));
+    await roEngine.run(roId, "Try writing");
+    const blocked = roEvents.filter((e): e is Extract<ChoruxEvent, { type: "tool.end" }> => e.type === "tool.end");
+    expect(blocked.length).toBe(2);
+    expect(blocked.every((e) => e.result.isError)).toBe(true);
+    roEngine.dispose();
+  }, 30_000);
+
+  test("exposes background processes with their logs", async () => {
+    const provider = new MockProvider("mock-bg", [
+      { toolCalls: [{ name: "Bash", input: { command: "sleep 2", run_in_background: true } }] },
+      { text: "Started a background sleep." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((e) => {
+      events.push(e);
+      if (e.type === "approval.request") engine.answerApproval(e.requestId, true);
+    });
+    await engine.run(sessionId, "Start a background sleep");
+    const tasks = engine.backgroundTasks(sessionId);
+    expect(tasks.length).toBe(1);
+    expect(tasks[0].status).toBe("running");
+    expect(tasks[0].command).toContain("sleep");
+    expect(typeof engine.backgroundLog(sessionId, tasks[0].id, { tail: 5 })).toBe("string");
+    engine.dispose();
+    await new Promise((r) => setTimeout(r, 150));
+  }, 20_000);
+
+  test("preview URL is persisted while its task runs and cleared when it stops", async () => {
+    const dbPath = join(dir, "state.db");
+    const fileStorage = new Storage(dbPath);
+    const id = fileStorage.createSession({ cwd: dir, title: "preview restart" }).id;
+    const previewServer = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const port = previewServer.port;
+    const provider = new MockProvider("mock-preview-restart", [
+      { toolCalls: [{ name: "Bash", input: { command: `printf 'http://localhost:${port}\\n'; sleep 30 # --port ${port}`, run_in_background: true } }] },
+      { text: "Preview is running." },
+    ]);
+    const engine = new QueryEngine({ storage: fileStorage, provider });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((event) => events.push(event));
+    const observerStorage = new Storage(dbPath);
+    const restarted = new QueryEngine({ storage: observerStorage, provider: new MockProvider("mock-restarted", []) });
+    try {
+      await engine.run(id, "start the preview");
+      for (let i = 0; i < 80 && !engine.previewUrl(id); i++) await new Promise((r) => setTimeout(r, 25));
+      expect(engine.previewUrl(id)).toBe(`http://localhost:${port}`);
+      expect(restarted.previewUrl(id)).toBe(`http://localhost:${port}`);
+      expect(events.filter((event) => event.type === "preview.open" && event.url === `http://localhost:${port}`)).toHaveLength(1);
+      const task = engine.backgroundTasks(id)[0];
+      expect(engine.backgroundStop(id, task.id)).toBe(true);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(restarted.previewUrl(id)).toBeUndefined();
+      expect(events.some((event) => event.type === "preview.close")).toBe(true);
+    } finally {
+      engine.dispose();
+      restarted.dispose();
+      observerStorage.close();
+      fileStorage.close();
+      previewServer.stop(true);
+    }
+  }, 20_000);
+
+  test("unreachable persisted previews are cleared when a session is opened", async () => {
+    const probe = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const port = probe.port;
+    probe.stop(true);
+    storage.setKV(`preview:${sessionId}`, `http://localhost:${port}`);
+    const engine = new QueryEngine({ storage, provider: new MockProvider("mock-stale-preview", []) });
+    try {
+      expect(await engine.verifyPreview(sessionId)).toBeUndefined();
+      expect(engine.previewUrl(sessionId)).toBeUndefined();
+    } finally {
+      engine.dispose();
+    }
+  }, 15_000);
+
+  test("advisor runs without blocking the main loop and appends its answer", async () => {
+    const provider = new MockProvider("mock-advisor-bg", [
+      { toolCalls: [{ name: "Advisor", input: { question: "Queue or mutex?" } }] },
+      { text: "Kept building while the advisor runs." },
+    ]);
+    let release!: (value: string) => void;
+    const answer = new Promise<string>((resolve) => { release = resolve; });
+    const engine = new QueryEngine({ storage, provider, requestAdvisor: async () => answer });
+    await engine.run(sessionId, "build it");
+    expect(storage.listMessages(sessionId).some((m) => m.parts.some((p) => p.type === "text" && p.text.includes("Kept building")))).toBe(true);
+    release("Use a bounded queue.");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(storage.listMessages(sessionId).some((m) => m.meta?.kind === "advisor" && m.parts.some((p) => p.type === "text" && p.text.includes("bounded queue")))).toBe(true);
+    engine.dispose();
+  }, 20_000);
+
+  test("an interrupted browser click cannot be replayed without confirmation", async () => {
+    const browser = createToolRegistry().get("Browser")!;
+    let effects = 0;
+    const registry = new ToolRegistry().register({
+      ...browser,
+      async execute() {
+        effects++;
+        return { content: "Browser transport timed out.", isError: true, failure: toolFailure("timeout") };
+      },
+    });
+    const call = { name: "Browser", input: { action: "click", selector: "button" } };
+    const provider = new MockProvider("browser-outcome", [
+      { toolCalls: [call] }, { toolCalls: [call] }, { text: "Inspect the destination." },
+    ]);
+    const engine = new QueryEngine({ storage, provider, registry });
+    const approvals: string[] = [];
+    engine.onEvent((event) => {
+      if (event.type === "approval.request") {
+        approvals.push(event.title);
+        engine.answerApproval(event.requestId, false);
+      }
+    });
+    try {
+      await engine.run(sessionId, "Verify a browser interaction.");
+      expect(effects).toBe(1);
+      expect(approvals).toEqual(["Repeat a tool with an unknown outcome?"]);
+      const results = storage.listMessages(sessionId).flatMap((message) =>
+        message.parts.filter((part) => part.type === "tool_result" && part.name === "Browser"));
+      expect(results.map((result) => result.type === "tool_result" && result.failure?.code))
+        .toEqual(["unknown_outcome", "unknown_outcome"]);
+    } finally { engine.dispose(); }
+  });
+
+  test("routes unknown tools to an error that points at ToolSearch", async () => {
+    const provider = new MockProvider("mock-unknown", [
+      { toolCalls: [{ name: "NotATool", input: {} }] },
+      { text: "Recovered." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+    await engine.run(sessionId, "Try an unknown tool");
+    const err = events.find((e) => e.type === "tool.end" && e.result.isError);
+    expect(err).toBeTruthy();
+    expect(JSON.stringify(err)).toContain("ToolSearch");
+    engine.dispose();
+  }, 20_000);
+});
+
+describe("Compaction", () => {
+  const budget = { window: 16_000, overhead: 1000, autoAt: autoCompactAt(16_000) };
+
+  function toolExchange(content: string, callId: string): ChatMessage[] {
+    return [
+      msg("assistant", "", { parts: [{ type: "tool_call", id: callId, name: "Bash", input: { command: "print evidence" } }] }),
+      msg("user", "", { meta: { kind: "tool_results" }, parts: [{ type: "tool_result", id: callId, name: "Bash", content }] }),
+    ];
+  }
+
+  test("a small model keeps its working context below the real trigger", async () => {
+    expect(budget.autoAt).toBe(14_400);
+    const messages = [
+      msg("user", "a".repeat(20_000)),
+      msg("assistant", "", { parts: [{ type: "thinking", text: "t".repeat(100_000) }] }),
+    ];
+    const summarize = async () => { throw new Error("Should not call the model"); };
+    const result = await new Compactor().prepare(messages, { cwd: dir }, summarize, budget);
+    expect(result.layer).toBeUndefined();
+    expect(result.messages).toBe(messages);
+    expect(result.before).toBe(totalTokens(messages) + budget.overhead);
+  });
+
+  test("summarizes full evidence from older turns and keeps recent user text and tool pairs", async () => {
+    const current = msg("user", "Продолжай. Сохрани «не ломай API».");
+    const toolPair = toolExchange("PASSED: current check", "latest");
+    const messages = [
+      msg("user", "Build the auth flow"),
+      ...toolExchange("FAIL: missing configuration\n" + "x".repeat(60_000) + "\nPASSED after repair", "older"),
+      current,
+      ...toolPair,
+    ];
+    let source = "";
+    const result = await new Compactor().prepare(messages, { cwd: dir }, async ({ transcript }) => {
+      source += transcript;
+      return "Build auth. The older check passed after fixing missing configuration.";
+    }, budget);
+    expect(result.layer).toBe("auto");
+    expect(result.after).toBeLessThan(result.before);
+    expect(source).toContain("FAIL: missing configuration");
+    expect(source).toContain("PASSED after repair");
+    expect(result.messages[0].meta?.kind).toBe("compact-summary");
+    expect(result.messages.slice(1)).toEqual([current, ...toolPair]);
+  });
+
+  test("keeps a long unanswered user request verbatim while removing older bulk", async () => {
+    const current = msg("user", "Use this exact input: " + "example ".repeat(4000));
+    const messages = [
+      msg("user", "Earlier investigation"),
+      ...toolExchange("previous output ".repeat(4000), "older"),
+      current,
+    ];
+    const result = await new Compactor().prepare(messages, { cwd: dir }, async ({ transcript }) => {
+      expect(transcript).not.toContain("Use this exact input:");
+      return "The earlier investigation recorded tool evidence.";
+    }, budget);
+    expect(result.layer).toBe("auto");
+    expect(result.messages.at(-1)).toBe(current);
+    expect(result.after).toBeLessThan(budget.autoAt);
+  });
+
+  test("folds older batches into the note in chronological order", async () => {
+    let calls = 0;
+    const messages = [
+      msg("user", "keep endpoint /api/old\n" + "a".repeat(42_000) + "\nnew contract /api/v2"),
+      msg("assistant", "Confirmed."),
+      msg("user", "Continue."),
+    ];
+    const result = await new Compactor().full(messages, { cwd: dir }, async ({ previous, transcript }) => {
+      calls++;
+      if (calls > 1) expect(previous).toBe(`state from batch ${calls - 1}`);
+      if (calls === 1) expect(transcript).toContain("/api/old");
+      if (transcript.includes("/api/v2")) expect(calls).toBeGreaterThan(1);
+      expect(transcript.length).toBeLessThanOrEqual(19_840);
+      return `state from batch ${calls}`;
+    }, budget.window);
+    expect(calls).toBeGreaterThan(1);
+    expect(result.messages[0].parts[0]).toEqual({
+      type: "text", text: `[Continuity note from earlier conversation]
+state from batch ${calls}`,
+    });
+    expect(result.messages.at(-1)).toBe(messages.at(-1)!);
+  });
+
+  test("keeps tool excerpts and the active exchange intact when summarization fails", async () => {
+    const messages = [
+      msg("user", "Investigate"),
+      ...Array.from({ length: 8 }, (_, i) => toolExchange(`start ${i}
+${"z".repeat(9000)}
+end ${i}`, String(i))).flat(),
+    ];
+    let calls = 0;
+    const summarize = async () => { calls++; throw new Error("offline"); };
+    const compactor = new Compactor();
+    for (let i = 0; i < 5; i++) {
+      const result = await compactor.prepare(messages, { cwd: dir }, summarize, budget);
+      expect(result.layer).toBe("micro");
+      const old = result.messages[2].parts[0];
+      if (old.type !== "tool_result") throw new Error("Expected a tool result");
+      expect(old.content).toContain("start 0");
+      expect(old.content).toContain("end 0");
+      expect(old.compacted).toBe(true);
+      expect(result.messages.at(-1)).toBe(messages.at(-1)!);
+    }
+    expect(calls).toBe(3);
+    expect(JSON.stringify(messages)).not.toContain("middle omitted");
+  });
+
+  test("uses automatic compaction on the normal provider path and reports the same trigger", async () => {
+    const requests: LlmRequest[] = [];
+    const provider: LlmProvider = {
+      id: "capture", model: "capture", supportsVision: false,
+      async *stream(req) {
+        requests.push(req);
+        const compacting = req.systemStatic.startsWith("Write a compact continuity note");
+        yield { type: "text_delta", text: compacting ? "Old check passed after the migration." : "Will continue." };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    storage.appendMessage(msg("user", "Migrate the platform. Keep the current API."));
+    for (const message of toolExchange("Migration check passed. " + "deployed ".repeat(6800), "migration")) {
+      storage.appendMessage(message);
+    }
+    const engine = new QueryEngine({ storage, provider, contextWindow: budget.window });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((event) => events.push(event));
+    const result = await engine.run(sessionId, "Now verify the migration again.", { suppressSuggestions: true });
+    expect(result.reason).toBe("done");
+    expect(requests).toHaveLength(2);
+    expect(requests[0].tools).toHaveLength(0);
+    expect(JSON.stringify(requests[0].messages)).toContain("Migration check passed.");
+    expect(JSON.stringify(requests[1].messages)).toContain("Old check passed after the migration.");
+    expect(JSON.stringify(requests[1].messages)).toContain("Now verify the migration again.");
+    expect(JSON.stringify(requests[1].messages)).not.toContain("deployed ".repeat(40));
+    expect(engine.contextReport(sessionId)?.autoAt).toBe(budget.autoAt);
+    const compaction = events.find((event) => event.type === "compaction");
+    if (compaction?.type !== "compaction") throw new Error("Expected compaction");
+    expect(compaction.layer).toBe("auto");
+    expect(compaction.before).toBeGreaterThan(budget.autoAt);
+    expect(compaction.after).toBeLessThan(budget.autoAt);
+    engine.dispose();
+  });
+
+  test("continues from a saved note after restart and carries it forward after a second compaction", async () => {
+    const requests: LlmRequest[] = [];
+    const provider: LlmProvider = {
+      id: "capture", model: "capture", supportsVision: false,
+      async *stream(req) {
+        requests.push(req);
+        const compacting = req.systemStatic.startsWith("Write a compact continuity note");
+        yield { type: "text_delta", text: compacting ? "DECISION: preserve /api/v1; tests passed." : "Continuing." };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const timestamp = Date.now() - 10;
+    const original = msg("user", "Keep /api/v1. " + "old detail ".repeat(600), { createdAt: timestamp });
+    storage.appendMessage(original);
+    storage.appendMessage(msg("assistant", "Confirmed. Tests passed.", { createdAt: timestamp }));
+    let engine = new QueryEngine({ storage, provider, contextWindow: budget.window });
+    const first = await engine.forceCompact(sessionId);
+    expect(first.layer).toBe("full");
+    engine.dispose();
+
+    const late = msg("user", "Same-millisecond message survives.", { createdAt: timestamp });
+    storage.appendMessage(late);
+    engine = new QueryEngine({ storage, provider, contextWindow: budget.window });
+    expect(engine.contextReport(sessionId)?.compactedAt).toBeDefined();
+    await engine.run(sessionId, "What's next?", { suppressSuggestions: true });
+    const nextRequest = JSON.stringify(requests.at(-1)?.messages);
+    expect(nextRequest).toContain("DECISION: preserve /api/v1");
+    expect(nextRequest).toContain("Same-millisecond message survives.");
+    expect(nextRequest).toContain("What's next?");
+    expect(nextRequest).not.toContain("old detail ".repeat(50));
+
+    storage.appendMessage(msg("assistant", "More work. " + "working detail ".repeat(1000)));
+    storage.appendMessage(msg("user", "Next correction"));
+    const second = await engine.forceCompact(sessionId);
+    expect(second.layer).toBe("full");
+    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("DECISION: preserve /api/v1");
+    expect(second.messages.at(-1)?.parts[0]).toEqual({ type: "text", text: "Next correction" });
+    expect(storage.getMessage(sessionId, original.id)).toEqual(original);
+    storage.editMessageAndTruncate(sessionId, original.id, "Use /api/v2 instead");
+    engine.invalidateContext(sessionId);
+    expect(engine.contextReport(sessionId)?.compactedAt).toBeUndefined();
+    await engine.run(sessionId, "", { resume: true, suppressSuggestions: true });
+    expect(JSON.stringify(requests.at(-1)?.messages)).toContain("Use /api/v2 instead");
+    expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain("DECISION: preserve /api/v1");
+    engine.dispose();
+  });
+
+  test("rebuilds old template summaries from SQLite and keeps the last checkpoint on incomplete output", async () => {
+    const original = msg("user", "Old constraint lost by the template. " + "details ".repeat(700));
+    storage.appendMessage(original);
+    storage.appendMessage(msg("assistant", "Implementation also needs verification."));
+    storage.setKV(`compact:${sessionId}`, { messages: [msg("user", "Legacy digest", { meta: { kind: "compact-summary" } })], at: Date.now() });
+    let input = "";
+    let stopReason = "length";
+    const provider: LlmProvider = {
+      id: "capture", model: "capture", supportsVision: false,
+      async *stream(req) {
+        input = JSON.stringify(req.messages);
+        yield { type: "text_delta", text: "Restore lost constraint and verify." };
+        yield { type: "done", stopReason };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, contextWindow: budget.window });
+    await expect(engine.forceCompact(sessionId)).rejects.toThrow("incomplete continuity note");
+    expect(input).toContain("Old constraint lost by the template.");
+    expect(JSON.stringify(storage.getKV(`compact:${sessionId}`, null))).toContain("Legacy digest");
+    stopReason = "stop";
+    const result = await engine.forceCompact(sessionId);
+    expect(result.layer).toBe("full");
+    expect(JSON.stringify(storage.getKV(`compact:${sessionId}`, null))).toContain("Restore lost constraint");
+    engine.dispose();
+  });
+});
+
+describe("ShadowGit checkpoints", () => {
+  test("refuses to scan the home directory", async () => {
+    const shadow = new ShadowGit(homedir());
+    expect(shadow.isSafe()).toBe(false);
+    expect(await shadow.baseline()).toBe("");
+    expect((await shadow.commit("never")).changed).toBe(false);
+    expect(await shadow.changedFiles()).toEqual([]);
+  });
+
+  test("the session baseline is an instant marker, not a full-tree snapshot", async () => {
+    writeFileSync(join(dir, "seed.txt"), "seed\n");
+    const shadow = new ShadowGit(dir);
+    const base = await shadow.baseline();
+    expect(base).toBeTruthy();
+    // Nothing was staged or committed: restoring the marker must refuse with a
+    // clear message instead of wiping the pre-session workspace.
+    expect(await shadow.isEmptyBaseline(base)).toBe(true);
+    await expect(shadow.restore(base)).rejects.toThrow(/baseline marker/);
+  });
+
+  test("commits exactly the engine-tracked paths, without touching anything else", async () => {
+    writeFileSync(join(dir, ".gitignore"), "node_modules\n");
+    writeFileSync(join(dir, "one.txt"), "version 1\n");
+    writeFileSync(join(dir, "bystander.txt"), "not part of the checkpoint\n");
+    const shadow = new ShadowGit(dir);
+    const first = await shadow.commit("checkpoint 1", { paths: [join(dir, "one.txt")] });
+    expect(first.changed).toBe(true);
+    writeFileSync(join(dir, "one.txt"), "version 2\n");
+    const second = await shadow.commit("checkpoint 2", { paths: [join(dir, "one.txt")] });
+    expect(second.changed).toBe(true);
+    expect(await shadow.restore(first.commit)).toContain("Restored");
+    expect(readFileSync(join(dir, "one.txt"), "utf8")).toBe("version 1\n");
+    // The bystander was never staged, so no checkpoint knows about it.
+    expect(readFileSync(join(dir, "bystander.txt"), "utf8")).toContain("not part");
+  });
+
+  test("scan mode stages what a free-form command changed, skipping oversized media", async () => {
+    const big = Buffer.alloc(21 * 1024 * 1024, 7);
+    writeFileSync(join(dir, "render.mp4"), big);
+    writeFileSync(join(dir, "code.ts"), "export const x = 1;\n");
+    const shadow = new ShadowGit(dir);
+    const snap = await shadow.commit("scan checkpoint", { scan: true });
+    expect(snap.changed).toBe(true);
+    // The 21 MB blob must not enter the shadow repo: it stays untracked,
+    // while the small file is committed and no longer listed as a change.
+    const listed = await shadow.changedFiles();
+    expect(listed).toContain("render.mp4");
+    expect(listed).not.toContain("code.ts");
+  });
+});
+
+describe("Dynamic prompt", () => {
+  test("includes AGENTS.md, git state and deferred tools", () => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, "AGENTS.md"), "Rule: always use tabs.");
+    const session = storage.getSession(sessionId)!;
+    const prompt = buildDynamicPrompt({ session, storage, registry: createToolRegistry() });
+    expect(prompt).toContain("always use tabs");
+    expect(prompt).toContain("Deferred tools");
+    expect(prompt).toContain("TaskCreate");
+  });
+
+  test("injects AGENT.md and MEMORY.md after AGENTS.md, persona before memory", () => {
+    writeFileSync(join(dir, "AGENTS.md"), "Rule: always use tabs.");
+    writeFileSync(join(dir, "AGENT.md"), "Tone: calm, terse, no emoji.");
+    writeFileSync(join(dir, "MEMORY.md"), "- The user prefers Bun over Node.");
+    const session = storage.getSession(sessionId)!;
+    const prompt = buildDynamicPrompt({ session, storage });
+    const agents = prompt.indexOf("always use tabs");
+    const personaHead = prompt.indexOf("## Agent persona (AGENT.md)");
+    const personaBody = prompt.indexOf("Tone: calm, terse, no emoji.");
+    const memoryHead = prompt.indexOf("## Memory (MEMORY.md)");
+    const memoryBody = prompt.indexOf("- The user prefers Bun over Node.");
+    expect(agents).toBeGreaterThanOrEqual(0);
+    expect(personaHead).toBeGreaterThan(agents);
+    expect(personaBody).toBeGreaterThan(personaHead);
+    expect(memoryHead).toBeGreaterThan(personaBody);
+    expect(memoryBody).toBeGreaterThan(memoryHead);
+    expect(prompt).toContain("Facts the agent remembered between sessions");
+  });
+
+  test("injects no persona or memory sections in an empty workspace", () => {
+    const session = storage.getSession(sessionId)!;
+    const prompt = buildDynamicPrompt({ session, storage });
+    expect(prompt).not.toContain("## Agent persona (AGENT.md)");
+    expect(prompt).not.toContain("## Memory (MEMORY.md)");
+  });
+
+  test("caps persona and memory content at 8,000 chars", () => {
+    writeFileSync(join(dir, "AGENT.md"), `persona\n${"x".repeat(20_000)}`);
+    writeFileSync(join(dir, "MEMORY.md"), `memory\n${"y".repeat(20_000)}`);
+    const session = storage.getSession(sessionId)!;
+    const prompt = buildDynamicPrompt({ session, storage });
+    expect(prompt).toContain("## Agent persona (AGENT.md)");
+    expect(prompt).toContain("## Memory (MEMORY.md)");
+    expect(prompt.match(/truncated at 8000 chars/g)?.length).toBe(2);
+  });
+});
+
+describe("Visible run endings", () => {
+  test("a turn that leaves a background process says so in the final message", async () => {
+    const provider = new MockProvider("mock-bg", [
+      { text: "Starting the dev server.", toolCalls: [{ name: "Bash", input: { command: "sleep 25", run_in_background: true } }] },
+      { text: "The site is up." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    await engine.run(sessionId, "serve the site");
+    const assistant = [...storage.listMessages(sessionId)].reverse()
+      .find((m) => m.role === "assistant" && m.parts.some((p) => p.type === "text" && p.text.includes("The site is up.")));
+    const text = (assistant?.parts ?? []).filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n");
+    expect(text).toContain("Still running in the background");
+    expect(text).toContain("sleep 25");
+    // Kill the detached process and wait for its exit handler before the
+    // test teardown removes the temp dir and closes the database.
+    for (const task of engine.backgroundTasks(sessionId)) engine.backgroundStop(sessionId, task.id);
+    for (let i = 0; i < 20; i++) {
+      if (!engine.backgroundTasks(sessionId).some((t) => t.status === "running")) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  });
+
+  test("main-agent runs auto-extend their step budget instead of stopping", async () => {
+    writeFileSync(join(dir, "extend.txt"), "hello\n");
+    const turns = Array.from({ length: 4 }, (_, i) => ({
+      text: `step ${i}`,
+      toolCalls: i < 3 ? [{ name: "Read", input: { file_path: join(dir, "extend.txt") } }] : [],
+    }));
+    const provider = new MockProvider("mock-extend", turns);
+    // Soft budget of 2 comes from deps; no explicit opts.maxTurns → it extends.
+    const engine = new QueryEngine({ storage, provider, maxTurns: 2 } as never);
+    const result = await engine.run(sessionId, "keep working");
+    expect(result.reason).toBe("done");
+    const all = storage.listMessages(sessionId).map((m) => m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join(" ")).join("\n");
+    expect(all).not.toContain("Safety ceiling reached");
+    expect(all).toContain("step 3");
+  });
+
+  test("a turn-budget stop is visible in the transcript", async () => {
+    writeFileSync(join(dir, "loop.txt"), "hello\n");
+    const provider = new MockProvider("mock-budget", Array.from({ length: 4 }, (_, i) => ({
+      text: `step ${i}`,
+      toolCalls: [{ name: "Read", input: { file_path: join(dir, "loop.txt") } }],
+    })));
+    const engine = new QueryEngine({ storage, provider });
+    const result = await engine.run(sessionId, "loop forever", { maxTurns: 2 });
+    expect(result.reason).toBe("max_turns");
+    const last = storage.listMessages(sessionId).at(-1)!;
+    const text = last.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join(" ");
+    expect(text).toContain("Safety ceiling reached");
+  });
+});
+
+describe("Engine completion status", () => {
+  function failingProvider(message: string): LlmProvider {
+    return {
+      id: "fail", model: "fail-model", supportsVision: false,
+      async *stream(_req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        if (false) yield { type: "done", stopReason: "stop" };
+        throw new Error(message);
+      },
+    };
+  }
+
+  test("a provider failure is reported instead of looking like a successful turn", async () => {
+    const engine = new QueryEngine({ storage, provider: failingProvider("LLM 429: Rate limit exceeded") });
+    const result = await engine.run(sessionId, "do the thing");
+    expect(result.reason).toBe("error");
+    expect(result.error).toContain("429");
+    const assistant = storage.listMessages(sessionId).find((m) => m.role === "assistant");
+    expect(assistant?.parts.some((p) => p.type === "text" && /Provider error/.test(p.text))).toBe(true);
+  });
+
+  test("persists a recovery action for expired provider authorization", async () => {
+    storage.updateSession(sessionId, { meta: { providerId: "chatgpt_fixture" } });
+    const provider: LlmProvider = {
+      id: "chatgpt", model: "fixture", supportsVision: false,
+      async *stream() {
+        throw new ProviderFailure("authorization_expired", "Sign in again.");
+      },
+    };
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      const result = await engine.run(sessionId, "Continue the task");
+      expect(result.failure).toMatchObject({
+        origin: "provider", code: "authorization_expired", recovery: "connection", connectionId: "chatgpt_fixture",
+      });
+      expect(storage.getKV(`run-summary:${sessionId}`, null)).toMatchObject({ failure: result.failure });
+    } finally { engine.dispose(); }
+  });
+
+  test("discards buffered mutations when the provider fails before terminal completion", async () => {
+    const provider: LlmProvider = {
+      id: "broken", model: "broken-model", supportsVision: false,
+      async *stream() {
+        yield { type: "tool_call", id: "write-1", name: "Write", input: { file_path: "must-not-exist.txt", content: "data" } };
+        throw new Error("Connection closed");
+      },
+    };
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      const outcome = await engine.run(sessionId, "Make a change");
+      expect(outcome.reason).toBe("error");
+      expect(existsSync(join(dir, "must-not-exist.txt"))).toBe(false);
+      const parts = storage.listMessages(sessionId).flatMap((message) => message.parts);
+      expect(parts.some((part) => part.type === "tool_call")).toBe(false);
+      expect(parts.some((part) => part.type === "text" && part.text.includes("Connection closed"))).toBe(true);
+    } finally { engine.dispose(); }
+  });
+
+  test("sticks to an approved fallback after it completes the first tool call", async () => {
+    let primaryAttempts = 0;
+    let backupAttempts = 0;
+    const backup: LlmProvider = {
+      id: "backup", model: "backup-model", supportsVision: false,
+      profile: modelProfile({ protocol: "openai", model: "backup-model", connectionId: "backup" }),
+      async *stream(request) {
+        expect(request.chatGptReasoning).toBeUndefined();
+        if (++backupAttempts === 1) {
+          yield { type: "tool_call", id: "write-1", name: "Write", input: { file_path: "backup.txt", content: "saved" } };
+          yield { type: "done", stopReason: "tool_use" };
+        } else {
+          expect(request.messages.some((message) => message.content.some((block) => block.type === "tool_result" && block.id === "write-1"))).toBe(true);
+          yield { type: "text_delta", text: "Saved." };
+          yield { type: "done", stopReason: "stop" };
+        }
+      },
+    };
+    const primary: LlmProvider = {
+      id: "primary", model: "primary-model", supportsVision: false,
+      profile: modelProfile({ protocol: "openai", model: "primary-model", connectionId: "primary" }),
+      async *stream(request) {
+        primaryAttempts++;
+        request.onProviderAttempt?.(backup, "Approved backup", "backup");
+        yield* backup.stream({ ...request, chatGptReasoning: undefined });
+      },
+    };
+    const engine = new QueryEngine({ storage, provider: primary });
+    try {
+      expect((await engine.run(sessionId, "Create backup.txt", { verifyCompletion: false })).reason).toBe("done");
+      expect(primaryAttempts).toBe(1);
+      expect(backupAttempts).toBe(2);
+      expect(readFileSync(join(dir, "backup.txt"), "utf8")).toBe("saved");
+    } finally { engine.dispose(); }
+  });
+
+  test("does not execute a second write when the recovered outcome is unknown", async () => {
+    const input = { content: "First write", file_path: "result.txt" };
+    const priorCall = { id: "prior-call", name: "Write", input };
+    const priorAssistant = msg("assistant", "", { parts: [{ type: "tool_call", ...priorCall }] });
+    const journal = new OperationJournal(storage);
+    journal.enqueue(priorAssistant, [{ ...priorCall, fingerprint: sha256(JSON.stringify(input)) }]);
+    journal.dispatch(sessionId, priorAssistant.id, priorCall.id, true);
+    // Simulate the file side effect completing before its receipt was persisted.
+    writeFileSync(join(dir, "result.txt"), input.content);
+
+    let writes = 0;
+    let approvals = 0;
+    const registry = new ToolRegistry().register({
+      ...WriteTool,
+      async execute(args, context) {
+        writes++;
+        return WriteTool.execute(args, context);
+      },
+    });
+    const provider = new MockProvider("repair-fixture", [
+      { toolCalls: [{ name: "Write", input }] },
+      { text: "The earlier write needs verification." },
+    ]);
+    const engine = new QueryEngine({ storage, provider, registry });
+    engine.onEvent((event) => {
+      if (event.type === "approval.request") {
+        approvals++;
+        engine.answerApproval(event.requestId, false);
+      }
+    });
+    try {
+      await engine.run(sessionId, "Resume the interrupted work");
+      expect(approvals).toBe(1);
+      expect(writes).toBe(0);
+      expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe(input.content);
+      const restored = storage.listMessages(sessionId).find((message) => message.meta?.recovered);
+      expect(restored?.parts[0]).toMatchObject({ id: priorCall.id, metadata: { recoveryState: "unknown" } });
+      expect(journal.recover(sessionId)).toEqual([]);
+    } finally { engine.dispose(); }
+  });
+
+  test("an external abort stops the run", async () => {
+    const engine = new QueryEngine({ storage, provider: new MockProvider("mock-abort", [{ text: "never used" }]) });
+    const controller = new AbortController();
+    controller.abort();
+    const result = await engine.run(sessionId, "stop immediately", { signal: controller.signal });
+    expect(result.reason).toBe("aborted");
+    expect(storage.listMessages(sessionId).some((m) => m.role === "assistant")).toBe(false);
+  });
+});

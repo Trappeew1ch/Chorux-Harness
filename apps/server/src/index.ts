@@ -1,0 +1,3783 @@
+import { Hono } from "hono";
+import { createSecretStore } from "@chorux/security";
+import type { Context } from "hono";
+import { cors } from "hono/cors";
+import { createMiddleware } from "hono/factory";
+import { streamSSE } from "hono/streaming";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { homedir, tmpdir } from "node:os";
+import { extname, join, relative, resolve } from "node:path";
+import {
+  type AgentRunResult, type AgentSpec, type AutomationInput, type AutomationRow,
+  type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
+  type Effort, type RouteSlot, type RouteSlotName, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type ToolResult,
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AUTOMATION_SCHEDULE_KINDS, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
+  consolidateMemory, estimateTokens, id, now, parseCron, sha256, readMemoryList, readPersonaFiles, resolveEffort, writePersonaFile, PERSONA_TEMPLATES,
+} from "@chorux/core";
+import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
+import { autoCompactAt, captureEvidenceBasis, currentCheckEvidence, evidenceNeedsRefresh, QueryEngine, ShadowGit, verificationTargets } from "@chorux/engine";
+import { PROVIDER_PRESETS, contextWindowFor, isReasoningLevel, ProviderFailure, REASONING_LEVELS, type LlmProvider } from "@chorux/llm";
+import { completeText } from "./llm-once";
+import { reviewHash, type RuntimeContributions } from "@chorux/plugins";
+import { builtinGuides, skillPackCatalogStatus, skillPackServiceFor } from "./skillpacks";
+import { catalogPluginFor, pluginCatalogFor, pluginContributionsFor, pluginManagerFor, preparePluginFor } from "./plugins";
+import { importSkill, installRequestedSkill, listSkills, publicSkill } from "./skills";
+import { loadMcpRegistry } from "./mcp";
+import { Integrations, isIntegrationId } from "./integrations";
+import {
+  analyzeVideo, folderAttachment, localTranscriber, mapFolder, prepareImage, textAttachment, videoAttachment,
+} from "@chorux/ingest";
+import { UltracodeRuntime, WorktreeManager, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
+import { GoalController, createLlmEvaluator } from "@chorux/goal";
+import { browserSmoke, closeBrowsers, createToolRegistry, findSkill, probeBrowser, projectToolDenial, readBrowserSmoke, readSkill, SHIP_WORKFLOW, VERIFY_WORKFLOW, DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, type ToolRegistry } from "@chorux/tools";
+import { defaultCwd, ensureDirs, dataDir, attachmentsDir } from "./paths";
+import { ProviderManager, unavailableChatGpt, unavailableProvider } from "./providers";
+import { isChatGptConnection } from "./chatgpt-auth";
+import { projectPolicyView, readProjectPolicy, validateProjectPolicy, writeProjectPolicy } from "./project-policy";
+import { PerformanceMetrics } from "./performance";
+import { SessionEventFeed } from "./session-feed";
+import {
+  COMMANDS, EFFORT_COMMAND_VALUES, parseCommand, parseGoalArgs, parseLoopArgs, parseRouteArgs, helpText, type LoopRequest, type ParsedCommand,
+} from "./commands";
+
+/* ------------------------------------------------------------------ */
+/* Bootstrap                                                           */
+/* ------------------------------------------------------------------ */
+
+const PORT = Number(process.env.CHORUX_PORT ?? 4317);
+const ephemeralRunner = process.env.CHORUX_EPHEMERAL_RUNNER === "1";
+const storage = new Storage(join(dataDir(), "chorux.db"));
+const performanceMetrics = new PerformanceMetrics(storage);
+// Kill ghost "running" tool calls from a previous process: after a restart
+// nothing can still be running, and the UI would render them as a hang.
+storage.failRunningToolCalls();
+// The sidecar must survive a stray rejection/exception from one session: a
+// single failed background promise must never take the whole app down.
+process.on("uncaughtException", (err) => {
+  console.error("[chorux] uncaught exception:", err instanceof Error ? err.stack ?? err.message : err);
+});
+process.on("unhandledRejection", (err) => {
+  console.error("[chorux] unhandled rejection:", err instanceof Error ? err.stack ?? err.message : err);
+});
+const providerManager = new ProviderManager(storage, process.env, ephemeralRunner ? { secretStore: createSecretStore({ platform: "linux" }) } : {});
+await providerManager.initialize();
+
+function sessionProviderSettings(session: Session) {
+  const pinned = typeof session.meta?.providerId === "string" ? session.meta.providerId : undefined;
+  const selected = providerManager.get().providers.find((p) => p.id === pinned);
+  if (pinned) return selected;
+  return providerManager.currentProviderSettings();
+}
+
+function authorizeProjectConnection(session: Session, connectionId: string): void {
+  const allowed = readProjectPolicy(storage, session).modelConnections;
+  if (allowed && !allowed.includes(connectionId)) {
+    throw new ProviderFailure("policy_blocked", "The project model connection rules block this connection. Open Settings → Safety.");
+  }
+}
+
+function projectProvider(session: Session, connectionId: string, provider: LlmProvider): LlmProvider {
+  return {
+    id: provider.id, model: provider.model, profile: provider.profile, supportsVision: provider.supportsVision,
+    async *stream(request) {
+      authorizeProjectConnection(session, connectionId);
+      yield* provider.stream({
+        ...request,
+        onProviderAttempt: (candidate, label, id) => {
+          if (id) authorizeProjectConnection(session, id);
+          request.onProviderAttempt?.(id ? projectProvider(session, id, candidate) : candidate, label, id);
+        },
+      });
+    },
+  };
+}
+
+function sessionProvider(session: Session) {
+  const pinned = session.meta?.providerId;
+  if (typeof pinned === "string" && isChatGptConnection(pinned)
+      && !providerManager.get().providers.some((p) => p.id === pinned && p.protocol === "chatgpt" && p.enabled)) {
+    return unavailableChatGpt(session.model ?? "", "Enable this ChatGPT connection or choose another connection for the chat.");
+  }
+  const settings = sessionProviderSettings(session);
+  if (!settings?.enabled) return unavailableProvider(session.model ?? "", "This chat's connection is unavailable. Choose an enabled connection.");
+  try {
+    const allowed = readProjectPolicy(storage, session).modelConnections;
+    return projectProvider(session, settings.id, providerManager.fallbackProvider(settings, session.model || settings.model, allowed ?? undefined));
+  }
+  catch { return unavailableProvider(session.model ?? settings.model, "This chat's connection could not be configured"); }
+}
+
+const registry: ToolRegistry = createToolRegistry();
+const integrations = new Integrations(storage, extensionsChanged);
+const engine = new QueryEngine({
+  storage, provider: providerManager.current(), registry, attachmentsDir: attachmentsDir(),
+  contextWindow: contextWindowFor(providerManager.currentProviderSettings()?.model),
+  contextWindowForSession: (session) => {
+    const provider = sessionProviderSettings(session);
+    return provider ? providerManager.profile({ ...provider, model: session.model ?? provider.model }).contextWindow
+      : contextWindowFor(session.model, Number(process.env.CHORUX_CONTEXT_WINDOW ?? 32_000));
+  },
+  onModel: recordEngineModel,
+  projectPolicy: (session) => readProjectPolicy(storage, session),
+  recoveryProvider: (session, tokens) => {
+    if (!routeFor("advisor")) return undefined;
+    try {
+      const { provider, connection } = routedModel(session, "advisor", "");
+      const window = provider.profile?.contextWindow ?? contextWindowFor(provider.model);
+      return tokens < Math.min(window, provider.profile?.maxInput ?? Infinity) * 0.72 ? { provider, connection } : undefined;
+    } catch { return undefined; }
+  },
+  reviewChanges: reviewCurrentChanges,
+  scheduleLoop: ephemeralRunner ? undefined : (session, task, intervalMs, runs) => startLoop(session.id, { task, intervalMs, runs }),
+  listSkills: (session) => skillsFor(session.cwd),
+  installSkill: async (session, input, signal) => {
+    const result = await installRequestedSkill(session.cwd, input, signal);
+    if (typeof result.metadata?.skill === "string") extensionsChanged(session.cwd);
+    return result;
+  },
+  mcpForSession: ephemeralRunner ? undefined : (session) => integrations.registry(session.cwd, mcpRegistry),
+  prepareIntegrations: ephemeralRunner ? undefined : (session) => integrations.prepare(session.cwd),
+  integrationReady: ephemeralRunner ? undefined : (session, id) => integrations.ready(session.cwd, id),
+});
+
+const mcpRegistry = ephemeralRunner ? undefined : await loadMcpRegistry(defaultCwd()).catch((err) => {
+  console.error("[chorux] MCP configuration failed:", err instanceof Error ? err.message : String(err));
+  return undefined;
+});
+
+const execAsync = promisify(execFile);
+const clients = new Set<{ sessionId?: string; send: (data: string, sequence: number) => void }>();
+const eventFeed = new SessionEventFeed(storage);
+const inFlight = new Map<string, ChatMessage>();
+const activeSwarms = new Set<string>();
+const candidateChecks = new Map<string, AbortController>();
+const triageRuns = new Map<string, AbortController>();
+const loops = new Map<string, LoopRequest & {
+  remaining: number;
+  nextAt: number;
+  deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
+  running?: AbortController;
+}>();
+const swarmRuntimes = new Map<string, UltracodeRuntime>();
+/** sessionId → runId of the swarm currently in flight, so entering the
+ *  session mid-run restores the fleet pills instead of a bare typing row. */
+const activeSwarmRuns = new Map<string, string>();
+const worktreeJobs = new Map<string, { id: string; sessionId: string; state: "running" | "done" | "failed"; progress?: string; result?: unknown; error?: string }>();
+const lastSessionActivity = new Map<string, number>();
+const stalledSessions = new Set<string>();
+
+type SessionStatus = "working" | "attention" | "done" | "idle";
+interface SessionView extends Session {
+  status: SessionStatus;
+  unread: boolean;
+  archived: boolean;
+}
+
+function goalRunning(sessionId: string): boolean {
+  return GoalController.isPursuing(storage.activeGoal(sessionId)?.id);
+}
+
+function sessionRunning(sessionId: string): boolean {
+  return engine.isRunning(sessionId) || activeSwarms.has(sessionId) || triageRuns.has(sessionId) || goalRunning(sessionId);
+}
+
+function sessionView(session: Session): SessionView {
+  const waiting = engine.pendingAsk(session.id) || engine.pendingApproval(session.id);
+  const unread = Boolean(session.meta?.unread);
+  const status: SessionStatus = waiting
+    ? "attention"
+    : sessionRunning(session.id)
+      ? "working"
+      : unread ? "done" : "idle";
+  return { ...session, status, unread, archived: Boolean(session.meta?.archived) };
+}
+
+function broadcast(event: ChoruxEvent): void {
+  if (event.type === "message.start" && event.message.role === "assistant") {
+    inFlight.set(event.sessionId, { ...event.message, parts: [...event.message.parts] });
+  } else if (event.type === "message.delta" || event.type === "message.thinking") {
+    const draft = inFlight.get(event.sessionId);
+    if (draft?.id === event.messageId) {
+      const type = event.type === "message.delta" ? "text" : "thinking";
+      const last = draft.parts.at(-1);
+      if (last?.type === type) last.text += event.text;
+      else draft.parts.push({ type, text: event.text });
+    }
+  } else if (event.type === "turn.end" || (event.type === "message.end" && event.message.role === "assistant")) {
+    inFlight.delete(event.sessionId);
+  }
+  if ("sessionId" in event && event.sessionId && event.type !== "session.stalled") {
+    lastSessionActivity.set(event.sessionId, Date.now());
+    stalledSessions.delete(event.sessionId);
+  }
+  if (event.type === "swarm.run") {
+    if (event.run.state === "running") activeSwarmRuns.set(event.run.sessionId, event.run.id);
+    else activeSwarmRuns.delete(event.run.sessionId);
+  }
+  const payload = event.type === "session.updated"
+    ? { ...event, session: sessionView(event.session) }
+    : event;
+  const { sequence, data } = eventFeed.publish(payload);
+  let sidebarData: string | undefined;
+  for (const client of clients) {
+    const frameData = client.sessionId
+      ? (eventVisibleToSession(payload, client.sessionId) ? data : undefined)
+      : (sidebarData ??= sidebarEventData(payload, data));
+    if (frameData) client.send(frameData, sequence);
+  }
+}
+
+function eventVisibleToSession(event: ChoruxEvent, sessionId: string): boolean {
+  if (event.type === "extensions.updated") return storage.getSession(sessionId)?.cwd === event.cwd;
+  const owner = "sessionId" in event ? event.sessionId
+    : event.type === "session.updated" ? event.session.id
+    : event.type === "goal.updated" ? event.goal.sessionId
+    : event.type === "swarm.run" ? event.run.sessionId : undefined;
+  return !owner || owner === sessionId;
+}
+
+function sidebarEventData(event: ChoruxEvent, data: string): string | undefined {
+  if (event.type === "session.updated") return data;
+  if (event.type !== "turn.start" && event.type !== "turn.end" && event.type !== "ask.request"
+      && event.type !== "approval.request" && event.type !== "swarm.run") return undefined;
+  const session = storage.getSession(event.type === "swarm.run" ? event.run.sessionId : event.sessionId);
+  if (!session || session.meta?.hidden) return undefined;
+  const view = sessionView(session);
+  if (event.type === "turn.end" && !sessionRunning(session.id)) view.status = view.unread ? "done" : "idle";
+  return JSON.stringify({ type: "session.updated", session: view });
+}
+
+function markFinished(sessionId: string, reason: string): void {
+  const session = storage.getSession(sessionId);
+  if (!session || session.meta?.hidden) return;
+  const updated = storage.updateSession(sessionId, {
+    meta: {
+      ...session.meta,
+      unread: true,
+      lastStatus: reason,
+      lastFinishedAt: now(),
+    },
+  });
+  if (updated) broadcast({ type: "session.updated", session: updated });
+}
+
+function finishSwarm(session: Session, startedAt: number, result?: UltracodeResult): void {
+  activeSwarms.delete(session.id);
+  const finishedAt = now();
+  const summary: RunSummary = {
+    kind: "swarm", reason: result?.run.state === "done" ? "done"
+      : result?.run.error === "Aborted by user" ? "aborted" : "error",
+    finishedAt, durationMs: finishedAt - startedAt, contextMs: 0, checkpointMs: 0,
+    retryCount: 0, retryWaitMs: 0,
+    files: (result?.filesTouched ?? []).map((file) => relative(session.cwd, resolve(session.cwd, file))).slice(0, 100),
+    checks: [
+      ...(result?.checks ?? []),
+      ...(result?.run.workers.some((worker) => worker.role.toLowerCase() === "verifier")
+        ? [{ kind: "Diff review", passed: result.verified }] : []),
+    ],
+  };
+  storage.setKV(`run-summary:${session.id}`, summary);
+  broadcast({ type: "run.summary", sessionId: session.id, summary });
+  markFinished(session.id, summary.reason);
+  broadcast({ type: "turn.end", sessionId: session.id, turn: 1, reason: summary.reason });
+}
+
+engine.onEvent((event) => {
+  if (event.type === "run.summary") {
+    performanceMetrics.record("provider_first_token", event.summary.firstTokenMs);
+    performanceMetrics.record("run_first_visible", event.summary.firstVisibleMs);
+  }
+  if (event.type === "turn.end") markFinished(event.sessionId, event.reason);
+  broadcast(event);
+});
+engine.setProviderForSession(sessionProvider);
+engine.setRequestAdvisor(async (payload) => {
+  const session = storage.getSession(payload.sessionId);
+  if (!session) return "Advisor is unavailable for this session.";
+  return advisorAnswer(session, payload.question, payload.context ?? [], payload.signal);
+});
+
+/* ------------------------------- agents ------------------------------ */
+
+function filesTouched(sessionId: string): string[] {
+  const files = new Set<string>();
+  for (const call of storage.listToolCalls(sessionId)) {
+    const input = call.input as { file_path?: string; notebook_path?: string } | undefined;
+    const f = input?.file_path ?? input?.notebook_path;
+    if (f) files.add(f);
+  }
+  return [...files];
+}
+
+async function runWorkerAgent(
+  spec: AgentSpec,
+  opts: { sessionId: string; cwd: string; allowedTools?: string[]; maxTurns?: number; signal?: AbortSignal },
+): Promise<AgentRunResult> {
+  const label = spec.label ?? spec.role;
+  const slot = /^verifier$/i.test(spec.role) ? "verifier" : /^(planner|architect)$/i.test(spec.role) ? "architect" : "worker";
+  const parent = storage.getSession(opts.sessionId);
+  if (!parent) throw new Error("Worker needs an active parent session.");
+  const { provider, providerId, connection, effort } = routedModel(parent, slot, spec.prompt, spec.model,
+    /^explore$/i.test(spec.role) ? "standard" : "high");
+  const sub = storage.createSession({
+    cwd: opts.cwd, title: `worker: ${label}`, effort,
+    model: provider.model,
+    meta: {
+      hidden: true, parentSessionId: opts.sessionId, workerRole: spec.role, modelRouteSlot: slot, connection,
+      permissions: parent.meta?.permissions,
+      ...(providerId ? { providerId } : {}),
+    },
+  });
+  try {
+    const agentFile = join(opts.cwd, ".chorux", "agents", `${spec.role}.md`);
+    const custom = existsSync(agentFile) ? readFileSync(agentFile, "utf8").slice(0, 12_000) : "";
+    const prompt = custom ? `Custom agent instructions (${spec.role}):\n${custom}\n\n---\n${spec.prompt}` : spec.prompt;
+    const outcome = await engine.run(sub.id, prompt, {
+      effort,
+      provider,
+      verifyCompletion: slot === "worker" && Boolean(spec.writeScope?.length),
+      allowedTools: spec.tools ?? opts.allowedTools,
+      maxTurns: spec.maxTurns ?? opts.maxTurns ?? 24,
+      tokenBudget: spec.tokenBudget,
+      suppressSuggestions: true,
+      signal: opts.signal,
+    });
+    const messages = storage.listMessages(sub.id);
+    const assistant = [...messages].reverse().find((m) => m.role === "assistant" && m.parts.some((p) => p.type === "text"));
+    const summary = assistant
+      ? assistant.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n")
+      : "(worker produced no text)";
+    const usage = storage.sessionUsage(sub.id);
+    const toolFailure = messages.some((m) => m.parts.some((p) => p.type === "tool_result" && p.isError
+      && (p.failure?.code === "unknown_outcome" || p.failure?.code === "policy_blocked" || p.failure?.code === "tool_missing"
+        || /Model stream failed|Unknown tool|Denied/.test(p.content))));
+    const providerFailure = /^\s*\*\*Provider error\*\*/i.test(summary);
+    const ok = outcome.reason === "done" && !toolFailure && !providerFailure;
+    const error = ok
+      ? undefined
+      : outcome.error
+        ?? (providerFailure ? summary.replace(/^\s*\*\*Provider error\*\*\s*/i, "").slice(0, 300) : undefined)
+        ?? (outcome.reason === "aborted" ? "Aborted" : toolFailure ? "Worker hit a tool or model error" : `Worker stopped: ${outcome.reason}`);
+    return {
+      ok, summary: summary.slice(0, 12_000), filesTouched: filesTouched(sub.id),
+      tokensIn: usage.tokensIn, tokensOut: usage.tokensOut, model: provider.model,
+      checks: storage.getKV<RunSummary | null>(`run-summary:${sub.id}`, null)?.checks, error,
+    };
+  } catch (err) {
+    return {
+      ok: false, summary: `Worker crashed: ${err instanceof Error ? err.message : String(err)}`,
+      filesTouched: [], tokensIn: 0, tokensOut: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+engine.setSpawnAgent(async (spec, opts) => {
+  const session = storage.getSession(opts.sessionId);
+  return runWorkerAgent(spec, { sessionId: opts.sessionId, cwd: session?.cwd ?? defaultCwd(), allowedTools: opts.allowedTools, maxTurns: opts.maxTurns });
+});
+
+/* -------------------------------- SSE -------------------------------- */
+
+const app = new Hono();
+app.use("*", cors({
+  origin: (origin) => {
+    if (!origin) return origin;
+    return /^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin) ? origin : "";
+  },
+  credentials: true,
+}));
+app.use("*", async (c, next) => {
+  const started = Date.now();
+  await next();
+  c.header("x-chorux-ms", String(Date.now() - started));
+});
+
+/* ------------------------------- helpers ----------------------------- */
+
+function sessionOr404(c: { req: { param: (k: string) => string } }) {
+  const session = storage.getSession(c.req.param("sessionId"));
+  return session;
+}
+
+function visibleSessions(): SessionView[] {
+  return storage.listSessions(200)
+    .filter((s) => !s.meta?.hidden && !s.meta?.archived)
+    .map(sessionView);
+}
+
+function archivedSessions(): SessionView[] {
+  return storage.listSessions(500)
+    .filter((s) => !s.meta?.hidden && Boolean(s.meta?.archived))
+    .sort((a, b) => Number(b.meta?.archivedAt ?? b.updatedAt) - Number(a.meta?.archivedAt ?? a.updatedAt))
+    .map(sessionView);
+}
+
+/* ------------------------------- routes -------------------------------- */
+
+const ROUTES_KEY = "chorux:routes:v1";
+
+function getRoutes(): ChoruxRoutes {
+  return storage.getKV<ChoruxRoutes | null>(ROUTES_KEY, null) ?? {};
+}
+
+function saveRoutes(next: ChoruxRoutes): void {
+  storage.setKV(ROUTES_KEY, next);
+}
+
+function routeFor(slot: RouteSlotName): RouteSlot | undefined {
+  const found = getRoutes()[slot];
+  return found && found.model?.trim() ? found : undefined;
+}
+
+function readModelRoutes(sessionId: string): ModelRouteUse[] {
+  return storage.getKV(`model-routes:${sessionId}`, []);
+}
+
+function writeModelRoutes(sessionId: string, routes: ModelRouteUse[]): void {
+  storage.setKV(`model-routes:${sessionId}`, routes);
+  broadcast({ type: "run.routes", sessionId, routes });
+}
+
+function recordModelRoute(sessionId: string, route: ModelRouteUse): void {
+  const previous = readModelRoutes(sessionId);
+  const matching = (item: ModelRouteUse) => item.role === route.role && item.model === route.model
+    && item.connection === route.connection && item.effort === route.effort && item.reason === route.reason;
+  if (previous.some((item) => matching(item) && (!route.reasoning || item.reasoning === route.reasoning))) return;
+  const draft = previous.findIndex((item) => matching(item) && !item.reasoning);
+  const routes = draft >= 0 ? previous.map((item, index) => index === draft ? route : item) : [...previous, route];
+  writeModelRoutes(sessionId, routes.slice(-16));
+}
+
+function recordEngineModel(session: Session, provider: LlmProvider, effort: Effort, fallbackConnection?: string, reason?: string, reasoning?: string): void {
+  const role = session.meta?.modelRouteSlot as RouteSlotName | undefined;
+  const parent = session.meta?.parentSessionId;
+  const connection = fallbackConnection ?? (typeof session.meta?.connection === "string" ? session.meta.connection
+    : sessionProviderSettings(session)?.label ?? provider.id);
+  recordModelRoute(role && typeof parent === "string" ? parent : session.id, {
+    role: reason ? "recovery" : role ?? "main", model: provider.model, connection, effort, reason, reasoning,
+  });
+}
+
+function routedModel(session: Session, slot: RouteSlotName, prompt: string, modelOverride?: string, defaultEffort: Effort = "standard") {
+  const route = routeFor(slot);
+  const settings = route?.providerId
+    ? providerManager.get().providers.find((item) => item.id === route.providerId && item.enabled)
+    : sessionProviderSettings(session);
+  if (route?.providerId && !settings) throw new Error(`The connection assigned to ${slot} is disabled or missing. Check Model roles in Settings.`);
+  const effort = resolveEffort(route?.effort === "ultracode" ? "high" : route?.effort ?? defaultEffort, prompt);
+  const model = modelOverride ?? route?.model ?? (route?.providerId ? settings?.model : session.model) ?? settings?.model;
+  const configured = settings && model && (route || modelOverride)
+    ? projectProvider(session, settings.id, providerManager.buildProvider({ ...settings, model })) : sessionProvider(session);
+  const available = settings?.catalog?.find((entry) => entry.id === configured.model)?.reasoning;
+  const provider: LlmProvider = configured.id === "chatgpt" && available?.length ? {
+    id: configured.id, model: configured.model, supportsVision: configured.supportsVision, profile: configured.profile,
+    stream: (request) => {
+      const target = request.effort === "standard" ? "low" : request.effort === "high" ? "high" : "xhigh";
+      const eligible = available.filter((level) => REASONING_LEVELS.indexOf(level) <= REASONING_LEVELS.indexOf(target));
+      return configured.stream({ ...request, chatGptReasoning: eligible.at(-1) ?? available[0] });
+    },
+  } : configured;
+  return { provider, providerId: settings?.id, connection: settings?.label ?? provider.id, effort };
+}
+
+function useRole(session: Session, slot: RouteSlotName, prompt: string, role: ModelRouteUse["role"] = slot) {
+  const resolved = routedModel(session, slot, prompt);
+  const effort = role === "triage" ? "standard" : resolved.effort;
+  recordModelRoute(session.id, { role, model: resolved.provider.model, connection: resolved.connection, effort });
+  return { ...resolved, effort };
+}
+
+async function advisorAnswer(session: Session, question: string, context: string[] = [], signal?: AbortSignal): Promise<string> {
+  const { provider, effort } = useRole(session, "advisor", question);
+  const tail = storage.listMessages(session.id)
+    .filter((m) => !m.meta?.hidden && m.parts.some((p) => p.type === "text"))
+    .slice(-3)
+    .map((m) => `${m.role === "user" ? "User" : "Agent"}: ${m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join(" ").slice(0, 700)}`);
+  return completeText(provider, [
+    ...context.map((snippet) => ({ role: "user" as const, content: [{ type: "text" as const, text: `Context:\n${snippet.slice(0, 3000)}` }] })),
+    { role: "user" as const, content: [{ type: "text" as const, text: `Recent conversation (for background):\n${tail.join("\n") || "(start of session)"}` }] },
+    { role: "user" as const, content: [{ type: "text" as const, text: `Question:\n${question.slice(0, 4000)}\n\n${ADVISOR_POLICY.instruction}` }] },
+  ], { effort, maxTokens: 1200, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : undefined });
+}
+
+function fmtBig(n: number): string {
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+}
+
+function emitAssistant(sessionId: string, text: string, meta?: Record<string, unknown>): ChatMessage {
+  const message: ChatMessage = {
+    id: id("msg"), sessionId, role: "assistant", createdAt: now(),
+    parts: [{ type: "text", text }], meta,
+  };
+  storage.appendMessage(message);
+  broadcast({ type: "message.start", sessionId, message });
+  broadcast({ type: "message.end", sessionId, message });
+  return message;
+}
+
+function appendCommandUser(session: Session, text: string, attachments?: Attachment[], kind = "command"): ChatMessage {
+  const message: ChatMessage = {
+    id: id("msg"), sessionId: session.id, role: "user", createdAt: now(),
+    parts: [{ type: "text", text }, ...(attachments ?? []).map((a) => ({ type: "attachment" as const, attachment: a }))],
+    meta: { kind },
+  };
+  storage.appendMessage(message);
+  storage.setKV(`suggestions:${session.id}`, []);
+  broadcast({ type: "message.start", sessionId: session.id, message });
+  broadcast({ type: "message.end", sessionId: session.id, message });
+  broadcast({ type: "suggestions", sessionId: session.id, suggestions: [] });
+  return message;
+}
+
+function maybeTitle(session: Session, text: string): void {
+  if (session.title !== "New session" && session.title !== "Welcome to Chorux") return;
+  const cleaned = text.replace(/https?:\/\/\S+/gi, " ").replace(/\s+/g, " ").trim()
+    .replace(/^(?:(?:смотри|короче|слушай|ну|пожалуйста|ok(?:ay)?|hey|please)[,.:\s]+)+/i, "");
+  const source = cleaned || text.match(/https?:\/\/([^/\s]+)/i)?.[1] || text.trim();
+  const phrase = source.split(/[.!?](?:\s|$)/)[0];
+  const title = phrase.length > 54 ? (phrase.slice(0, 54).replace(/\s+\S*$/, "") || phrase.slice(0, 54)) + "…" : phrase;
+  if (!title) return;
+  const updated = storage.updateSession(session.id, { title });
+  if (updated) broadcast({ type: "session.updated", session: updated });
+}
+
+function makeGoalController(session: Session): GoalController {
+  return new GoalController({
+    storage, cwd: session.cwd,
+    engine: {
+      run: (sessionId, prompt, options) => {
+        const goal = storage.activeGoal(sessionId);
+        const latest = readWork(storage, sessionId);
+        const work = latest?.kind === "goal" && latest.objective === goal?.condition && !workCompleted(latest.state)
+          ? latest : beginWork(storage, sessionId, "goal", goal?.condition ?? prompt);
+        return engine.run(sessionId, prompt, { ...options, workId: work.id, workKind: "goal", keepWorkOpen: true });
+      },
+    },
+    emit: publishGoalEvent,
+    evaluator: (goal, context) => {
+      const current = storage.getSession(session.id) ?? session;
+      const { provider, effort } = useRole(current, "evaluator", goal.condition);
+      return createLlmEvaluator(provider, effort)(goal, context);
+    },
+  });
+}
+
+function publishGoalEvent(event: ChoruxEvent): void {
+  broadcast(event);
+  if (event.type !== "goal.updated" || event.goal.state === "pursuing") return;
+  const work = readWork(storage, event.goal.sessionId);
+  if (work?.kind !== "goal" || work.objective !== event.goal.condition) return;
+  const state = event.goal.state === "achieved" ? "done" : event.goal.state === "stopped" ? "stopped" : "needs_attention";
+  publishWork(finishWork(storage, work.sessionId, work.id, state,
+    state === "needs_attention" ? event.goal.lastReason ?? "Goal paused." : undefined));
+}
+
+async function skillsFor(cwd: string) {
+  const pluginRuntime = await pluginContributionsFor(cwd).catch((error) => {
+    console.error("[chorux] Plugin contributions unavailable:", error instanceof Error ? error.message : String(error));
+    return { skills: [], commands: [], themes: [] } satisfies RuntimeContributions;
+  });
+  return listSkills(cwd, pluginRuntime);
+}
+
+async function extensionsFor(cwd: string) {
+  const runtime = await pluginContributionsFor(cwd);
+  const skills = listSkills(cwd, runtime).map(publicSkill);
+  return {
+    skills,
+    commands: [...COMMANDS, ...runtime.commands.map((command) => ({ name: command.id, usage: `/${command.id}`, description: command.description ?? command.title, pluginId: command.pluginId }))],
+    pluginThemes: runtime.themes,
+    pluginSkills: skills.filter((skill) => skill.pluginId),
+  };
+}
+
+function extensionsChanged(cwd: string) {
+  broadcast({ type: "extensions.updated", cwd });
+}
+
+function updateGoalState(goalId: string, state: "paused" | "stopped" | "pursuing"): void {
+  const goal = storage.updateGoal(goalId, { state });
+  if (goal) publishGoalEvent({ type: "goal.updated", goal });
+}
+
+function stopLoop(sessionId: string): boolean {
+  const loop = loops.get(sessionId);
+  if (!loop) return false;
+  loops.delete(sessionId);
+  clearTimeout(loop.timer);
+  loop.running?.abort();
+  return true;
+}
+
+function startLoop(sessionId: string, request: LoopRequest): ToolResult {
+  if (loops.has(sessionId)) return { content: "This chat already has a loop. Use /loop status or /loop stop.", isError: true };
+  if (loops.size >= 5) return { content: "Five chat loops are active. Stop one before starting another.", isError: true };
+  const loop: NonNullable<ReturnType<typeof loops.get>> = {
+    ...request, remaining: request.runs, nextAt: 0, deadline: now() + 24 * 60 * 60_000,
+  };
+  loops.set(sessionId, loop);
+  const schedule = (delay: number) => {
+    loop.nextAt = now() + delay;
+    loop.timer = setTimeout(() => void tick(), delay);
+    loop.timer.unref();
+  };
+  const tick = async () => {
+    if (loops.get(sessionId) !== loop) return;
+    const session = storage.getSession(sessionId);
+    if (!session || session.meta?.archived) { stopLoop(sessionId); return; }
+    if (now() >= loop.deadline) {
+      stopLoop(sessionId);
+      emitAssistant(sessionId, "The loop expired after 24 hours.");
+      return;
+    }
+    if (sessionRunning(sessionId) || storage.activeGoal(sessionId)?.state === "pursuing") {
+      schedule(request.intervalMs);
+      return;
+    }
+    loop.remaining--;
+    const cancellation = new AbortController();
+    loop.running = cancellation;
+    writeModelRoutes(sessionId, []);
+    try {
+      const outcome = await engine.run(sessionId, request.task, {
+        effort: "standard", hiddenPrompt: true, suppressSuggestions: true, maxTurns: 8, workKind: "loop",
+        systemContext: "Run this iteration of the user’s periodic task once. Focus on what changed since the previous check. Do not schedule another loop.",
+        signal: cancellation.signal,
+      });
+      if (loops.get(sessionId) !== loop) return;
+      loop.running = undefined;
+      if (outcome.reason !== "done" || loop.remaining === 0) {
+        stopLoop(sessionId);
+        emitAssistant(sessionId, outcome.reason === "done" ? "Loop complete." : "Loop stopped after an incomplete iteration.");
+      } else {
+        schedule(request.intervalMs);
+      }
+    } catch (err) {
+      if (loops.get(sessionId) !== loop) return;
+      stopLoop(sessionId);
+      emitAssistant(sessionId, "Loop stopped: " + (err instanceof Error ? err.message : String(err)));
+    }
+  };
+  schedule(request.intervalMs);
+  return { content: "Loop scheduled in this chat every " + request.intervalMs / 1000 + "s for " + request.runs + " runs. Use /loop status or /loop stop." };
+}
+
+async function handleCommand(
+  session: Session,
+  command: ParsedCommand,
+  attachments?: Attachment[],
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const running = sessionRunning(session.id);
+  const reply = (text: string, started = false) => {
+    emitAssistant(session.id, text);
+    return { status: 202, body: { handled: true, started } };
+  };
+
+  if (command.name === "doctor") {
+    appendCommandUser(session, command.raw, attachments);
+    const topic = command.args.toLowerCase();
+    const policy = readProjectPolicy(storage, session);
+    if (topic === "model") {
+      const settings = sessionProviderSettings(session);
+      if (!settings?.enabled) return reply("Choose an enabled model connection for this chat.");
+      if (policy.modelConnections && !policy.modelConnections.includes(settings.id)) {
+        return reply("This project blocks the selected connection. Review the allowed model connections in Settings → Safety.");
+      }
+      if (settings.protocol === "mock") return reply("This chat uses the offline demo model. Pick a provider in Settings → Providers to send model requests.");
+      if (settings.protocol === "chatgpt" && !(await providerManager.chatGpt.status(settings.id)).connected) {
+        return reply("Sign in again under Settings → Providers → ChatGPT, then return to this chat.");
+      }
+      const model = session.model ?? settings.model;
+      const provider = providerManager.public().providers.find(({ id }) => id === settings.id);
+      if (provider?.requiresKey && !provider.hasKey) return reply("Add the provider's API key in Settings → Providers.");
+      const profile = providerManager.profile({ ...settings, model });
+      const tools = profile.verifiedAt ? "Tool round trip verified for this model and connection."
+        : "Use Test tool calling in Settings → Providers for a live round-trip check.";
+      return reply(`**Model** · \`${model.replace(/\`/g, "")}\`\n\n${tools}`);
+    }
+    if (topic === "browser") {
+      const blocked = await projectToolDenial(policy, session.cwd, "Browser", "read-only", {});
+      if (blocked) return reply(blocked);
+      const result = await probeBrowser();
+      const browser = {
+        missing: "Install Chrome, Edge or Chromium, then run `/doctor browser` again.",
+        launch_failed: "Headless browser startup failed. Verify that Chorux can launch the installed browser from this user account.",
+        render_failed: "The browser started but failed to capture a PNG. Restart the browser and rerun this check.",
+        ready: "Chorux launched the browser, rendered a local page and captured a PNG.",
+      }[result];
+      if (process.platform !== "darwin") return reply(browser);
+      const screen = await screenCaptureAllowed().catch(() => false);
+      return reply(`${browser}\n\n${screen
+        ? "macOS Screen Recording permission is granted."
+        : "For desktop screenshots, grant Screen Recording access to Chorux in Settings → Safety."}`);
+    }
+    if (topic && !isIntegrationId(topic)) return reply("Usage: `/doctor [model|browser|fal|supabase|cli-hub]`");
+    if (isIntegrationId(topic)) {
+      const blocked = await projectToolDenial(policy, session.cwd, "ConnectIntegration", "read-only", {});
+      if (blocked) return reply(blocked);
+    }
+    const { integrations: linked, browser } = await integrations.view(session.cwd, false);
+    if (isIntegrationId(topic)) {
+      const entry = linked.find(({ id }) => id === topic)!;
+      const info = entry.error ?? (entry.status === "connected" ? "Connection ready for this project."
+        : entry.status === "connecting" ? "Finish connecting from the current sign-in prompt."
+        : "Use the button below to connect this project.");
+      emitAssistant(session.id, info, { integrationPanel: topic });
+      return { status: 202, body: { handled: true, started: false } };
+    }
+    return reply([
+      "### Diagnostics",
+      "- Model connection · `/doctor model`",
+      `- Browser · ${browser ? "found" : "needs Chrome, Edge or Chromium"} · \`/doctor browser\``,
+      ...linked.map(({ id, status }) => `- ${id} · ${status} · \`/doctor ${id}\``),
+    ].join("\n"));
+  }
+
+  if (command.name === "connect") {
+    appendCommandUser(session, command.raw, attachments);
+    const target = command.args.toLowerCase();
+    if (target && !isIntegrationId(target)) return reply("Usage: \`/connect [fal|supabase|cli-hub]\`");
+    emitAssistant(session.id, "", { integrationPanel: target || "all" });
+    return { status: 202, body: { handled: true, started: false } };
+  }
+
+  if (command.name === "harness") {
+    appendCommandUser(session, command.raw, attachments);
+    const portfolio = storage.listSessions(120).flatMap((item) => {
+      if (item.meta?.hidden || item.meta?.archived) return [];
+      const work = viewWork(storage, item.id, sessionRunning(item.id));
+      return work && (work.steps.length || work.evidence.length || work.files.length) ? [work] : [];
+    }).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 25);
+    const latency = performanceMetrics.export().summary.map((entry) => {
+        const title = { chat_first_content_cold: "Cold chat", chat_first_content_cached: "Cached chat",
+          chat_stream_reconnect: "Chat reconnect", provider_first_token: "First model token", run_first_visible: "First visible run event" }[entry.metric];
+        return `- ${title} · p50 ${entry.p50Ms} ms · p95 ${entry.p95Ms} ms · ${entry.count} samples`;
+    });
+    if (!portfolio.length) return reply(latency.length ? ["### Harness audit", ...latency].join("\n")
+      : "No recorded project work yet. The audit uses plans, edits and checks saved in local chats.");
+    const proofs = portfolio.flatMap(currentCheckEvidence);
+    const failed = proofs.filter((entry) => entry.status === "failed");
+    const repeated = new Map<string, number>();
+    for (const entry of failed) repeated.set(entry.label, (repeated.get(entry.label) ?? 0) + 1);
+    const top = [...repeated].sort((a, b) => b[1] - a[1]).slice(0, 4);
+    const active = portfolio.filter((item) => item.state === "running").length;
+    const complete = portfolio.filter((item) => workCompleted(item.state)).length;
+    return reply([
+      "### Harness audit",
+      `${portfolio.length} recent sessions with recorded project work · ${complete} complete · ${active} running · ${portfolio.length - complete - active} unfinished`,
+      `- Current-revision checks: ${proofs.filter((entry) => entry.status === "passed").length} passed, ${failed.length} failed`,
+      `- Resumed work: ${portfolio.filter((item) => item.resumed).length}; questions: ${portfolio.reduce((total, item) => total + (item.questions ?? 0), 0)}`,
+      top.length ? "- Failing check types: " + top.map(([name, count]) => `${name} ×${count}`).join(", ") : "",
+      ...latency,
+    ].filter(Boolean).join("\n"));
+  }
+
+  if (command.name === "recipe") {
+    appendCommandUser(session, command.raw, attachments);
+    const [id] = command.args.split(/\s+/, 1);
+    const recipe = PROJECT_RECIPES.find((item) => item.id === id?.toLowerCase());
+    if (!recipe) return reply([
+      "### Project recipes",
+      ...PROJECT_RECIPES.map((item) => `- \`/recipe ${item.id}\` · ${item.title} · v${item.version}`),
+    ].join("\n"));
+    if (running || storage.activeGoal(session.id)?.state === "pursuing") return reply("A run is already active in this chat.");
+    writeModelRoutes(session.id, []);
+    const focus = command.args.slice(id.length).trim();
+    void engine.run(session.id, recipe.title + (focus ? "\nFocus: " + focus.slice(0, 4000) : ""), {
+      recipe, attachments, hiddenPrompt: true, maxTurns: 24, suppressSuggestions: true,
+    }).catch((error) => broadcast({ type: "error", sessionId: session.id, message: String(error) }));
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "verify" || command.name === "diagnose") {
+    appendCommandUser(session, command.raw, attachments);
+    if (running) return reply("Wait for the current run before starting this workflow.");
+    const verify = command.name === "verify";
+    writeModelRoutes(session.id, []);
+    const prompt = (verify ? "Verify the pending change in this project." : "Investigate the problem in this project.")
+      + (command.args ? "\nFocus: " + command.args.slice(0, 4000) : "");
+    const targets = verify ? verificationTargets(storage, session.cwd, readWork(storage, session.id)?.files ?? []) : "";
+    void engine.run(session.id, prompt, {
+      attachments, hiddenPrompt: true, systemContext: verify ? [VERIFY_WORKFLOW, targets].filter(Boolean).join("\n\n") : DIAGNOSE_WORKFLOW,
+      allowedTools: ["Read", "Glob", "Grep", "Bash", "Browser", "Screenshot", "ToolSearch", "UpdatePlan"],
+      maxTurns: 24, suppressSuggestions: true,
+    }).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "loop") {
+    appendCommandUser(session, command.raw, attachments);
+    const request = parseLoopArgs(command.args);
+    if ("error" in request) return reply(request.error);
+    if ("action" in request) {
+      if (request.action === "stop") return reply(stopLoop(session.id) ? "Loop stopped." : "No loop is scheduled.");
+      const loop = loops.get(session.id);
+      if (!loop) return reply("No loop is scheduled.");
+      return reply((loop.running ? "Iteration running" : "Next iteration in " + Math.max(0, Math.ceil((loop.nextAt - now()) / 1000)) + "s")
+        + " · " + loop.remaining + " runs left.\n\n" + loop.task);
+    }
+    return reply(startLoop(session.id, request).content);
+  }
+
+  if (command.name === "ship" || command.name === "review") {
+    appendCommandUser(session, command.raw, attachments);
+    if (running || storage.activeGoal(session.id)?.state === "pursuing") return reply("A run is already active in this chat.");
+    if (!new WorktreeManager(session.cwd).isGitRepo()) return reply("Open a Git working tree to review local changes.");
+    const ship = command.name === "ship";
+    writeModelRoutes(session.id, []);
+    startSwarm(session, (ship ? SHIP_WORKFLOW : "Review the local diff and report concrete findings.")
+      + (command.args ? "\n\nFocus: " + command.args.slice(0, 4000) : ""), {
+      script: 'return { summary: "Reviewed the local diff." };',
+      name: command.name, reviewChecks: ship, repairVerification: ship, requireVerification: true,
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "help") {
+    appendCommandUser(session, command.raw, attachments);
+    return reply(helpText(await skillsFor(session.cwd)));
+  }
+
+  if (command.name === "route") {
+    appendCommandUser(session, command.raw, attachments);
+    const parsed = parseRouteArgs(command.args);
+    if (parsed.error) return reply(parsed.error);
+    const routes = getRoutes();
+    if (parsed.action === "set" && parsed.slot && parsed.model) {
+      const [model, providerId] = parsed.model.split("@");
+      const slot = parsed.slot as RouteSlotName;
+      const effort = routes[slot]?.effort;
+      const next: ChoruxRoutes = { ...routes, [slot]: { model: model.trim(), providerId: providerId || undefined, effort } };
+      saveRoutes(next);
+      return reply(`Routing updated — **${parsed.slot}** → \`${model.trim()}\`${providerId ? ` @ ${providerId}` : ""}. The next run uses it.`);
+    }
+    if (parsed.action === "clear" && parsed.slot) {
+      const next = { ...routes } as Record<string, unknown>;
+      delete next[parsed.slot];
+      saveRoutes(next as ChoruxRoutes);
+      return reply(`Routing cleared for **${parsed.slot}** — it falls back to the session model.`);
+    }
+    const lines = ROUTE_SLOTS.map((slot) => {
+      const route = routes[slot];
+      return `- **${slot}**: ${route ? `\`${route.model}\`${route.providerId ? ` @ ${route.providerId}` : ""}` : "session default"}`;
+    });
+    return reply(`**Model routing**\n\n${lines.join("\n")}\n\nSet with \`/route set <slot> <model>[@providerId]\`, clear with \`/route clear <slot>\`.`);
+  }
+
+  if (command.name === "advisor") {
+    const question = command.args.trim();
+    appendCommandUser(session, command.raw, attachments);
+    if (!question) return reply("Usage: `/advisor <question>` — describe what you want a second opinion on.");
+    const route = routeFor("advisor");
+    if (!running) writeModelRoutes(session.id, []);
+    try {
+      const answer = await advisorAnswer(session, question);
+      return reply(answer || "(the advisor returned an empty answer)", false);
+    } catch (err) {
+      return reply(`Advisor call failed: ${err instanceof Error ? err.message : String(err)}. ${route ? "Check the advisor model in /route." : "No advisor model is configured — set one with `/route set advisor <model>`."}`);
+    }
+  }
+
+  if (command.name === "usage") {
+    appendCommandUser(session, command.raw, attachments);
+    const usage = storage.sessionUsage(session.id);
+    const stats = storage.stats();
+    const model = session.model ?? engine.provider.model;
+    const priceNote = usage.costUsd > 0 ? ` (**$${usage.costUsd.toFixed(4)}** at ${model} rates)` : "";
+    return reply(
+      `**This session**\n- input: ${usage.tokensIn.toLocaleString()} tokens\n- output: ${usage.tokensOut.toLocaleString()} tokens\n- cache hits: ${usage.cachedTokens.toLocaleString()} (${usage.tokensIn ? Math.round((usage.cachedTokens / usage.tokensIn) * 100) : 0}%)\n- cost: $${usage.costUsd.toFixed(4)}${priceNote}\n\n**All time**\n- ${stats.sessions} sessions · ${stats.messages.toLocaleString()} messages · ${stats.toolCalls.toLocaleString()} tool calls\n- input ${fmtBig(stats.tokensIn)} · output ${fmtBig(stats.tokensOut)} · cached ${fmtBig(stats.cachedTokens)} tokens`,
+    );
+  }
+
+  if (command.name === "goal") {
+    const parsed = parseGoalArgs(command.args);
+    appendCommandUser(session, command.raw, attachments);
+    if (parsed.error) return reply(parsed.error);
+
+    if (parsed.action) {
+      const active = storage.activeGoal(session.id);
+      if (!active) return reply("No active goal. Start one with `/goal <measurable end state>`.");
+      if (parsed.action === "pause") {
+        updateGoalState(active.id, "paused");
+        return reply("Goal paused. The current turn will finish; `/goal resume` continues it.");
+      }
+      if (parsed.action === "stop") {
+        updateGoalState(active.id, "stopped");
+        engine.abort(session.id);
+        return reply("Goal stopped.");
+      }
+      updateGoalState(active.id, "pursuing");
+      void makeGoalController(session).pursue(active.id).catch((err) => {
+        broadcast({ type: "error", sessionId: session.id, message: `Goal loop failed: ${err instanceof Error ? err.message : String(err)}` });
+      });
+      return reply("Goal resumed — the evaluator continues from the current state.");
+    }
+
+    if (storage.activeGoal(session.id)) {
+      return reply("A goal is already active. Use `/goal stop` or `/goal pause` first.");
+    }
+    if (running) return reply("The agent is already running. Stop the current run before starting a goal.");
+    maybeTitle(session, parsed.condition ?? command.args);
+    writeModelRoutes(session.id, []);
+    const controller = makeGoalController(session);
+    const goal = controller.start(session.id, {
+      condition: parsed.condition!,
+      verifyCommand: parsed.verifyCommand,
+      maxTurns: parsed.maxTurns,
+      maxBudgetUsd: parsed.maxBudgetUsd,
+    });
+    const confirmation = [
+      "### Goal armed",
+      parsed.condition,
+      "",
+      `- turns: 0/${goal.maxTurns}`,
+      `- budget: $${goal.maxBudgetUsd}`,
+      parsed.verifyCommand ? `- verify: \`${parsed.verifyCommand}\`` : "- verification: independent evaluator only (add `--verify \"command\"` for a hard check)",
+      "",
+      "The loop is running in this chat. Pause, resume or stop with `/goal pause|resume|stop`.",
+    ].join("\n");
+    emitAssistant(session.id, confirmation);
+    void controller.pursue(goal.id).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: `Goal loop failed: ${err instanceof Error ? err.message : String(err)}` });
+    });
+    return { status: 202, body: { handled: true, started: true, goal } };
+  }
+
+  if (command.name === "effort") {
+    appendCommandUser(session, command.raw, attachments);
+    const value = command.args.split(/\s+/)[0] as Effort;
+    if (!EFFORT_COMMAND_VALUES.includes(value)) {
+      return reply(`Usage: \`/effort ${EFFORT_COMMAND_VALUES.join("|")}\``);
+    }
+    if (value === "ultracode") {
+      return reply("Ultracode is a one-message action. Pick **Ultracode** in the composer's reasoning control, then send that message.");
+    }
+    const updated = storage.updateSession(session.id, { effort: value });
+    if (updated) broadcast({ type: "session.updated", session: updated });
+    return reply(`Effort set to **${value}** for this session.`);
+  }
+
+  if (command.name === "compact") {
+    appendCommandUser(session, command.raw, attachments, "compact-control");
+    const compactReply = (text: string) => {
+      emitAssistant(session.id, text, { kind: "compact-control" });
+      return { status: 202, body: { handled: true, started: false } };
+    };
+    if (running) return compactReply("Stop or finish the current run before compacting.");
+    try {
+      const result = await engine.forceCompact(session.id);
+      return compactReply(result.layer
+        ? `Continuity note generated by **${result.model}** in ${(result.durationMs / 1000).toFixed(1)}s. Conversation tokens: ~${result.before.toLocaleString()} → ~${result.after.toLocaleString()}.`
+        : "The current conversation is already short enough that a continuity note would not save space.");
+    } catch (err) {
+      return compactReply(`Compaction failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (command.name === "memory") {
+    appendCommandUser(session, command.raw, attachments);
+    const sub = command.args.split(/\s+/)[0]?.toLowerCase() ?? "";
+    const rest = command.args.slice(sub.length).trim();
+    if (sub === "add") {
+      const line = rest.replace(/\s+/g, " ").trim();
+      if (!line) return reply("Usage: `/memory add <fact>` — one short line to keep between sessions.");
+      try {
+        appendMemory(session.cwd, line);
+        return reply(`Remembered: ${line}`);
+      } catch (err) {
+        return reply(`Could not write MEMORY.md: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (sub === "clear") {
+      try {
+        const removed = clearMemory(session.cwd);
+        return reply(removed ? `Cleared ${removed} ${removed === 1 ? "memory" : "memories"} from MEMORY.md.` : "No memories yet.");
+      } catch (err) {
+        return reply(`Could not clear MEMORY.md: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const memories = readMemoryList(session.cwd);
+    if (!memories.length) return reply("No memories yet. Add one with `/memory add <fact>`.");
+    const shown = memories.slice(-50);
+    return reply(
+      `**Memory (${memories.length})**\n${shown.map((m) => `- ${m}`).join("\n")}`
+      + (memories.length > shown.length ? `\n… (${memories.length - shown.length} older lines in MEMORY.md)` : ""),
+    );
+  }
+
+  if (command.name === "skill") {
+    appendCommandUser(session, command.raw, attachments);
+    const guide = await skillPackServiceFor(session.cwd).resolveGuideCommand(command.raw);
+    if (guide) {
+      return reply(guide.ok
+        ? `${guide.title ? `# ${guide.title}\n\n` : ""}${guide.content}`
+        : `Guide \`${guide.topic}@${guide.version}\` is not available in this app build. Available: ${guide.availableVersions.join(", ") || "none"}.`);
+    }
+    if (running) return reply("A run is in progress. Wait for it to finish, then load the skill.");
+    const name = command.args.split(/\s+/)[0];
+    const args = command.args.slice(name?.length ?? 0).trim();
+    const skills = await skillsFor(session.cwd);
+    if (!name) {
+      return reply(`Usage: \`/skill <name> [arguments]\`\n\n${skills.map((skill) => `- ${skill.name} — ${skill.description}`).join("\n") || "No skills installed."}`);
+    }
+    const skill = findSkill(skills, name);
+    if (!skill) {
+      return reply(`Skill "${name}" not found. Installed: ${skills.map((item) => item.name).join(", ") || "none"}.`);
+    }
+    let instructions: string;
+    try { instructions = readSkill(skill, args); }
+    catch { return reply(`Couldn't read skill "${skill.name}". Check that its files are still available.`); }
+    if (sessionRunning(session.id)) return reply("A run is in progress. Wait for it to finish, then load the skill.");
+    writeModelRoutes(session.id, []);
+    void engine.run(session.id, `Follow the loaded skill${args ? ` with these arguments: ${args}` : "."}`, {
+      hiddenPrompt: true,
+      effort: session.effort,
+      systemContext: `# Skill: ${skill.name} (${skill.pluginId ? `${skill.pluginId}/` : ""}${skill.path})\n${instructions}`,
+    }).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: `Skill run failed: ${err instanceof Error ? err.message : String(err)}` });
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "plan") {
+    appendCommandUser(session, command.raw, attachments);
+    if (running) return reply("The agent is already running. Stop it before starting a plan.");
+    if (!command.args) return reply("Usage: `/plan <task>`");
+    void engine.run(session.id, `Design a plan for: ${command.args}`, {
+      hiddenPrompt: true,
+      effort: "high",
+      systemContext: [
+        "You are in plan mode: read-only research, no file edits.",
+        "Call ToolSearch for the plan-mode tools, use EnterPlanMode, inspect the repository, then call ExitPlanMode with a concrete, ordered plan and verification criteria.",
+        `Task: ${command.args}`,
+      ].join("\n"),
+    }).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: `Plan run failed: ${err instanceof Error ? err.message : String(err)}` });
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  appendCommandUser(session, command.raw, attachments);
+  return reply(`Unknown command \`/${command.name}\`. Type \`/help\` for the list.`);
+}
+
+/* ------------------------------- health ------------------------------ */
+
+function activeProviderInfo() {
+  const configured = providerManager.currentProviderSettings();
+  const live = engine.provider;
+  return {
+    provider: configured?.presetId ?? live.id,
+    providerLabel: configured?.label ?? live.id,
+    model: live.model,
+    mock: live.id === "mock",
+  };
+}
+
+app.get("/api/health", (c) => c.json({
+  ok: true, ...activeProviderInfo(),
+  tools: registry.names().length, cwd: defaultCwd(), sessions: visibleSessions().length,
+}));
+
+app.get("/api/config", async (c) => {
+  const extensions = await extensionsFor(defaultCwd());
+  const configured = providerManager.currentProviderSettings();
+  const connections = providerManager.get().providers.filter((p) => p.enabled).map((provider) => {
+    const { id, label, protocol, model, models, catalog } = provider;
+    const profiles = [...new Set([model, ...models])].map((choice) => providerManager.declaredProfile({ ...provider, model: choice }));
+    return {
+      id, label, protocol, model, models, catalog,
+      reasoningByModel: Object.fromEntries(profiles.map((profile) => [profile.model, profile.reasoning])),
+      modelContexts: Object.fromEntries(profiles.map((profile) => [profile.model, profile.contextWindow])),
+    };
+  });
+  const modelContexts = connections.find((connection) => connection.id === configured?.id)?.modelContexts ?? {};
+  return c.json({
+  ...activeProviderInfo(),
+  efforts: EFFORTS,
+  tools: registry.list().map((t) => ({ name: t.name, risk: t.risk, description: t.description.split("\n")[0], core: Boolean(t.core) })),
+  ...extensions,
+  models: configured?.models ?? [],
+  defaultProviderId: configured?.id,
+  connections,
+  modelContexts,
+  contextWindow: configured
+    ? modelContexts[configured.model]
+    : Number(process.env.CHORUX_CONTEXT_WINDOW ?? 200_000),
+  defaultCwd: defaultCwd(),
+  dataDir: dataDir(),
+  debug: process.env.CHORUX_DEV === "1",
+  maxConcurrent: providerManager.get().maxConcurrent,
+  previewOrigin,
+  });
+});
+
+const localPerformanceRequest = createMiddleware(async (c, next) => {
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+      || c.req.header("x-chorux-performance") !== "1") return c.json({ error: "Local request required." }, 403);
+  c.header("cache-control", "no-store");
+  await next();
+});
+
+app.get("/api/performance", localPerformanceRequest, (c) => c.json(performanceMetrics.export()));
+
+app.post("/api/performance", localPerformanceRequest, async (c) => {
+  const body = await c.req.json().catch(() => null) as { metric?: unknown; ms?: unknown } | null;
+  if (!body || typeof body.metric !== "string" || !CLIENT_PERFORMANCE_METRICS.includes(body.metric as ClientPerformanceMetric)
+      || typeof body.ms !== "number" || !performanceMetrics.record(body.metric as ClientPerformanceMetric, body.ms)) {
+    return c.json({ error: "Invalid performance sample." }, 400);
+  }
+  return c.body(null, 204);
+});
+
+app.get("/api/tools", (c) => c.json(registry.list().map((t) => ({
+  name: t.name, description: t.description, risk: t.risk, core: Boolean(t.core),
+}))));
+
+/* ------------------------------ settings ----------------------------- */
+
+app.get("/api/settings", (c) => c.json({
+  settings: providerManager.public(),
+  presets: PROVIDER_PRESETS,
+}));
+
+const localChatGptRequest = createMiddleware(async (c, next) => {
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+      || c.req.header("x-chorux-chatgpt") !== "1") return c.json({ error: "Local request required." }, 403);
+  c.header("cache-control", "no-store");
+  await next();
+});
+
+app.get("/api/settings/chatgpt/:connectionId/status", localChatGptRequest, async (c) => {
+  try {
+    return c.json(await providerManager.chatGpt.status(c.req.param("connectionId")));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/settings/chatgpt/:connectionId/start", localChatGptRequest, async (c) => {
+  try {
+    const connectionId = c.req.param("connectionId");
+    await providerManager.startChatGpt(connectionId);
+    return c.json(await providerManager.chatGpt.status(connectionId));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/settings/chatgpt/:connectionId/models", localChatGptRequest, async (c) => {
+  try {
+    const settings = await providerManager.refreshChatGpt(c.req.param("connectionId"));
+    engine.setProvider(providerManager.current());
+    return c.json({ settings, ...activeProviderInfo() });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/settings/chatgpt/:connectionId/signout", localChatGptRequest, async (c) => {
+  try {
+    const connectionId = c.req.param("connectionId");
+    const revoked = await providerManager.chatGpt.signOut(connectionId);
+    return c.json({ ...await providerManager.chatGpt.status(connectionId), revoked });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/settings", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const settings = await providerManager.save(body);
+    engine.setProvider(providerManager.current());
+    return c.json({ settings, ...activeProviderInfo() });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/settings/test", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { provider?: Record<string, unknown> };
+  const input = (body.provider ?? body) as Parameters<ProviderManager["testProvider"]>[0];
+  return c.json(await providerManager.testProvider(input));
+});
+
+app.post("/api/settings/probe-model", async (c) => {
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+    || c.req.header("x-chorux-provider-probe") !== "1") return c.json({ error: "Local request required." }, 403);
+  const body = await c.req.json().catch(() => ({})) as { provider?: Record<string, unknown> };
+  try {
+    const profile = await providerManager.probeModel(body.provider ?? {}, c.req.raw.signal);
+    return c.json({ profile });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "Model check failed." }, 400);
+  }
+});
+
+app.post("/api/settings/models", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { provider?: Record<string, unknown> };
+  const input = (body.provider ?? body) as Parameters<ProviderManager["listModels"]>[0];
+  try {
+    return c.json({ models: await providerManager.listModels(input) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/settings/import-opencode", async (c) => {
+  try {
+    const result = await providerManager.importOpenCode();
+    engine.setProvider(providerManager.current());
+    return c.json({ ...result, settings: providerManager.public(), ...activeProviderInfo() });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+/* ------------------------------ sessions ----------------------------- */
+
+app.get("/api/routes", (c) => c.json(getRoutes()));
+
+app.get("/api/recent-models", (c) => {
+  const seen = new Map<string, number>();
+  for (const session of storage.listSessions(200)) {
+    if (!session.model || session.meta?.hidden) continue;
+    seen.set(session.model, Math.max(seen.get(session.model) ?? 0, session.updatedAt));
+  }
+  return c.json([...seen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([model]) => model));
+});
+
+interface PlanKv { tokens5h?: number; tokensWeek?: number; reset5hAt?: number; resetWeekAt?: number; }
+
+app.get("/api/plan", (c) => {
+  const plan = storage.getKV<PlanKv | null>("chorux:plan:v1", null) ?? {};
+  return c.json(plan);
+});
+
+app.post("/api/plan", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as PlanKv;
+  const clean = (n: unknown) => Number(n) > 0 ? Math.floor(Number(n)) : undefined;
+  const prior = storage.getKV<PlanKv | null>("chorux:plan:v1", null) ?? {};
+  const anchor = (provided: unknown, previous: number | undefined) => {
+    if (Number(provided) > 0) return Math.floor(Number(provided));
+    if (previous && previous > 0) return previous;
+    // A limit without an anchor resets from the moment it was configured.
+    return now();
+  };
+  const plan: PlanKv = {
+    tokens5h: clean(body.tokens5h),
+    tokensWeek: clean(body.tokensWeek),
+    reset5hAt: clean(body.tokens5h) ? anchor(body.reset5hAt, prior.reset5hAt) : undefined,
+    resetWeekAt: clean(body.tokensWeek) ? anchor(body.resetWeekAt, prior.resetWeekAt) : undefined,
+  };
+  storage.setKV("chorux:plan:v1", plan);
+  return c.json(plan);
+});
+
+app.get("/api/usage-window", (c) => {
+  const plan = storage.getKV<PlanKv | null>("chorux:plan:v1", null) ?? {};
+  const five = storage.usageWindow(5 * 3_600_000);
+  const week = storage.usageWindow(7 * 24 * 3_600_000);
+  // The plan anchor marks when the provider window started; the countdown is
+  // informational until the provider itself exposes reset times.
+  const until = (anchorMs: number | undefined, spanMs: number): number | null => {
+    if (!anchorMs || anchorMs <= 0) return null;
+    let at = anchorMs;
+    while (at + spanMs <= now()) at += spanMs;
+    return at + spanMs - now();
+  };
+  return c.json({
+    fiveHour: { tokens: five.tokens, costUsd: five.costUsd, limit: plan.tokens5h ?? null, resetInMs: until(plan.reset5hAt, 5 * 3_600_000) },
+    week: { tokens: week.tokens, costUsd: week.costUsd, limit: plan.tokensWeek ?? null, resetInMs: until(plan.resetWeekAt, 7 * 24 * 3_600_000) },
+  });
+});
+
+app.get("/api/accounts", (c) => {
+  const settings = providerManager.get();
+  const usage = storage.usageByAccount();
+  return c.json({
+    active: settings.defaultProviderId,
+    accounts: settings.providers
+      .filter((p) => p.enabled)
+      .map((p) => {
+        const saved = storage.getKV<{ info: { tokens?: { resetAfterMs?: number }; requests?: { resetAfterMs?: number } }; receivedAt: number } | null>(`ratelimit:${p.id}`, null);
+        const resetAfterMs = saved?.info.tokens?.resetAfterMs ?? saved?.info.requests?.resetAfterMs;
+        const resetInMs = resetAfterMs === undefined ? null : Math.max(0, resetAfterMs - (Date.now() - (saved?.receivedAt ?? Date.now())));
+        return { id: p.id, label: p.label, model: p.model, default: p.id === settings.defaultProviderId, todayTokens: usage[p.id]?.tokens ?? 0, todayCostUsd: usage[p.id]?.costUsd ?? 0, resetInMs };
+      }),
+  });
+});
+
+/* -------------------------------- voice -------------------------------- */
+
+function hexBinary(): string {
+  for (const candidate of [
+    "/Applications/Hex.app/Contents/MacOS/hex",
+    join(homedir(), "Applications", "Hex.app", "Contents", "MacOS", "hex"),
+    "/usr/local/bin/hex", "/opt/homebrew/bin/hex",
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "";
+}
+
+async function hexJson(args: string[]): Promise<Record<string, unknown> | null> {
+  const bin = hexBinary();
+  if (!bin) return null;
+  try {
+    const { stdout } = await execAsync(bin, args, { timeout: 30_000 });
+    const start = stdout.indexOf("{");
+    return start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : null;
+  } catch { return null; }
+}
+
+/** Hex may already be dictating because its own global hotkey started it. */
+const HEX_ALREADY_DICTATING = /already (recording|dictating|active)|dictation .*in progress|already started|is recording/i;
+/** Nothing to stop: Hex's hotkey may have ended dictation before we asked, or nothing was spoken. */
+const HEX_NO_DICTATION = /no (active )?dictation|not (recording|dictating)|nothing to stop|no speech/i;
+
+function hexFailureDetail(err: unknown): string {
+  const failure = (err ?? {}) as { stderr?: string; stdout?: string; message?: string };
+  return [failure.stderr, failure.stdout, failure.message]
+    .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+    .join(" ");
+}
+
+function hexExitCode(err: unknown): number | undefined {
+  const failure = (err ?? {}) as { code?: unknown };
+  if (typeof failure.code === "number") return failure.code;
+  if (typeof failure.code === "string" && /^\d+$/.test(failure.code)) return Number(failure.code);
+  return undefined;
+}
+
+/** One short, single-line reason for the desktop; never a stack trace. */
+function hexShortError(err: unknown): string {
+  const failure = (err ?? {}) as { stderr?: string; stdout?: string; message?: string };
+  const raw = [failure.stderr, failure.stdout, failure.message]
+    .find((part): part is string => typeof part === "string" && part.trim().length > 0) ?? "Hex command failed";
+  const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  // execFile's message starts with "Command failed: <bin> <args>"; prefer whatever follows.
+  const reason = (lines.length > 1 ? lines.slice(1).join(" ") : lines[0] ?? "").replace(/\s+/g, " ").trim();
+  return (reason || "Hex command failed").slice(0, 200);
+}
+
+app.get("/api/voice/status", async (c) => {
+  const bin = hexBinary();
+  if (!bin) return c.json({ installed: false });
+  const status = await hexJson(["status", "--json"]);
+  const models = await hexJson(["model", "list", "--json"]);
+  const installedModels = Array.isArray(models?.models)
+    ? (models.models as Array<{ id: string; languages: string[]; installed: boolean }>)
+        .filter((m) => m.installed)
+        .map((m) => ({ id: m.id, languages: m.languages ?? [] }))
+    : [];
+  const langs = new Set<string>();
+  for (const m of installedModels) for (const l of m.languages) langs.add(l);
+  return c.json({
+    installed: true,
+    running: Boolean(status && (status as { pid?: number }).pid),
+    version: (status as { app_version?: string })?.app_version,
+    models: installedModels,
+    languages: [...langs],
+  });
+});
+
+app.post("/api/voice/dictation/start", async (c) => {
+  const bin = hexBinary();
+  if (!bin) return c.json({ error: "Hex is not installed" }, 404);
+  try {
+    await execAsync(bin, ["dictation", "start"], { timeout: 15_000 });
+    return c.json({ ok: true });
+  } catch (err) {
+    const detail = hexFailureDetail(err);
+    // Idempotent: Hex's own hotkey may have started dictation already.
+    if (HEX_ALREADY_DICTATING.test(detail)) return c.json({ ok: true, already: true });
+    if (/Hex isn't running|exit code: 3/i.test(detail)) {
+      try {
+        await execAsync(bin, ["start"], { timeout: 60_000 }).catch((startErr: unknown) => {
+          // Losing a race with another launch is fine as long as Hex ends up running.
+          if (!/already running/i.test(hexFailureDetail(startErr))) throw startErr;
+        });
+        await execAsync(bin, ["dictation", "start"], { timeout: 15_000 });
+        return c.json({ ok: true });
+      } catch (again) {
+        if (HEX_ALREADY_DICTATING.test(hexFailureDetail(again))) return c.json({ ok: true, already: true });
+        return c.json({ error: `Could not start dictation: ${hexShortError(again)}` }, 500);
+      }
+    }
+    return c.json({ error: `Could not start dictation: ${hexShortError(err)}` }, 500);
+  }
+});
+
+app.post("/api/voice/dictation/stop", async (c) => {
+  const bin = hexBinary();
+  if (!bin) return c.json({ error: "Hex is not installed" }, 404);
+  try {
+    // Hex dictates with its own saved language; dictation takes no --language flag.
+    const args = ["dictation", "stop", "--print", "--json"];
+    const { stdout } = await execAsync(bin, args, { timeout: 180_000 });
+    const start = stdout.indexOf("{");
+    const parsed = start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : {};
+    const text = String(parsed.text ?? parsed.transcript ?? stdout.replace(/^[{\s\S]*?\}\s*/, "").trim()).trim();
+    return c.json({ text });
+  } catch (err) {
+    const detail = hexFailureDetail(err);
+    // Exit 4 = no speech was heard; silence is a valid outcome.
+    // No dictation in progress (Hex's hotkey may have stopped it first) is valid too.
+    if (hexExitCode(err) === 4 || HEX_NO_DICTATION.test(detail)) return c.json({ text: "" });
+    // Stopping must never be fatal for the desktop: report a short warning instead of a 500.
+    return c.json({ text: "", warning: hexShortError(err) });
+  }
+});
+
+app.post("/api/voice/start", async (c) => {
+  const bin = hexBinary();
+  if (!bin) return c.json({ error: "Hex is not installed" }, 404);
+  try {
+    await execAsync(bin, ["start"], { timeout: 60_000 });
+    return c.json({ ok: true });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+app.post("/api/voice/transcribe", async (c) => {
+  const bin = hexBinary();
+  if (!bin) return c.json({ error: "Hex is not installed. Install it with: brew install --cask anomalyco/tap/hex" }, 400);
+  const body = await c.req.parseBody();
+  const file = body.audio as File | undefined;
+  const language = String(body.language ?? "").trim() || undefined;
+  if (!file) return c.json({ error: "audio file required" }, 400);
+
+  const dir = join(dataDir(), "voice");
+  mkdirSync(dir, { recursive: true });
+  const voiceId = id("voice");
+  const rawPath = join(dir, `${voiceId}-src${extname(file.name) || ".webm"}`);
+  const wavPath = join(dir, `${voiceId}.wav`);
+  writeFileSync(rawPath, Buffer.from(await file.arrayBuffer()));
+  try {
+    // Hex needs WAV; the webview records webm/mp4.
+    await execAsync("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-i", rawPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath,
+    ], { timeout: 60_000 });
+    const args = ["transcribe", wavPath, "--json"];
+    if (language) args.push("--language", language);
+    let stdout: string;
+    try {
+      ({ stdout } = await execAsync(bin, args, { timeout: 120_000 }));
+    } catch (first) {
+      const detail = `${(first as { stderr?: string }).stderr ?? ""} ${(first as { message?: string }).message ?? ""}`;
+      // First use: Hex ships with the file-transcription lab off. Flip it on and retry once.
+      if (/transcribe-files is off/i.test(detail)) {
+        await execAsync(bin, ["labs", "on", "transcribe-files"], { timeout: 15_000 }).catch(() => undefined);
+        ({ stdout } = await execAsync(bin, args, { timeout: 120_000 }));
+      } else {
+        throw first;
+      }
+    }
+    const start = stdout.indexOf("{");
+    const parsed = start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : {};
+    const text = String(parsed.text ?? parsed.transcript ?? "").trim();
+    return c.json({ text, raw: parsed });
+  } catch (err) {
+    return c.json({ error: `Transcription failed: ${err instanceof Error ? err.message : String(err)}` }, 500);
+  } finally {
+    try { if (existsSync(rawPath)) unlinkSync(rawPath); } catch { /* noop */ }
+    try { if (existsSync(wavPath)) unlinkSync(wavPath); } catch { /* noop */ }
+  }
+});
+
+const localIntegrationRequest = createMiddleware(async (c, next) => {
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+    || c.req.header("x-chorux-integration") !== "1") return c.json({ error: "Local request required." }, 403);
+  c.header("cache-control", "no-store");
+  await next();
+});
+
+app.get("/api/sessions/:sessionId/integrations", localIntegrationRequest, async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(await integrations.view(session.cwd));
+});
+
+app.post("/api/sessions/:sessionId/integrations/:id", localIntegrationRequest, async (c) => {
+  const session = sessionOr404(c);
+  const id = c.req.param("id");
+  if (!session || !isIntegrationId(id)) return c.json({ error: "Connection not found" }, 404);
+  try {
+    const body = await c.req.json().catch(() => null) as { project?: unknown; key?: unknown } | null;
+    integrations.connect(session.cwd, id, body ?? {});
+    return c.json(await integrations.view(session.cwd), 202);
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : "Could not connect." }, 400); }
+});
+
+app.delete("/api/sessions/:sessionId/integrations/:id", localIntegrationRequest, async (c) => {
+  const session = sessionOr404(c);
+  const id = c.req.param("id");
+  if (!session || (id !== "fal" && id !== "supabase")) return c.json({ error: "Connection not found" }, 404);
+  try {
+    await integrations.disconnect(session.cwd, id);
+    return c.json(await integrations.view(session.cwd));
+  } catch { return c.json({ error: "Could not clear the saved connection." }, 400); }
+});
+
+app.get("/api/sessions/:sessionId/extensions", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try { return c.json(await extensionsFor(session.cwd)); }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/skills/import", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { folder?: string; content?: string; filename?: string } | null;
+  try {
+    const input = typeof body?.folder === "string" && body.folder.trim() ? { folder: body.folder }
+      : typeof body?.content === "string" ? { content: body.content, filename: typeof body.filename === "string" ? body.filename : undefined }
+      : null;
+    if (!input) return c.json({ error: "Choose a Markdown file or skill folder." }, 400);
+    const skill = importSkill(session.cwd, input);
+    extensionsChanged(session.cwd);
+    return c.json(publicSkill(skill), 201);
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.get("/api/sessions/:sessionId/plugins", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    const manager = await pluginManagerFor(session.cwd);
+    let loaded;
+    let catalogError: string | undefined;
+    try { loaded = pluginCatalogFor(session.cwd); }
+    catch (error) { catalogError = error instanceof Error ? error.message : String(error); }
+    return c.json({ installed: await manager.list(), catalog: loaded?.entries ?? [], catalogSignature: loaded?.signed,
+      catalogError, contributions: await manager.contributions() });
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/plugins/prepare", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { source?: unknown; catalogEntry?: unknown };
+  try {
+    const review = await preparePluginFor(session.cwd, body.source, body.catalogEntry);
+    return c.json({ ...review, reviewHash: reviewHash(review) });
+  }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/plugins/install", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { source?: unknown; catalogEntry?: unknown; reviewedContentHash?: string; reviewedHash?: string };
+  try {
+    const manager = await pluginManagerFor(session.cwd);
+    const options = body.reviewedContentHash ? {
+      activate: true, expectedContentHash: body.reviewedContentHash, expectedReviewHash: body.reviewedHash,
+    } : {};
+    const pinned = body.catalogEntry === undefined ? undefined : catalogPluginFor(session.cwd, body.catalogEntry);
+    const plugin = await manager.install(pinned?.source ?? body.source as never, { ...options, ...pinned });
+    if (plugin.enabled) extensionsChanged(session.cwd);
+    return c.json(plugin, 201);
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/plugins/enable", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { id?: string; contentHash?: string };
+  try {
+    const manager = await pluginManagerFor(session.cwd);
+    const state = await manager.get(body.id ?? "");
+    if (!state || state.contentHash !== body.contentHash) return c.json({ error: "Reviewed plugin content has changed" }, 409);
+    const plugin = await manager.enable(state.id, reviewHash(state.review));
+    extensionsChanged(session.cwd);
+    return c.json(plugin);
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/plugins/disable", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { id?: string };
+  try {
+    const plugin = await (await pluginManagerFor(session.cwd)).disable(body.id ?? "");
+    extensionsChanged(session.cwd);
+    return c.json(plugin);
+  }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/plugins/update", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { id?: string; source?: unknown; catalogEntry?: unknown; reviewedHash?: string; approve?: boolean };
+  try {
+    const manager = await pluginManagerFor(session.cwd);
+    const pinned = body.catalogEntry === undefined ? undefined : catalogPluginFor(session.cwd, body.catalogEntry);
+    if (body.approve && (typeof body.reviewedHash !== "string" || !body.reviewedHash)) {
+      return c.json({ error: "Review the current plugin version before approving this update." }, 400);
+    }
+    const result = await manager.update(body.id ?? "", pinned?.source ?? body.source as never, {
+      ...pinned, reviewVersionChange: Boolean(pinned), approve: body.approve, expectedReviewHash: body.reviewedHash,
+    });
+    if (result.applied) extensionsChanged(session.cwd);
+    return c.json({ ...result, review: { ...result.review, reviewHash: reviewHash(result.review) } });
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/plugins/uninstall", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { id?: string };
+  try {
+    await (await pluginManagerFor(session.cwd)).uninstall(body.id ?? "");
+    extensionsChanged(session.cwd);
+    return c.json({ ok: true });
+  }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.get("/api/sessions/:sessionId/skillpacks", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    const service = skillPackServiceFor(session.cwd);
+    return c.json({ catalog: await service.list(), installed: service.listInstalled(), guides: builtinGuides(), ...skillPackCatalogStatus(session.cwd) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/skillpacks/preview", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { target?: unknown };
+  try { return c.json(await skillPackServiceFor(session.cwd).preview(body.target as never)); }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/skillpacks/install", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { target?: unknown; reviewDigest?: string };
+  try {
+    const result = await skillPackServiceFor(session.cwd).install({ target: body.target as never, explicitOptIn: true, reviewDigest: body.reviewDigest ?? "" });
+    extensionsChanged(session.cwd);
+    return c.json(result);
+  }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/skillpacks/uninstall", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { target?: unknown };
+  try {
+    const result = skillPackServiceFor(session.cwd).uninstall(body.target as never);
+    extensionsChanged(session.cwd);
+    return c.json(result);
+  }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/skillpacks/share", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { target?: unknown; ttlMs?: number };
+  try { return c.json(await skillPackServiceFor(session.cwd).share({ target: body.target as never, ttlMs: body.ttlMs })); }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.get("/api/sessions/:sessionId/skillpacks/shared/:token", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try { return c.json(await skillPackServiceFor(session.cwd).reviewShare(c.req.param("token"))); }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/skillpacks/shared/:token/install", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { reviewDigest?: string };
+  try {
+    const result = await skillPackServiceFor(session.cwd).installShared({ token: c.req.param("token"), explicitOptIn: true, reviewDigest: body.reviewDigest ?? "" });
+    extensionsChanged(session.cwd);
+    return c.json(result);
+  }
+  catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/skillpacks/shared/:token/revoke", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json({ revoked: skillPackServiceFor(session.cwd).revokeShare(c.req.param("token")) });
+});
+
+app.get("/api/sessions/:sessionId/persona", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json({ files: readPersonaFiles(session.cwd), templates: PERSONA_TEMPLATES });
+});
+
+app.post("/api/sessions/:sessionId/persona", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { agent?: unknown; memory?: unknown; template?: unknown };
+  try {
+    if (typeof body.template === "string") {
+      const template = PERSONA_TEMPLATES.find((item) => item.id === body.template);
+      if (!template) return c.json({ error: "Unknown persona template" }, 400);
+      writePersonaFile(session.cwd, "agent", template.content);
+    }
+    if (typeof body.agent === "string") writePersonaFile(session.cwd, "agent", body.agent);
+    if (typeof body.memory === "string") writePersonaFile(session.cwd, "memory", body.memory);
+    return c.json({ files: readPersonaFiles(session.cwd) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/sessions/:sessionId/workspace-files", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const query = (c.req.query("q") ?? "").trim().slice(0, 120);
+  if (query.length < 2) return c.json([]);
+  const result = await searchFiles("paths", { query, limit: 20 }, resolve(session.cwd), c.req.raw.signal);
+  if (result.isError) return c.json({ error: "Workspace file search failed." }, 500);
+  return c.json(result.metadata?.paths ?? []);
+});
+
+app.get("/api/file", (c) => {
+  const raw = c.req.query("path") ?? "";
+  let abs: string;
+  try { abs = realpathSync(resolve(raw.replace(/^~/, homedir()))); }
+  catch { return c.json({ error: "File not found" }, 404); }
+  const sessionId = c.req.query("session");
+  const workspace = sessionId ? storage.getSession(sessionId)?.cwd : undefined;
+  const roots = [defaultCwd(), join(homedir(), "Documents"), attachmentsDir(), tmpdir(), join(homedir(), "Downloads"), workspace];
+  const allowed = roots.some((root) => {
+    if (!root) return false;
+    try { return abs.startsWith(realpathSync(root) + "/"); } catch { return false; }
+  });
+  if (!allowed || !statSync(abs).isFile()) {
+    return c.json({ error: "File not found or outside the allowed roots" }, 404);
+  }
+  const size = statSync(abs).size;
+  if (size > 4 * 1024 * 1024) {
+    return c.json({ path: abs, size, tooLarge: true });
+  }
+  const buf = readFileSync(abs);
+  const isBinary = buf.slice(0, 8000).includes(0);
+  return c.json({
+    path: abs, size,
+    content: isBinary ? "(binary file)" : buf.toString("utf8").slice(0, 200_000),
+    truncated: !isBinary && buf.length > 200_000,
+    isBinary,
+  });
+});
+
+const IMAGE_TYPES: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+  ".gif": "image/gif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".avif": "image/avif",
+  ".svg": "image/svg+xml",
+};
+
+/** The file panel shows pictures, not "binary file — nothing to preview as text". */
+app.get("/api/file/raw", (c) => {
+  const raw = c.req.query("path") ?? "";
+  let abs: string;
+  try { abs = realpathSync(resolve(raw.replace(/^~/, homedir()))); }
+  catch { return c.json({ error: "File not found" }, 404); }
+  const sessionId = c.req.query("session");
+  const workspace = sessionId ? storage.getSession(sessionId)?.cwd : undefined;
+  const roots = [defaultCwd(), join(homedir(), "Documents"), attachmentsDir(), tmpdir(), join(homedir(), "Downloads"), workspace];
+  const allowed = roots.some((root) => {
+    if (!root) return false;
+    try { return abs.startsWith(realpathSync(root) + "/"); } catch { return false; }
+  });
+  if (!allowed || !statSync(abs).isFile()) {
+    return c.json({ error: "File not found or outside the allowed roots" }, 404);
+  }
+  const type = IMAGE_TYPES[extname(abs).toLowerCase()];
+  if (!type) return c.json({ error: "Not an image" }, 415);
+  const size = statSync(abs).size;
+  if (size > 24 * 1024 * 1024) return c.json({ error: "Image too large" }, 413);
+  return c.body(readFileSync(abs), 200, {
+    "content-type": type,
+    "cache-control": "private, max-age=60",
+    "content-security-policy": "default-src 'none'; img-src 'self'",
+    "x-content-type-options": "nosniff",
+  });
+});
+
+/**
+ * A markdown link the agent fetched stays readable: the canvas used to load it
+ * in a preview frame that sites such as GitHub refuse to embed.
+ */
+app.get("/api/fetch-text", async (c) => {
+  const url = c.req.query("url") ?? "";
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return c.json({ error: "Invalid url" }, 400); }
+  const allowHost = /^(raw\.githubusercontent\.com|gist\.githubusercontent\.com|github\.com)$/;
+  if (!allowHost.test(parsed.hostname)) return c.json({ error: "Host not allowed" }, 400);
+  try {
+    const res = await fetch(parsed, { redirect: "follow", signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) return c.json({ error: `Upstream ${res.status}` }, 502);
+    const text = await res.text();
+    if (text.length > 4_000_000) return c.json({ error: "Document too large" }, 413);
+    const name = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() ?? "document");
+    return c.json({ url, title: name, content: text.slice(0, 500_000), truncated: text.length > 500_000 });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
+  }
+});
+
+app.post("/api/reveal", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { path?: string };
+  const abs = resolve(String(body.path ?? ""));
+  if (!existsSync(abs)) return c.json({ error: "Path does not exist" }, 404);
+  try {
+    await execAsync("open", ["-R", abs]);
+    return c.json({ ok: true });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+app.post("/api/routes", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as Partial<Record<RouteSlotName, Partial<RouteSlot>>>;
+  const next: ChoruxRoutes = { ...getRoutes() };
+  for (const slot of ROUTE_SLOTS) {
+    const incoming = body[slot];
+    if (!incoming) continue;
+    if (incoming.model === "") { delete next[slot]; continue; }
+    if (!incoming.model?.trim()) return c.json({ error: `${slot}.model is required` }, 400);
+    if (incoming.effort !== undefined && (!EFFORTS.includes(incoming.effort) || incoming.effort === "ultracode")) {
+      return c.json({ error: `${slot}.effort must be auto, standard, high or xhigh` }, 400);
+    }
+    next[slot] = { model: incoming.model.trim(), providerId: incoming.providerId || undefined, effort: incoming.effort };
+  }
+  saveRoutes(next);
+  return c.json(next);
+});
+
+app.get("/api/permissions", (c) => {
+  const saved = storage.getKV<{ default: string } | null>("chorux:permissions:v1", null);
+  const mode = saved && ["readonly", "ask", "auto", "yolo"].includes(saved.default) ? saved.default : "auto";
+  return c.json({ default: mode });
+});
+
+app.post("/api/permissions", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { default?: string };
+  if (!body.default || !["readonly", "ask", "auto", "yolo"].includes(body.default)) {
+    return c.json({ error: "default must be one of readonly, ask, auto, yolo" }, 400);
+  }
+  storage.setKV("chorux:permissions:v1", { default: body.default });
+  return c.json({ default: body.default });
+});
+
+app.get("/api/sessions/:sessionId/project-policy", (c) => {
+  const session = sessionOr404(c);
+  if (!session || session.meta?.hidden) return c.json({ error: "Session not found." }, 404);
+  c.header("cache-control", "no-store");
+  return c.json(projectPolicyView(storage, session));
+});
+
+app.put("/api/sessions/:sessionId/project-policy", async (c) => {
+  const origin = c.req.header("origin");
+  const localOrigin = !origin || /^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin);
+  if (!localOrigin || c.req.header("x-chorux-project-policy") !== "1") return c.json({ error: "Local request required." }, 403);
+  const session = sessionOr404(c);
+  if (!session || session.meta?.hidden) return c.json({ error: "Session not found." }, 404);
+  try {
+    const policy = validateProjectPolicy(await c.req.json());
+    writeProjectPolicy(storage, session, policy);
+    return c.json(projectPolicyView(storage, session));
+  } catch {
+    return c.json({ error: "Check the tool patterns, provider selection and token limit." }, 400);
+  }
+});
+
+app.get("/api/permissions/macos", async (c) => {
+  c.header("cache-control", "no-store");
+  return c.json({
+    macOS: process.platform === "darwin",
+    screenRecording: await screenCaptureAllowed().catch(() => false),
+    browser: Boolean(await screenshotBrowser()),
+  });
+});
+
+app.post("/api/permissions/macos", async (c) => {
+  if (process.platform !== "darwin") return c.json({ error: "macOS settings are unavailable on this platform." }, 400);
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+      || c.req.header("x-chorux-macos") !== "1") return c.json({ error: "Local request required." }, 403);
+  const body = await c.req.json<{ pane?: string }>().catch(() => null);
+  const pane = body?.pane === "screen" ? "Privacy_ScreenCapture" : body?.pane === "files" ? "Privacy_AllFiles" : null;
+  if (!pane) return c.json({ error: "Choose Screen Recording or Full Disk Access." }, 400);
+  try {
+    await execAsync("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`], { timeout: 5_000 });
+    return c.json({ ok: true });
+  } catch {
+    return c.json({ error: "Open System Settings → Privacy & Security on this Mac." }, 500);
+  }
+});
+
+app.get("/api/sessions", (c) => c.json(visibleSessions()));
+
+app.get("/api/sessions/archived", (c) => c.json(archivedSessions()));
+
+app.get("/api/stats", (c) => {
+  const stats = storage.stats();
+  const configured = providerManager.currentProviderSettings();
+  return c.json({
+    ...stats,
+    lastModel: engine.provider.model,
+    provider: activeProviderInfo().providerLabel,
+    contextWindow: configured ? providerManager.declaredProfile(configured).contextWindow
+      : Number(process.env.CHORUX_CONTEXT_WINDOW ?? 200_000),
+  });
+});
+
+app.post("/api/dialog/folder", async (c) => {
+  const purpose = c.req.query("purpose");
+  const prompt = purpose === "skill" ? "Choose a skill folder" : purpose === "plugin" ? "Choose a plugin folder" : "Choose workspace";
+  try {
+    const { stdout } = await execAsync("osascript", [
+      "-e", `POSIX path of (choose folder with prompt "${prompt}")`,
+    ], { timeout: 5 * 60_000, maxBuffer: 1024 * 1024 });
+    return c.json({ cwd: stdout.trim() });
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    const detail = `${e.stderr ?? ""}
+${e.message ?? ""}`;
+    if (/-128/.test(detail) || /User canceled/i.test(detail)) return c.json({ cancelled: true });
+    return c.json({ error: detail.trim().slice(0, 500) || "Folder dialog failed" }, 500);
+  }
+});
+
+app.post("/api/workspaces", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { path?: string };
+  if (!body.path?.trim()) return c.json({ error: "path required" }, 400);
+  const cwd = resolve(body.path.trim().replace(/^~/, homedir()));
+  try {
+    mkdirSync(cwd, { recursive: true });
+    if (!statSync(cwd).isDirectory()) return c.json({ error: "Not a directory" }, 400);
+    return c.json({ cwd });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string; title?: string; effort?: Effort };
+  const permissions = storage.getKV<{ default: string } | null>("chorux:permissions:v1", null);
+  const mode = permissions && ["readonly", "ask", "auto", "yolo"].includes(permissions.default)
+    ? permissions.default : "auto";
+  // A new session inherits the workspace, model and reasoning level of the
+  // session the user was last in, so restarts and new chats feel continuous.
+  const last = [...storage.listSessions(50)].find((x) => !x.meta?.hidden && !x.meta?.archived);
+  const cwd = body.cwd
+    ? resolve(body.cwd.replace(/^~/, homedir()))
+    : last?.cwd && existsSync(last.cwd) ? last.cwd : defaultCwd();
+  if (!existsSync(cwd)) return c.json({ error: `Directory does not exist: ${cwd}` }, 400);
+  const inheritedEffort = last?.effort === "ultracode" ? "high" : last?.effort;
+  const requestedEffort = body.effort && body.effort !== "ultracode" && EFFORTS.includes(body.effort) ? body.effort : undefined;
+  const provider = providerManager.currentProviderSettings();
+  const chatGptReasoning = last?.meta?.providerId === provider?.id && last?.model === provider?.model
+    && isReasoningLevel(last?.meta?.chatGptReasoning) ? last.meta.chatGptReasoning : undefined;
+  const session = storage.createSession({
+    cwd, title: body.title ?? "New session",
+    model: provider?.model,
+    effort: requestedEffort ?? inheritedEffort ?? providerManager.get().defaultEffort,
+    meta: { permissions: mode, providerId: provider?.id, chatGptReasoning },
+  });
+  return c.json(sessionView(session), 201);
+});
+
+const CHAT_PAGE_SIZE = 30;
+
+function transcriptPage(sessionId: string, before?: string, through?: string, around?: string) {
+  const page = storage.messagePage(sessionId, CHAT_PAGE_SIZE, before, through, around);
+  if (!page) return null;
+  return {
+    ...page,
+    messages: page.messages.map((message) => ({
+      ...message,
+      parts: message.parts.filter((part) => part.type !== "tool_call").map((part) => {
+        if (part.type !== "tool_result") return part;
+        const { toolInput, ...metadata } = part.metadata ?? {};
+        const input = toolInput ?? storage.toolInput(sessionId, part.id);
+        const subject = typeof input === "object" && input !== null
+          ? Object.fromEntries(Object.entries(input).filter(([key, value]) =>
+            ["file_path", "path", "notebook_path", "pattern", "command", "title", "query"].includes(key) && typeof value === "string")
+            .map(([key, value]) => [key, (value as string).slice(0, 180)]))
+          : undefined;
+        const counts = ["Edit", "Write", "NotebookEdit"].includes(part.name)
+          ? part.content.split("\n").reduce((stats, line) => {
+              if (line.startsWith("+") && !line.startsWith("+++")) stats.adds++;
+              if (line.startsWith("-") && !line.startsWith("---")) stats.dels++;
+              return stats;
+            }, { adds: 0, dels: 0 })
+          : undefined;
+        return {
+          type: part.type, id: part.id, name: part.name, isError: part.isError,
+          content: part.content.slice(0, part.isError ? 450 : 200),
+          metadata: {
+            ...(typeof metadata.path === "string" ? { path: metadata.path } : {}),
+            toolInput: subject,
+            ...(counts ? { diffCounts: counts } : {}),
+            deferred: true, messageId: message.id,
+          },
+        };
+      }),
+    })),
+  };
+}
+
+app.get("/api/chat-search", (c) => {
+  const query = (c.req.query("q") ?? "").trim().slice(0, 140).toLocaleLowerCase();
+  return c.json(query.length > 1 ? storage.searchConversation(query) : []);
+});
+
+app.get("/api/sessions/:sessionId/history", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const { before, through, around } = c.req.query();
+  if ([before, through, around].filter(Boolean).length > 1) return c.json({ error: "Choose one history cursor." }, 400);
+  const page = transcriptPage(session.id, before, through, around);
+  return page ? c.json(page) : c.json({ error: "Message not found" }, 404);
+});
+
+app.get("/api/sessions/:sessionId/tool-output/:messageId/:toolId", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const message = storage.getMessage(session.id, c.req.param("messageId"));
+  const part = !message?.meta?.hidden && message?.parts.find((item) =>
+    item.type === "tool_result" && item.id === c.req.param("toolId"));
+  if (!part || part.type !== "tool_result") return c.json({ error: "Tool output not found" }, 404);
+  return c.json({ ...part, metadata: { ...part.metadata, toolInput: part.metadata?.toolInput ?? storage.toolInput(session.id, part.id) } });
+});
+
+const browserSmokeReplays = new Set<string>();
+
+app.post("/api/sessions/:sessionId/tool-output/:messageId/:toolId/replay", async (c) => {
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+      || c.req.header("x-chorux-browser-smoke") !== "1") return c.json({ error: "Local request required." }, 403);
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const message = storage.getMessage(session.id, c.req.param("messageId"));
+  const tool = !message?.meta?.hidden && message?.parts.find((part) =>
+    part.type === "tool_result" && part.name === "Browser" && part.id === c.req.param("toolId"));
+  const saved = tool && tool.type === "tool_result" ? tool.metadata?.browserSmoke as { version?: number } | undefined : undefined;
+  const spec = saved?.version === 1 ? readBrowserSmoke(saved) : undefined;
+  if (!spec) return c.json({ error: "Replayable browser check not found." }, 404);
+  const blocked = await projectToolDenial(readProjectPolicy(storage, session), session.cwd, "Browser", "read-only", spec);
+  if (blocked) return c.json({ error: blocked }, 403);
+  if (sessionRunning(session.id) || browserSmokeReplays.has(session.id)) return c.json({ error: "Wait for the current run or browser check." }, 409);
+  browserSmokeReplays.add(session.id);
+  const work = readWork(storage, session.id);
+  try {
+    const capture = await browserSmoke(spec, attachmentsDir(), c.req.raw.signal);
+    if (!storage.getSession(session.id)) return c.json({ error: "Session not found" }, 404);
+    const callId = id("call");
+    const result = { type: "tool_result" as const, id: callId, name: "Browser", ...capture };
+    const output: ChatMessage = {
+      id: id("msg"), sessionId: session.id, role: "user", createdAt: now(), parts: [result],
+      meta: { kind: "tool_results" },
+    };
+    storage.appendMessage(output);
+    broadcast({ type: "message.start", sessionId: session.id, message: output });
+    broadcast({ type: "message.end", sessionId: session.id, message: output });
+    const current = readWork(storage, session.id);
+    if (current && current.id === work?.id && current.revision === work?.revision && !sessionRunning(session.id)) {
+      const updated = changeWork(storage, session.id, current.id, { evidence: [...current.evidence, {
+        id: callId, label: "Browser smoke replay · " + (capture.isError ? "failed" : "passed"),
+        status: "captured" as const, revision: current.revision, at: now(), toolCallId: callId, messageId: output.id,
+      }].slice(-24) });
+      if (updated) broadcast({ type: "work.updated", sessionId: session.id, work: updated });
+    }
+    return c.json(result);
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "Browser check failed." }, 422);
+  } finally { browserSmokeReplays.delete(session.id); }
+});
+
+const refreshingEvidence = new Set<string>();
+
+async function refreshIdleEvidence(session: Session, observed: WorkRun): Promise<void> {
+  if (refreshingEvidence.has(session.id)) return;
+  refreshingEvidence.add(session.id);
+  try {
+    const basis = await captureEvidenceBasis(session.cwd) ?? null;
+    const current = readWork(storage, session.id);
+    if (!current || current.id !== observed.id || current.updatedAt !== observed.updatedAt || sessionRunning(session.id)) return;
+    if (current.evidenceBasis === basis || sameEvidenceBasis(current.evidenceBasis, basis)) return;
+    const next = { ...current, evidenceBasis: basis };
+    const checks = currentCheckEvidence(next);
+    const verified = checks.length > 0 && checks.every((entry) => entry.status === "passed");
+    publishWork(changeWork(storage, session.id, current.id, {
+      evidenceBasis: basis,
+      ...(current.state === "verified" && !verified ? {
+        state: "blocked",
+        detail: basis ? "Project files or the environment changed since verification." : "The current project snapshot is unavailable.",
+      } : {}),
+    }));
+  } finally {
+    refreshingEvidence.delete(session.id);
+  }
+}
+
+app.get("/api/sessions/:sessionId", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const mode = c.req.query("view");
+  const running = sessionRunning(session.id);
+  const work = viewWork(storage, session.id, running);
+  if (!running && work && evidenceNeedsRefresh(work)) void refreshIdleEvidence(session, work).catch(() => undefined);
+  const previewUrl = mode ? engine.previewUrl(session.id) : await engine.verifyPreview(session.id);
+  if (mode === "recent" && previewUrl) void engine.verifyPreview(session.id).catch(() => undefined);
+  const page = mode === "recent" ? transcriptPage(session.id) : null;
+  const messages = page?.messages ?? (mode === "meta" ? [] : storage.listMessages(session.id)
+    .filter((message) => !message.meta?.hidden).map((message) => ({
+      ...message,
+      parts: message.parts.map((part) => part.type === "tool_result" && !part.metadata?.toolInput
+        ? { ...part, metadata: { ...part.metadata, toolInput: storage.toolInput(session.id, part.id) } }
+        : part),
+    })));
+  const usage = storage.sessionUsage(session.id);
+  const report = engine.contextReport(session.id, mode === "recent");
+  const contextWindow = report?.window ?? contextWindowFor(session.model);
+  const contextTokens = report?.tokens ?? 0;
+  const children = storage.listSessions(500)
+    .filter((s) => s.meta?.parentSessionId === session.id)
+    .map((s) => ({
+      id: s.id, title: s.title, updatedAt: s.updatedAt, createdAt: s.createdAt,
+      effort: s.effort, hidden: Boolean(s.meta?.hidden), role: s.meta?.workerRole ?? s.meta?.kind ?? "child",
+    }));
+  return c.json({
+    session: sessionView(session),
+    messages,
+    before: page?.before,
+    sequence: eventFeed.sequence,
+    inFlight: inFlight.get(session.id),
+    pinned: storage.pinnedMessages(session.id),
+    progress: engine.runProgress(session.id),
+    summary: storage.getKV(`run-summary:${session.id}`, null),
+    modelRoutes: readModelRoutes(session.id),
+    work: viewWork(storage, session.id, sessionRunning(session.id)),
+    tasks: storage.listTasks(session.id),
+    checkpoints: storage.listCheckpoints(session.id),
+    goal: storage.activeGoal(session.id) ?? storage.latestGoal(session.id),
+    usage,
+    context: mode === "recent" && !report ? undefined : {
+      tokens: contextTokens, window: contextWindow,
+      percent: Math.min(100, Math.round((contextTokens / Math.max(1, contextWindow)) * 100)),
+      cachedTokens: usage.cachedTokens,
+      cacheRate: usage.tokensIn > 0 ? Math.min(100, Math.round((usage.cachedTokens / usage.tokensIn) * 100)) : 0,
+      model: report?.model ?? session.model ?? engine.provider.model,
+      autoCompactAt: report?.autoAt ?? autoCompactAt(contextWindow),
+      compacted: Boolean(report?.compactedAt),
+    },
+    children,
+    suggestions: storage.getKV(`suggestions:${session.id}`, []),
+    previewUrl,
+    running: sessionRunning(session.id),
+    // Reconstruct the in-flight turn when the user walks into a session that
+    // is already running: the tool calls it missed arrive as live rows.
+    activeTools: (sessionRunning(session.id) ? storage.runningToolCalls(session.id) : [])
+      .map((c) => ({
+        id: c.id, name: c.name, input: c.input ?? {}, risk: c.risk, startedAt: c.startedAt,
+      })),
+    swarm: (activeSwarmRuns.has(session.id) ? swarmRuntimes.get(session.id)?.getRun(activeSwarmRuns.get(session.id)!) : undefined)
+      ?? latestSavedSwarm(session.id),
+    ask: engine.pendingAsk(session.id),
+    approval: engine.pendingApproval(session.id),
+    background: engine.backgroundTasks(session.id),
+    plan: storage.getKV(`plan:${session.id}`, null),
+  });
+});
+
+app.get("/api/sessions/:sessionId/live", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const swarmRunId = activeSwarmRuns.get(session.id);
+  return c.json({
+    sequence: eventFeed.sequence,
+    progress: engine.runProgress(session.id),
+    running: sessionRunning(session.id),
+    activeTools: (sessionRunning(session.id) ? storage.runningToolCalls(session.id) : [])
+      .map((call) => ({ id: call.id, name: call.name, input: call.input ?? {}, risk: call.risk, startedAt: call.startedAt })),
+    ask: engine.pendingAsk(session.id) ?? null,
+    approval: engine.pendingApproval(session.id) ?? null,
+    background: engine.backgroundTasks(session.id),
+    swarm: swarmRunId ? swarmRuntimes.get(session.id)?.getRun(swarmRunId) : undefined,
+  });
+});
+
+app.patch("/api/sessions/:sessionId", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as {
+    title?: string; effort?: Effort; model?: string; providerId?: string; cwd?: string;
+    archived?: boolean; unread?: boolean; permissions?: string; chatGptReasoning?: unknown;
+  };
+  // The workspace folder is fixed for the lifetime of a session.
+  // Changing it would desync history, checkpoints and the shadow git baseline.
+  if (body.cwd?.trim()) {
+    return c.json({ error: "The project folder cannot be changed in an existing session. Start a new session in another folder." }, 400);
+  }
+  let meta: Record<string, unknown> | undefined;
+  const choiceChanged = body.model !== undefined || body.providerId !== undefined;
+  if (typeof body.archived === "boolean" || typeof body.unread === "boolean" || body.permissions
+      || choiceChanged || body.chatGptReasoning !== undefined) {
+    meta = { ...session.meta };
+    const previous = sessionProviderSettings(session);
+    let provider = previous;
+    if (body.providerId !== undefined) {
+      provider = providerManager.get().providers.find((p) => p.id === body.providerId && p.enabled);
+      if (!provider) return c.json({ error: "Provider not found or disabled" }, 400);
+      meta.providerId = provider.id;
+      if (!body.model) body.model = provider.model;
+    }
+    const model = body.model || session.model || provider?.model;
+    if (choiceChanged || body.chatGptReasoning !== undefined) {
+      if (provider?.protocol === "chatgpt" && !provider.catalog?.some((entry) => entry.id === model)) {
+        return c.json({ error: "Choose a model available to this ChatGPT account." }, 400);
+      }
+      const levels = provider && model ? providerManager.declaredProfile({ ...provider, model }).reasoning : [];
+      if (body.chatGptReasoning !== undefined && body.chatGptReasoning !== null) {
+        if (!isReasoningLevel(body.chatGptReasoning) || !levels.includes(body.chatGptReasoning)) {
+          return c.json({ error: "This model does not support the selected reasoning level." }, 400);
+        }
+        meta.chatGptReasoning = body.chatGptReasoning;
+      } else if (body.chatGptReasoning === null || provider?.id !== previous?.id
+          || !isReasoningLevel(meta.chatGptReasoning) || !levels.includes(meta.chatGptReasoning)) {
+        delete meta.chatGptReasoning;
+      }
+    }
+    if (typeof body.archived === "boolean") {
+      if (body.archived) {
+        meta.archived = true;
+        meta.archivedAt = now();
+      } else {
+        delete meta.archived;
+        delete meta.archivedAt;
+      }
+    }
+    if (typeof body.unread === "boolean") {
+      if (body.unread) {
+        meta.unread = true;
+        delete meta.readAt;
+      } else {
+        delete meta.unread;
+        meta.readAt = now();
+      }
+    }
+    if (body.permissions && ["readonly", "ask", "auto", "yolo"].includes(body.permissions)) {
+      meta.permissions = body.permissions;
+    }
+  }
+  if (body.permissions) engine.setSessionPermissions(session.id, body.permissions);
+  const updated = storage.updateSession(session.id, {
+    title: body.title?.trim() || undefined,
+    // Ultracode is per-message; persist the reasoning level the next turn
+    // should actually use instead of a sticky swarm trigger.
+    effort: body.effort && body.effort !== "ultracode" && EFFORTS.includes(body.effort) ? body.effort : undefined,
+    model: body.model, meta,
+  });
+  if (!updated) return c.json({ error: "Session not found" }, 404);
+  broadcast({ type: "session.updated", session: updated });
+  return c.json(sessionView(updated));
+});
+
+app.post("/api/sessions/:sessionId/fork", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { title?: string };
+  const fork = storage.forkSession(session.id, body.title);
+  if (!fork) return c.json({ error: "Fork failed" }, 500);
+  return c.json(sessionView(fork), 201);
+});
+
+const ATTACH_MIME: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+  ".gif": "image/gif", ".bmp": "image/bmp", ".svg": "image/svg+xml", ".mp4": "video/mp4",
+};
+
+app.get("/api/attachment-status/:attachmentId", (c) => {
+  const record = storage.getKV<{ ready: boolean; attachment: Attachment } | null>(`attachment:${c.req.param("attachmentId")}`, null);
+  if (!record) return c.json({ pending: true });
+  return c.json({ pending: false, attachment: record.attachment });
+});
+
+app.get("/api/attachment", (c) => {
+  const raw = c.req.query("path") ?? "";
+  const abs = resolve(raw.replace(/^~/, homedir()));
+  const allowed = [attachmentsDir(), join(defaultCwd(), ".chorux")];
+  const ok = allowed.some((root) => abs.startsWith(resolve(root) + "/")) && existsSync(abs);
+  if (!ok) return c.json({ error: "Not found" }, 404);
+  const type = ATTACH_MIME[extname(abs).toLowerCase()] ?? "application/octet-stream";
+  return new Response(readFileSync(abs), { headers: { "content-type": type, "cache-control": "private, max-age=60" } });
+});
+
+app.get("/api/sessions/:sessionId/background", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json({ tasks: engine.backgroundTasks(session.id) });
+});
+
+app.get("/api/sessions/:sessionId/background/:taskId/log", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const tail = Math.min(400, Math.max(10, Number(c.req.query("tail")) || 80));
+  return c.json({ log: engine.backgroundLog(session.id, c.req.param("taskId"), { tail }) });
+});
+
+app.get("/api/sessions/:sessionId/children", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(storage.listSessions(500)
+    .filter((s) => s.meta?.parentSessionId === session.id)
+    .map((s) => ({ id: s.id, title: s.title, hidden: Boolean(s.meta?.hidden), role: s.meta?.workerRole ?? s.meta?.kind ?? "child", updatedAt: s.updatedAt })));
+});
+
+app.post("/api/sessions/:sessionId/fork-at/:messageId", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { title?: string };
+  const fork = storage.forkSessionAtMessage(session.id, c.req.param("messageId"), body.title);
+  if (!fork) return c.json({ error: "Fork failed" }, 500);
+  return c.json(sessionView(fork), 201);
+});
+
+app.post("/api/sessions/:sessionId/messages/:messageId/edit", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  if (activeSwarms.has(session.id)) return c.json({ error: "Ultracode is already running in this session." }, 409);
+  const body = await c.req.json().catch(() => ({})) as { text?: string; run?: boolean };
+  if (typeof body.text !== "string") return c.json({ error: "text required" }, 400);
+  if (engine.isRunning(session.id)) return c.json({ error: "Stop the current run before editing." }, 409);
+  const edited = storage.editMessageAndTruncate(session.id, c.req.param("messageId"), body.text);
+  if (!edited) return c.json({ error: "Message not found" }, 404);
+  engine.invalidateContext(session.id);
+  broadcast({ type: "message.start", sessionId: session.id, message: edited });
+  broadcast({ type: "message.end", sessionId: session.id, message: edited });
+  if (body.run !== false) {
+    void engine.run(session.id, "", { resume: true, effort: session.effort }).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
+    });
+  }
+  return c.json({ ok: true, message: edited });
+});
+
+app.post("/api/sessions/:sessionId/messages/:messageId/pin", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { pinned?: boolean };
+  const updated = storage.updateMessageMeta(session.id, c.req.param("messageId"), {
+    pinned: body.pinned !== false,
+    pinnedAt: now(),
+  });
+  if (!updated) return c.json({ error: "Message not found" }, 404);
+  return c.json({ ok: true, message: updated });
+});
+
+app.post("/api/sessions/:sessionId/background/:taskId/stop", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const ok = engine.backgroundStop(session.id, c.req.param("taskId"));
+  return c.json({ ok });
+});
+
+app.post("/api/sessions/:sessionId/background/start", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { command?: string };
+  if (!body.command?.trim()) return c.json({ error: "command required" }, 400);
+  const started = engine.backgroundStart(session.id, body.command);
+  if (!started) return c.json({ error: "Failed to start" }, 500);
+  return c.json({ task: started }, 201);
+});
+
+app.delete("/api/sessions/:sessionId", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  engine.disposeSession(session.id);
+  closeBrowsers(session.id);
+  storage.deleteSession(session.id);
+  return c.json({ ok: true });
+});
+
+/* ------------------------------ messages ----------------------------- */
+
+app.get("/api/session-events", (c) => subscribe(c));
+app.get("/api/sessions/:sessionId/events", (c) => {
+  const session = sessionOr404(c);
+  return session ? subscribe(c, session.id) : c.json({ error: "Session not found" }, 404);
+});
+app.get("/api/sessions/:sessionId/run-events", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const after = Number(c.req.query("after") ?? 0);
+  if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "Invalid event cursor" }, 400);
+  const events = storage.listRunJournal(session.id, after);
+  return c.json({ version: 1, events, cursor: events.at(-1)?.sequence ?? after });
+});
+
+function subscribe(c: Parameters<typeof streamSSE>[0], sessionId?: string) {
+  return streamSSE(c, async (stream) => {
+    const replay = sessionId ? eventFeed.replay(c.req.header("Last-Event-ID")) : undefined;
+    let closed = false;
+    const client = {
+      sessionId,
+      send: (data: string, sequence: number) => {
+        if (!closed) void stream.writeSSE({ id: String(sequence), event: "chorux", data });
+      },
+    };
+    const heartbeat = setInterval(() => {
+      if (!closed) void stream.writeSSE({ event: "ping", data: "{}" });
+    }, 15_000);
+    const done = new Promise<void>((resolveDone) => {
+      stream.onAbort(() => {
+        closed = true;
+        clearInterval(heartbeat);
+        clients.delete(client);
+        resolveDone();
+      });
+    });
+    const ready = stream.writeSSE({ event: "ready", ...(sessionId ? { retry: 750 } : {}), data: JSON.stringify({
+      sessionId, at: Date.now(), cursor: eventFeed.sequence, epoch: eventFeed.epoch,
+      mode: replay ? "replay" : "snapshot",
+    }) });
+    if (sessionId && replay) {
+      for (const frame of replay) {
+        if (eventVisibleToSession(frame.event, sessionId)) client.send(frame.data, frame.sequence);
+      }
+    }
+    if (sessionId) {
+      void stream.writeSSE({ event: "caught-up", data: JSON.stringify({
+        cursor: eventFeed.sequence, running: sessionRunning(sessionId),
+      }) });
+    }
+    // Queue replay and subscribe before yielding so an event cannot fall between them.
+    if (!closed) clients.add(client);
+    await ready;
+    await done;
+  });
+}
+
+app.post("/api/sessions/:sessionId/messages", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as {
+    text?: string; attachments?: Attachment[]; effort?: Effort; ultracode?: boolean; script?: string; worktreeBaseRef?: string;
+  };
+  const text = String(body.text ?? "").trim();
+  if (!text && !body.attachments?.length) return c.json({ error: "Message text is required" }, 400);
+
+  const parsedCommand = parseCommand(text);
+  const knownCommand = parsedCommand && COMMANDS.some((command) => command.name === parsedCommand.name);
+  if (parsedCommand && knownCommand) {
+    const result = await handleCommand(session, parsedCommand, body.attachments);
+    return c.json(result.body, result.status as 202);
+  }
+
+  let pluginPrompt: string | undefined;
+  let pluginTools: string[] | undefined;
+  if (parsedCommand && !knownCommand) {
+    const runtime = await pluginContributionsFor(session.cwd);
+    const command = runtime.commands.find((item) => item.id === parsedCommand.name);
+    if (command) {
+      pluginPrompt = (command.prompt ?? command.description ?? command.title).replace(/\$ARGUMENTS|\{args\}/g, parsedCommand.args);
+      pluginTools = command.tools;
+      if (text) maybeTitle(session, text);
+    }
+  }
+
+  if (activeSwarms.has(session.id) || triageRuns.has(session.id)) {
+    return c.json({ error: "Ultracode is already running in this session." }, 409);
+  }
+  if (engine.isRunning(session.id)) {
+    if (c.req.header("x-chorux-start-exclusively") === "1") return c.json({ error: "This session already has an active run." }, 409);
+    engine.steer(session.id, text, body.attachments);
+    return c.json({ queued: true, steering: true }, 202);
+  }
+  if (goalRunning(session.id)) return c.json({ error: "The goal evaluator is reviewing the last step." }, 409);
+
+  const requestedEffort = body.effort && EFFORTS.includes(body.effort) ? body.effort : session.effort;
+  // Ultracode is a one-message action. Never trigger a swarm from a sticky
+  // session effort or from the word "ultracode" appearing in the prompt.
+  const effort = requestedEffort === "ultracode" ? "high" : requestedEffort;
+  const wantsUltracode = body.ultracode === true;
+  if (text) maybeTitle(session, text);
+
+  // Console errors captured while idle are prepended to the next message.
+  const pendingErrors = storage.getKV<string | null>(`preview-errors:${session.id}`, null);
+  let outgoing = pluginPrompt ?? text;
+  if (pendingErrors) {
+    outgoing = `${text}\n\n[Live Preview console errors since the last turn]\n${pendingErrors.slice(0, 12_000)}`;
+    storage.setKV(`preview-errors:${session.id}`, null);
+  }
+
+  writeModelRoutes(session.id, []);
+  if (wantsUltracode) {
+    let useSwarm = Boolean(body.script);
+    const possiblyComplex = outgoing.length >= 120
+      || /\b(migrat\w*|parallel|monorepo|repo-wide)\b|мигрир|миграц|монореп|параллел/i.test(outgoing);
+    if (!useSwarm && !body.attachments?.length && possiblyComplex) {
+      const triage = new AbortController();
+      triageRuns.set(session.id, triage);
+      broadcast({ type: "run.progress", sessionId: session.id, progress: { phase: "preparing", since: now(), startedAt: now() } });
+      try { useSwarm = await decideSwarm(session, outgoing, triage.signal); }
+      finally { triageRuns.delete(session.id); }
+      if (triage.signal.aborted) {
+        broadcast({ type: "turn.end", sessionId: session.id, turn: 1, reason: "aborted" });
+        return c.json({ started: false, ultracode: true }, 202);
+      }
+    }
+    if (!useSwarm) {
+      void engine.run(session.id, outgoing, {
+        attachments: body.attachments, effort: "high", allowedTools: pluginTools, verifyCompletion: true, workKind: "ultracode",
+      }).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+      return c.json({ started: true, ultracode: true, mode: "solo" }, 202);
+    }
+
+    const userMessage: ChatMessage = {
+      id: id("msg"), sessionId: session.id, role: "user", createdAt: now(),
+      parts: [{ type: "text", text }, ...(body.attachments ?? []).map((a) => ({ type: "attachment" as const, attachment: a }))],
+      meta: { kind: "user" },
+    };
+    storage.appendMessage(userMessage);
+    broadcast({ type: "message.start", sessionId: session.id, message: userMessage });
+    broadcast({ type: "message.end", sessionId: session.id, message: userMessage });
+
+    startSwarm(session, outgoing || text, { script: body.script, requireVerification: true }, body.worktreeBaseRef);
+    return c.json({ started: true, ultracode: true }, 202);
+  }
+
+  void engine.run(session.id, outgoing, { attachments: body.attachments, effort, allowedTools: pluginTools }).catch((err) => {
+    broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
+  });
+  return c.json({ started: true }, 202);
+});
+
+app.post("/api/sessions/:sessionId/resume-work", async (c) => {
+  const session = sessionOr404(c);
+  if (!session || session.meta?.hidden) return c.json({ error: "Session not found" }, 404);
+  if (sessionRunning(session.id)) return c.json({ error: "This chat already has an active run." }, 409);
+  const work = viewWork(storage, session.id, false);
+  if (!work || workCompleted(work.state)) return c.json({ error: "There is no unfinished work to resume." }, 409);
+  const goal = storage.activeGoal(session.id);
+  if (work.kind === "goal" && goal) {
+    updateGoalState(goal.id, "pursuing");
+    void makeGoalController(session).pursue(goal.id).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+    return c.json({ started: true }, 202);
+  }
+  const checkpoint = work.steps.map((step) => step.status + " " + step.title).join("\n");
+  const notes = [
+    "Resume the saved objective under the original user authorization.",
+    "Inspect the actual files and tool results before deciding what remains. Verify files changed during the interruption. Confirm the result of prior side effects before repeating them.",
+    "Objective: " + work.objective,
+    checkpoint ? "Saved steps:\n" + checkpoint : "",
+    work.files.length ? "Known changed files: " + work.files.join(", ").slice(0, 2500) : "",
+  ].filter(Boolean).join("\n\n");
+  publishWork(changeWork(storage, session.id, work.id, { resumed: (work.resumed ?? 0) + 1 }));
+  void engine.run(session.id, notes, {
+    workId: work.id, workKind: work.kind, hiddenPrompt: true,
+    verifyCompletion: work.kind !== "review" && work.kind !== "loop",
+    allowedTools: work.kind === "review" ? ["Read", "Glob", "Grep", "UpdatePlan"] : undefined,
+  }).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+  return c.json({ started: true }, 202);
+});
+
+app.post("/api/sessions/:sessionId/steer", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const { text, attachments } = await c.req.json().catch(() => ({ text: "" })) as { text?: string; attachments?: Attachment[] };
+  if (!text?.trim() && !attachments?.length) return c.json({ error: "text or attachments required" }, 400);
+  if (activeSwarms.has(session.id)) return c.json({ error: "Ultracode is already running in this session." }, 409);
+  const command = parseCommand(text ?? "");
+  if (command && COMMANDS.some((item) => item.name === command.name)) {
+    return c.json({ error: "This command can run once the current task finishes." }, 409);
+  }
+  if (engine.isRunning(session.id)) {
+    const size = engine.steer(session.id, text ?? "", attachments);
+    return c.json({ queued: true, size });
+  }
+  return c.json({ queued: false }, 409);
+});
+
+app.post("/api/sessions/:sessionId/abort", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const swarm = swarmRuntimes.get(session.id);
+  if (swarm) swarm.cancel(session.id);
+  candidateChecks.get(session.id)?.abort();
+  triageRuns.get(session.id)?.abort();
+  if (loops.get(session.id)?.running) stopLoop(session.id);
+  engine.abort(session.id);
+  return c.json({ ok: true });
+});
+
+app.post("/api/sessions/:sessionId/answer", async (c) => {
+  const { requestId, answers } = await c.req.json().catch(() => ({})) as { requestId?: string; answers?: string[] };
+  if (!requestId || !Array.isArray(answers)) return c.json({ error: "requestId and answers required" }, 400);
+  const ok = engine.answerQuestion(requestId, answers);
+  return c.json({ ok });
+});
+
+app.post("/api/sessions/:sessionId/approval", async (c) => {
+  const { requestId, approved } = await c.req.json().catch(() => ({})) as { requestId?: string; approved?: boolean };
+  if (!requestId || typeof approved !== "boolean") return c.json({ error: "requestId and approved required" }, 400);
+  const ok = engine.answerApproval(requestId, approved);
+  return c.json({ ok });
+});
+
+app.post("/api/sessions/:sessionId/preview-errors", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const { errors } = await c.req.json().catch(() => ({ errors: [] })) as { errors?: string[] };
+  if (!errors?.length) return c.json({ ok: true });
+  const text = `[Live Preview console]\n${errors.slice(0, 20).join("\n").slice(0, 8000)}`;
+  if (engine.isRunning(session.id)) {
+    engine.steer(session.id, `${text}\nFix these preview errors in the running app.`);
+    return c.json({ ok: true, steered: true });
+  }
+  const existing = storage.getKV<string | null>(`preview-errors:${session.id}`, null);
+  storage.setKV(`preview-errors:${session.id}`, `${existing ? existing + "\n" : ""}${text}`);
+  return c.json({ ok: true, queuedForNextTurn: true });
+});
+
+/* ----------------------------- attachments --------------------------- */
+
+const VIDEO_EXT = new Set([".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"]);
+const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+const TEXT_EXT = new Set([".txt", ".md", ".mdx", ".log", ".json", ".csv", ".yaml", ".yml", ".toml", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".html", ".css", ".sql", ".sh"]);
+
+app.post("/api/sessions/:sessionId/upload", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const form = await c.req.formData();
+  const relativePaths: string[] = JSON.parse(String(form.get("paths") ?? "[]"));
+  const files: File[] = [];
+  for (const [, value] of form.entries()) {
+    const candidate = value as unknown;
+    if (candidate instanceof File) files.push(candidate);
+  }
+  if (!files.length) return c.json({ error: "No files uploaded" }, 400);
+  if (files.length > 400) return c.json({ error: "Too many files (max 400 per drop)" }, 400);
+
+  const uploadRoot = join(attachmentsDir(), session.id, id("upload"));
+  mkdirSync(uploadRoot, { recursive: true });
+
+  const sanitize = (p: string) => p.replace(/\\/g, "/").split("/")
+    .filter((segment) => segment && segment !== "." && segment !== "..")
+    .join("/") || `file-${Math.random().toString(36).slice(2)}`;
+  const saved: Array<{ file: File; path: string; rel: string }> = [];
+  for (const [i, file] of files.entries()) {
+    const rel = sanitize(relativePaths[i] || file.name || `file-${i}`);
+    const abs = join(uploadRoot, rel);
+    mkdirSync(join(abs, ".."), { recursive: true });
+    writeFileSync(abs, Buffer.from(await file.arrayBuffer()));
+    saved.push({ file, path: abs, rel });
+  }
+
+  // A dropped folder arrives as many files sharing one top-level directory.
+  const tops = new Set(saved.map((s) => s.rel.split("/")[0]));
+  const isFolder = saved.length > 1 && tops.size === 1 && saved.every((s) => s.rel.includes("/"));
+  if (isFolder) {
+    const folderPath = join(uploadRoot, [...tops][0]);
+    const map = mapFolder(folderPath);
+    const attachment: Attachment = {
+      ...folderAttachment(folderPath),
+      name: `${map.name} (${map.totalFiles} files, ${(map.totalLines / 1000).toFixed(1)}K lines)`,
+      meta: { ...folderAttachment(folderPath).meta, uploaded: true },
+    };
+    return c.json({ attachments: [attachment] });
+  }
+
+  const attachments: Attachment[] = [];
+  for (const item of saved) {
+    const ext = extname(item.path).toLowerCase();
+    if (VIDEO_EXT.has(ext) && item.file.size <= 500 * 1024 * 1024) {
+      const attachmentId = id("att");
+      attachments.push({
+        id: attachmentId, kind: "video", name: item.file.name, path: item.path, size: item.file.size,
+        meta: { processing: true, note: "extracting frames in the background" },
+      });
+      void (async () => {
+        try {
+          const analysis = await analyzeVideo(item.path, {
+            tmpRoot: join(session.cwd, ".chorux", "tmp"),
+            maxFrames: 24, transcribe: localTranscriber,
+          });
+          const done = videoAttachment(analysis);
+          storage.setKV(`attachment:${attachmentId}`, { ready: true, attachment: { ...done, id: attachmentId } });
+        } catch {
+          storage.setKV(`attachment:${attachmentId}`, {
+            ready: true,
+            attachment: { id: attachmentId, kind: "video", name: item.file.name, path: item.path, size: item.file.size, meta: { note: "frame extraction failed" } },
+          });
+        }
+      })();
+      continue;
+    }
+    if (IMAGE_EXT.has(ext)) {
+      const prepared = await prepareImage(item.path, join(uploadRoot, "optimized")).catch(() => null);
+      attachments.push({
+        id: id("att"), kind: "image", name: item.file.name,
+        path: prepared?.path ?? item.path, size: item.file.size,
+        meta: { mediaType: prepared?.mediaType, width: prepared?.width, height: prepared?.height },
+      });
+      continue;
+    }
+    if (ext === ".pdf") {
+      attachments.push({ id: id("att"), kind: "pdf", name: item.file.name, path: item.path, size: item.file.size });
+      continue;
+    }
+    if (ext === ".mp3" || ext === ".wav" || ext === ".m4a" || ext === ".ogg") {
+      attachments.push({ id: id("att"), kind: "audio", name: item.file.name, path: item.path, size: item.file.size });
+      continue;
+    }
+    if (TEXT_EXT.has(ext) || item.file.size < 512 * 1024) {
+      let text = "";
+      try { text = readFileSync(item.path, "utf8").slice(0, 200_000); } catch { /* binary */ }
+      attachments.push({
+        id: id("att"), kind: "text", name: item.file.name, path: item.path,
+        size: item.file.size, text, meta: { lines: text.split("\n").length },
+      });
+      continue;
+    }
+    attachments.push({ id: id("att"), kind: "text", name: item.file.name, path: item.path, size: item.file.size, text: `[binary file ${item.file.size} bytes]` });
+  }
+  return c.json({ attachments });
+});
+
+app.post("/api/sessions/:sessionId/attachments/text", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const { text, name } = await c.req.json().catch(() => ({})) as { text?: string; name?: string };
+  if (!text) return c.json({ error: "text required" }, 400);
+  return c.json({ attachment: textAttachment(text, name ?? "pasted-text", join(session.cwd, ".chorux", "attachments")) });
+});
+
+app.post("/api/sessions/:sessionId/attachments/folder", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const { path } = await c.req.json().catch(() => ({})) as { path?: string };
+  if (!path) return c.json({ error: "path required" }, 400);
+  const abs = resolve(path.replace(/^~/, homedir()));
+  if (!existsSync(abs)) return c.json({ error: `Folder not found: ${abs}` }, 400);
+  return c.json({ attachment: folderAttachment(abs) });
+});
+
+/* ------------------------------ checkpoints -------------------------- */
+
+app.get("/api/sessions/:sessionId/checkpoints", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(storage.listCheckpoints(session.id));
+});
+
+app.post("/api/checkpoints/:checkpointId/restore", async (c) => {
+  const checkpoint = storage.getCheckpoint(c.req.param("checkpointId"));
+  if (!checkpoint) return c.json({ error: "Checkpoint not found" }, 404);
+  const session = storage.getSession(checkpoint.sessionId);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    const result = await new ShadowGit(session.cwd).restore(checkpoint.commit);
+    storage.setKV(`compact:${session.id}`, null);
+    const notice: ChatMessage = {
+      id: id("msg"),
+      sessionId: session.id,
+      role: "user",
+      createdAt: now(),
+      parts: [{
+        type: "text",
+        text: `[Workspace restored to checkpoint "${checkpoint.label}" (${checkpoint.commit.slice(0, 7)}). Re-read any files before editing; changes made after this checkpoint were reverted.]`,
+      }],
+      meta: { kind: "checkpoint-restore", checkpointId: checkpoint.id },
+    };
+    storage.appendMessage(notice);
+    broadcast({ type: "message.start", sessionId: session.id, message: notice });
+    broadcast({ type: "message.end", sessionId: session.id, message: notice });
+    return c.json({ ok: true, result });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+app.get("/api/sessions/:sessionId/diff", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const shadow = new ShadowGit(session.cwd);
+  const base = storage.getKV<string | null>(`shadow-base:${session.id}`, null);
+  return c.json({ diff: await shadow.diff(base ?? "HEAD"), files: base ? await shadow.changedFilesSince(base) : await shadow.changedFiles() });
+});
+
+/* -------------------------------- goals ------------------------------ */
+
+app.get("/api/sessions/:sessionId/goals", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json({ active: storage.activeGoal(session.id) });
+});
+
+app.post("/api/sessions/:sessionId/goals", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as {
+    condition?: string; verifyCommand?: string; maxTurns?: number; maxBudgetUsd?: number;
+  };
+  if (!body.condition?.trim()) return c.json({ error: "condition required" }, 400);
+  if (sessionRunning(session.id) || storage.activeGoal(session.id)) return c.json({ error: "A run or goal is already active." }, 409);
+  writeModelRoutes(session.id, []);
+  const controller = makeGoalController(session);
+  const goal = controller.start(session.id, {
+    condition: body.condition, verifyCommand: body.verifyCommand,
+    maxTurns: body.maxTurns, maxBudgetUsd: body.maxBudgetUsd,
+  });
+  void controller.pursue(goal.id).catch((err) => {
+    broadcast({ type: "error", sessionId: session.id, message: `Goal loop failed: ${err instanceof Error ? err.message : String(err)}` });
+  });
+  return c.json({ goal }, 201);
+});
+
+app.post("/api/goals/:goalId/:action", async (c) => {
+  const goal = storage.getGoal(c.req.param("goalId"));
+  if (!goal) return c.json({ error: "Goal not found" }, 404);
+  const action = c.req.param("action");
+  if (action === "pause") storage.updateGoal(goal.id, { state: "paused" });
+  else if (action === "stop") {
+    storage.updateGoal(goal.id, { state: "stopped" });
+    engine.abort(goal.sessionId);
+  }
+  else if (action === "resume") {
+    const session = storage.getSession(goal.sessionId);
+    if (!session) return c.json({ error: "Session not found" }, 404);
+    storage.updateGoal(goal.id, { state: "pursuing" });
+    void makeGoalController(session).pursue(goal.id).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: String(err) });
+    });
+  } else return c.json({ error: "Unknown action" }, 400);
+  const updated = storage.getGoal(goal.id)!;
+  publishGoalEvent({ type: "goal.updated", goal: updated });
+  return c.json(updated);
+});
+
+/* ------------------------------ ultracode ---------------------------- */
+
+async function decideSwarm(session: Session, task: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    const { provider, effort } = useRole(session, "architect", task, "triage");
+    const answer = await completeText(provider, [
+      { role: "user", content: [{ type: "text", text: [
+        "You route a coding request. Decide whether it needs a parallel team of subagents or a single agent.",
+        "Solo is right for: a question, an idea, an explanation, a focused edit, a small fix touching one or two files, quick verification, or anything conversational.",
+        "Swarm is right for: large multi-file work, broad repository recon, parallel independent modules, migrations, or a task that clearly spans many areas and many steps.",
+        "Return ONLY JSON: {\"swarm\": true|false, \"reason\": \"...\"}.",
+        "",
+        "Request:",
+        task.slice(0, 4000),
+      ].join("\n") }] },
+    ], { effort, maxTokens: 150, signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
+    const match = answer.match(/\{[\s\S]*\}/);
+    if (match) {
+      const parsed = JSON.parse(match[0]) as { swarm?: unknown };
+      if (typeof parsed.swarm === "boolean") return parsed.swarm;
+    }
+  } catch { /* Keep working in solo mode if triage cannot make a decision. */ }
+  return false;
+}
+
+async function localReviewDiff(cwd: string): Promise<string> {
+  const runGit = (args: string[]) => execAsync("git", args, { cwd, timeout: 8_000, maxBuffer: 8 * 1024 * 1024 }).then((result) => result.stdout);
+  const base = await runGit(["merge-base", "HEAD", "@{upstream}"]).then((ref) => ref.trim()).catch(() => "HEAD");
+  const [diff, paths] = await Promise.all([
+    runGit(["diff", "--no-ext-diff", "--no-color", base]).catch(async (error) => {
+      if (base !== "HEAD") throw error;
+      const [staged, unstaged] = await Promise.all([
+        runGit(["diff", "--no-ext-diff", "--no-color", "--cached"]),
+        runGit(["diff", "--no-ext-diff", "--no-color"]),
+      ]);
+      return staged + unstaged;
+    }),
+    runGit(["ls-files", "--others", "--exclude-standard", "-z"]),
+  ]);
+  const untracked = paths.split("\0").filter(Boolean).slice(0, 100);
+  return diff.trim() + (untracked.length ? "\n\nUntracked files (read relevant files before deciding):\n" + untracked.join("\n") : "");
+}
+
+async function reviewCurrentChanges(session: Session, focus: string, signal: AbortSignal): Promise<ToolResult> {
+  if (!new WorktreeManager(session.cwd).isGitRepo()) return { content: "A Git working tree is needed for independent diff review.", isError: true };
+  const started = performance.now();
+  const basis = await captureEvidenceBasis(session.cwd, signal);
+  if (!basis) return { content: "Could not identify the workspace snapshot for this review.", isError: true };
+  const diff = await localReviewDiff(session.cwd);
+  if (!diff.trim()) return { content: "There are no local changes to review." };
+  const result = await runWorkerAgent({
+    role: "Verifier", label: `review local changes v${DIFF_REVIEW_POLICY.version}`, writeScope: [], maxTurns: 6, tools: ["Read", "Glob", "Grep"],
+    prompt: DIFF_REVIEW_POLICY.instruction
+      + '\nReturn a single JSON object with verdict pass, findings, or inconclusive. Include findings as an array of objects with file, line, severity (blocking or important), title, and detail. An inconclusive result may add a note.'
+      + "\n\nFocus: " + focus.slice(0, 3000) + "\n\nDiff:\n" + diff.slice(0, 20_000)
+      + (diff.length > 20_000 ? "\n[Diff excerpt. Read relevant files before deciding.]" : ""),
+  }, { sessionId: session.id, cwd: session.cwd, signal });
+  const after = await captureEvidenceBasis(session.cwd, signal);
+  if (!sameEvidenceBasis(basis, after)) return { content: "The workspace changed during independent review. Request a fresh review of the current changes.", isError: true };
+  const assessment = result.ok ? parseDiffAssessment(result.summary) : undefined;
+  if (!assessment) return { content: "The verifier did not return a valid review for this snapshot.", isError: true };
+  const content = assessment.findings.length
+    ? assessment.findings.map((finding) => `${finding.file}:${finding.line} · ${finding.severity} · ${finding.title}\n${finding.detail}`).join("\n\n")
+    : assessment.note ?? (assessment.verdict === "pass" ? "No material findings in the reviewed changes." : "The verifier could not reach a conclusion.");
+  return { content, isError: assessment.verdict === "inconclusive", metadata: {
+    independentReview: { version: DIFF_REVIEW_POLICY.version, basis, verdict: assessment.verdict, findings: assessment.findings,
+      durationMs: Math.round(performance.now() - started), tokensIn: result.tokensIn, tokensOut: result.tokensOut },
+  } };
+}
+
+function makeSwarm(cwd: string, sessionId: string, baseRef?: string, custom = false): UltracodeRuntime {
+  const configuredBase = baseRef ?? storage.getKV<string | null>(`worktree:base:${cwd}`, null) ?? undefined;
+  const shadow = new ShadowGit(cwd);
+  const hasGit = new WorktreeManager(cwd).isGitRepo();
+  const shadowRef = hasGit ? undefined : shadow.baseline().catch(() => "HEAD");
+  return new UltracodeRuntime({
+    storage, cwd,
+    worktreeBaseRef: configuredBase,
+    maxConcurrent: providerManager.get().maxConcurrent,
+    maxTotal: Number(process.env.CHORUX_MAX_TOTAL ?? (custom ? 120 : 8)),
+    emit: (event) => {
+      broadcast(event.type === "swarm.worker" ? { ...event, sessionId } : event);
+      if (event.type !== "swarm.worker" && event.type !== "swarm.run") return;
+      const work = readWork(storage, sessionId);
+      if (!work || work.state !== "running") return;
+      if (event.type === "swarm.run") {
+        const newSteps = event.run.plan?.filter((step) => !work.steps.some((current) => current.id === step.id)) ?? [];
+        if (newSteps.length) publishWork(changeWork(storage, sessionId, work.id, {
+          steps: [...work.steps, ...newSteps.map((step) => ({
+            id: step.id, title: step.title, status: "pending" as const,
+            note: step.dependencies.length ? "After " + step.dependencies.join(", ") : undefined,
+          }))].slice(0, 16),
+        }));
+        return;
+      }
+      const worker = event.worker;
+      const step = {
+        id: worker.planStepId ?? worker.id, title: worker.label,
+        status: worker.state === "done" ? "completed" as const : worker.state === "running" ? "in_progress" as const
+          : worker.state === "failed" || worker.state === "cancelled" ? "blocked" as const : "pending" as const,
+        note: worker.error?.slice(0, 200),
+      };
+      const existing = work.steps.some((item) => item.id === step.id);
+      publishWork(changeWork(storage, sessionId, work.id, { steps: existing
+        ? work.steps.map((item) => item.id === step.id ? step : item) : [...work.steps, step].slice(0, 16) }));
+    },
+    diff: async () => hasGit ? localReviewDiff(cwd) : shadow.diff(await shadowRef || "HEAD"),
+    runAgent: (spec, opts) => runWorkerAgent(spec, { ...opts, sessionId }),
+  });
+}
+
+function latestSavedSwarm(sessionId: string): SwarmRunInfo | undefined {
+  const id = storage.getKV<string | null>(`latest-swarm:${sessionId}`, null);
+  return id ? storage.getKV<SwarmRunInfo | undefined>(`swarm:${id}`, undefined) : undefined;
+}
+
+function publishWork(work: WorkRun | null): void {
+  if (work) broadcast({ type: "work.updated", sessionId: work.sessionId, work });
+}
+
+function startSwarm(session: Session, task: string, options: UltracodeRunOptions, baseRef?: string) {
+  const localReview = options.name === "ship" || options.name === "review";
+  const swarm = makeSwarm(session.cwd, session.id, baseRef, Boolean(options.script && !localReview));
+  activeSwarms.add(session.id);
+  const kind: WorkKind = options.name === "ship" ? "ship" : options.name === "review" ? "review" : "ultracode";
+  const work = beginWork(storage, session.id, kind, task);
+  publishWork(work);
+  swarmRuntimes.set(session.id, swarm);
+  const startedAt = now();
+  broadcast({ type: "turn.start", sessionId: session.id, turn: 1 });
+  void (async () => {
+    try {
+      const result = await swarm.run(session.id, task, options);
+      emitAssistant(session.id, result.summary, { kind: localReview ? options.name : "ultracode", runId: result.run.id });
+      storage.db.transaction(() => {
+        storage.setKV(`swarm:${result.run.id}`, { ...result.run, summary: result.summary, verified: result.verified, task });
+        storage.setKV(`latest-swarm:${session.id}`, result.run.id);
+      })();
+      const suggestions = result.verified && !localReview ? [
+        { id: id("sug"), label: "Review diff", kind: "custom" as const, prompt: "Review the latest diff and report any outstanding findings." },
+        { id: id("sug"), label: "Commit & open PR", kind: "git" as const, prompt: "Review the diff, commit it with a precise message, push the branch, and open a PR with a test plan." },
+      ] : [];
+      storage.setKV(`suggestions:${session.id}`, suggestions);
+      broadcast({ type: "suggestions", sessionId: session.id, suggestions });
+      const verified = result.run.workers.some((worker) => worker.role === "Verifier");
+      publishWork(changeWork(storage, session.id, work.id, {
+        state: result.run.error === "Aborted by user" ? "stopped"
+          : result.run.state !== "done" || (verified && !result.verified) || result.checks.some((check) => !check.passed) ? "blocked" : "done",
+        detail: result.run.error,
+        steps: readWork(storage, session.id)?.steps.map((step) => step.id === result.run.workers.at(-1)?.id && verified && !result.verified
+          ? { ...step, status: "blocked" as const, note: "Diff review reported outstanding findings." } : step),
+        files: result.filesTouched.map((file) => relative(session.cwd, resolve(session.cwd, file))).slice(0, 100),
+        tokens: result.run.stats.tokens,
+        evidence: [...result.checks, ...(verified ? [{ kind: "Diff review", passed: result.verified }] : [])]
+          .map((check, index) => ({ id: String(index), label: check.kind, status: check.passed ? "passed" : "failed", revision: 0, at: now() })),
+      }));
+      finishSwarm(session, startedAt, result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      emitAssistant(session.id, "Run failed: " + message);
+      broadcast({ type: "error", sessionId: session.id, message });
+      publishWork(finishWork(storage, session.id, work.id, "needs_attention", message));
+      finishSwarm(session, startedAt);
+    } finally {
+      if (swarmRuntimes.get(session.id) === swarm) swarmRuntimes.delete(session.id);
+    }
+  })();
+}
+
+app.get("/api/sessions/:sessionId/worktrees", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    const manager = swarmRuntimes.get(session.id)?.worktreeManager() ?? new WorktreeManager(session.cwd);
+    let conflicts: ReturnType<WorktreeManager["inspectConflicts"]> | undefined;
+    try { conflicts = manager.inspectConflicts(); } catch { /* not a git project */ }
+    return c.json({
+      refs: manager.isGitRepo() ? manager.listBaseRefs() : [],
+      config: manager.isGitRepo() ? manager.loadConfig() : undefined,
+      baseRef: storage.getKV<string | null>(`worktree:base:${session.cwd}`, null),
+      conflicts,
+      jobs: [...worktreeJobs.values()].filter((job) => job.sessionId === session.id),
+    });
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/worktrees/base-ref", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { baseRef?: string };
+  if (!body.baseRef?.trim()) return c.json({ error: "baseRef required" }, 400);
+  await execAsync("git", ["rev-parse", "--verify", `${body.baseRef.trim()}^{commit}`], { cwd: session.cwd, timeout: 5_000 });
+  storage.setKV(`worktree:base:${session.cwd}`, body.baseRef.trim());
+  return c.json({ ok: true, baseRef: body.baseRef.trim() });
+});
+
+app.post("/api/sessions/:sessionId/worktrees/create", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { id?: string; startFrom?: string };
+  if (!body.id?.trim()) return c.json({ error: "id required" }, 400);
+  const manager = swarmRuntimes.get(session.id)?.worktreeManager() ?? new WorktreeManager(session.cwd, undefined, {
+    baseRef: storage.getKV<string | null>(`worktree:base:${session.cwd}`, null) ?? undefined,
+  });
+  const job: { id: string; sessionId: string; state: "running" | "done" | "failed"; progress?: string; result?: unknown; error?: string } = {
+    id: body.id.trim(), sessionId: session.id, state: "running", progress: "queued",
+  };
+  worktreeJobs.set(job.id, job);
+  void manager.createAsync(job.id, {
+    startFrom: body.startFrom,
+    onProgress: (progress) => {
+      job.progress = progress.message;
+      broadcast({ type: "worktree.progress", sessionId: session.id, jobId: job.id, phase: progress.phase, message: progress.message, path: progress.path, step: progress.step, totalSteps: progress.totalSteps, error: progress.error });
+    },
+  }).then((info) => {
+    job.state = "done";
+    job.result = info;
+  }).catch((err) => {
+    job.state = "failed";
+    job.error = err instanceof Error ? err.message : String(err);
+  });
+  return c.json({ job }, 202);
+});
+
+app.post("/api/sessions/:sessionId/worktrees/resolve", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { path?: string; resolution?: unknown };
+  if (!body.path) return c.json({ error: "path required" }, 400);
+  try {
+    const manager = swarmRuntimes.get(session.id)?.worktreeManager() ?? new WorktreeManager(session.cwd);
+    return c.json(manager.resolveConflict(body.path, body.resolution as never));
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/worktrees/continue", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { message?: string };
+  try {
+    const manager = swarmRuntimes.get(session.id)?.worktreeManager() ?? new WorktreeManager(session.cwd);
+    return c.json(manager.continueMerge(body.message));
+  } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
+});
+
+app.post("/api/sessions/:sessionId/swarm/workers/:workerId", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { status?: "todo" | "in-review" | "done"; note?: string };
+  if (!body.status || !["todo", "in-review", "done"].includes(body.status)) return c.json({ error: "invalid status" }, 400);
+  const runId = activeSwarmRuns.get(session.id);
+  const runtime = runId ? swarmRuntimes.get(session.id) : undefined;
+  const worker = runtime?.updateWorkerStatus(runId!, c.req.param("workerId"), body.status, body.note ?? "");
+  return worker ? c.json({ worker }) : c.json({ error: "Worker not found" }, 404);
+});
+
+app.post("/api/sessions/:sessionId/ultracode", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { task?: string; script?: string; name?: string; verify?: boolean; worktreeBaseRef?: string };
+  if (!body.task?.trim()) return c.json({ error: "task required" }, 400);
+  if (sessionRunning(session.id)) return c.json({ error: "A run is already active in this session." }, 409);
+  maybeTitle(session, body.task);
+  writeModelRoutes(session.id, []);
+  startSwarm(session, body.task, { script: body.script, name: body.name, requireVerification: body.verify !== false }, body.worktreeBaseRef);
+  return c.json({ started: true }, 202);
+});
+
+app.get("/api/ultracode/:runId", (c) => {
+  const run = storage.getKV<unknown>(`swarm:${c.req.param("runId")}`, null);
+  if (!run) return c.json({ error: "Run not found" }, 404);
+  return c.json(run);
+});
+
+type SavedSwarm = SwarmRunInfo & { summary?: string; verified?: boolean; task?: string };
+
+const localCandidateRequest = createMiddleware(async (c, next) => {
+  const origin = c.req.header("origin");
+  if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
+      || c.req.header("x-chorux-integration-apply") !== "1") return c.json({ error: "Local request required." }, 403);
+  await next();
+});
+
+app.get("/api/ultracode/:runId/integration", (c) => {
+  const run = storage.getKV<SavedSwarm | null>(`swarm:${c.req.param("runId")}`, null);
+  const session = run && storage.getSession(run.sessionId);
+  if (!run?.integration || !session) return c.json({ error: "Integration branch not found." }, 404);
+  try {
+    const snapshot = new WorktreeManager(session.cwd).readIntegration(run.integration);
+    const manager = new WorktreeManager(run.integration.path);
+    const conflicts = manager.inspectConflicts();
+    const selected = c.req.query("path");
+    const versions = selected && conflicts.conflicts.some((entry) => entry.path === selected)
+      ? { path: selected, ...manager.conflictVersions(selected) } : undefined;
+    return c.json({ integration: run.integration, commit: snapshot.commit, diff: snapshot.diff.slice(0, 180_000),
+      truncated: snapshot.diff.length > 180_000, clean: snapshot.clean, conflicts, versions,
+      verifying: candidateChecks.has(session.id) });
+  } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 409); }
+});
+
+app.get("/api/ultracode/:runId/integration/pr-draft", async (c) => {
+  const run = storage.getKV<SavedSwarm | null>(`swarm:${c.req.param("runId")}`, null);
+  const session = run && storage.getSession(run.sessionId);
+  const integration = run?.integration;
+  if (!run || !session || !integration) return c.json({ error: "Integration branch not found." }, 404);
+  if (!run.verified || !integration.commit || !integration.targetBranch || !["ready", "applied"].includes(integration.state)) {
+    return c.json({ error: "A verified integration commit and target branch are required." }, 409);
+  }
+
+  try {
+    const manager = new WorktreeManager(session.cwd);
+    const snapshot = manager.readIntegration(integration);
+    if (!snapshot.clean || snapshot.commit !== integration.commit || new WorktreeManager(integration.path).inspectConflicts().inMerge) {
+      return c.json({ error: "The candidate changed after verification." }, 409);
+    }
+    const headSha = snapshot.commit;
+    const baseSha = integration.base;
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseSha) || headSha === baseSha) {
+      return c.json({ error: "There is no committed change to propose." }, 409);
+    }
+    const work = readWork(storage, session.id);
+    const review = work?.evidence.find((item) => item.id === "independent-review" && item.reviewVerdict === "findings");
+    const basis = review?.check?.basis?.revision === headSha
+      ? await captureEvidenceBasis(integration.path, c.req.raw.signal) : undefined;
+    const tool = review?.messageId && review.toolCallId && sameEvidenceBasis(review.check?.basis, basis)
+      ? storage.getMessage(session.id, review.messageId)?.parts.find((part) => part.type === "tool_result" && part.id === review.toolCallId) : undefined;
+    const report = tool?.type === "tool_result" ? tool.metadata?.independentReview as { findings?: unknown } | undefined : undefined;
+    const findings = Array.isArray(report?.findings)
+      ? parseDiffAssessment(JSON.stringify({ verdict: "findings", findings: report.findings }))?.findings ?? [] : [];
+    const current = manager.readIntegration(integration);
+    if (!current.clean || current.commit !== headSha) {
+      return c.json({ error: "The candidate changed while the draft was prepared." }, 409);
+    }
+    const title = run.task?.split(/\r?\n/).find((line) => line.trim())?.replace(/[\x00-\x1f]/g, "").trim().slice(0, 120)
+      || "Review the Chorux integration";
+    const body = [
+      "## Verified integration",
+      `- Base \`${integration.targetBranch}\` at \`${baseSha}\``,
+      `- Candidate \`${integration.branch}\` at \`${headSha}\``,
+      "- Independent review and project checks passed for the saved integration.",
+      ...(findings.length ? ["", "## Open findings", ...findings.map((finding) =>
+        `- \`${finding.file}:${finding.line}\` · ${finding.severity} · ${finding.title}\n  ${finding.detail}`)] : []),
+    ].join("\n");
+    c.header("cache-control", "no-store");
+    return c.json({ version: 1, draft: true, title, body, head: integration.branch, base: integration.targetBranch,
+      headSha, baseSha, findings, key: sha256(JSON.stringify([integration.targetBranch, baseSha, headSha])) });
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "Could not prepare the PR draft." }, 409);
+  }
+});
+
+app.post("/api/ultracode/:runId/integration/apply", localCandidateRequest, async (c) => {
+  const run = storage.getKV<SavedSwarm | null>(`swarm:${c.req.param("runId")}`, null);
+  const session = run && storage.getSession(run.sessionId);
+  if (!run?.integration || !session) return c.json({ error: "Integration branch not found." }, 404);
+  const body = await c.req.json().catch(() => null) as { commit?: unknown } | null;
+  if (sessionRunning(session.id) || run.integration.state !== "ready" || !run.verified
+      || !run.integration.commit || body?.commit !== run.integration.commit) {
+    return c.json({ error: "Select the saved verified commit while the chat is idle." }, 409);
+  }
+  // Re-read after awaiting JSON so two confirmations cannot both apply the branch.
+  const current = storage.getKV<SavedSwarm | null>(`swarm:${run.id}`, null);
+  if (current?.integration?.state !== "ready" || current.integration.commit !== run.integration.commit) {
+    return c.json({ error: "The saved integration state changed. Reload the candidate." }, 409);
+  }
+  const result = new WorktreeManager(session.cwd).applyIntegration(run.integration, run.integration.targetBranch, run.integration.commit);
+  if (!result.merged) return c.json({ error: result.detail }, 409);
+  run.integration = { ...run.integration, state: "applied", detail: result.detail };
+  storage.setKV(`swarm:${run.id}`, run);
+  broadcast({ type: "swarm.run", run });
+  return c.json({ integration: run.integration });
+});
+
+app.post("/api/ultracode/:runId/integration/resolve", localCandidateRequest, async (c) => {
+  const body = await c.req.json().catch(() => null) as {
+    path?: unknown; head?: unknown; mergeHead?: unknown; choose?: unknown; content?: unknown; finish?: unknown;
+  } | null;
+  const run = storage.getKV<SavedSwarm | null>(`swarm:${c.req.param("runId")}`, null);
+  const session = run && storage.getSession(run.sessionId);
+  if (!run?.integration || !session) return c.json({ error: "Integration branch not found." }, 404);
+  if (!body || sessionRunning(session.id)) return c.json({ error: "Wait until the chat is idle." }, 409);
+  try {
+    new WorktreeManager(session.cwd).readIntegration(run.integration);
+    const manager = new WorktreeManager(run.integration.path);
+    const report = manager.inspectConflicts();
+    if (!report.inMerge || report.head !== body.head || report.mergeHead !== body.mergeHead) {
+      return c.json({ error: "The merge changed. Reload the conflict." }, 409);
+    }
+    if (body.finish === true) {
+      const merged = manager.continueMerge();
+      run.integration = { ...run.integration, state: "unverified", commit: merged.commit, detail: "Verify the resolved integration commit." };
+      run.verified = false;
+      storage.setKV(`swarm:${run.id}`, run);
+      broadcast({ type: "swarm.run", run });
+      return c.json({ integration: run.integration });
+    }
+    const resolution = body.choose === "base" || body.choose === "ours" || body.choose === "theirs" ? body.choose
+      : typeof body.content === "string" && Buffer.byteLength(body.content) <= 96_000 ? { content: body.content } : undefined;
+    if (!resolution || typeof body.path !== "string") return c.json({ error: "Choose a file and a resolution." }, 400);
+    if (typeof resolution === "object" && !manager.conflictVersions(body.path).editable) {
+      return c.json({ error: "Choose a saved version for this file." }, 400);
+    }
+    return c.json(manager.resolveConflict(body.path, resolution));
+  } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 409); }
+});
+
+app.post("/api/ultracode/:runId/integration/verify", localCandidateRequest, async (c) => {
+  const body = await c.req.json().catch(() => null) as { commit?: unknown } | null;
+  const run = storage.getKV<SavedSwarm | null>(`swarm:${c.req.param("runId")}`, null);
+  const session = run && storage.getSession(run.sessionId);
+  if (!run?.integration || !session) return c.json({ error: "Integration branch not found." }, 404);
+  const integration = run.integration;
+  const manager = new WorktreeManager(session.cwd);
+  let before: ReturnType<WorktreeManager["readIntegration"]>;
+  try {
+    before = manager.readIntegration(integration);
+    if (sessionRunning(session.id) || integration.state !== "unverified" || !before.clean || body?.commit !== before.commit
+        || new WorktreeManager(integration.path).inspectConflicts().inMerge) {
+      return c.json({ error: "Select a clean integration commit while the chat is idle." }, 409);
+    }
+  } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 409); }
+  const abort = new AbortController();
+  activeSwarms.add(session.id);
+  candidateChecks.set(session.id, abort);
+  broadcast({ type: "turn.start", sessionId: session.id, turn: 1 });
+  void (async () => {
+    let reason: "done" | "error" | "aborted" = "error";
+    try {
+      const result = await runWorkerAgent({
+        role: "Verifier", label: "Verify the resolved integration", writeScope: [], maxTurns: 12,
+        tools: ["Read", "Glob", "Grep", "Bash"],
+        prompt: "Review this integration commit against the requested task. Run the smallest relevant foreground project check. Keep the candidate unchanged. Finish with exactly one VERDICT: PASS or VERDICT: FAIL line."
+          + "\n\nTask: " + (run.task ?? "Review the entire integrated change.").slice(0, 4000)
+          + "\n\nDiff:\n" + before.diff.slice(0, 22_000),
+      }, { sessionId: session.id, cwd: integration.path, signal: abort.signal });
+      abort.signal.throwIfAborted();
+      const after = manager.readIntegration(integration);
+      const verdicts = [...result.summary.matchAll(/^\s*VERDICT:[ \t]*(PASS|FAIL)\b/gim)];
+      const passed = result.ok && verdicts.length === 1 && verdicts[0][1].toUpperCase() === "PASS"
+        && Boolean(result.checks?.length && result.checks.every((check) => check.passed))
+        && after.clean && after.commit === before.commit;
+      run.integration = { ...integration, commit: after.commit, state: passed ? "ready" : "unverified",
+        detail: passed ? "Independent review and project checks passed." : "The candidate still needs an unchanged commit with passing checks and review." };
+      run.verified = passed;
+      if (passed) { run.state = "done"; run.error = undefined; reason = "done"; }
+      emitAssistant(session.id, result.summary, { kind: "review", runId: run.id });
+    } catch (error) {
+      if (abort.signal.aborted) reason = "aborted";
+      else broadcast({ type: "error", sessionId: session.id, message: error instanceof Error ? error.message : String(error) });
+    } finally {
+      candidateChecks.delete(session.id);
+      activeSwarms.delete(session.id);
+      storage.setKV(`swarm:${run.id}`, run);
+      broadcast({ type: "swarm.run", run });
+      markFinished(session.id, reason);
+      broadcast({ type: "turn.end", sessionId: session.id, turn: 1, reason });
+    }
+  })();
+  return c.json({ started: true }, 202);
+});
+
+/* ------------------------------ workflows ---------------------------- */
+
+app.get("/api/workflows", (c) => c.json(storage.listWorkflows()));
+
+app.post("/api/workflows", async (c) => {
+  const { name, script, description } = await c.req.json().catch(() => ({})) as { name?: string; script?: string; description?: string };
+  if (!name?.trim() || !script?.trim()) return c.json({ error: "name and script required" }, 400);
+  storage.saveWorkflow(name.slice(0, 80), script, description);
+  return c.json({ ok: true });
+});
+
+app.get("/api/workflows/:name", (c) => {
+  const wf = storage.getWorkflow(c.req.param("name"));
+  if (!wf) return c.json({ error: "Workflow not found" }, 404);
+  return c.json(wf);
+});
+
+/* ----------------------------- automations ---------------------------- */
+
+const AUTOMATION_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function automationOr404(c: { req: { param: (k: string) => string } }): AutomationRow | null {
+  return storage.getAutomation(c.req.param("id"));
+}
+
+/** Exit code of a shell guard; timeouts and spawn failures count as failure. */
+async function precheckExit(command: string, cwd: string): Promise<number> {
+  try {
+    await execAsync("bash", ["-lc", command], { timeout: 15_000, cwd, maxBuffer: 1024 * 1024 });
+    return 0;
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "number") return code;
+    if (typeof code === "string" && /^\d+$/.test(code)) return Number(code);
+    return 1;
+  }
+}
+
+type AutomationParsed = { error: string } | { input: AutomationInput };
+
+/** Shared create/patch validation: body fields win over the existing row. */
+function automationInputFrom(base: AutomationRow | null, body: Record<string, unknown>): AutomationParsed {
+  const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+
+  const name = str(body.name)?.trim() || base?.name;
+  if (!name) return { error: "name required" };
+  const prompt = str(body.prompt)?.trim() || base?.prompt;
+  if (!prompt) return { error: "prompt required" };
+  const cwdRaw = str(body.cwd)?.trim() || base?.cwd;
+  if (!cwdRaw) return { error: "cwd required" };
+  const cwd = resolve(cwdRaw.replace(/^~/, homedir()));
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return { error: `Directory does not exist: ${cwd}` };
+
+  const kindProvided = body.scheduleKind !== undefined;
+  const kindRaw = str(body.scheduleKind)?.trim() ?? "";
+  if (kindProvided && !AUTOMATION_SCHEDULE_KINDS.includes(kindRaw as AutomationScheduleKind)) {
+    return { error: `scheduleKind must be one of ${AUTOMATION_SCHEDULE_KINDS.join(", ")}` };
+  }
+  const scheduleKind = kindProvided ? (kindRaw as AutomationScheduleKind) : base?.scheduleKind;
+  if (!scheduleKind) return { error: `scheduleKind must be one of ${AUTOMATION_SCHEDULE_KINDS.join(", ")}` };
+
+  const cron = body.cron !== undefined ? (str(body.cron)?.trim() || null) : (base?.cron ?? null);
+  if (scheduleKind === "cron") {
+    if (!cron) return { error: "cron expression required for scheduleKind 'cron'" };
+    if (!parseCron(cron)) {
+      return { error: "invalid cron expression: use 5 fields (minute hour * * dow) — day-of-month and month must be *" };
+    }
+  }
+
+  let scheduleTime = body.scheduleTime !== undefined ? (str(body.scheduleTime)?.trim() ?? "") : (base?.scheduleTime ?? "");
+  if (scheduleKind === "daily" || scheduleKind === "weekdays" || scheduleKind === "weekly") {
+    if (!AUTOMATION_TIME.test(scheduleTime)) return { error: "scheduleTime must be a valid HH:MM (24h local time)" };
+  } else if (!AUTOMATION_TIME.test(scheduleTime)) {
+    scheduleTime = "09:00"; // hourly and cron ignore it; kept for the editor
+  }
+
+  const precheck = body.precheck !== undefined ? (str(body.precheck)?.trim() || null) : (base?.precheck ?? null);
+  const model = body.model !== undefined ? (str(body.model)?.trim() || null) : (base?.model ?? null);
+  const providerId = body.providerId !== undefined ? (str(body.providerId)?.trim() || null) : (base?.providerId ?? null);
+  if (providerId && !providerManager.get().providers.some((p) => p.id === providerId && p.enabled)) {
+    return { error: "providerId must reference an enabled provider" };
+  }
+  const webhookSecret = body.webhook === false || body.disableWebhook === true
+    ? null
+    : body.webhook === true || body.rotateWebhook === true
+      ? randomBytes(24).toString("hex")
+      : base?.webhookSecret ?? null;
+  let effort: Effort | null = base?.effort ?? null;
+  if (body.effort !== undefined) {
+    const raw = str(body.effort)?.trim() ?? "";
+    if (raw && !EFFORTS.includes(raw as Effort)) return { error: `effort must be one of ${EFFORTS.join(", ")}` };
+    effort = raw ? (raw as Effort) : null;
+  }
+
+  return {
+    input: {
+      id: base?.id,
+      name: name.slice(0, 80),
+      cwd,
+      prompt,
+      scheduleKind,
+      scheduleTime,
+      cron,
+      enabled: typeof body.enabled === "boolean" ? body.enabled : (base?.enabled ?? true),
+      precheck,
+      reuseSession: typeof body.reuseSession === "boolean" ? body.reuseSession : (base?.reuseSession ?? true),
+      model,
+      providerId,
+      effort,
+      webhookSecret,
+    },
+  };
+}
+
+function publicAutomation(a: AutomationRow) {
+  const { webhookSecret: _secret, ...row } = a;
+  return { ...row, webhookConfigured: Boolean(_secret), webhookPath: `/api/automations/${a.id}/webhook` };
+}
+
+const automationRunner = new AutomationRunner({
+  storage,
+  createSession: (cwd, title, automation) => {
+    const provider = automation?.providerId
+      ? providerManager.get().providers.find((p) => p.id === automation.providerId && p.enabled)
+      : automation?.model
+        ? providerManager.get().providers.find((p) => p.enabled && p.models.includes(automation.model!))
+        : providerManager.currentProviderSettings();
+    return storage.createSession({
+      cwd, title, model: automation?.model ?? provider?.model,
+      meta: { ...(provider?.id ? { providerId: provider.id } : {}), ...(automation?.id ? { automationId: automation.id, reportFirst: true } : {}) },
+    }).id;
+  },
+  forkSession: (sessionId, title) => storage.forkSession(sessionId, title)?.id ?? null,
+  // A deleted pinned session counts as busy so the next run starts fresh
+  // instead of failing inside the engine.
+  isBusy: (sessionId) => {
+    const session = storage.getSession(sessionId);
+    return !session || sessionRunning(sessionId);
+  },
+  contextTokens: (sessionId) => engine.contextReport(sessionId)?.tokens ?? 0,
+  run: async (a, sessionId) => {
+    if (a.precheck?.trim()) {
+      const exit = await precheckExit(a.precheck, a.cwd);
+      if (exit !== 0) return { ok: false, skipped: true, error: `precheck failed: ${exit}` };
+    }
+    try {
+      const effort = a.effort && EFFORTS.includes(a.effort) ? a.effort : undefined;
+      const outcome = await engine.run(sessionId, a.prompt, { effort, maxTurns: 40, suppressSuggestions: true });
+      if (outcome.reason === "error") return { ok: false, error: outcome.error ?? "run failed" };
+      if (outcome.reason === "aborted") return { ok: false, error: "aborted" };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
+});
+
+app.get("/api/automations", (c) => c.json(storage.listAutomations().map(publicAutomation)));
+
+app.post("/api/automations", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const parsed = automationInputFrom(null, body);
+  if ("error" in parsed) return c.json({ error: parsed.error }, 400);
+  const saved = storage.saveAutomation(parsed.input);
+  return c.json({
+    ...publicAutomation(saved),
+    ...(body.webhook === true || body.rotateWebhook === true ? { webhookSecret: saved.webhookSecret } : {}),
+  }, 201);
+});
+
+app.patch("/api/automations/:id", async (c) => {
+  const existing = automationOr404(c);
+  if (!existing) return c.json({ error: "Automation not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const parsed = automationInputFrom(existing, body);
+  if ("error" in parsed) return c.json({ error: parsed.error }, 400);
+  const saved = storage.saveAutomation(parsed.input);
+  return c.json({
+    ...publicAutomation(saved),
+    ...(body.webhook === true || body.rotateWebhook === true ? { webhookSecret: saved.webhookSecret } : {}),
+  });
+});
+
+app.delete("/api/automations/:id", (c) => {
+  const existing = automationOr404(c);
+  if (!existing) return c.json({ error: "Automation not found" }, 404);
+  storage.deleteAutomation(existing.id);
+  return c.json({ ok: true });
+});
+
+app.post("/api/automations/:id/webhook", async (c) => {
+  const existing = automationOr404(c);
+  if (!existing?.webhookSecret) return c.json({ error: "Webhook is not configured" }, 404);
+  const timestamp = c.req.header("x-chorux-timestamp") ?? "";
+  const signature = c.req.header("x-chorux-signature") ?? "";
+  const raw = await c.req.text();
+  const sentAt = Number(timestamp);
+  if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > 5 * 60_000) {
+    return c.json({ error: "Invalid or expired webhook timestamp" }, 401);
+  }
+  const expected = createHmac("sha256", existing.webhookSecret).update(`${timestamp}.${raw}`).digest("hex");
+  const provided = Buffer.from(signature, "utf8");
+  const wanted = Buffer.from(expected, "utf8");
+  if (provided.length !== wanted.length || !timingSafeEqual(provided, wanted)) {
+    return c.json({ error: "Invalid webhook signature" }, 401);
+  }
+  void automationRunner.runOnce(existing.id).catch(() => undefined);
+  return c.json({ started: true }, 202);
+});
+
+app.post("/api/automations/:id/run", (c) => {
+  const existing = automationOr404(c);
+  if (!existing) return c.json({ error: "Automation not found" }, 404);
+  void automationRunner.runOnce(existing.id).catch(() => undefined);
+  return c.json({ started: true }, 202);
+});
+
+/* --------------------------- preview proxy --------------------------- */
+
+const bridgeScript = (port: string) => `<script>
+(function(){
+  var prefix = "/api/preview/proxy/${port}";
+  function send(level, parts){ try { parent.postMessage({ source: "chorux-preview", level: level, text: parts.map(function(x){ try { return typeof x === "string" ? x : JSON.stringify(x); } catch(e){ return String(x); } }).join(" ") }, "*"); } catch(e){} }
+  ["log","warn","error"].forEach(function(level){ var orig = console[level]; console[level] = function(){ send(level, Array.prototype.slice.call(arguments)); orig.apply(console, arguments); }; });
+  window.addEventListener("error", function(e){ send("error", [e.message + " @ " + (e.filename||"?") + ":" + (e.lineno||0)]); });
+  window.addEventListener("unhandledrejection", function(e){ send("error", ["Unhandled rejection: " + (e.reason && e.reason.message ? e.reason.message : e.reason)]); });
+  var inspect = false;
+  window.addEventListener("message", function(e){ if(e.data === "chorux:inspect"){ inspect = true; document.body.style.cursor = "crosshair"; } });
+  function cssPath(el){
+    if(!(el instanceof Element)) return "";
+    var path = [];
+    while(el && el.nodeType === 1 && path.length < 5){
+      var seg = el.tagName.toLowerCase();
+      if(el.id){ seg += "#" + el.id; path.unshift(seg); break; }
+      var cls = (el.className && typeof el.className === "string") ? el.className.trim().split(/\\s+/).slice(0,2).join(".") : "";
+      if(cls) seg += "." + cls;
+      var parent = el.parentElement;
+      if(parent){ var same = Array.prototype.filter.call(parent.children, function(c){ return c.tagName === el.tagName; }); if(same.length > 1) seg += ":nth-of-type(" + (same.indexOf(el)+1) + ")"; }
+      path.unshift(seg); el = parent;
+    }
+    return path.join(" > ");
+  }
+  var palette = ["#7da9dc","#6fbf8f","#c8a978","#b9a2ff","#dd7c7c","#6fc3c8"];
+  var overlay = null;
+  document.addEventListener("mouseover", function(e){
+    if(!inspect || !(e.target instanceof Element)) return;
+    if(!overlay){
+      overlay = document.createElement("div");
+      overlay.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #7da9dc;background:rgba(125,169,220,.12);transition:all .05s";
+      document.body.appendChild(overlay);
+    }
+    var r = e.target.getBoundingClientRect();
+    overlay.style.display = "block";
+    overlay.style.border = "2px solid " + (window.__choruxInspectColor || "#7da9dc");
+    overlay.style.left = r.left + "px"; overlay.style.top = r.top + "px";
+    overlay.style.width = r.width + "px"; overlay.style.height = r.height + "px";
+  }, true);
+  document.addEventListener("click", function(e){
+    if(!inspect) return;
+    e.preventDefault(); e.stopPropagation(); inspect = false; document.body.style.cursor = "";
+    if(overlay){ overlay.style.display = "none"; }
+    var el = e.target;
+    var color = palette[Math.floor(Math.random()*palette.length)];
+    window.__choruxInspectColor = color;
+    send("inspect", [cssPath(el), "|", (el.innerText || "").trim().slice(0, 200), "|", color]);
+  }, true);
+  send("log", ["[Chorux preview connected]"]);
+})();
+</script>`;
+
+function rewriteHtml(html: string, port: string): string {
+  const prefix = `/api/preview/proxy/${port}`;
+  let out = html;
+  // Rewrite first, then insert <base> — otherwise the base tag rewrites itself.
+  out = out.replace(/(\s(?:src|href|action)=["'])\/(?!\/)/gi, `$1${prefix}/`);
+  out = out.replace(/(url\(\s*["']?)\/(?!\/)/gi, `$1${prefix}/`);
+  out = out.replace(/(from\s*["'])\/(?!\/)/g, `$1${prefix}/`);
+  out = out.replace(/(import\s*\(\s*["'])\/(?!\/)/g, `$1${prefix}/`);
+  const base = `<base href="${prefix}/">`;
+  if (!/<\/head>/i.test(out)) out = out.replace(/<html([^>]*)>/i, `<html$1><head>${base}</head>`);
+  else out = out.replace(/<head([^>]*)>/i, `<head$1>${base}`);
+  out = out.replace(/<\/head>/i, `${bridgeScript(port)}</head>`);
+  return out;
+}
+
+const HOP_HEADERS = new Set(["content-encoding", "content-length", "transfer-encoding", "connection", "content-security-policy", "x-frame-options", "content-type"]);
+
+async function proxyPreview(c: Context) {
+  const port = c.req.param("port") ?? "";
+  if (!/^\d{2,5}$/.test(port)) return c.json({ error: "Invalid port" }, 400);
+  const url = new URL(c.req.url);
+  const path = url.pathname.replace(`/api/preview/proxy/${port}`, "") || "/";
+  try {
+    const upstream = await fetch(`http://127.0.0.1:${port}${path}${url.search}`, {
+      headers: { accept: c.req.header("accept") ?? "*/*", "user-agent": "Chorux-Preview" },
+      signal: AbortSignal.timeout(20_000),
+    });
+    const type = upstream.headers.get("content-type") ?? "application/octet-stream";
+    const headers = new Headers();
+    for (const [k, v] of upstream.headers.entries()) if (!HOP_HEADERS.has(k.toLowerCase())) headers.set(k, v);
+    headers.set("cache-control", "no-store");
+    headers.set("access-control-allow-origin", "*");
+    if (type.includes("text/html")) {
+      headers.set("content-type", "text/html; charset=utf-8");
+      return new Response(rewriteHtml(await upstream.text(), port), { status: upstream.status, headers });
+    }
+    if (type.includes("javascript") || type.includes("ecmascript")) {
+      headers.set("content-type", type);
+      const prefix = `/api/preview/proxy/${port}`;
+      const body = (await upstream.text())
+        .replace(/(from\s*["'])\/(?!\/)/g, `$1${prefix}/`)
+        .replace(/(import\s*\(\s*["'])\/(?!\/)/g, `$1${prefix}/`);
+      return new Response(body, { status: upstream.status, headers });
+    }
+    if (type.includes("text/css")) {
+      headers.set("content-type", type);
+      const prefix = `/api/preview/proxy/${port}`;
+      const body = (await upstream.text()).replace(/(url\(\s*["']?)\/(?!\/)/gi, `$1${prefix}/`);
+      return new Response(body, { status: upstream.status, headers });
+    }
+    return new Response(upstream.body, { status: upstream.status, headers });
+  } catch (err) {
+    return c.json({
+      error: `Preview server on port ${port} is not reachable`,
+      detail: err instanceof Error ? err.message : String(err),
+    }, 502);
+  }
+}
+
+const previewApp = new Hono();
+previewApp.get("/api/preview/proxy/:port", proxyPreview);
+previewApp.get("/api/preview/proxy/:port/*", proxyPreview);
+
+const previewServer = typeof Bun !== "undefined"
+  ? Bun.serve({
+      port: 0,
+      hostname: process.env.CHORUX_HOST ?? "127.0.0.1",
+      fetch: previewApp.fetch,
+      idleTimeout: 120,
+    })
+  : undefined;
+const previewOrigin = previewServer ? `http://${previewServer.hostname}:${previewServer.port}` : undefined;
+
+app.get("/api/preview/proxy/:port", proxyPreview);
+app.get("/api/preview/proxy/:port/*", proxyPreview);
+
+/* --------------------------- static desktop -------------------------- */
+
+const distDir = process.env.CHORUX_UI_DIR
+  ? resolve(process.env.CHORUX_UI_DIR.replace(/^~/, homedir()))
+  : join(import.meta.dir, "..", "..", "desktop", "dist");
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+  ".jpg": "image/jpeg", ".woff2": "font/woff2", ".json": "application/json",
+};
+
+app.get("*", (c) => {
+  const path = new URL(c.req.url).pathname;
+  if (path.startsWith("/api/")) return c.json({ error: "Not found" }, 404);
+  if (existsSync(distDir)) {
+    const requested = join(distDir, path === "/" ? "index.html" : path.replace(/^\/+/, ""));
+    // Tauri resource globs can flatten directories; fall back to the basename.
+    const flat = join(distDir, path.split("/").filter(Boolean).pop() ?? "index.html");
+    const candidate = existsSync(requested) && statSync(requested).isFile()
+      ? requested
+      : existsSync(flat) && statSync(flat).isFile() ? flat : join(distDir, "index.html");
+    if (existsSync(candidate)) {
+      return new Response(readFileSync(candidate), { headers: { "content-type": MIME[extname(candidate)] ?? "application/octet-stream" } });
+    }
+  }
+  return c.html(`<!doctype html><html><body style="font-family:ui-sans-serif;background:#0b0d12;color:#eef2f8;padding:40px">
+    <h1>Chorux server is running</h1>
+    <p>Desktop UI is not built yet. Run <code>bun run dev:web</code> and open the Vite URL, or build with <code>bun run --cwd apps/desktop build</code>.</p>
+    <p>API: <code>/api/health</code> · provider: <b>${activeProviderInfo().providerLabel}</b> · model: <b>${activeProviderInfo().model}</b></p>
+  </body></html>`);
+});
+
+/* ------------------------------- boot -------------------------------- */
+
+ensureDirs();
+if (!visibleSessions().length) {
+  storage.createSession({ cwd: defaultCwd(), title: "New session" });
+}
+
+// Scheduled agent runs: the interval only nudges the runner; runs are
+// awaited inside tick so a slow automation never overlaps mid-sweep.
+const automationTimer = setInterval(() => {
+  if (ephemeralRunner) return;
+  void automationRunner.tick().catch(() => undefined);
+  const lastTidy = storage.getKV<number>("memory:tidy:last", 0);
+  if (Date.now() - lastTidy < 24 * 60 * 60_000) return;
+  try {
+    const workspaces = new Set(storage.listSessions(500).filter((s) => !s.meta?.hidden).map((s) => s.cwd));
+    for (const cwd of workspaces) {
+      if (readMemoryList(cwd).length > 1) consolidateMemory(cwd);
+    }
+    storage.setKV("memory:tidy:last", Date.now());
+  } catch { /* a read-only or missing workspace must not break the scheduler */ }
+}, 30_000);
+automationTimer.unref?.();
+
+const stallTimer = setInterval(() => {
+  const threshold = Number(process.env.CHORUX_STALL_MS ?? 5 * 60_000);
+  for (const session of storage.listSessions(200)) {
+    if (!engine.isRunning(session.id) || stalledSessions.has(session.id)) continue;
+    const idleMs = Date.now() - (lastSessionActivity.get(session.id) ?? session.updatedAt);
+    if (idleMs < threshold) continue;
+    stalledSessions.add(session.id);
+    broadcast({ type: "session.stalled", sessionId: session.id, idleMs });
+  }
+}, 15_000);
+stallTimer.unref?.();
+
+console.log(`\n  Chorux server → http://localhost:${PORT}`);
+console.log(`  provider: ${activeProviderInfo().providerLabel} · model: ${activeProviderInfo().model}${activeProviderInfo().mock ? "  (offline demo — configure a provider in Settings)" : ""}`);
+console.log(`  data: ${dataDir()} · workspace: ${defaultCwd()}\n`);
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    providerManager.chatGpt.dispose();
+    integrations.close();
+    closeBrowsers();
+    try { engine.dispose(); } catch { /* noop */ }
+    try { previewServer?.stop(true); } catch { /* noop */ }
+    try { void mcpRegistry?.close(); } catch { /* noop */ }
+    try { storage.close(); } catch { /* noop */ }
+    process.exit(0);
+  });
+}
+
+export default {
+  port: PORT,
+  hostname: process.env.CHORUX_HOST ?? "127.0.0.1",
+  fetch: app.fetch,
+  idleTimeout: 255,
+};
+
+export { app, storage, engine };

@@ -1,0 +1,21 @@
+{
+  "name": "@chorux/server",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "dev": "CHORUX_DEV=1 bun --watch src/index.ts",
+    "start": "bun src/index.ts"
+  },
+  "dependencies": {
+    "@chorux/core": "workspace:*",
+    "@chorux/engine": "workspace:*",
+    "@chorux/goal": "workspace:*",
+    "@chorux/ingest": "workspace:*",
+    "@chorux/llm": "workspace:*",
+    "@chorux/storage": "workspace:*",
+    "@chorux/tools": "workspace:*",
+    "@chorux/ultracode": "workspace:*",
+    "hono": "^4.13.19"
+  }
+}

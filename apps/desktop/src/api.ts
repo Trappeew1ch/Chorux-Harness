@@ -1,0 +1,381 @@
+import type { ClientPerformanceMetric, ProjectPolicy, RouteSlot } from "@chorux/core";
+import type {
+  AskRequest, Attachment, ChatMessage, ChatGptReasoning, ChatGptStatus, Checkpoint, Config, Effort, Goal, PublicProvider,
+  ProviderTestResult, Session, SessionDetail, SettingsResponse, Stats, Suggestion, SwarmRun, ToolInfo,
+} from "./types";
+
+async function json<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  let body: unknown = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+  if (!res.ok) {
+    const err = body as { error?: string; detail?: string } | null;
+    throw new Error(err?.error ?? err?.detail ?? `HTTP ${res.status}`);
+  }
+  return body as T;
+}
+
+function chatGptRequest<T>(id: string, action: string, method = "POST") {
+  return fetch(`/api/settings/chatgpt/${encodeURIComponent(id)}/${action}`, {
+    method, headers: { "x-chorux-chatgpt": "1" },
+  }).then((response) => json<T>(response));
+}
+
+const integrationHeaders = { "x-chorux-integration": "1", "content-type": "application/json" };
+
+export interface ProjectPolicyView {
+  policy: ProjectPolicy;
+  workspace: string;
+  effective: ProjectPolicy;
+  repository?: { path: string; policy?: ProjectPolicy; error?: string };
+}
+
+export const api = {
+  integrations: (id: string) => fetch(`/api/sessions/${id}/integrations`, { headers: integrationHeaders }).then((r) => json<import("./types").IntegrationsView>(r)),
+  connectIntegration: (id: string, service: import("@chorux/core").IntegrationId, input: { project?: string; key?: string }) =>
+    fetch(`/api/sessions/${id}/integrations/${service}`, { method: "POST", headers: integrationHeaders, body: JSON.stringify(input) }).then((r) => json<import("./types").IntegrationsView>(r)),
+  disconnectIntegration: (id: string, service: import("@chorux/core").IntegrationId) =>
+    fetch(`/api/sessions/${id}/integrations/${service}`, { method: "DELETE", headers: integrationHeaders }).then((r) => json<import("./types").IntegrationsView>(r)),
+  extensions: (id: string) =>
+    fetch(`/api/sessions/${id}/extensions`).then((r) => json<import("./types").Extensions>(r)),
+  importSkill: (id: string, input: { folder: string } | { content: string; filename: string }) =>
+    fetch(`/api/sessions/${id}/skills/import`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
+      .then((r) => json<import("./types").AvailableSkill>(r)),
+  health: () => fetch("/api/health").then((r) => json<{ ok: boolean; provider: string; model: string; mock: boolean; tools: number; cwd: string }>(r)),
+  config: () => fetch("/api/config").then((r) => json<Config>(r)),
+  tools: () => fetch("/api/tools").then((r) => json<ToolInfo[]>(r)),
+
+  chatGptStatus: (id: string) => chatGptRequest<ChatGptStatus>(id, "status", "GET"),
+  chatGptSignIn: (id: string) => chatGptRequest<ChatGptStatus>(id, "start"),
+  chatGptModels: (id: string) => chatGptRequest<{ settings: SettingsResponse["settings"] }>(id, "models"),
+  chatGptSignOut: (id: string) => chatGptRequest<ChatGptStatus & { revoked: boolean }>(id, "signout"),
+  settings: () => fetch("/api/settings").then((r) => json<SettingsResponse>(r)),
+  saveSettings: (payload: unknown) =>
+    fetch("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) })
+      .then((r) => json<{ settings: SettingsResponse["settings"]; provider: string; providerLabel: string; model: string; mock: boolean }>(r)),
+  testProvider: (provider: Partial<PublicProvider> & { apiKey?: string; clearKey?: boolean }) =>
+    fetch("/api/settings/test", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider }) })
+      .then((r) => json<ProviderTestResult>(r)),
+  probeModel: (provider: Partial<PublicProvider> & { apiKey?: string }) =>
+    fetch("/api/settings/probe-model", { method: "POST", headers: { "content-type": "application/json", "x-chorux-provider-probe": "1" }, body: JSON.stringify({ provider }) })
+      .then((r) => json<{ profile: import("@chorux/llm").ModelProfile }>(r)),
+  providerModels: (provider: Partial<PublicProvider> & { apiKey?: string; clearKey?: boolean }) =>
+    fetch("/api/settings/models", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider }) })
+      .then((r) => json<{ models: string[] }>(r)),
+  importOpenCode: () =>
+    fetch("/api/settings/import-opencode", { method: "POST" })
+      .then((r) => json<{
+        imported: string[]; skipped: string[]; path: string;
+        settings: SettingsResponse["settings"];
+        provider?: string; providerLabel?: string; model?: string; mock?: boolean;
+      }>(r)),
+
+  sessions: () => fetch("/api/sessions").then((r) => json<Session[]>(r)),
+  archivedSessions: () => fetch("/api/sessions/archived").then((r) => json<Session[]>(r)),
+  stats: () => fetch("/api/stats").then((r) => json<Stats>(r)),
+  session: (id: string, view: "recent" | "meta" = "recent", signal?: AbortSignal) =>
+    fetch(`/api/sessions/${id}?view=${view}`, { signal }).then((r) => json<SessionDetail>(r)),
+  history: (id: string, cursor: { before?: string; through?: string; around?: string }, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (cursor.before) params.set("before", cursor.before);
+    if (cursor.through) params.set("through", cursor.through);
+    if (cursor.around) params.set("around", cursor.around);
+    return fetch(`/api/sessions/${id}/history?${params}`, { signal }).then((r) => json<{ messages: ChatMessage[]; before?: string }>(r));
+  },
+  chatSearch: (query: string, signal: AbortSignal) =>
+    fetch(`/api/chat-search?q=${encodeURIComponent(query)}`, { signal }).then((r) => json<Array<{
+      sessionId: string; messageId: string; title: string; cwd: string; snippet: string;
+    }>>(r)),
+  toolOutput: (sessionId: string, messageId: string, toolId: string, signal?: AbortSignal) =>
+    fetch(`/api/sessions/${sessionId}/tool-output/${messageId}/${toolId}`, { signal })
+      .then((r) => json<Extract<ChatMessage["parts"][number], { type: "tool_result" }>>(r)),
+  replayBrowserCheck: (id: string, messageId: string, toolId: string) =>
+    fetch(`/api/sessions/${id}/tool-output/${messageId}/${toolId}/replay`, {
+      method: "POST", headers: { "x-chorux-browser-smoke": "1" },
+    }).then((r) => json<Extract<ChatMessage["parts"][number], { type: "tool_result" }>>(r)),
+  persona: (id: string) => fetch(`/api/sessions/${id}/persona`).then((r) => json<{ files: { agent: string; memory: string }; templates: Array<{ id: string; label: string; description: string; content: string }> }>(r)),
+  savePersona: (id: string, payload: { agent?: string; memory?: string; template?: string }) =>
+    fetch(`/api/sessions/${id}/persona`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) })
+      .then((r) => json<{ files: { agent: string; memory: string } }>(r)),
+  skillPacks: (id: string) => fetch(`/api/sessions/${id}/skillpacks`).then((r) => json<{
+    catalog: import("./types").SkillPackCatalogEntry[];
+    catalogSignature?: { keyId: string; revision: number };
+    catalogError?: string;
+    installed: import("./types").InstalledSkillPack[];
+    guides: Array<{ topic: string; version: string; title?: string }>;
+  }>(r)),
+  previewSkillPack: (id: string, target: import("./types").SkillPackTarget) =>
+    fetch(`/api/sessions/${id}/skillpacks/preview`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target }) })
+      .then((r) => json<import("./types").SkillPackReview>(r)),
+  installSkillPack: (id: string, target: import("./types").SkillPackTarget, reviewDigest: string) =>
+    fetch(`/api/sessions/${id}/skillpacks/install`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target, reviewDigest }) })
+      .then((r) => json<unknown>(r)),
+  uninstallSkillPack: (id: string, target: import("./types").SkillPackTarget) =>
+    fetch(`/api/sessions/${id}/skillpacks/uninstall`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target }) })
+      .then((r) => json<unknown>(r)),
+  shareSkillPack: (id: string, target: import("./types").SkillPackTarget) =>
+    fetch(`/api/sessions/${id}/skillpacks/share`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target }) })
+      .then((r) => json<import("./types").SkillPackShare>(r)),
+  reviewSharedSkillPack: (id: string, token: string) =>
+    fetch(`/api/sessions/${id}/skillpacks/shared/${encodeURIComponent(token)}`).then((r) => json<{ target: import("./types").SkillPackTarget; digest: string; expiresAt: string; review: import("./types").SkillPackReview }>(r)),
+  installSharedSkillPack: (id: string, token: string, reviewDigest: string) =>
+    fetch(`/api/sessions/${id}/skillpacks/shared/${encodeURIComponent(token)}/install`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reviewDigest }) })
+      .then((r) => json<unknown>(r)),
+  revokeSharedSkillPack: (id: string, token: string) =>
+    fetch(`/api/sessions/${id}/skillpacks/shared/${encodeURIComponent(token)}/revoke`, { method: "POST" }).then((r) => json<{ revoked: boolean }>(r)),
+  plugins: (id: string) => fetch(`/api/sessions/${id}/plugins`).then((r) => json<{
+    installed: import("./types").InstalledPlugin[];
+    catalog: Array<{ id: string; version: string; source: { url: string; commit: string }; contentHash: string }>;
+    catalogSignature?: { keyId: string; revision: number };
+    catalogError?: string;
+    contributions: { themes: Array<{ pluginId: string; variables: Record<string, string> }>; commands: unknown[]; skills: unknown[] };
+  }>(r)),
+  preparePlugin: (id: string, source: unknown, catalogEntry?: unknown) =>
+    fetch(`/api/sessions/${id}/plugins/prepare`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source, catalogEntry }) })
+      .then((r) => json<import("./types").PluginReview>(r)),
+  installPlugin: (id: string, source: unknown, catalogEntry?: unknown, reviewedContentHash?: string, reviewedHash?: string) =>
+    fetch(`/api/sessions/${id}/plugins/install`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source, catalogEntry, reviewedContentHash, reviewedHash }) })
+      .then((r) => json<import("./types").InstalledPlugin>(r)),
+  enablePlugin: (id: string, pluginId: string, contentHash: string) =>
+    fetch(`/api/sessions/${id}/plugins/enable`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: pluginId, contentHash }) })
+      .then((r) => json<import("./types").InstalledPlugin>(r)),
+  disablePlugin: (id: string, pluginId: string) =>
+    fetch(`/api/sessions/${id}/plugins/disable`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: pluginId }) })
+      .then((r) => json<import("./types").InstalledPlugin>(r)),
+  updatePlugin: (id: string, pluginId: string, source: unknown, options: { catalogEntry?: unknown; reviewedHash?: string } = {}) =>
+    fetch(`/api/sessions/${id}/plugins/update`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: pluginId, source, ...options, approve: Boolean(options.reviewedHash) }),
+    })
+      .then((r) => json<{ plugin: import("./types").InstalledPlugin; review: import("./types").PluginReview; reprompt: boolean; reasons: string[]; applied: boolean }>(r)),
+  uninstallPlugin: (id: string, pluginId: string) =>
+    fetch(`/api/sessions/${id}/plugins/uninstall`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: pluginId }) })
+      .then((r) => json<{ ok: boolean }>(r)),
+  worktrees: (id: string) => fetch(`/api/sessions/${id}/worktrees`).then((r) => json<{
+    refs: string[];
+    config?: { baseRef?: string; sharedDirectories: Array<{ path: string; mode: string }>; includePaths: string[]; setupHook?: { command: string; timeoutMs?: number } };
+    baseRef: string | null;
+    conflicts?: { inMerge: boolean; conflicts: Array<{ path: string; kind: string; binary: boolean; stages: { base?: string; ours?: string; theirs?: string } }> };
+    jobs: Array<{ id: string; state: string; progress?: string; error?: string; result?: { path: string; branch: string } }>;
+  }>(r)),
+  saveWorktreeBaseRef: (id: string, baseRef: string) =>
+    fetch(`/api/sessions/${id}/worktrees/base-ref`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ baseRef }) }).then((r) => json<{ ok: boolean }>(r)),
+  createWorktree: (id: string, worktreeId: string, startFrom?: string) =>
+    fetch(`/api/sessions/${id}/worktrees/create`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: worktreeId, startFrom }) }).then((r) => json<unknown>(r)),
+  resolveWorktreeConflict: (id: string, path: string, resolution: unknown) =>
+    fetch(`/api/sessions/${id}/worktrees/resolve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path, resolution }) }).then((r) => json<unknown>(r)),
+  continueWorktreeMerge: (id: string, message?: string) =>
+    fetch(`/api/sessions/${id}/worktrees/continue`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message }) }).then((r) => json<unknown>(r)),
+  updateWorkerStatus: (id: string, workerId: string, status: "todo" | "in-review" | "done", note: string) =>
+    fetch(`/api/sessions/${id}/swarm/workers/${encodeURIComponent(workerId)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ status, note }) }).then((r) => json<{ worker: import("./types").SwarmWorker }>(r)),
+  live: (id: string) => fetch(`/api/sessions/${id}/live`).then((r) => json<{
+    sequence: number;
+    progress?: import("./types").RunProgress;
+    running: boolean;
+    activeTools: import("./types").LiveTool[];
+    ask: import("./types").AskRequest | null;
+    approval: import("./types").ApprovalRequest | null;
+    background: import("./types").BackgroundTask[];
+    swarm?: import("./types").SwarmRun | null;
+  }>(r)),
+  createSession: (input: { cwd?: string; title?: string }) =>
+    fetch("/api/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<Session>(r)),
+  integrationCandidate: (runId: string, path?: string, signal?: AbortSignal) =>
+    fetch(`/api/ultracode/${runId}/integration${path ? "?path=" + encodeURIComponent(path) : ""}`, { signal }).then(json<{
+      integration: NonNullable<import("./types").SwarmRun["integration"]>; commit: string; diff: string; truncated: boolean; clean: boolean;
+      verifying: boolean;
+      conflicts: { inMerge: boolean; head?: string; mergeHead?: string; conflicts: Array<{
+        path: string; kind: string; binary: boolean; stages: Partial<Record<"base" | "ours" | "theirs", string>>;
+      }> };
+      versions?: { path: string; editable: boolean; text: Record<"base" | "ours" | "theirs", string | null> };
+    }>),
+  integrationPrDraft: (runId: string) =>
+    fetch(`/api/ultracode/${runId}/integration/pr-draft`).then(json<{ title: string; body: string }>),
+  applyIntegration: (runId: string, commit: string) =>
+    fetch(`/api/ultracode/${runId}/integration/apply`, {
+      method: "POST", headers: { "content-type": "application/json", "x-chorux-integration-apply": "1" },
+      body: JSON.stringify({ commit }),
+    }).then(json<{ integration: import("./types").SwarmRun["integration"] }>),
+  resolveIntegrationConflict: (runId: string, resolution: {
+    head?: string; mergeHead?: string; path?: string; choose?: "base" | "ours" | "theirs"; content?: string; finish?: boolean;
+  }) => fetch(`/api/ultracode/${runId}/integration/resolve`, {
+    method: "POST", headers: { "content-type": "application/json", "x-chorux-integration-apply": "1" },
+    body: JSON.stringify(resolution),
+  }).then(json<unknown>),
+  verifyIntegration: (runId: string, commit: string) =>
+    fetch(`/api/ultracode/${runId}/integration/verify`, {
+      method: "POST", headers: { "content-type": "application/json", "x-chorux-integration-apply": "1" },
+      body: JSON.stringify({ commit }),
+    }).then(json<{ started: boolean }>),
+  recordPerformance: (metric: ClientPerformanceMetric, ms: number) => {
+    void fetch("/api/performance", {
+      method: "POST", headers: { "content-type": "application/json", "x-chorux-performance": "1" },
+      body: JSON.stringify({ metric, ms }), keepalive: true,
+    }).catch(() => undefined);
+  },
+  projectPolicy: (id: string, signal?: AbortSignal) =>
+    fetch(`/api/sessions/${id}/project-policy`, { signal }).then(json<ProjectPolicyView>),
+  saveProjectPolicy: (id: string, policy: ProjectPolicy) =>
+    fetch(`/api/sessions/${id}/project-policy`, {
+      method: "PUT", headers: { "content-type": "application/json", "x-chorux-project-policy": "1" }, body: JSON.stringify(policy),
+    }).then(json<ProjectPolicyView>),
+  patchSession: (id: string, patch: { title?: string; effort?: Effort; model?: string; providerId?: string; chatGptReasoning?: ChatGptReasoning | null; archived?: boolean; unread?: boolean; permissions?: import("./types").PermissionMode }) =>
+    fetch(`/api/sessions/${id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<Session>(r)),
+  createWorkspace: (path: string) =>
+    fetch("/api/workspaces", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path }) }).then((r) => json<{ cwd: string }>(r)),
+  chooseFolder: (purpose?: "skill" | "plugin") =>
+    fetch(purpose ? `/api/dialog/folder?purpose=${purpose}` : "/api/dialog/folder", { method: "POST" }).then((r) => json<{ cwd?: string; cancelled?: boolean }>(r)),
+  deleteSession: (id: string) => fetch(`/api/sessions/${id}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
+  forkSession: (id: string) => fetch(`/api/sessions/${id}/fork`, { method: "POST" }).then((r) => json<Session>(r)),
+  forkAtMessage: (id: string, messageId: string) =>
+    fetch(`/api/sessions/${id}/fork-at/${messageId}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) }).then((r) => json<Session>(r)),
+  editMessage: (id: string, messageId: string, text: string) =>
+    fetch(`/api/sessions/${id}/messages/${messageId}/edit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }) }).then((r) => json<{ ok: boolean }>(r)),
+  pinMessage: (id: string, messageId: string, pinned: boolean) =>
+    fetch(`/api/sessions/${id}/messages/${messageId}/pin`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pinned }) }).then((r) => json<{ ok: boolean }>(r)),
+  backgroundStop: (id: string, taskId: string) =>
+    fetch(`/api/sessions/${id}/background/${taskId}/stop`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
+  backgroundStart: (id: string, command: string) =>
+    fetch(`/api/sessions/${id}/background/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command }) }).then((r) => json<{ task: { id: string; command: string } }>(r)),
+  macPermissions: () => fetch("/api/permissions/macos").then((r) => json<{ macOS: boolean; screenRecording: boolean; browser: boolean }>(r)),
+  openMacPermissions: (pane: "screen" | "files") => fetch("/api/permissions/macos", {
+    method: "POST", headers: { "content-type": "application/json", "x-chorux-macos": "1" }, body: JSON.stringify({ pane }),
+  }).then((r) => json<{ ok: boolean }>(r)),
+  permissions: () => fetch("/api/permissions").then((r) => json<import("./types").PermissionsInfo>(r)),
+  routes: () => fetch("/api/routes").then((r) => json<Record<string, Partial<RouteSlot>>>(r)),
+  recentModels: () => fetch("/api/recent-models").then((r) => json<string[]>(r)),
+  plan: () => fetch("/api/plan").then((r) => json<{ tokens5h?: number; tokensWeek?: number; reset5hAt?: number; resetWeekAt?: number }>(r)),
+  accounts: () => fetch("/api/accounts").then((r) => json<{ active: string; accounts: Array<{ id: string; label: string; model: string; default: boolean }> }>(r)),
+  savePlan: (plan: { tokens5h?: number; tokensWeek?: number }) =>
+    fetch("/api/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(plan) }).then((r) => json<{ tokens5h?: number; tokensWeek?: number }>(r)),
+  usageWindow: () => fetch("/api/usage-window").then((r) => json<import("./types").UsageWindow>(r)),
+  workspaceFiles: (id: string, query: string, signal: AbortSignal) =>
+    fetch(`/api/sessions/${id}/workspace-files?q=${encodeURIComponent(query)}`, { signal }).then((r) => json<Array<{ path: string; name: string }>>(r)),
+  file: (path: string, sessionId?: string) => fetch(`/api/file?path=${encodeURIComponent(path)}${sessionId ? "&session=" + encodeURIComponent(sessionId) : ""}`).then((r) => json<import("./types").FileView>(r)),
+  voiceStatus: () => fetch("/api/voice/status").then((r) => json<import("./types").VoiceStatus>(r)),
+  voiceStart: () => fetch("/api/voice/start", { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
+  voiceDictationStart: () => fetch("/api/voice/dictation/start", { method: "POST" }).then((r) => json<{ ok?: boolean; error?: string }>(r)),
+  voiceDictationStop: (language?: string) =>
+    fetch("/api/voice/dictation/stop", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ language }) })
+      .then((r) => json<{ text?: string; error?: string }>(r)),
+  voiceTranscribe: async (blob: Blob, language?: string) => {
+    const form = new FormData();
+    form.append("audio", blob, "recording.webm");
+    if (language) form.append("language", language);
+    return fetch("/api/voice/transcribe", { method: "POST", body: form }).then((r) => json<{ text: string }>(r));
+  },
+  reveal: (path: string) =>
+    fetch("/api/reveal", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path }) }).then((r) => json<{ ok: boolean }>(r)),
+  automations: () => fetch("/api/automations").then((r) => json<import("./types").Automation[]>(r)),
+  createAutomation: (input: Partial<import("./types").Automation> & { webhook?: boolean; rotateWebhook?: boolean; disableWebhook?: boolean }) =>
+    fetch("/api/automations", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<import("./types").Automation>(r)),
+  patchAutomation: (id: string, patch: Partial<import("./types").Automation> & { webhook?: boolean; rotateWebhook?: boolean; disableWebhook?: boolean }) =>
+    fetch(`/api/automations/${id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<import("./types").Automation>(r)),
+  deleteAutomation: (id: string) => fetch(`/api/automations/${id}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
+  runAutomation: (id: string) => fetch(`/api/automations/${id}/run`, { method: "POST" }).then((r) => json<{ started: boolean }>(r)),
+  saveRoutes: (routes: Record<string, Partial<RouteSlot>>) =>
+    fetch("/api/routes", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(routes) }).then((r) => json<Record<string, RouteSlot>>(r)),
+  savePermissions: (mode: import("./types").PermissionMode) =>
+    fetch("/api/permissions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ default: mode }) }).then((r) => json<import("./types").PermissionsInfo>(r)),
+  attachmentStatus: (attachmentId: string) =>
+    fetch(`/api/attachment-status/${attachmentId}`).then((r) => json<{ pending: boolean; attachment?: import("./types").Attachment }>(r)),
+  children: (id: string) => fetch(`/api/sessions/${id}/children`).then((r) => json<SessionDetail["children"]>(r)),
+  backgroundTasks: (id: string) => fetch(`/api/sessions/${id}/background`).then((r) => json<{ tasks: import("./types").BackgroundTask[] }>(r)),
+  backgroundLog: (id: string, taskId: string) =>
+    fetch(`/api/sessions/${id}/background/${taskId}/log?tail=120`).then((r) => json<{ log: string }>(r)),
+
+  send: (id: string, payload: { text: string; attachments?: Attachment[]; effort?: Effort; ultracode?: boolean }) =>
+    fetch(`/api/sessions/${id}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }).then((r) => json<{ started?: boolean; queued?: boolean }>(r)),
+  steer: (id: string, text: string, attachments?: Attachment[]) =>
+    fetch(`/api/sessions/${id}/steer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, attachments }) }).then((r) => json<{ queued: boolean }>(r)),
+  resumeWork: (id: string) =>
+    fetch(`/api/sessions/${id}/resume-work`, { method: "POST" }).then((r) => json<{ started: boolean }>(r)),
+  abort: (id: string) => fetch(`/api/sessions/${id}/abort`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
+  answer: (id: string, request: AskRequest, answers: string[]) =>
+    fetch(`/api/sessions/${id}/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: request.requestId, answers }) }).then((r) => json<{ ok: boolean }>(r)),
+  approve: (id: string, requestId: string, approved: boolean) =>
+    fetch(`/api/sessions/${id}/approval`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId, approved }) }).then((r) => json<{ ok: boolean }>(r)),
+
+  upload: async (sessionId: string, files: Array<{ file: File; path: string }>): Promise<Attachment[]> => {
+    const form = new FormData();
+    for (const item of files) form.append("file", item.file, item.file.name);
+    form.append("paths", JSON.stringify(files.map((f) => f.path)));
+    return fetch(`/api/sessions/${sessionId}/upload`, { method: "POST", body: form })
+      .then((r) => json<{ attachments: Attachment[] }>(r))
+      .then((r) => r.attachments);
+  },
+  textAttachment: (sessionId: string, text: string, name: string) =>
+    fetch(`/api/sessions/${sessionId}/attachments/text`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, name }) })
+      .then((r) => json<{ attachment: Attachment }>(r)).then((r) => r.attachment),
+  folderAttachment: (sessionId: string, path: string) =>
+    fetch(`/api/sessions/${sessionId}/attachments/folder`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path }) })
+      .then((r) => json<{ attachment: Attachment }>(r)).then((r) => r.attachment),
+
+  checkpoints: (id: string) => fetch(`/api/sessions/${id}/checkpoints`).then((r) => json<Checkpoint[]>(r)),
+  restore: (checkpointId: string) => fetch(`/api/checkpoints/${checkpointId}/restore`, { method: "POST" }).then((r) => json<{ ok: boolean; result: string }>(r)),
+  diff: (id: string) => fetch(`/api/sessions/${id}/diff`).then((r) => json<{ diff: string; files: string[] }>(r)),
+
+  goals: (id: string) => fetch(`/api/sessions/${id}/goals`).then((r) => json<{ active: Goal | null }>(r)),
+  startGoal: (id: string, input: { condition: string; verifyCommand?: string; maxTurns?: number; maxBudgetUsd?: number }) =>
+    fetch(`/api/sessions/${id}/goals`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<{ goal: Goal }>(r)),
+  goalAction: (goalId: string, action: "pause" | "resume" | "stop") =>
+    fetch(`/api/goals/${goalId}/${action}`, { method: "POST" }).then((r) => json<Goal>(r)),
+
+  workflows: () => fetch("/api/workflows").then((r) => json<Array<{ name: string; description?: string }>>(r)),
+  saveWorkflow: (input: { name: string; script: string; description?: string }) =>
+    fetch("/api/workflows", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<{ ok: boolean }>(r)),
+
+  previewErrors: (id: string, errors: string[]) =>
+    fetch(`/api/sessions/${id}/preview-errors`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ errors }) }).then((r) => json<{ ok: boolean }>(r)),
+
+  suggestions: (detail: SessionDetail): Suggestion[] => detail.suggestions ?? [],
+  messages: (detail: SessionDetail): ChatMessage[] => detail.messages ?? [],
+};
+
+export function eventSource(sessionId: string): EventSource {
+  return new EventSource(`/api/sessions/${sessionId}/events`);
+}
+
+export function attachmentUrl(path: string): string {
+  return `/api/attachment?path=${encodeURIComponent(path)}`;
+}
+
+export function fileRawUrl(path: string, sessionId?: string): string {
+  const suffix = sessionId ? `&session=${encodeURIComponent(sessionId)}` : "";
+  return `/api/file/raw?path=${encodeURIComponent(path)}${suffix}`;
+}
+
+export interface FetchedText {
+  url: string;
+  title: string;
+  content: string;
+  truncated: boolean;
+}
+
+export async function fetchText(url: string): Promise<FetchedText> {
+  const res = await fetch(`/api/fetch-text?url=${encodeURIComponent(url)}`);
+  if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${res.status}`);
+  return (await res.json()) as FetchedText;
+}
+
+export function previewFrameUrl(previewUrl: string | undefined, previewOrigin?: string): string | undefined {
+  if (!previewUrl) return undefined;
+  try {
+    const u = new URL(previewUrl);
+    if (!/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) return previewUrl;
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    const base = previewOrigin ? previewOrigin.replace(/\/+$/, "") : "";
+    return `${base}/api/preview/proxy/${port}${u.pathname}${u.search}`;
+  } catch {
+    return previewUrl;
+  }
+}
+
+export async function runUltracode(sessionId: string, task: string, script?: string): Promise<void> {
+  await fetch(`/api/sessions/${sessionId}/ultracode`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ task, script }),
+  });
+}
+
+export type { SwarmRun };

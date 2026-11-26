@@ -1,0 +1,36 @@
+# dependencies
+node_modules/
+.bun/
+
+# builds
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/
+
+# local agent runtime
+.chorux/
+**/.chorux/tmp/
+**/.chorux/attachments/
+**/.chorux/shadow.git/
+**/.chorux/worktrees/
+
+# data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+# logs & OS noise
+*.log
+.DS_Store
+
+# local project and tool state
+.aide/
+.memdata/
+.memprobe.ts
+.vercel/
+.wrangler/

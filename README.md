@@ -1,0 +1,61 @@
+<p align="center"><img src="assets/chorux-mark.png" width="88" alt="Chorux"></p>
+
+<h1 align="center">Chorux</h1>
+
+<p align="center">An open-source desktop harness for coding agents.</p>
+
+<p align="center">
+  <a href="https://trappeew1ch.github.io/Chorux-Harness/en/">Website</a> ·
+  <a href="https://trappeew1ch.github.io/Chorux-Harness/en/docs/">Documentation</a> ·
+  <a href="docs/INSTALL.md">Installation</a> ·
+  <a href="README.ru.md">Русский</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+![Chorux offline demo showing a completed task plan, its verification, and the Canvas](website/public/chorux-workspace.png)
+
+Chorux runs coding agents in a local workspace backed by Bun, React, and Tauri. Follow a task from plan to verification, inspect the changes, and open the project preview beside the chat.
+
+## What you can do
+
+- **Choose a model for the work.** Use a supported cloud provider, an OpenAI-compatible endpoint, or a local model. Available reasoning levels depend on the model and connection.
+- **Follow the agent’s plan and checks.** See completed steps, inspect command output and diffs, and open the run in Canvas.
+- **Use Ultracode for complex tasks.** Configure compatible models by role and coordinate isolated work before reviewing the result.
+- **Review or restore supported changes.** Compare file diffs and use checkpoints to recover changes the agent tracked.
+- **Extend the workspace.** Add skills with their supporting files and configure plugins or MCP integrations from the desktop app.
+
+## Quick start
+
+Install Git and [Bun](https://bun.sh/) 1.4.4 or newer.
+
+```sh
+git clone https://github.com/Trappeew1ch/Chorux-Harness.git
+cd Chorux-Harness
+bun install --frozen-lockfile
+bun run build:ui
+CHORUX_PROVIDER=mock bun run dev
+```
+
+Open [http://127.0.0.1:4317](http://127.0.0.1:4317). The offline demo needs no credentials. For real tasks, set the workspace to a project you trust and connect a model under **Settings → Providers**.
+
+The [installation guide](docs/INSTALL.md) covers the macOS app, isolated demo, updates, and troubleshooting. The desktop debug build has been verified on macOS arm64. Release binaries are published through [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases) when available.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `apps/desktop` | React workspace and native Tauri shell |
+| `apps/server` | Local HTTP service, events, and preview |
+| `packages/engine` | Agent loop, session execution, and verification |
+| `packages/llm` | Provider adapters and model capabilities |
+| `packages/ultracode` | Work orchestration and verification |
+| `packages/storage` | Local SQLite persistence |
+| `website` | Public website and multilingual documentation |
+
+```sh
+bun run typecheck
+bun run test:all
+bun test apps/server/test
+```
+
+See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and the [MIT license](LICENSE).

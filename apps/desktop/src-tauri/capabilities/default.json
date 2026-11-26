@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for the Chorux window",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "dialog:allow-open"
+  ],
+  "remote": {
+    "urls": [
+      "http://localhost:4317/*",
+      "http://127.0.0.1:4317/*",
+      "http://localhost:4317",
+      "http://127.0.0.1:4317"
+    ]
+  }
+}

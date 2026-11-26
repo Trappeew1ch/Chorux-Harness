@@ -1,0 +1,330 @@
+import type { PROVIDERS, LINEAGE, FAQ, HONEST, CHANGELOG, ROADMAP } from "./site";
+
+export const PROVIDERS_RU = [
+  {
+    label: "OpenCode Zen",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://opencode.ai/zen/v1",
+    defaultModel: "deepseek-v4.1-flash",
+    env: "OPENCODE_API_KEY",
+    note: "Пресет из коробки. Auth импортируется из локальной установки OpenCode.",
+  },
+  {
+    label: "Anthropic",
+    protocol: "Messages API",
+    baseUrl: "api.anthropic.com",
+    defaultModel: "claude-sonnet-5",
+    env: "ANTHROPIC_API_KEY",
+    note: "Нативный streaming, thinking-блоки, две точки prompt-кэша.",
+  },
+  {
+    label: "OpenAI",
+    protocol: "Chat Completions",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-5.4",
+    env: "OPENAI_API_KEY",
+    note: "Модели из Responses API пока не подключены.",
+  },
+  {
+    label: "OpenRouter",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "openai/gpt-5.4-mini",
+    env: "OPENROUTER_API_KEY",
+    note: "Один ключ — почти весь каталог.",
+  },
+  {
+    label: "DeepSeek",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.deepseek.com",
+    defaultModel: "deepseek-v4-flash",
+    env: "DEEPSEEK_API_KEY",
+    note: "Дешёвый worker для swarm.",
+  },
+  {
+    label: "Google Gemini",
+    protocol: "OpenAI-compatible",
+    baseUrl: "generativelanguage.googleapis.com/v1beta/openai",
+    defaultModel: "gemini-2.5-pro",
+    env: "GEMINI_API_KEY",
+    note: "Большой контекст, удобно для сессий с тяжёлым ingest.",
+  },
+  {
+    label: "xAI",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.x.ai/v1",
+    defaultModel: "grok-4.5",
+    env: "XAI_API_KEY",
+    note: "",
+  },
+  {
+    label: "Groq",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.groq.com/openai/v1",
+    defaultModel: "openai/gpt-oss-120b",
+    env: "GROQ_API_KEY",
+    note: "Быстрые worker'ы с открытыми весами.",
+  },
+  {
+    label: "Mistral",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.mistral.ai/v1",
+    defaultModel: "mistral-large-latest",
+    env: "MISTRAL_API_KEY",
+    note: "",
+  },
+  {
+    label: "Together AI",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.together.xyz/v1",
+    defaultModel: "deepseek-ai/DeepSeek-V4.1-Flash",
+    env: "TOGETHER_API_KEY",
+    note: "",
+  },
+  {
+    label: "Fireworks AI",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.fireworks.ai/inference/v1",
+    defaultModel: "deepseek-v4p1-flash",
+    env: "FIREWORKS_API_KEY",
+    note: "",
+  },
+  {
+    label: "Cerebras",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://api.cerebras.ai/v1",
+    defaultModel: "gpt-oss-120b",
+    env: "CEREBRAS_API_KEY",
+    note: "",
+  },
+  {
+    label: "NVIDIA NIM",
+    protocol: "OpenAI-compatible",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    defaultModel: "deepseek-v4.1-flash",
+    env: "NVIDIA_API_KEY",
+    note: "",
+  },
+  {
+    label: "Ollama",
+    protocol: "OpenAI-compatible",
+    baseUrl: "http://localhost:11434/v1",
+    defaultModel: "qwen3-coder:30b",
+    env: "OLLAMA_API_KEY",
+    note: "Локально. Ключ не нужен.",
+    local: true,
+  },
+  {
+    label: "LM Studio",
+    protocol: "OpenAI-compatible",
+    baseUrl: "http://127.0.0.1:1234/v1",
+    defaultModel: "qwen/qwen3-coder-30b",
+    env: "LMSTUDIO_API_KEY",
+    note: "Локально. Ключ не нужен.",
+    local: true,
+  },
+  {
+    label: "Custom endpoint",
+    protocol: "OpenAI-compatible",
+    baseUrl: "any base URL",
+    defaultModel: "any model id",
+    env: "CUSTOM_API_KEY",
+    note: "Всё, что говорит на /chat/completions.",
+  },
+  {
+    label: "Offline demo",
+    protocol: "mock",
+    baseUrl: "in-process",
+    defaultModel: "mock-chorux-1",
+    env: "—",
+    note: "Детерминированный провайдер для работы над UI и e2e.",
+    local: true,
+  },
+] satisfies typeof PROVIDERS;
+
+export const LINEAGE_RU = [
+  {
+    from: "Claude Code",
+    took: [
+      "Поверхность из 24 tool'ов и правило golden-seven",
+      "Кэширование prompt'а двумя блоками с неизменяемым префиксом",
+      "Read-before-Edit на content hash",
+      "Spill-to-file вместо обрезки по head/tail",
+      "Трёхуровневая компакция с дайджестом из девяти секций",
+    ],
+    skipped:
+      "Закрытый harness. Проприетарный код не копировался: реализация clean-room и проверена тестами против wire-протокола.",
+  },
+  {
+    from: "OpenCode",
+    took: [
+      "Bun + TypeScript монорепозиторий с разделением на локальный сервер и клиент",
+      "SQLite для сессий и сырой истории",
+      "Tauri как десктопная оболочка",
+      "Форма конфигурации провайдеров и импорт auth из существующей установки",
+    ],
+    skipped: "TUI и системный prompt, который отправляет все tool-схемы на каждом ходу.",
+  },
+  {
+    from: "Codex",
+    took: [
+      "Stateful-сервер, чтобы запуск переживал закрытое окно",
+      "State machine цели с ограниченными автономными циклами",
+      "Независимый verifier, который может отклонить работу",
+    ],
+    skipped:
+      "Обрезка длинного вывода tool'ов по head/tail. Мы сбрасываем его в файл и отдаём head, tail и карту структуры.",
+  },
+  {
+    from: "Pi",
+    took: [
+      "Маленький, читаемый цикл, который можно понять за один присест",
+      "Минимальный prompt для worker'а, чтобы флот стартовал мгновенно",
+    ],
+    skipped:
+      "Его сознательные пропуски. Checkpoint'ы, права, компакция и оркестрация — это и есть работа здесь.",
+  },
+] satisfies typeof LINEAGE;
+
+export const FAQ_RU = [
+  {
+    q: "Chorux — это форк Claude Code?",
+    a: "Нет. Это независимая реализация, написанная по публичному поведению и наблюдаемым wire-форматам. То, что делает Claude Code приятным, — имена tool'ов, закон read-before-edit, стратегия компакции — реализовано заново и покрыто нашими тестами. Проприетарный код не используется.",
+  },
+  {
+    q: "Нужна подписка на Claude?",
+    a: "Нет. Chorux работает с любым провайдером, которого вы принесёте: Anthropic, OpenAI, OpenRouter, DeepSeek, Gemini, xAI, Groq, Mistral, Together, Fireworks, Cerebras, NVIDIA NIM или локальный Ollama либо LM Studio. Если вы уже пользуетесь OpenCode, его сохранённые креды импортируются из «Settings».",
+  },
+  {
+    q: "Что такое Ultracode?",
+    a: "Режим оркестрации. Ваш ход превращается в небольшой JavaScript-скрипт, который выполняется в VM с урезанными возможностями и запускает worker'ов через spawnAgent, runTeam и verifyDiff. Worker'ы идут параллельно за write-scope-локами, изолированные worktree сливаются обратно, а verifier обязателен, прежде чем запуск сообщит об успехе.",
+  },
+  {
+    q: "Почему Tauri, а не Electron?",
+    a: "Оболочке нужно только запустить процесс и показать web view. Tauri 2 компилируется в небольшой нативный бинарник, который поднимает встроенный Bun-сервер, ждёт health check и грузит UI с того же origin. Закрытие приложения останавливает sidecar.",
+  },
+  {
+    q: "Работает ли это офлайн?",
+    a: "С Ollama или LM Studio — да. Есть и детерминированный mock-провайдер (CHORUX_MOCK=1): он пишет небольшой dashboard, отдаёт его и открывает canvas — на нём же крутится e2e-набор.",
+  },
+  {
+    q: "Код уходит куда-то, кроме моего провайдера?",
+    a: "Нет. Сервер слушает loopback, телеметрии и аккаунта нет. Ключи лежат в локальной SQLite внутри директории с правами 0700, а API возвращает только hasKey, никогда сам ключ.",
+  },
+  {
+    q: "Windows и Linux?",
+    a: "macOS-приложение собрано и прошло smoke-тесты. Rust-оболочка и Bun-sidecar кроссплатформенные, но сборок под Windows и Linux пока нет; сегодня сервер запускается на всех трёх через bun run dev.",
+  },
+  {
+    q: "Когда открывается исходный код?",
+    a: "Исходный код открыт под MIT. Сайт получает счётчик звёзд из GitHub.",
+  },
+] satisfies typeof FAQ;
+
+export const HONEST_RU = [
+  {
+    area: "Параллельные worker'ы",
+    chorux: "Пул Ultracode, 16 по умолчанию, жёсткий предел 1 000",
+    other: "Попросить, или два терминала",
+  },
+  {
+    area: "Проверка",
+    chorux: "Обязательный verifier на каждый запуск, review diff в пределах скоупа",
+    other: "Редко, если вообще",
+  },
+  {
+    area: "Checkpoint'ы",
+    chorux: "Снимок shadow-git перед каждой записью, откат в один клик",
+    other: "Руками через git или никак",
+  },
+  {
+    area: "Длинный вывод",
+    chorux: "Сбрасывается на диск вместе с head, tail и картой структуры",
+    other: "Обрезается посередине",
+  },
+  {
+    area: "Давление на контекст",
+    chorux: "Микро-, авто- и полная компакция с circuit breaker",
+    other: "Предупреждение, потом ошибка",
+  },
+  {
+    area: "Десктопная оболочка",
+    chorux: "Tauri 2, нативный бинарник, встроенный Bun-sidecar",
+    other: "Electron или окно терминала",
+  },
+  {
+    area: "Привязка к вендору",
+    chorux: "17 пресетов провайдеров, свой base URL, локальные модели",
+    other: "Один вендор",
+  },
+  {
+    area: "OS-песочница",
+    chorux: "Пока нет — опасные команды спрашивают подтверждение",
+    other: "По-разному; часто тот же пробел",
+  },
+] satisfies typeof HONEST;
+
+export const CHANGELOG_RU = [
+  {
+    version: "0.1.0",
+    date: "2026-11-26",
+    tag: "beta",
+    items: [
+      "Оболочка Tauri с Bun sidecar и отладочной сборкой для macOS arm64.",
+      "Планы задач и результаты проверок в чате и Canvas.",
+      "Модели по ролям в Ultracode, области работы и отдельные worktree.",
+      "Настройки провайдеров, обнаружение моделей и уровни рассуждений.",
+      "Превью в Canvas, diff, контрольные точки и локальное хранение сессий.",
+      "Навыки с дополнительными файлами, плагины и подключения MCP.",
+      "Сборка из исходников и сайт на русском, английском и упрощённом китайском.",
+    ],
+  },
+] satisfies typeof CHANGELOG;
+
+export const ROADMAP_RU = [
+  {
+    state: "shipped",
+    title: "Harness",
+    items: [
+      "Цикл агента, SSE-streaming, диспетчеризация golden-seven tool'ов",
+      "Read-before-Edit на content hash и отказ при устаревшей записи",
+      "Spill-to-file для большого вывода",
+      "Трёхуровневая компакция с circuit breaker",
+      "Checkpoint'ы shadow-git и откат",
+      "Plan mode, трекер задач, команды, mailbox, skills",
+      "Ленивые схемы ToolSearch",
+    ],
+  },
+  {
+    state: "shipped",
+    title: "Ultracode и цели",
+    items: [
+      "Скрипт оркестрации в VM с spawnAgent, runTeam, verifyDiff",
+      "Пул из 16, жёсткий предел 1 000 worker'ов",
+      "Пересекающиеся write scope выполняются последовательно; worktree сливаются обратно",
+      "Контроллер цели с оценщиком и лимитом на ходы и стоимость",
+      "Роутинг моделей: архитектор, worker, verifier, оценщик, advisor",
+    ],
+  },
+  {
+    state: "next",
+    title: "Релизы и совместимость репозитория",
+    items: [
+      "Подписанные установщики macOS и воспроизводимая проверка релизов",
+      "Проверка сборки и разрешений на дополнительных платформах",
+      "Тесты совместимости моделей и возможностей провайдеров",
+      "Политики рабочих пространств и передача задач внутри команд",
+    ],
+  },
+  {
+    state: "never",
+    title: "Сознательно не делаем",
+    items: [
+      "Адаптеры под каждый сторонний CLI-агент. Наш — это движок.",
+      "Мобильное приложение и удалённый SSH-флот. Local-first осознанно.",
+      "Computer use через дерево доступности и мосты к эмуляторам.",
+      "Split panes и Chromium на каждый worktree. Один canvas — это дизайн.",
+      "Облачный релей для интеграций с чатами. Достаточно webhook-триггера.",
+    ],
+  },
+] satisfies typeof ROADMAP;

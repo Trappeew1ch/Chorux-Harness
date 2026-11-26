@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "types": ["bun"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": false,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "@chorux/core": ["packages/core/src/index.ts"],
+      "@chorux/storage": ["packages/storage/src/index.ts"],
+      "@chorux/tools": ["packages/tools/src/index.ts"],
+      "@chorux/engine": ["packages/engine/src/index.ts"],
+      "@chorux/llm": ["packages/llm/src/index.ts"],
+      "@chorux/ultracode": ["packages/ultracode/src/index.ts"],
+      "@chorux/goal": ["packages/goal/src/index.ts"],
+      "@chorux/ingest": ["packages/ingest/src/index.ts"],
+      "@chorux/plugins": ["packages/plugins/src/index.ts"],
+      "@chorux/skillpacks": ["packages/skillpacks/src/index.ts"],
+      "@chorux/security": ["packages/security/src/index.ts"],
+      "@chorux/mcp": ["packages/mcp/src/index.ts"]
+    }
+  }
+}

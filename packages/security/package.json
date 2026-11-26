@@ -1,0 +1,12 @@
+{
+  "name": "@chorux/security",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

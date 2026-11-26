@@ -1,0 +1,10 @@
+{
+  "name": "@chorux/ingest",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@chorux/core": "workspace:*",
+    "@chorux/tools": "workspace:*"
+  }
+}

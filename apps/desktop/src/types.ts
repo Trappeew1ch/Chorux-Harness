@@ -1,0 +1,572 @@
+import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
+export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
+import type { RuntimeFailure, SwarmRunInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
+export type { ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
+
+export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";
+export type Risk = "read-only" | "reversible-write" | "destructive-exec";
+export type SessionStatus = "working" | "attention" | "done" | "idle";
+export type PermissionMode = "readonly" | "ask" | "auto" | "yolo";
+
+export interface Session {
+  id: string;
+  title: string;
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+  effort: Effort;
+  model?: string;
+  meta: Record<string, unknown>;
+  status?: SessionStatus;
+  unread?: boolean;
+  archived?: boolean;
+}
+
+export interface Attachment {
+  id: string;
+  kind: "image" | "video" | "folder" | "text" | "pdf" | "audio";
+  name: string;
+  path?: string;
+  size?: number;
+  text?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface AttachmentRef {
+  kind: string;
+  path: string;
+  mediaType?: string;
+  label?: string;
+}
+
+export type Part =
+  | { type: "text"; text: string }
+  | { type: "thinking"; text: string }
+  | { type: "attachment"; attachment: Attachment }
+  | { type: "tool_call"; id: string; name: string; input: unknown }
+  | { type: "tool_result"; id: string; name: string; content: string; isError?: boolean; failure?: RuntimeFailure; attachments?: AttachmentRef[]; compacted?: boolean; metadata?: Record<string, unknown> };
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | "system";
+  parts: Part[];
+  createdAt: number;
+  turn?: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface Checkpoint {
+  id: string;
+  sessionId: string;
+  turn: number;
+  label: string;
+  commit: string;
+  patch: string;
+  createdAt: number;
+}
+
+export interface Goal {
+  id: string;
+  sessionId: string;
+  condition: string;
+  verifyCommand?: string;
+  maxTurns: number;
+  maxBudgetUsd: number;
+  state: "pursuing" | "paused" | "achieved" | "budget_limited" | "stopped";
+  turns: number;
+  spentUsd: number;
+  lastReason?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  status: string;
+  assignedAgent?: string;
+}
+
+export interface Suggestion {
+  id: string;
+  label: string;
+  icon?: string;
+  prompt: string;
+  kind?: string;
+}
+
+export interface SwarmWorker {
+  id: string;
+  runId: string;
+  role: string;
+  label: string;
+  state: "queued" | "running" | "done" | "failed" | "cancelled";
+  model?: string;
+  currentFile?: string;
+  tokensIn: number;
+  tokensOut: number;
+  startedAt?: number;
+  endedAt?: number;
+  error?: string;
+  resultPreview?: string;
+  progress?: string;
+  status?: "todo" | "in-review" | "done";
+  statusNote?: string;
+  unread?: boolean;
+  worktreeId?: string;
+  worktreePath?: string;
+  planStepId?: string;
+}
+
+export interface SwarmRun {
+  plan?: SwarmRunInfo["plan"];
+  integration?: SwarmRunInfo["integration"];
+  id: string;
+  sessionId: string;
+  scriptName: string;
+  state: "running" | "done" | "failed" | "cancelled";
+  workers: SwarmWorker[];
+  startedAt: number;
+  endedAt?: number;
+  error?: string;
+  stats: Record<string, number>;
+}
+
+export interface SessionUsage {
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+export interface ContextInfo {
+  tokens: number;
+  window: number;
+  percent: number;
+  cachedTokens: number;
+  cacheRate: number;
+  model?: string;
+  autoCompactAt?: number;
+  compacted?: boolean;
+  plan?: { label: string; used?: number; limit?: number };
+}
+
+export interface RelatedSession {
+  id: string;
+  title: string;
+  updatedAt: number;
+  createdAt?: number;
+  effort?: Effort;
+  hidden: boolean;
+  role: string;
+}
+
+export interface BackgroundTask {
+  id: string;
+  command: string;
+  cwd: string;
+  status: "running" | "exited" | "killed";
+  startedAt: number;
+  exitCode?: number;
+  port?: number;
+  logPath?: string;
+}
+
+export interface SessionDetail {
+  session: Session;
+  messages: ChatMessage[];
+  before?: string;
+  sequence?: number;
+  inFlight?: ChatMessage;
+  pinned?: Array<{ id: string; role: ChatMessage["role"]; title: string | null }>;
+  progress?: RunProgress;
+  summary?: RunSummary | null;
+  modelRoutes?: ModelRouteUse[];
+  work?: WorkRun | null;
+  tasks: TaskRecord[];
+  checkpoints: Checkpoint[];
+  goal: Goal | null;
+  usage: SessionUsage;
+  context?: ContextInfo;
+  children: RelatedSession[];
+  suggestions: Suggestion[];
+  previewUrl?: string;
+  running: boolean;
+  activeTools?: LiveTool[];
+  swarm?: SwarmRun | null;
+  ask?: AskRequest | null;
+  approval?: ApprovalRequest | null;
+  background?: BackgroundTask[];
+  plan?: { plan: string; approved: boolean } | null;
+}
+
+export interface ProjectStat {
+  cwd: string;
+  sessions: number;
+  updatedAt: number;
+  tokens: number;
+}
+
+export interface DailyStat {
+  day: string;
+  tokens: number;
+  cached: number;
+}
+
+export interface Stats {
+  sessions: number;
+  projects: number;
+  messages: number;
+  toolCalls: number;
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  daily: DailyStat[];
+  projectList: ProjectStat[];
+  lastProject?: string;
+  lastSessionId?: string;
+  lastModel: string;
+  provider: string;
+  contextWindow: number;
+}
+
+export interface ToolInfo {
+  name: string;
+  risk: Risk;
+  description: string;
+  core: boolean;
+}
+
+export interface CommandInfo {
+  pluginId?: string;
+  name: string;
+  usage: string;
+  description: string;
+}
+
+export interface PermissionsInfo {
+  default: PermissionMode;
+}
+
+export interface UiPrefs {
+  density: "comfortable" | "compact";
+  motion: "full" | "reduced";
+  sidebar: "open" | "closed";
+  transcript: "detailed" | "casual";
+  agentName: string;
+  agentAvatar: "pixel" | "orb" | "initial";
+  agentAccent: string;
+}
+
+export type AutomationScheduleKind = "hourly" | "daily" | "weekdays" | "weekly" | "cron";
+
+export interface Automation {
+  id: string;
+  name: string;
+  cwd: string;
+  prompt: string;
+  scheduleKind: AutomationScheduleKind;
+  scheduleTime: string;
+  cron: string | null;
+  enabled: boolean;
+  precheck: string | null;
+  reuseSession: boolean;
+  model: string | null;
+  providerId?: string | null;
+  effort: string | null;
+  webhookConfigured?: boolean;
+  webhookPath?: string;
+  webhookSecret?: string;
+  pinnedSessionId: string | null;
+  lastRunAt: number;
+  lastOutcome: string | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AvailableSkill {
+  name: string;
+  description: string;
+  path?: string;
+  pluginId?: string;
+}
+
+export interface Extensions {
+  skills: AvailableSkill[];
+  commands: CommandInfo[];
+  pluginThemes?: Array<{ pluginId: string; variables: Record<string, string> }>;
+}
+
+export interface Config extends Extensions {
+  provider: string;
+  providerLabel: string;
+  model: string;
+  mock: boolean;
+  efforts: Effort[];
+  tools: ToolInfo[];
+  pluginSkills?: Array<{ name: string; description: string; path: string; pluginId: string }>;
+  models: string[];
+  modelContexts?: Record<string, number>;
+  defaultProviderId?: string;
+  connections?: ModelConnection[];
+  contextWindow?: number;
+  defaultCwd: string;
+  dataDir: string;
+  debug: boolean;
+  maxConcurrent: number;
+  previewOrigin?: string;
+}
+
+export type ProviderProtocol = "anthropic" | "openai" | "gemini" | "chatgpt" | "mock";
+
+export interface ModelConnection {
+  id: string;
+  label: string;
+  protocol: ProviderProtocol;
+  model: string;
+  models: string[];
+  catalog?: ChatGptModel[];
+  reasoningByModel?: Record<string, ChatGptReasoning[]>;
+  modelContexts?: Record<string, number>;
+}
+
+export interface ChatGptStatus {
+  connected: boolean;
+  pending: boolean;
+  email?: string;
+  error?: string;
+}
+
+export interface ProviderPreset {
+  id: string;
+  label: string;
+  protocol: ProviderProtocol;
+  baseUrl?: string;
+  defaultModel: string;
+  models: string[];
+  envKeys: string[];
+  requiresKey: boolean;
+  local?: boolean;
+  docs?: string;
+}
+
+export interface PublicProvider {
+  id: string;
+  presetId: string;
+  label: string;
+  protocol: ProviderProtocol;
+  baseUrl?: string;
+  model: string;
+  modelLabel?: string;
+  models: string[];
+  enabled: boolean;
+  hasKey: boolean;
+  catalog?: ChatGptModel[];
+  requiresKey: boolean;
+  contextWindow?: number;
+  apiMode?: "chat_completions" | "responses";
+  wireOverride?: import("@chorux/llm").WireOverride;
+  fallbackProviderIds?: string[];
+  profile?: import("@chorux/llm").ModelProfile;
+}
+
+export interface PublicSettings {
+  providers: PublicProvider[];
+  defaultProviderId?: string;
+  defaultEffort: Effort;
+  maxConcurrent: number;
+}
+
+export interface SettingsResponse {
+  settings: PublicSettings;
+  presets: ProviderPreset[];
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  models?: string[];
+  error?: string;
+}
+
+export interface IntegrationStatus {
+  id: import("@chorux/core").IntegrationId;
+  status: "available" | "connecting" | "connected" | "error";
+  project?: string;
+  method?: "oauth" | "key";
+  error?: string;
+}
+export interface IntegrationsView { integrations: IntegrationStatus[]; browser: boolean }
+
+export interface ApprovalRequest {
+  integration?: import("@chorux/core").IntegrationId;
+  requestId: string;
+  title: string;
+  detail: string;
+}
+
+export interface AskRequest {
+  requestId: string;
+  question: string;
+  header?: string;
+  options: Array<{ label: string; description?: string }>;
+  multiple?: boolean;
+}
+
+export type ChoruxEvent =
+  | { type: "extensions.updated"; cwd: string }
+  | { type: "run.progress"; sessionId: string; progress: RunProgress }
+  | { type: "work.updated"; sessionId: string; work: WorkRun }
+  | { type: "run.routes"; sessionId: string; routes: ModelRouteUse[] }
+  | { type: "run.summary"; sessionId: string; summary: RunSummary }
+  | { type: "session.updated"; session: Session }
+  | { type: "turn.start"; sessionId: string; turn: number }
+  | { type: "turn.end"; sessionId: string; turn: number; reason: string }
+  | { type: "message.start"; sessionId: string; message: ChatMessage }
+  | { type: "message.delta"; sessionId: string; messageId: string; text: string }
+  | { type: "message.thinking"; sessionId: string; messageId: string; text: string }
+  | { type: "message.end"; sessionId: string; message: ChatMessage }
+  | { type: "tool.start"; sessionId: string; callId: string; name: string; input: unknown; risk: Risk }
+  | { type: "tool.end"; sessionId: string; callId: string; name: string; result: { content: string; isError?: boolean; failure?: RuntimeFailure; attachments?: AttachmentRef[]; metadata?: Record<string, unknown> }; durationMs: number }
+  | { type: "checkpoint"; sessionId: string; checkpointId: string; label: string; commit: string; turn?: number }
+  | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html" }
+  | { type: "preview.close"; sessionId: string }
+  | { type: "preview.console"; sessionId: string; level: "error" | "warn" | "log"; text: string; url?: string }
+  | { type: "provider.retry"; sessionId: string; attempt: number; attempts: number; waitMs: number; status?: number; reason?: string }
+  | { type: "provider.activity"; sessionId: string }
+  | { type: "provider.rateLimit"; sessionId: string; providerId?: string; info: unknown }
+  | { type: "provider.degraded"; sessionId: string; from: string; to: string; message: string }
+  | { type: "session.stalled"; sessionId: string; idleMs: number }
+  | { type: "suggestions"; sessionId: string; suggestions: Suggestion[] }
+  | { type: "goal.updated"; goal: Goal }
+  | { type: "swarm.run"; run: SwarmRun }
+  | { type: "swarm.worker"; runId: string; worker: SwarmWorker }
+  | { type: "worktree.progress"; sessionId: string; jobId: string; phase: string; message: string; path?: string; step?: number; totalSteps?: number; error?: string }
+  | { type: "worktree.conflicts"; sessionId: string; worktreeId: string; conflicts: Array<{ path: string; kind: string; binary: boolean; stages: { base?: string; ours?: string; theirs?: string } }> }
+  | { type: "compaction"; sessionId: string; layer: "micro" | "auto" | "full"; before: number; after: number }
+  | { type: "steering.queued"; sessionId: string; text: string }
+  | { type: "ask.request"; sessionId: string; requestId: string; question: string; header?: string; options: Array<{ label: string; description?: string }>; multiple?: boolean }
+  | { type: "approval.request"; sessionId: string; requestId: string; title: string; detail: string; integration?: import("@chorux/core").IntegrationId }
+  | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
+
+export interface LiveTool {
+  id: string;
+  name: string;
+  input: unknown;
+  risk: Risk;
+  startedAt: number;
+  endedAt?: number;
+  result?: { content: string; isError?: boolean; failure?: RuntimeFailure; attachments?: AttachmentRef[]; metadata?: Record<string, unknown> };
+  durationMs?: number;
+}
+
+export interface UsageBucket {
+  tokens: number;
+  costUsd: number;
+  limit: number | null;
+  resetInMs?: number | null;
+}
+export interface UsageWindow {
+  fiveHour: UsageBucket;
+  week: UsageBucket;
+}
+export interface SkillPackTarget {
+  kind: "skill" | "pack";
+  id: string;
+  version: string;
+}
+
+export interface SkillPackCatalogEntry {
+  target: SkillPackTarget;
+  digest: string;
+  name: string;
+  description: string;
+  publisher: string;
+  review: { status: "pending" | "approved" | "rejected"; reviewedBy?: string };
+}
+
+export interface SkillPackReview {
+  target: SkillPackTarget;
+  digest: string;
+  reviewDigest: string;
+  name: string;
+  description: string;
+  publisher: string;
+  installable: boolean;
+  blockers: string[];
+  capabilities: string[];
+  skills: Array<{ id: string; name: string; version: string; guideCommand: string }>;
+  persona?: { path: string };
+  text: string;
+}
+
+export interface InstalledSkillPack {
+  target: SkillPackTarget;
+  digest: string;
+  name: string;
+  description: string;
+  publisher: string;
+  installedAt: string;
+  skills: Array<{ id: string; name: string }>;
+}
+
+export interface SkillPackShare {
+  token: string;
+  url: string;
+  target: SkillPackTarget;
+  digest: string;
+  expiresAt: string;
+}
+
+export interface PluginReview {
+  reviewHash?: string;
+  id: string;
+  version: string;
+  publisher: string;
+  trustTier: "unverified" | "catalog" | "official";
+  contentHash: string;
+  capabilities: string[];
+  warnings: string[];
+  contributions: {
+    theme?: { file: string; tokens: Record<string, string> };
+    commands: Array<{ id: string; title: string; description?: string; tools: string[] }>;
+    skills: Array<{ path: string }>;
+  };
+}
+
+export interface InstalledPlugin {
+  id: string;
+  version: string;
+  publisher: string;
+  trustTier: "unverified" | "catalog" | "official";
+  enabled: boolean;
+  contentHash: string;
+  reviewHash: string;
+  source: { kind: "local"; path: string } | { kind: "git"; url: string; ref?: string; commit?: string };
+  review: PluginReview;
+  installedAt: number;
+  updatedAt: number;
+}
+
+export interface FileView {
+  path: string;
+  size: number;
+  content?: string;
+  truncated?: boolean;
+  tooLarge?: boolean;
+  isBinary?: boolean;
+}
+
+export interface VoiceModelInfo {
+  id: string;
+  languages: string[];
+}
+export interface VoiceStatus {
+  installed: boolean;
+  running?: boolean;
+  version?: string;
+  models?: VoiceModelInfo[];
+  languages?: string[];
+}

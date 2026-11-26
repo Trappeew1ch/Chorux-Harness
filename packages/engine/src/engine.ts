@@ -1,0 +1,1898 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, relative, resolve } from "node:path";
+import {
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
+  type Effort, type EvidenceBasis, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
+  EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, now, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
+} from "@chorux/core";
+import { beginWork, changeWork, readWork, OperationJournal, type Storage } from "@chorux/storage";
+import {
+  type AskUserPayload, type InstallSkillRequest, type McpRegistry, type PlanModeState, type SkillInfo, type ToolContext, type ToolRegistry,
+  BackgroundProcesses, FileStateTracker, PermissionGate, PersistentShell, canConnect, createToolRegistry, invalidateSearchIndex, operationRisk, projectToolDenial,
+} from "@chorux/tools";
+import { CHATGPT_REASONING_SIGNATURE, MalformedToolArguments, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
+import { autoCompactAt, COMPACTION_PROMPT, Compactor, contextTextTokens, totalTokens, type CompactContext, type LayerResult, type Summarize } from "./compaction";
+
+import { SteeringQueue } from "./h2a";
+import { ShadowGit } from "./checkpoints";
+import { COMPACT_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT, buildDynamicPrompt } from "./prompt";
+import { generateSuggestions } from "./suggestions";
+import { RunAccounting } from "./run-accounting";
+import { evaluateRunHooks, loadRunHooks, RunHookBlocked } from "./run-hooks";
+import { affectedProjectChecks, learnProjectProfile, projectProfile } from "./project-profile";
+import { captureEvidenceBasis, currentCheckEvidence, directCheck, evidenceFolder, evidenceNeedsRefresh, needsPassingProjectCheck } from "./evidence";
+import { checkFileDiagnostics } from "./diagnostics";
+
+export type AgentSpawner = (
+  spec: AgentSpec,
+  opts: { sessionId: string; allowedTools?: string[]; maxTurns?: number },
+) => Promise<AgentRunResult>;
+
+export interface EngineDeps {
+  storage: Storage;
+  attachmentsDir?: string;
+  provider: LlmProvider;
+  registry?: ToolRegistry;
+  contextWindow?: number;
+  /** Per-session override, used by settings when a provider exposes a custom window. */
+  contextWindowForSession?: (session: Session) => number | undefined;
+  maxTurns?: number;
+  maxTokens?: number;
+  mcp?: McpRegistry;
+  mcpForSession?: (session: Session) => McpRegistry;
+  prepareIntegrations?: (session: Session) => Promise<void>;
+  integrationReady?: (session: Session, id: IntegrationId) => Promise<boolean>;
+  skillsDir?: string;
+  listSkills?: (session: Session) => Promise<SkillInfo[]>;
+  installSkill?: (session: Session, input: InstallSkillRequest, signal: AbortSignal) => Promise<ToolResult>;
+  spawnAgent?: AgentSpawner;
+  providerForSession?: (session: Session) => LlmProvider;
+  projectPolicy?: (session: Session) => ProjectPolicy | undefined;
+  reviewChanges?: (session: Session, focus: string, signal: AbortSignal) => Promise<ToolResult>;
+  scheduleLoop?: (session: Session, task: string, intervalMs: number, runs: number) => ToolResult;
+  onModel?: (session: Session, provider: LlmProvider, effort: Effort, connection?: string, reason?: string, reasoning?: string) => void;
+  recoveryProvider?: (session: Session, contextTokens: number) => { provider: LlmProvider; connection: string } | undefined;
+  /** Override base retry delay in ms (defaults to CHORUX_RETRY_BASE_MS or 15s). */
+  retryBaseMs?: number;
+  /** One-shot consultation of the advisor model; returns its answer. */
+  requestAdvisor?: (payload: { sessionId: string; question: string; context?: string[]; signal?: AbortSignal }) => Promise<string>;
+}
+
+export interface EngineRunOptions {
+  recipe?: ProjectRecipe;
+  effort?: Effort;
+  provider?: LlmProvider;
+  workKind?: WorkKind;
+  workId?: string;
+  workObjective?: string;
+  keepWorkOpen?: boolean;
+  verifyCompletion?: boolean;
+  attachments?: Attachment[];
+  allowedTools?: string[];
+  maxTurns?: number;
+  tokenBudget?: number;
+  costBudget?: number;
+  /** Extra trusted context appended to the dynamic system block for this run. */
+  systemContext?: string;
+  /** Persist the prompt with hidden metadata and do not stream it to the UI. */
+  hiddenPrompt?: boolean;
+  /** Internal loops (goal, workers) do not need next-action chips. */
+  suppressSuggestions?: boolean;
+  /** Internal: label for spawned workers (shown in the swarm graph). */
+  workerLabel?: string;
+  /** Continue an already-truncated history instead of appending a new user message. */
+  resume?: boolean;
+  /** External cancellation (swarm timeout/cancel) for this run. */
+  signal?: AbortSignal;
+}
+
+type PendingToolCall = { id: string; name: string; input: unknown; fingerprint: string };
+
+export interface EngineRunResult {
+  reason: "done" | "max_turns" | "aborted" | "error";
+  error?: string;
+  failure?: RuntimeFailure;
+}
+
+interface CompactBoundary {
+  messages: ChatMessage[];
+  at: number;
+  through?: string;
+}
+
+interface ContextSnapshot {
+  tokens: number;
+  at: number;
+  window: number;
+  autoAt: number;
+  through?: string;
+}
+
+interface Runtime {
+  shell: PersistentShell;
+  background: BackgroundProcesses;
+  fileState: FileStateTracker;
+  permissions: PermissionGate;
+  planMode: PlanModeState;
+  steering: SteeringQueue;
+  abort: AbortController | null;
+  activeTools: Set<string>;
+  previewUrl?: string;
+  previewTaskId?: string;
+  compactor: Compactor;
+  compacted?: CompactBoundary;
+  manualCompact?: AbortController;
+  contextTokens?: number;
+  contextAt?: number;
+  lastCallKey?: string;
+  repeatStreak: number;
+  shadow: ShadowGit;
+  checkpointCount: number;
+  progress?: RunProgress;
+  metrics?: Omit<RunSummary, "reason" | "finishedAt" | "durationMs">;
+  checks?: Map<string, RunCheck>;
+  reviewedRevisions?: Set<number>;
+  advisorPending?: AbortController;
+  shellBaseline?: EvidenceBasis | null;
+  workId?: string;
+  failedChecks?: Map<string, number>;
+  baseline: string;
+  /** Absolute paths this session actually wrote (engine-tracked, no git scans). */
+  touched: Set<string>;
+  /** Paths staged at the next checkpoint commit. */
+  pendingCommit: Set<string>;
+  /** A free-form command ran; the next commit does a stat-scan for its effects. */
+  dirtyScan: boolean;
+}
+
+interface PendingAsk {
+  requestId: string;
+  sessionId: string;
+  payload: AskUserPayload;
+  resolve: (answers: string[]) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingApproval {
+  requestId: string;
+  sessionId: string;
+  displaySessionId: string;
+  title: string;
+  detail: string;
+  integration?: IntegrationId;
+  resolve: (approved: boolean) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const CORE_NAMES = ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "Task"];
+const IMAGE_TYPES: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+  ".gif": "image/gif", ".bmp": "image/bmp",
+};
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+}
+
+function readImageBase64(path: string): { mediaType: string; data: string } | null {
+  try {
+    if (!existsSync(path)) return null;
+    const buf = readFileSync(path);
+    if (buf.length > 8 * 1024 * 1024) return null;
+    const mediaType = IMAGE_TYPES[extname(path).toLowerCase()] ?? "image/png";
+    return { mediaType, data: buf.toString("base64") };
+  } catch { return null; }
+}
+
+export class QueryEngine {
+  readonly registry: ToolRegistry;
+  private deps: EngineDeps;
+  private operations: OperationJournal;
+  private runtimes = new Map<string, Runtime>();
+  private listeners = new Set<(e: ChoruxEvent) => void>();
+  private pendingAsks = new Map<string, PendingAsk>();
+  private askQueues = new Map<string, PendingAsk[]>();
+  private activeAsk = new Map<string, string>();
+  private pendingApprovals = new Map<string, PendingApproval>();
+  private spawner?: AgentSpawner;
+
+  constructor(deps: EngineDeps) {
+    this.deps = { ...deps };
+    this.operations = new OperationJournal(deps.storage);
+    this.registry = deps.registry ?? createToolRegistry();
+    this.spawner = deps.spawnAgent;
+  }
+
+  setSpawnAgent(fn: AgentSpawner | undefined): void { this.spawner = fn; }
+  setMcp(mcp: McpRegistry | undefined): void { this.deps.mcp = mcp; }
+  setProvider(provider: LlmProvider): void {
+    this.deps.provider = provider;
+  }
+
+  setSessionPermissions(sessionId: string, mode: string): void {
+    const rt = this.runtimes.get(sessionId);
+    if (rt && (mode === "readonly" || mode === "ask" || mode === "auto" || mode === "yolo")) {
+      rt.permissions.mode = mode;
+    }
+  }
+
+  setRequestAdvisor(fn: EngineDeps["requestAdvisor"]): void {
+    this.deps.requestAdvisor = fn;
+  }
+
+  setProviderForSession(fn: ((session: Session) => LlmProvider) | undefined): void {
+    this.deps.providerForSession = fn;
+  }
+
+  get provider(): LlmProvider { return this.deps.provider; }
+  get storage(): Storage { return this.deps.storage; }
+
+  onEvent(cb: (e: ChoruxEvent) => void): () => void {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+
+  private emit(event: ChoruxEvent): void {
+    for (const cb of this.listeners) {
+      try { cb(event); } catch { /* a broken listener must not kill a run */ }
+    }
+  }
+
+  runProgress(sessionId: string): RunProgress | undefined {
+    return this.runtimes.get(sessionId)?.progress;
+  }
+
+  private phase(sessionId: string, rt: Runtime, phase: RunPhase): void {
+    if (!rt.progress || rt.progress.phase === phase) return;
+    rt.progress = { ...rt.progress, phase, since: now() };
+    this.emit({ type: "run.progress", sessionId, progress: rt.progress });
+  }
+
+  isRunning(sessionId: string): boolean {
+    return Boolean(this.runtimes.get(sessionId)?.abort);
+  }
+
+  previewUrl(sessionId: string): string | undefined {
+    return this.runtimes.get(sessionId)?.previewUrl
+      ?? this.storage.getKV<string | null>(`preview:${sessionId}`, null) ?? undefined;
+  }
+
+  async verifyPreview(sessionId: string): Promise<string | undefined> {
+    const url = this.previewUrl(sessionId);
+    if (!url) return undefined;
+    try {
+      const parsed = new URL(url);
+      if (!/^(localhost|127\.0\.0\.1)$/.test(parsed.hostname)) return url;
+      const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      if (await canConnect(port, 150)) return url;
+    } catch { return url; }
+    this.clearPreview(sessionId);
+    return undefined;
+  }
+
+  private openPreview(sessionId: string, url: string, kind: "url" | "html" = "url", taskId?: string): void {
+    const rt = this.runtimes.get(sessionId);
+    if (rt) {
+      rt.previewUrl = url;
+      if (taskId) rt.previewTaskId = taskId;
+      else {
+        try {
+          const port = Number(new URL(url).port);
+          rt.previewTaskId = rt.background.list().find((p) => p.status === "running" && p.port === port)?.id;
+        } catch { rt.previewTaskId = undefined; }
+      }
+    }
+    this.storage.setKV(`preview:${sessionId}`, url);
+    this.emit({ type: "preview.open", sessionId, url, kind });
+  }
+
+  private clearPreview(sessionId: string, taskId?: string): void {
+    const rt = this.runtimes.get(sessionId);
+    const current = rt?.previewUrl ?? this.storage.getKV<string | null>(`preview:${sessionId}`, null) ?? undefined;
+    if (!current || (taskId && rt?.previewTaskId !== taskId)) return;
+    if (rt) {
+      rt.previewUrl = undefined;
+      rt.previewTaskId = undefined;
+    }
+    this.storage.setKV(`preview:${sessionId}`, null);
+    this.emit({ type: "preview.close", sessionId });
+  }
+
+  /** Detached processes (dev servers, watchers) owned by this session. */
+  backgroundTasks(sessionId: string): Array<{
+    id: string; command: string; cwd: string; status: "running" | "exited" | "killed";
+    startedAt: number; exitCode?: number; port?: number; logPath?: string;
+  }> {
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) return [];
+    return rt.background.list().map((p) => ({
+      id: p.id, command: p.command, cwd: p.cwd, status: p.status,
+      startedAt: p.startedAt, exitCode: p.exitCode, port: p.port, logPath: p.logPath,
+    }));
+  }
+
+  backgroundStop(sessionId: string, taskId: string): boolean {
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) return false;
+    return rt.background.stop(taskId);
+  }
+
+  backgroundStart(sessionId: string, command: string): { id: string; command: string } | null {
+    const session = this.storage.getSession(sessionId);
+    const rt = session ? this.runtime(session) : undefined;
+    if (!rt || !command.trim()) return null;
+    const proc = rt.background.start(command.trim(), session!.cwd, process.env, rt.permissions.mode !== "yolo");
+    return { id: proc.id, command: proc.command };
+  }
+
+  backgroundLog(sessionId: string, taskId: string, opts: { tail?: number } = {}): string {
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) return "";
+    return rt.background.read(taskId, { tail: opts.tail ?? 80 });
+  }
+
+  steer(sessionId: string, text: string, attachments?: Attachment[]): number {
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) return 0;
+    const size = rt.steering.enqueue(text, attachments);
+    this.emit({ type: "steering.queued", sessionId, text });
+    return size;
+  }
+
+  abort(sessionId: string): void {
+    const rt = this.runtimes.get(sessionId);
+    this.cancelAsks(sessionId);
+    this.cancelApprovals(sessionId);
+    if (!rt) return;
+    rt.abort?.abort();
+    rt.advisorPending?.abort();
+    void rt.shell.interrupt();
+  }
+
+  /** The question currently waiting for this session, if any. */
+  pendingAsk(sessionId: string): (AskUserPayload & { requestId: string }) | null {
+    const requestId = this.activeAsk.get(sessionId);
+    if (!requestId) return null;
+    const record = this.pendingAsks.get(requestId);
+    if (!record) return null;
+    return { requestId, ...record.payload };
+  }
+
+  answerQuestion(requestId: string, answers: string[]): boolean {
+    return this.finishAsk(requestId, answers);
+  }
+
+  pendingApproval(sessionId: string): { requestId: string; title: string; detail: string; integration?: IntegrationId } | null {
+    for (const record of this.pendingApprovals.values()) {
+      if (record.displaySessionId === sessionId) return { requestId: record.requestId, title: record.title, detail: record.detail, integration: record.integration };
+    }
+    return null;
+  }
+
+  answerApproval(requestId: string, approved: boolean): boolean {
+    return this.finishApproval(requestId, approved);
+  }
+
+  disposeSession(sessionId: string): void {
+    this.cancelAsks(sessionId);
+    this.cancelApprovals(sessionId);
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) return;
+    rt.abort?.abort();
+    rt.manualCompact?.abort();
+    rt.advisorPending?.abort();
+    rt.shell.dispose();
+    rt.background.disposeAll();
+    this.runtimes.delete(sessionId);
+  }
+
+  dispose(): void {
+    for (const sessionId of [...this.runtimes.keys()]) this.disposeSession(sessionId);
+  }
+
+  /* ----------------------------- runtime ----------------------------- */
+
+  private runtime(session: Session): Runtime {
+    let rt = this.runtimes.get(session.id);
+    if (rt) return rt;
+    const tmpDir = join(session.cwd, ".chorux", "tmp");
+    const boundary = this.storage.getKV<CompactBoundary | null>(`compact:${session.id}`, null);
+    const rtNew: Runtime = {
+      shell: new PersistentShell(session.cwd),
+      background: new BackgroundProcesses(
+        tmpDir,
+        (port, proc) => this.openPreview(session.id, `http://localhost:${port}`, "url", proc.id),
+        (proc, chunk) => {
+          if (/(error|uncaught|failed)/i.test(chunk) && /(console|error|exception)/i.test(chunk)) {
+            this.emit({ type: "preview.console", sessionId: session.id, level: "error", text: chunk.slice(0, 2000) });
+          }
+          void proc;
+        },
+        (proc) => this.clearPreview(session.id, proc.id),
+      ),
+      fileState: new FileStateTracker(this.storage, session.id),
+      permissions: new PermissionGate((session.meta.permissions as "auto" | "ask" | "yolo" | "readonly") ?? "auto"),
+      planMode: { active: false },
+      steering: new SteeringQueue(),
+      abort: null,
+      activeTools: new Set([...CORE_NAMES, "ToolSearch", "WebSearch", "WebFetch"]),
+      previewUrl: this.storage.getKV<string | null>(`preview:${session.id}`, null) ?? undefined,
+      compactor: new Compactor(),
+      compacted: boundary ?? undefined,
+      repeatStreak: 0,
+      shadow: new ShadowGit(session.cwd),
+      checkpointCount: 0,
+      baseline: "",
+      touched: new Set<string>(),
+      pendingCommit: new Set<string>(),
+      dirtyScan: false,
+    };
+    this.runtimes.set(session.id, rtNew);
+    return rtNew;
+  }
+
+  /* ------------------------------- run ------------------------------- */
+
+  async run(sessionId: string, text: string, opts: EngineRunOptions = {}): Promise<EngineRunResult> {
+    const session = this.storage.getSession(sessionId);
+    if (!session) throw new Error(`No session ${sessionId}`);
+    const rt = this.runtime(session);
+
+    if (rt.abort) {
+      this.steer(sessionId, text, opts.attachments);
+      return { reason: "aborted" };
+    }
+
+    for (const recovered of this.operations.recover(sessionId)) {
+      this.emit({ type: "message.start", sessionId, message: recovered });
+      this.emit({ type: "message.end", sessionId, message: recovered });
+    }
+
+    rt.manualCompact?.abort();
+    if (!opts.resume) {
+      const userMessage: ChatMessage = {
+        id: id("msg"), sessionId, role: "user", createdAt: now(),
+        parts: [
+          { type: "text", text },
+          ...(opts.attachments ?? []).map((a) => ({ type: "attachment" as const, attachment: a })),
+        ],
+        meta: { kind: "user", ...(opts.hiddenPrompt ? { hidden: true } : {}) },
+      };
+      this.storage.appendMessage(userMessage);
+      if (!opts.hiddenPrompt) {
+        this.emit({ type: "message.start", sessionId, message: userMessage });
+        this.emit({ type: "message.end", sessionId, message: userMessage });
+      }
+    }
+
+    let effort = resolveEffort(opts.effort ?? session.effort, text);
+    const abort = new AbortController();
+    const external = opts.signal;
+    const onExternalAbort = () => abort.abort();
+    if (external) {
+      if (external.aborted) abort.abort();
+      else external.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    rt.abort = abort;
+    rt.repeatStreak = 0;
+    rt.lastCallKey = undefined;
+    const turn = this.storage.assistantMessageCount(sessionId) + 1;
+    // Main-agent runs extend their own budget: a long task must never die at
+    // an arbitrary step count. Explicit budgets (subagents, goals) stay fixed.
+    const explicitBudget = opts.maxTurns;
+    let maxTurns = explicitBudget ?? this.deps.maxTurns ?? 120;
+    const hardMaxTurns = explicitBudget ?? 500;
+    const toolNamesUsed = new Set<string>();
+    let reason: EngineRunResult["reason"] = "done";
+    let runError: string | undefined;
+    let runFailure: RuntimeFailure | undefined;
+
+    const runStarted = now();
+    const metrics: NonNullable<Runtime["metrics"]> = {
+      contextMs: 0, retryCount: 0, retryWaitMs: 0, checkpointMs: 0, files: [], checks: [],
+    };
+    rt.metrics = metrics;
+    const startingUsage = this.storage.sessionUsage(sessionId);
+    const previousWork = opts.workId ? readWork(this.storage, sessionId) : null;
+    const work = session.meta?.hidden ? null : previousWork && previousWork.id === opts.workId
+      ? previousWork : beginWork(this.storage, sessionId, opts.workKind ?? "chat", opts.workObjective ?? text);
+    rt.workId = work?.id;
+    const recipe = opts.recipe ?? (work?.recipe && PROJECT_RECIPES.find((item) => item.id === work.recipe?.id && item.version === work.recipe.version));
+    const recipeRef = recipe && { id: recipe.id, version: recipe.version, owner: recipe.owner };
+    const runTools = opts.allowedTools ?? (recipe
+      ? ["Read", "Glob", "Grep", "RepoMap", "Bash", "Browser", "Workflow", "ToolSearch", "UpdatePlan"] : undefined);
+    const allowedTools = runTools ? new Set(runTools) : undefined;
+    const recipeNeeds = (value: WorkRun | null) => {
+      if (!recipe || !value) return undefined;
+      if (recipe.evidence === "project_check") return currentCheckEvidence(value).some((entry) => entry.status === "passed")
+        ? undefined : "This recipe requires a passing local project check.";
+      return value.evidence.some((entry) => entry.id === "independent-review"
+        && (entry.reviewVerdict === "pass" || entry.reviewVerdict === "findings") && evidenceFreshness(entry, value) === "current")
+        ? undefined : "This recipe requires a current independent review.";
+    };
+    const accounting = new RunAccounting(this.storage, sessionId, () => {
+      const projectLimit = this.deps.projectPolicy?.(session)?.runTokenLimit;
+      return opts.tokenBudget === undefined ? projectLimit : Math.min(projectLimit ?? Infinity, opts.tokenBudget);
+    }, work?.id, () => opts.costBudget);
+    const profile = !session.meta?.hidden ? projectProfile(this.storage, session.cwd) : null;
+    const profileContext = profile && (profile.commands.length || profile.files.length)
+      ? "\n\n## Project profile\n"
+        + (profile.commands.length ? "Available commands: " + profile.commands.join(", ") + "\n" : "")
+        + (profile.files.length ? "Recently changed files to inspect if relevant: " + profile.files.join(", ") + "\n" : "")
+        + (profile.checks.length ? "Checks observed on earlier work: " + profile.checks.join(", ") : "")
+      : "";
+    rt.failedChecks = new Map();
+    if (work) {
+      const versions = Object.fromEntries(Object.keys(work.fileVersions ?? {}).map((path) => [path, fileVersion(session.cwd, path)]));
+      const changed = Object.entries(versions).some(([path, version]) => work.fileVersions?.[path] !== version);
+      this.updateWork(sessionId, rt, {
+        state: "running", ...(recipeRef ? { recipe: recipeRef } : {}), detail: changed ? "Files changed since the last checkpoint. Revalidate prior checks." : undefined,
+        ...(changed ? { revision: work.revision + 1, fileVersions: versions } : {}),
+      });
+    }
+    if (work?.steps.length || text.length >= 40 || recipe || opts.verifyCompletion || opts.workKind === "goal") rt.activeTools.add("UpdatePlan");
+    else rt.activeTools.delete("UpdatePlan");
+    const configuredProvider = opts.provider ?? this.deps.providerForSession?.(session) ?? this.deps.provider;
+    let fallback: { provider: LlmProvider; connection?: string; connectionId?: string } | undefined;
+    let recoveryProvider: LlmProvider | undefined;
+    let recoveryConnection: string | undefined;
+    let recoveryReason: string | undefined;
+    const checks = new Map<string, RunCheck>();
+    rt.checks = checks;
+    rt.reviewedRevisions = new Set();
+    rt.shellBaseline = undefined;
+    let continuationCount = 0;
+    let lastContinuationState: string | undefined;
+    let lastModel: string | undefined;
+    const hooks: RunHookResult[] = [];
+    let workflow: Awaited<ReturnType<typeof loadRunHooks>>;
+    rt.progress = { phase: "preparing", startedAt: runStarted, since: runStarted };
+    this.emit({ type: "turn.start", sessionId, turn });
+    this.emit({ type: "run.progress", sessionId, progress: rt.progress });
+    this.storage.setKV(`suggestions:${sessionId}`, []);
+    this.emit({ type: "suggestions", sessionId, suggestions: [] });
+    try {
+      if (work?.recipe && !recipe) throw new RunHookBlocked("The pinned recipe version is unavailable. Start the current recipe as a new run.");
+      if (!session.meta?.hidden) {
+        try { workflow = await loadRunHooks(session.cwd, abort.signal); }
+        catch (error) {
+          const detail = error instanceof RunHookBlocked ? error.message : "Could not read the workspace workflow file.";
+          hooks.push({ id: "configuration", phase: "pre", version: 1, outcome: "failed", detail });
+          throw new RunHookBlocked(detail);
+        }
+        if (workflow) {
+          hooks.push(...await evaluateRunHooks(workflow, "pre", undefined, abort.signal));
+          const blocked = hooks.find((result) => result.outcome !== "passed");
+          if (blocked) throw new RunHookBlocked(blocked.detail);
+        }
+      }
+      if (previousWork && evidenceNeedsRefresh(previousWork)) await this.refreshRunEvidence(session, rt, abort.signal);
+      const skillCatalog = await this.deps.listSkills?.(session);
+      if (this.deps.projectPolicy?.(session)?.externalTools !== false) await this.deps.prepareIntegrations?.(session);
+      const mcp = this.deps.mcpForSession?.(session) ?? this.deps.mcp;
+      for (let iteration = 0; iteration < maxTurns; iteration++) {
+        if (abort.signal.aborted) { reason = "aborted"; break; }
+
+        // h2A: inject anything the user typed while we were working.
+        for (const steering of rt.steering.drain()) {
+          const parts: ChatMessage["parts"] = [
+            ...(steering.text ? [{ type: "text" as const, text: steering.text }] : []),
+            ...(steering.attachments ?? []).map((a) => ({ type: "attachment" as const, attachment: a })),
+          ];
+          const m: ChatMessage = {
+            id: id("msg"), sessionId, role: "user", createdAt: now(),
+            parts, meta: { kind: "steering" },
+          };
+          this.storage.appendMessage(m);
+          const current = rt.workId ? readWork(this.storage, sessionId) : null;
+          if (current && steering.text) this.updateWork(sessionId, rt, { objective: (current.objective + "\n→ " + steering.text).slice(-8000) });
+          this.emit({ type: "message.start", sessionId, message: m });
+          this.emit({ type: "message.end", sessionId, message: m });
+        }
+
+        this.phase(sessionId, rt, "preparing");
+        const preparationStarted = performance.now();
+        const history = this.loadHistory(sessionId, rt);
+        const through = this.storage.lastMessageId(sessionId);
+        const plan = this.storage.getKV<{ plan: string } | null>(`plan:${sessionId}`, null)?.plan;
+        const goal = this.storage.activeGoal(sessionId);
+        const currentWork = rt.workId ? readWork(this.storage, sessionId) : null;
+        const dynamicBase = buildDynamicPrompt({
+          session, storage: this.storage, registry: this.registry,
+          mcpStubs: mcp?.stubs().map((s) => ({ name: s.name, server: s.server, description: s.description })),
+          plan, goal, previewUrl: rt.previewUrl, skillCatalog, contextWindow: this.windowFor(session),
+        });
+        const livePlan = currentWork?.steps.length
+          ? "\n\n## Live work plan\n" + currentWork.steps.map((step) =>
+              `${step.status} ${step.id}: ${step.title}${step.criterion ? " · " + step.criterion : ""}`).join("\n")
+          : "";
+        const affected = profile && currentWork?.files.length ? affectedProjectChecks(profile, currentWork.files) : [];
+        const scopedChecks = affected.length ? "\n\n## Verification targets for touched files\n"
+          + affected.map((check) => `${check.cwd} → ${check.command}`).join("\n") : "";
+        const recipeContext = recipe ? `\n\n## ${recipe.title} v${recipe.version}\n${recipe.instructions}` : "";
+        const dynamic = dynamicBase + profileContext + livePlan + scopedChecks + recipeContext + (opts.systemContext
+          ? `\n\n## Injected harness context (trusted)\n${opts.systemContext.slice(0, 60_000)}` : "");
+
+        const assistantMessage: ChatMessage = {
+          id: id("msg"), sessionId, role: "assistant", createdAt: now(), parts: [], turn,
+        };
+        const toolCalls: PendingToolCall[] = [];
+        let textBuffer = "";
+        let sawAnything = false;
+        let streamFailed = false;
+        let nativeParts: Extract<LlmStreamEvent, { type: "native_parts" }>["parts"] | undefined;
+
+        const repeatedCheck = [...(rt.failedChecks?.values() ?? [])].some((count) => count >= 2);
+        if (!recoveryReason && !opts.provider && rt.workId && repeatedCheck
+            && ((opts.effort ?? session.effort) === "auto" || opts.verifyCompletion)) {
+          const routed = this.deps.recoveryProvider?.(session, rt.contextTokens ?? 0);
+          recoveryProvider = routed?.provider;
+          recoveryConnection = routed?.connection;
+          recoveryReason = "The same verification failed twice";
+          if (effort === "standard") effort = "high";
+        }
+        const activeProvider = recoveryProvider ?? fallback?.provider ?? configuredProvider;
+        const activeConnection = recoveryProvider ? recoveryConnection : fallback?.connection;
+        const compactTools = activeProvider.profile?.toolProfile === "compact";
+        const supportsTask = !compactTools || opts.allowedTools?.includes("Task");
+        const toolDefs = this.toolDefs(rt, runTools, mcp).filter(({ name }) => name !== "Task" || supportsTask);
+        const dispatchedTools = compactTools ? new Set(toolDefs.map(({ name }) => name)) : allowedTools;
+        const thinkingBudget = effort === "standard" ? 0 : EFFORT_BUDGETS[effort];
+        let usedProvider = activeProvider;
+        let usedConnection = activeConnection;
+        let usedConnectionId = recoveryProvider ? undefined : fallback?.connectionId;
+        let terminal: string | undefined;
+        const traceModel = (provider: LlmProvider, connection?: string) => {
+          const key = JSON.stringify([provider.id, provider.profile?.scope, provider.model, effort, connection, recoveryReason]);
+          if (key === lastModel) return;
+          this.deps.onModel?.(session, provider, effort, connection, recoveryReason);
+          lastModel = key;
+        };
+        traceModel(activeProvider, activeConnection);
+        const window = Math.min(this.windowFor(session), activeProvider.profile?.contextWindow ?? Infinity);
+        const autoAt = autoCompactAt(Math.min(window, activeProvider.profile?.maxInput ?? Infinity), this.deps.maxTokens);
+        const systemStatic = compactTools ? COMPACT_SYSTEM_PROMPT : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
+        const systemDynamic = dynamic + (recoveryReason
+          ? "\n\nA check is repeating the same failure. Try a different diagnosis using the latest observed evidence." : "");
+        const overhead = contextTextTokens(systemStatic) + contextTextTokens(systemDynamic) + contextTextTokens(JSON.stringify(toolDefs));
+        const compacted = await rt.compactor.prepare(history, this.compactContext(session, rt),
+          this.summarizer(session, activeProvider, abort.signal, undefined, accounting),
+          { window, overhead, autoAt }, this.legacyHistory(sessionId, rt));
+        if (abort.signal.aborted) { reason = "aborted"; break; }
+        rt.contextTokens = compacted.after;
+        rt.contextAt = now();
+        this.saveContext(sessionId, { tokens: compacted.after, at: rt.contextAt, window, autoAt, through });
+        if (compacted.layer === "auto" && through) this.saveCompaction(sessionId, rt, compacted, "auto", through);
+        const preparedMessages = this.toLlmMessages(compacted.messages);
+        const catalogOutput = activeProvider.profile?.maxOutput;
+        const outputCap = catalogOutput && activeProvider.profile?.toolProfile !== "compact"
+          ? Math.max(1, Math.min(catalogOutput, window - compacted.after))
+          : catalogOutput;
+        const modelOutputLimit = accounting.availableOutput(compacted.after,
+          outputCap ? Math.min(outputCap, this.deps.maxTokens ?? outputCap) : this.deps.maxTokens);
+        const limitedThinking = Math.min(thinkingBudget, (modelOutputLimit ?? Infinity) - 1);
+        metrics.contextMs += performance.now() - preparationStarted;
+        assistantMessage.createdAt = now();
+        this.emit({ type: "message.start", sessionId, message: assistantMessage });
+        const envRetryBase = Number(process.env.CHORUX_RETRY_BASE_MS);
+        const retryBaseMs = this.deps.retryBaseMs ?? (Number.isFinite(envRetryBase) && envRetryBase >= 0 ? envRetryBase : 15_000);
+        const maxTurnRetries = 5;
+        let turnRetries = 0;
+        let repairHint = "";
+
+        while (true) {
+          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 300_000))]);
+          const providerStarted = performance.now();
+          let hasUsage = false;
+          let usageChecked = false;
+          textBuffer = "";
+          assistantMessage.parts = [];
+          toolCalls.length = 0;
+          nativeParts = undefined;
+          terminal = undefined;
+          sawAnything = false;
+          streamFailed = false;
+          this.phase(sessionId, rt, "provider");
+          try {
+            accounting.guardAttempt(compacted.after + contextTextTokens(repairHint), modelOutputLimit);
+            const stream = activeProvider.stream({
+              systemStatic,
+              systemDynamic: systemDynamic + repairHint,
+              messages: preparedMessages,
+              tools: toolDefs,
+              effort,
+              chatGptReasoning: !recoveryProvider && !fallback && isReasoningLevel(session.meta?.chatGptReasoning)
+                ? session.meta.chatGptReasoning : undefined,
+              thinkingBudget: limitedThinking >= 1024 ? limitedThinking : 0,
+              maxTokens: modelOutputLimit,
+              signal,
+              sessionId,
+              promptCacheKey: `${sessionId}:${activeProvider.model}`,
+              onReasoning: (reasoning) => {
+                this.deps.onModel?.(session, usedProvider, effort, usedConnection ?? recoveryConnection, recoveryReason, reasoning);
+              },
+              onRetry: (info) => {
+                turnRetries = Math.max(turnRetries + 1, info.attempt);
+                metrics.retryCount++;
+                metrics.retryWaitMs += info.waitMs;
+                this.phase(sessionId, rt, "retrying");
+                this.emit({ type: "provider.retry", sessionId, ...info });
+              },
+              onRateLimit: (info: ProviderRateLimitInfo) => {
+                const providerId = usedConnectionId ?? (typeof session.meta?.providerId === "string" ? session.meta.providerId : activeProvider.id);
+                this.storage.setKV(`ratelimit:${providerId}`, { info, receivedAt: now() });
+                this.emit({ type: "provider.rateLimit", sessionId, providerId, info });
+              },
+              onProviderAttempt: (provider, label, connectionId) => {
+                accounting.guardAttempt(compacted.after, modelOutputLimit);
+                traceModel(provider, label);
+                usedProvider = provider;
+                usedConnection = label;
+                usedConnectionId = connectionId;
+              },
+              onDegraded: (info) => this.emit({ type: "provider.degraded", sessionId, ...info }),
+            });
+            for await (const ev of stream) {
+              if (abort.signal.aborted) break;
+              if (ev.type === "text_delta" || ev.type === "thinking_delta" || ev.type === "tool_call") {
+                metrics.firstEventMs ??= Math.round(performance.now() - providerStarted);
+              }
+              switch (ev.type) {
+                case "progress":
+                  sawAnything = true;
+                  this.emit({ type: "provider.activity", sessionId });
+                  break;
+                case "text_delta":
+                  metrics.firstTokenMs ??= Math.round(performance.now() - providerStarted);
+                  if (ev.text.trim()) metrics.firstVisibleMs ??= now() - runStarted;
+                  this.phase(sessionId, rt, "responding");
+                  textBuffer += ev.text;
+                  sawAnything = true;
+                  this.emit({ type: "message.delta", sessionId, messageId: assistantMessage.id, text: ev.text });
+                  break;
+                case "thinking_delta": {
+                  this.phase(sessionId, rt, "thinking");
+                  const last = assistantMessage.parts.at(-1);
+                  if (last?.type === "thinking" && !last.signature) last.text += ev.text;
+                  else assistantMessage.parts.push({ type: "thinking", text: ev.text, providerScope: usedProvider.profile?.scope });
+                  sawAnything = true;
+                  this.emit({ type: "message.thinking", sessionId, messageId: assistantMessage.id, text: ev.text });
+                  break;
+                }
+                case "thinking_signature": {
+                  const thinkingPart = [...assistantMessage.parts].reverse().find((p) => p.type === "thinking");
+                  if (thinkingPart?.type === "thinking" && !thinkingPart.signature) thinkingPart.signature = ev.signature;
+                  else if (ev.signature.startsWith(CHATGPT_REASONING_SIGNATURE)) {
+                    assistantMessage.parts.push({ type: "thinking", text: "", signature: ev.signature, providerScope: usedProvider.profile?.scope });
+                  }
+                  break;
+                }
+                case "native_parts":
+                  nativeParts = ev.parts;
+                  break;
+                case "tool_call":
+                  toolCalls.push({ id: ev.id, name: ev.name, input: ev.input, fingerprint: sha256(stableStringify(ev.input)) });
+                  sawAnything = true;
+                  break;
+                case "usage": {
+                  const providerId = usedConnectionId ?? (typeof session.meta?.providerId === "string" ? session.meta.providerId : activeProvider.id);
+                  accounting.receipt(usedProvider, providerId, ev);
+                  hasUsage = true;
+                  const realContext = ev.contextTokens ?? (ev.inputTokens + (ev.cachedTokens ?? 0));
+                  rt.contextTokens = realContext;
+                  rt.contextAt = now();
+                  if (realContext > 0) this.saveContext(sessionId, { tokens: realContext, at: rt.contextAt, window, autoAt, through });
+                  break;
+                }
+                case "done":
+                  terminal = ev.stopReason;
+                  break;
+              }
+            }
+            abort.signal.throwIfAborted();
+            if (!hasUsage) accounting.missing(compacted.after, modelOutputLimit);
+            usageChecked = true;
+            if (toolCalls.length) accounting.availableOutput(0);
+            if (!terminal || ["length", "max_tokens", "incomplete", "content_filter"].includes(terminal)) {
+              throw new ProviderFailure(terminal === "content_filter" ? "rejected" : "partial_response", terminal
+                ? `The model stopped before completing this turn (${terminal}).`
+                : "The model connection closed before completing this turn.");
+            }
+            if (new Set(toolCalls.map((call) => call.id)).size !== toolCalls.length) {
+              throw new ProviderFailure("invalid_response", "The model returned duplicate tool call IDs in the same batch.");
+            }
+            if (!recoveryProvider && !fallback && usedProvider !== activeProvider && usedProvider.profile?.scope !== activeProvider.profile?.scope) {
+              fallback = { provider: usedProvider, connection: usedConnection, connectionId: usedConnectionId };
+            }
+            break;
+          } catch (err) {
+            if (sawAnything && !hasUsage && !usageChecked) accounting.missing(compacted.after, modelOutputLimit);
+            toolCalls.length = 0;
+            if (err instanceof MalformedToolArguments && usedProvider.profile?.toolProfile === "compact"
+                && !metrics.toolRepairCount && !abort.signal.aborted) {
+              metrics.toolRepairCount = 1;
+              repairHint = "\n\nThe previous tool batch was discarded without running any tools. Retry only the next necessary tool with one complete JSON arguments object.";
+              assistantMessage.parts = [];
+              this.emit({ type: "message.start", sessionId, message: assistantMessage });
+              continue;
+            }
+            const failure = normalizeProviderFailure(err, signal);
+            const canRetryStream = !abort.signal.aborted
+              && turnRetries < maxTurnRetries
+              && err instanceof ProviderFailure
+              && (
+                failure.code === "rate_limit"
+                || failure.code === "unavailable"
+                || failure.code === "timeout"
+                || (failure.code === "partial_response" && (!terminal || terminal === "incomplete"))
+              );
+            if (canRetryStream) {
+              const waitMs = Math.min(240_000, retryBaseMs * 2 ** turnRetries);
+              turnRetries++;
+              metrics.retryCount++;
+              metrics.retryWaitMs += waitMs;
+              this.phase(sessionId, rt, "retrying");
+              this.emit({ type: "provider.retry", sessionId, attempt: turnRetries, attempts: maxTurnRetries, waitMs, status: failure.status, reason: failure.message });
+              if (waitMs > 0) {
+                await new Promise<void>((resolveWait) => {
+                  const timer = setTimeout(() => {
+                    abort.signal.removeEventListener("abort", onAbort);
+                    resolveWait();
+                  }, waitMs);
+                  const onAbort = () => { clearTimeout(timer); resolveWait(); };
+                  abort.signal.addEventListener("abort", onAbort, { once: true });
+                });
+              }
+              if (!abort.signal.aborted) {
+                assistantMessage.parts = [];
+                this.emit({ type: "message.start", sessionId, message: assistantMessage });
+                continue;
+              }
+            }
+            streamFailed = true;
+            if (!abort.signal.aborted) {
+              const message = failure.message;
+              const id = usedConnectionId ?? (typeof session.meta?.providerId === "string" ? session.meta.providerId : undefined);
+              runError = message;
+              runFailure = failure.details(id);
+              this.emit({ type: "error", sessionId, message: `Model stream failed: ${message}`, failure: runFailure });
+              const heading = usedProvider.id === "chatgpt" ? "ChatGPT connection error" : "Provider error";
+              textBuffer += `${textBuffer ? "\n\n" : ""}**${heading}**\n\n${message}`;
+              sawAnything = true;
+              reason = "error";
+            } else {
+              reason = "aborted";
+              runFailure = new ProviderFailure("cancelled", "The model request was cancelled.").details(usedConnectionId);
+            }
+            break;
+          }
+        }
+
+        if (!streamFailed && nativeParts) {
+          assistantMessage.parts = nativeParts;
+        } else {
+          if (textBuffer) assistantMessage.parts.push({ type: "text", text: textBuffer });
+          for (const tc of toolCalls) {
+            assistantMessage.parts.push({ type: "tool_call", id: tc.id, name: tc.name, input: tc.input });
+          }
+        }
+
+        if (!sawAnything) {
+          this.emit({ type: "message.end", sessionId, message: assistantMessage });
+          if (streamFailed) break;
+          this.emit({ type: "error", sessionId, message: "The model returned an empty response." });
+          runError = "The model returned an empty response.";
+          reason = "error";
+          break;
+        }
+
+        // Leave a visible trail when the turn ends but a dev server it started
+        // is still alive: the user must never wonder whether work is finished.
+        const stillRunning = rt.background.list().filter((p) => p.status === "running");
+        if (!toolCalls.length && stillRunning.length) {
+          const list = stillRunning
+            .map((p) => `\`${p.command}\`${p.port ? ` on :${p.port}` : ""}`)
+            .slice(0, 4)
+            .join(", ");
+          assistantMessage.parts.push({
+            type: "text",
+            text: `\n\n_Still running in the background: ${list}. Stop it from the Background panel, or leave it up to keep the preview alive._`,
+          });
+        }
+
+        if (toolCalls.length) this.operations.enqueue(assistantMessage, toolCalls);
+        else this.storage.appendMessage(assistantMessage);
+        this.emit({ type: "message.end", sessionId, message: assistantMessage });
+        if (streamFailed) break;
+
+        if (!toolCalls.length) {
+          const saved = await this.refreshRunEvidence(session, rt, abort.signal);
+          const pending = saved?.steps.filter((step) => step.status === "pending" || step.status === "in_progress") ?? [];
+          const current = saved ? currentCheckEvidence(saved) : [];
+          const requiresEvidence = Boolean(saved && needsPassingProjectCheck(saved) && !current.some((entry) => entry.status === "passed"));
+          const missingRecipeEvidence = recipeNeeds(saved);
+          const continuationState = JSON.stringify([
+            saved?.revision, pending.map((step) => step.id), [...checks].map(([command, check]) => [command, check.passed]),
+          ]);
+          if (reason === "done" && !abort.signal.aborted && !rt.planMode.active
+              && continuationCount < (saved?.steps.length ? 3 : 1) && continuationState !== lastContinuationState
+              && iteration + 1 < maxTurns && ((opts.verifyCompletion ?? !opts.suppressSuggestions)
+                || recipe || workflow?.rules.post?.some((rule) => rule.check === "verified_changes"))
+              && (metrics.files.length > 0 || pending.length > 0 || requiresEvidence || missingRecipeEvidence || current.some((entry) => entry.status === "failed"))) {
+            const failedChecks = [...checks].filter(([key, check]) => !check.passed
+              && (!saved || current.some((entry) => entry.id === key && entry.status === "failed"))).map(([, check]) => check.kind);
+            if (failedChecks.length || pending.length || requiresEvidence || missingRecipeEvidence || (opts.verifyCompletion && checks.size === 0)) {
+              continuationCount++;
+              lastContinuationState = continuationState;
+              this.storage.appendMessage({
+                id: id("msg"), sessionId, role: "user", createdAt: now(), turn,
+                parts: [{ type: "text", text: failedChecks.length
+                  ? "The latest recorded project checks failed: " + failedChecks.slice(0, 4).join(" | ").slice(0, 1600)
+                    + ". Inspect the existing results, fix failures in scope and rerun the relevant checks. If blocked, state exactly what remains."
+                  : pending.length
+                    ? "The plan still has unfinished steps: " + pending.map((step) => step.title).join("; ").slice(0, 1200)
+                      + ". Continue where possible, update the live plan, and report concrete blockers."
+                    : missingRecipeEvidence
+                      ? missingRecipeEvidence + " Use the available tools to collect the evidence, or explain the concrete blocker."
+                      : "This run edited files without a recorded project check. Run the smallest relevant existing check, fix failures in scope, and report the evidence or the blocker." }],
+                meta: { kind: "verification", hidden: true },
+              });
+              continue;
+            }
+          }
+          const changedFiles = safeFiles(rt);
+          const worthSuggesting = changedFiles.length > 0 || Boolean(rt.previewUrl);
+          if (!opts.suppressSuggestions && worthSuggesting) {
+            const suggestions = generateSuggestions({
+              sessionId, cwd: session.cwd,
+              toolNames: [...toolNamesUsed], changedFiles,
+              previewUrl: rt.previewUrl,
+              hasGit: existsSync(join(session.cwd, ".git")),
+            });
+            for (const s of suggestions) this.storage.setKV(`suggestion:${sessionId}:${s.id}`, s);
+            this.storage.setKV(`suggestions:${sessionId}`, suggestions);
+            this.emit({ type: "suggestions", sessionId, suggestions });
+          }
+          break;
+        }
+
+        const ctx = this.toolContext(session, rt, abort.signal);
+        ctx.recipe = recipeRef;
+        const { results, loaded } = await this.executeCalls(toolCalls, assistantMessage.id, ctx, rt, session, turn, dispatchedTools);
+        for (const n of loaded) rt.activeTools.add(n);
+        for (const r of results) toolNamesUsed.add(r.name);
+
+        const byCall = new Map(results.map((part) => [part.id, part]));
+        const toolMessage: ChatMessage = {
+          id: id("msg"), sessionId, role: "user", createdAt: now(),
+          parts: toolCalls.map((call) => byCall.get(call.id) ?? {
+            type: "tool_result", id: call.id, name: call.name, isError: true,
+            content: "The run was stopped before this tool was dispatched.",
+          }),
+          turn, meta: { kind: "tool_results", turn },
+        };
+        this.operations.deliver(assistantMessage.id, toolMessage);
+        const updatedWork = rt.workId ? readWork(this.storage, sessionId) : null;
+        if (updatedWork?.evidence.some((entry) => !entry.messageId && results.some((result) => result.id === entry.toolCallId))) {
+          this.updateWork(sessionId, rt, { evidence: updatedWork.evidence.map((entry) =>
+            !entry.messageId && results.some((result) => result.id === entry.toolCallId) ? { ...entry, messageId: toolMessage.id } : entry) });
+        }
+        this.emit({ type: "message.start", sessionId, message: toolMessage });
+        this.emit({ type: "message.end", sessionId, message: toolMessage });
+
+        if (iteration === maxTurns - 1) {
+          // Keep going while the agent is visibly working. The hard ceiling is
+          // a runaway guard, not a task boundary.
+          if (!explicitBudget && maxTurns < hardMaxTurns) {
+            maxTurns = Math.min(hardMaxTurns, maxTurns + 100);
+          } else {
+            reason = "max_turns";
+          }
+        }
+      }
+
+      // A budget stop must be visible: otherwise the chat just ends mid-work.
+      if (reason === "max_turns" && !opts.suppressSuggestions) {
+        const note: ChatMessage = {
+          id: id("msg"), sessionId, role: "assistant", createdAt: now(), turn,
+          parts: [{
+            type: "text",
+            text: `**Safety ceiling reached** (${maxTurns} steps in one run). This is the runaway guard, not a task boundary — send “продолжай” and it picks up exactly here.`,
+          }],
+        };
+        this.storage.appendMessage(note);
+        this.emit({ type: "message.start", sessionId, message: note });
+        this.emit({ type: "message.end", sessionId, message: note });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (abort.signal.aborted) reason = "aborted";
+      else {
+        reason = "error";
+        runError = message;
+        if (err instanceof ProviderFailure) runFailure = err.details();
+        if (err instanceof RunHookBlocked) runFailure = toolFailure("policy_blocked");
+        this.emit({ type: "error", sessionId, message, failure: runFailure });
+      }
+    } finally {
+      if (abort.signal.aborted) reason = "aborted";
+      if (workflow && reason === "done") {
+        const current = rt.workId ? readWork(this.storage, sessionId) : null;
+        const post = await evaluateRunHooks(workflow, "post", current, abort.signal);
+        hooks.push(...post);
+        const blocked = post.find((result) => result.outcome !== "passed");
+        if (abort.signal.aborted) reason = "aborted";
+        else if (blocked) {
+          reason = "error";
+          runError = blocked.detail;
+          runFailure = toolFailure("policy_blocked");
+          this.emit({ type: "error", sessionId, message: runError, failure: runFailure });
+        }
+      }
+      if (workflow && reason === "aborted") hooks.push(...await evaluateRunHooks(workflow, "cancel"));
+      external?.removeEventListener("abort", onExternalAbort);
+      this.cancelAsks(sessionId);
+      this.cancelApprovals(sessionId);
+      rt.abort = null;
+      rt.progress = undefined;
+      rt.metrics = undefined;
+      rt.checks = undefined;
+      rt.failedChecks = undefined;
+      const finalWork = rt.workId ? readWork(this.storage, sessionId) : null;
+      if (finalWork) {
+        const usage = this.storage.sessionUsage(sessionId);
+        const incomplete = finalWork.steps.some((step) => step.status !== "completed");
+        const latest = currentCheckEvidence(finalWork);
+        const verified = latest.some((entry) => entry.status === "passed");
+        const pendingChecks = latest.some((entry) => entry.status !== "passed");
+        const missingChecks = needsPassingProjectCheck(finalWork) && !verified;
+        const missingRecipeEvidence = recipeNeeds(finalWork);
+        const blocked = reason !== "done" || incomplete || pendingChecks || missingChecks || Boolean(missingRecipeEvidence);
+        const state: WorkState = opts.keepWorkOpen && reason === "done" ? "running"
+          : reason === "aborted" ? "stopped" : blocked ? "blocked" : verified ? "verified" : "done";
+        const detail = state !== "blocked" ? undefined : runError ?? missingRecipeEvidence
+          ?? (incomplete ? "The plan has unfinished steps."
+            : reason === "max_turns" ? "The run reached its step limit."
+            : pendingChecks ? "Review the recorded check results." : "Project changes still need a passing check.");
+        this.updateWork(sessionId, rt, {
+          state, detail,
+          tokens: Math.max(0, usage.tokensIn + usage.tokensOut - (finalWork.usageAtStart?.tokens
+            ?? startingUsage.tokensIn + startingUsage.tokensOut - (finalWork.tokens ?? 0))),
+          costUsd: Math.max(0, usage.costUsd - (finalWork.usageAtStart?.costUsd
+            ?? startingUsage.costUsd - (finalWork.costUsd ?? 0))),
+        });
+      }
+      const learnedWork = rt.workId ? readWork(this.storage, sessionId) : null;
+      if (learnedWork) learnProjectProfile(this.storage, session.cwd, learnedWork);
+      rt.workId = undefined;
+      metrics.checks = [...checks.values()];
+      const finishedAt = now();
+      const summary: RunSummary = {
+        ...metrics, contextMs: Math.round(metrics.contextMs), checkpointMs: Math.round(metrics.checkpointMs),
+        reason, finishedAt, durationMs: finishedAt - runStarted, failure: runFailure, usage: accounting.summary(),
+        ...(hooks.length ? { hooks } : {}), ...(recipeRef ? { recipe: recipeRef } : {}),
+      };
+      this.storage.setKV(`run-summary:${sessionId}`, summary);
+      this.emit({ type: "run.summary", sessionId, summary });
+      this.emit({ type: "turn.end", sessionId, turn, reason });
+      this.storage.touchSession(sessionId);
+    }
+    return { reason, error: runError, failure: runFailure };
+  }
+
+  private updateWork(sessionId: string, rt: Runtime, patch: Partial<WorkRun>): void {
+    if (!rt.workId) return;
+    const work = changeWork(this.storage, sessionId, rt.workId, patch);
+    if (work) this.emit({ type: "work.updated", sessionId, work });
+  }
+
+  private async refreshRunEvidence(session: Session, rt: Runtime, signal: AbortSignal): Promise<WorkRun | null> {
+    const work = rt.workId ? readWork(this.storage, session.id) : null;
+    if (!work || signal.aborted || (!evidenceNeedsRefresh(work) && !rt.shellBaseline)) return work;
+    const basis = await captureEvidenceBasis(session.cwd, signal) ?? null;
+    if (signal.aborted) return work;
+    const workspaceChanged = work.workspaceChanged || Boolean(basis && rt.shellBaseline && basis.digest !== rt.shellBaseline.digest);
+    if ((work.evidenceBasis !== basis && !sameEvidenceBasis(work.evidenceBasis, basis)) || workspaceChanged !== Boolean(work.workspaceChanged)) {
+      const outdated = Boolean(work.evidenceBasis && basis && !sameEvidenceBasis(work.evidenceBasis, basis));
+      this.updateWork(session.id, rt, {
+        evidenceBasis: basis, workspaceChanged,
+        ...(outdated ? { detail: "The project or environment changed. Refresh the prior checks." } : {}),
+      });
+    }
+    return readWork(this.storage, session.id);
+  }
+
+  private loadHistory(sessionId: string, rt?: Runtime): ChatMessage[] {
+    const boundary = rt?.compacted ?? this.storage.getKV<CompactBoundary | null>(`compact:${sessionId}`, null);
+    if (boundary) {
+      const tail = boundary.through
+        ? this.storage.listMessagesAfter(sessionId, boundary.through)
+        : this.storage.listMessagesSince(sessionId, boundary.at);
+      if (tail) return [...boundary.messages, ...tail];
+    }
+    return this.storage.listMessages(sessionId, -1);
+  }
+
+  private legacyHistory(sessionId: string, rt: Runtime): (() => ChatMessage[]) | undefined {
+    if (rt.compacted && !rt.compacted.through) return () => this.storage.listMessages(sessionId, -1);
+  }
+
+  private saveContext(sessionId: string, snapshot: ContextSnapshot): void {
+    this.storage.setKV(`context:${sessionId}`, snapshot);
+  }
+
+  /** Tokens currently in the model context, and the model's real window. */
+  contextReport(sessionId: string, cachedOnly = false) {
+    const session = this.storage.getSession(sessionId);
+    if (!session) return null;
+    const rt = this.runtimes.get(sessionId);
+    const provider = this.deps.providerForSession?.(session) ?? this.deps.provider;
+    const model = session.model ?? provider.model;
+    const window = this.windowFor(session);
+    const base = this.storage.getKV<ContextSnapshot | null>(`context:${sessionId}`, null);
+    const boundary = rt?.compacted ?? this.storage.getKV<CompactBoundary | null>(`compact:${sessionId}`, null);
+    const tail = base?.through ? this.storage.listMessagesAfter(sessionId, base.through) : null;
+    const hasBase = base && Number.isFinite(base.tokens) && base.window === window && (!base.through || tail);
+    if (!hasBase && cachedOnly) return null;
+    const tokens = hasBase
+      ? base.tokens + totalTokens(tail ?? this.storage.listMessagesSince(sessionId, base.at))
+      : totalTokens(this.loadHistory(sessionId, rt));
+    const autoAt = Math.min(hasBase ? base.autoAt ?? Infinity : Infinity,
+      autoCompactAt(Math.min(window, provider.profile?.maxInput ?? Infinity), this.deps.maxTokens));
+    return { tokens, window, model, autoAt, compactedAt: boundary?.at };
+  }
+
+  invalidateContext(sessionId: string): void {
+    const rt = this.runtimes.get(sessionId);
+    if (rt) {
+      rt.manualCompact?.abort();
+      rt.compacted = undefined;
+      rt.contextTokens = undefined;
+      rt.contextAt = undefined;
+      rt.compactor.reset();
+    }
+    this.storage.setKV(`compact:${sessionId}`, null);
+    this.storage.setKV(`context:${sessionId}`, null);
+  }
+
+  private windowFor(session: Session): number {
+    const custom = this.deps.contextWindowForSession?.(session);
+    if (Number.isFinite(custom) && (custom ?? 0) >= 8_000) return Number(custom);
+    const model = session.model ?? this.deps.providerForSession?.(session)?.model ?? this.deps.provider.model;
+    return contextWindowFor(model, this.deps.contextWindow ?? 200_000);
+  }
+
+  private emitAsk(record: PendingAsk): void {
+    this.emit({
+      type: "ask.request", sessionId: record.sessionId, requestId: record.requestId,
+      question: record.payload.question, header: record.payload.header,
+      options: record.payload.options, multiple: record.payload.multiple,
+    });
+  }
+
+  private finishAsk(requestId: string, answers: string[]): boolean {
+    const record = this.pendingAsks.get(requestId);
+    if (!record) return false;
+    clearTimeout(record.timer);
+    this.pendingAsks.delete(requestId);
+    record.resolve(answers);
+    if (this.activeAsk.get(record.sessionId) === requestId) {
+      this.activeAsk.delete(record.sessionId);
+      const next = this.askQueues.get(record.sessionId)?.shift();
+      if (next) {
+        this.activeAsk.set(record.sessionId, next.requestId);
+        this.emitAsk(next);
+      }
+    }
+    return true;
+  }
+
+  private cancelAsks(sessionId: string): void {
+    const pending = [...this.pendingAsks.values()].filter((r) => r.sessionId === sessionId);
+    for (const record of pending) {
+      clearTimeout(record.timer);
+      this.pendingAsks.delete(record.requestId);
+      record.resolve([]);
+    }
+    this.askQueues.delete(sessionId);
+    this.activeAsk.delete(sessionId);
+  }
+
+  /* --------------------------- tool execution ------------------------ */
+
+  private toolContext(session: Session, rt: Runtime, signal: AbortSignal): ToolContext {
+    return {
+      sessionId: session.id,
+      cwd: session.cwd,
+      signal,
+      storage: this.storage,
+      emit: (e) => this.emit(e),
+      fileState: rt.fileState,
+      permissions: rt.permissions,
+      projectPolicy: this.deps.projectPolicy ? () => this.deps.projectPolicy!(session) : undefined,
+      planMode: rt.planMode,
+      shell: rt.shell,
+      background: rt.background,
+      tmpDir: join(session.cwd, ".chorux", "tmp"),
+      attachmentsDir: this.deps.attachmentsDir ? join(this.deps.attachmentsDir, session.id) : undefined,
+      skillsDir: this.deps.skillsDir,
+      listSkills: this.deps.listSkills ? () => this.deps.listSkills!(session) : undefined,
+      installSkill: this.deps.installSkill ? (input, signal) => this.deps.installSkill!(session, input, signal) : undefined,
+      registry: this.registry,
+      mcp: this.deps.mcpForSession?.(session) ?? this.deps.mcp,
+      integrationReady: this.deps.integrationReady ? (id) => this.deps.integrationReady!(session, id) : undefined,
+      spawnAgent: this.spawner
+        ? (spec) => this.spawner!(spec, { sessionId: session.id })
+        : undefined,
+      updatePlan: rt.workId ? (steps) => {
+        this.updateWork(session.id, rt, { steps });
+        return { content: "Plan updated." };
+      } : undefined,
+      askUser: session.meta?.hidden ? undefined : (payload) => {
+        const work = rt.workId ? readWork(this.storage, session.id) : null;
+        if (work) this.updateWork(session.id, rt, { questions: (work.questions ?? 0) + 1 });
+        return this.askUser(session.id, payload);
+      },
+      reviewChanges: !session.meta?.hidden && this.deps.reviewChanges
+        ? async (focus) => {
+            const work = rt.workId ? readWork(this.storage, session.id) : null;
+            const revision = work?.revision ?? 0;
+            const reviewed = rt.reviewedRevisions ??= new Set();
+            if (reviewed.has(revision) || reviewed.size >= 2) {
+              return { content: "Use the review already recorded for this revision. A new revision can receive one follow-up review in this run." };
+            }
+            reviewed.add(revision);
+            return this.deps.reviewChanges!(session, focus, signal);
+          }
+        : undefined,
+      scheduleLoop: !session.meta?.hidden && !rt.planMode.active && this.deps.scheduleLoop
+        ? (task, intervalMs, runs) => this.deps.scheduleLoop!(session, task, intervalMs, runs)
+        : undefined,
+      advisorPending: () => Boolean(rt.advisorPending),
+      askAdvisor: this.deps.requestAdvisor ? (payload) => {
+        if (rt.advisorPending) return Promise.resolve("An advisor request is already in flight for this chat.");
+        const pending = new AbortController();
+        rt.advisorPending = pending;
+        const advisorSignal = AbortSignal.any([signal, pending.signal]);
+        const request = this.deps.requestAdvisor!({ sessionId: session.id, question: payload.question, context: payload.context, signal: advisorSignal });
+        void request.then((answer) => {
+          if (advisorSignal.aborted || !this.storage.getSession(session.id)) return;
+          const text = `**Advisor**\n\n${answer || "(advisor returned an empty answer)"}`;
+          const message: ChatMessage = {
+            id: id("msg"), sessionId: session.id, role: "assistant", createdAt: now(),
+            parts: [{ type: "text", text }], meta: { kind: "advisor", policyVersion: ADVISOR_POLICY.version },
+          };
+          this.storage.appendMessage(message);
+          this.emit({ type: "message.start", sessionId: session.id, message });
+          this.emit({ type: "message.end", sessionId: session.id, message });
+        }).catch((err) => {
+          if (advisorSignal.aborted || !this.storage.getSession(session.id)) return;
+          const text = `Advisor request failed: ${err instanceof Error ? err.message : String(err)}`;
+          const message: ChatMessage = {
+            id: id("msg"), sessionId: session.id, role: "assistant", createdAt: now(),
+            parts: [{ type: "text", text }], meta: { kind: "advisor" },
+          };
+          this.storage.appendMessage(message);
+          this.emit({ type: "message.start", sessionId: session.id, message });
+          this.emit({ type: "message.end", sessionId: session.id, message });
+        }).finally(() => {
+          if (rt.advisorPending === pending) rt.advisorPending = undefined;
+        });
+        return Promise.resolve("Advisor request started. Continue working while it runs.");
+      } : undefined,
+      requestApproval: (title, detail, integration) => {
+        const parentId = session.meta?.parentSessionId;
+        const displaySessionId = session.meta?.hidden && typeof parentId === "string" ? parentId : session.id;
+        return this.requestApproval(session.id, displaySessionId, title, detail, signal, integration);
+      },
+      diagnostics: (filePath, content) => checkFileDiagnostics(session.cwd, filePath, content),
+      openPreview: (url, kind = "url") => this.openPreview(session.id, url, kind),
+    };
+  }
+
+  private async executeCalls(
+    calls: PendingToolCall[],
+    assistantId: string,
+    ctx: ToolContext,
+    rt: Runtime,
+    session: Session,
+    turn: number,
+    allowedTools?: Set<string>,
+  ): Promise<{ results: Array<Extract<ChatMessage["parts"][number], { type: "tool_result" }>>; loaded: string[] }> {
+    const results: Array<Extract<ChatMessage["parts"][number], { type: "tool_result" }>> = [];
+    const loaded: string[] = [];
+    let i = 0;
+    while (i < calls.length) {
+      if (ctx.signal.aborted) break;
+      const tool = this.registry.get(calls[i].name);
+      const risk = operationRisk(tool, calls[i].input) ?? "destructive-exec";
+      const serial = tool?.concurrency === "serial";
+      if (risk === "read-only" && !serial) {
+        const batch: typeof calls = [];
+        while (i < calls.length) {
+          const def = this.registry.get(calls[i].name);
+          const r = operationRisk(def, calls[i].input) ?? "destructive-exec";
+          if (r !== "read-only" || def?.concurrency === "serial") break;
+          batch.push(calls[i]);
+          i++;
+        }
+        const settled = await Promise.all(batch.map((c) => this.runCall(c, assistantId, ctx, rt, session, turn, allowedTools)));
+        for (const s of settled) { results.push(s.part); loaded.push(...s.loaded); }
+      } else {
+        const single = await this.runCall(calls[i], assistantId, ctx, rt, session, turn, allowedTools);
+        results.push(single.part);
+        loaded.push(...single.loaded);
+        i++;
+      }
+    }
+    return { results, loaded };
+  }
+
+  private async runCall(
+    call: PendingToolCall,
+    assistantId: string,
+    ctx: ToolContext,
+    rt: Runtime,
+    session: Session,
+    turn: number,
+    allowedTools?: Set<string>,
+  ): Promise<{ part: Extract<ChatMessage["parts"][number], { type: "tool_result" }>; loaded: string[] }> {
+    const key = `${call.name}:${call.fingerprint}`;
+    const makePart = (result: ToolResult) => ({
+      type: "tool_result" as const, id: call.id, name: call.name, ...result,
+    });
+    if (rt.lastCallKey === key) rt.repeatStreak++;
+    else { rt.lastCallKey = key; rt.repeatStreak = 1; }
+
+    if (rt.repeatStreak >= 4) {
+      const msg = `Repeated identical tool call blocked (${call.name}, attempt ${rt.repeatStreak}). You already have this result above. Change the input, use another tool, or finish.`;
+      this.emit({
+        type: "tool.start", sessionId: session.id, callId: call.id, name: call.name,
+        input: call.input, risk: operationRisk(this.registry.get(call.name), call.input) ?? "destructive-exec",
+      });
+      const result = { content: msg, isError: true, failure: toolFailure("repeat_blocked") };
+      const part = makePart(result);
+      this.operations.record(session.id, assistantId, part);
+      this.emit({ type: "tool.end", sessionId: session.id, callId: call.id, name: call.name, result, durationMs: 0 });
+      return { part, loaded: [] };
+    }
+
+    const tool = this.registry.get(call.name);
+    const mcpTool = tool ? undefined : ctx.mcp?.load(call.name);
+    const risk = operationRisk(tool, call.input) ?? mcpTool?.managedRisk ?? (mcpTool ? "destructive-exec" : "read-only");
+    this.phase(session.id, rt, "tools");
+    if (rt.metrics && rt.progress) rt.metrics.firstVisibleMs ??= now() - rt.progress.startedAt;
+    this.emit({ type: "tool.start", sessionId: session.id, callId: call.id, name: call.name, input: call.input, risk });
+    this.storage.startToolCall({
+      id: call.id, sessionId: session.id, name: call.name, input: call.input, risk,
+    });
+
+    const deny = (content: string, code: ToolFailureCode) => {
+      const result = { content, isError: true, failure: toolFailure(code) };
+      const part = makePart(result);
+      this.operations.record(session.id, assistantId, part);
+      this.storage.endToolCall(call.id, "denied", result);
+      this.emit({ type: "tool.end", sessionId: session.id, callId: call.id, name: call.name, result, durationMs: 0 });
+      return { part, loaded: [] };
+    };
+    if (allowedTools && !allowedTools.has(call.name)) {
+      return deny(`Tool ${call.name} is not allowed in this run.`, "policy_blocked");
+    }
+    if (ctx.recipe) {
+      const input = call.input as { name?: string; action?: string } | null;
+      if (call.name === "Bash" && !directCheck(call.input)) return deny("This recipe accepts foreground project check commands.", "policy_blocked");
+      if (call.name === "Browser" && input?.action !== "smoke") return deny("This recipe accepts local browser smoke checks.", "policy_blocked");
+      if (call.name === "Workflow" && input?.name === "loop") return deny("Repeated scheduled work is unavailable inside a recipe.", "policy_blocked");
+    }
+    const mutating = risk !== "read-only";
+    const retryingUnknown = mutating && !ctx.planMode.active && ctx.permissions.mode !== "readonly"
+      && this.operations.hasUnknownOutcome(session.id, call.name, call.fingerprint);
+    if (retryingUnknown && !await ctx.requestApproval?.("Repeat a tool with an unknown outcome?",
+      `${call.name} may have completed before the interruption. Confirm only if you have checked the target and want to run it again.`)) {
+      return deny("The earlier outcome is unknown. Inspect the destination before retrying.", "unknown_outcome");
+    }
+
+    // Snapshot before anything that can write. The first snapshot is the
+    // session baseline (an instant marker, never a full-tree add); later ones
+    // stage exactly what the engine tracked since the last commit — a
+    // stat-scan only after a free-form command ran. Never a whole-tree `add`.
+    if (risk !== "read-only" && rt.shadow.isSafe()) {
+      this.phase(session.id, rt, "checkpoint");
+      const checkpointStarted = performance.now();
+      try {
+        if (!rt.baseline) {
+          const base = await rt.shadow.baseline();
+          if (base) {
+            rt.baseline = base;
+            this.storage.setKV(`shadow-base:${session.id}`, base);
+            rt.checkpointCount++;
+            const checkpointId = id("cp");
+            this.storage.addCheckpoint({
+              id: checkpointId, sessionId: session.id, turn,
+              label: `Session baseline / before ${call.name}`,
+              commit: base, patch: "initial workspace marker", createdAt: now(),
+            });
+            this.emit({ type: "checkpoint", sessionId: session.id, checkpointId, label: `Before ${call.name}`, commit: base, turn });
+          }
+        }
+        const target = (call.input as { file_path?: string; notebook_path?: string } | null);
+        const targetPath = target?.file_path ?? target?.notebook_path;
+        const preimage = ["Write", "Edit", "NotebookEdit"].includes(call.name)
+          && typeof targetPath === "string" && existsSync(resolve(session.cwd, targetPath))
+          ? [resolve(session.cwd, targetPath)] : [];
+        if (rt.pendingCommit.size || rt.dirtyScan || preimage.length) {
+          const snap = await rt.shadow.commit(`Turn ${turn} · before ${call.name}`, {
+            paths: [...rt.pendingCommit, ...preimage],
+            scan: rt.dirtyScan,
+          });
+          rt.pendingCommit.clear();
+          rt.dirtyScan = false;
+          if (snap.changed) {
+            rt.checkpointCount++;
+            const checkpointId = id("cp");
+            this.storage.addCheckpoint({
+              id: checkpointId, sessionId: session.id, turn,
+              label: `Before ${call.name} #${rt.checkpointCount}`,
+              commit: snap.commit, patch: snap.stat, createdAt: now(),
+            });
+            this.emit({ type: "checkpoint", sessionId: session.id, checkpointId, label: `Before ${call.name}`, commit: snap.commit, turn });
+          }
+        }
+      } catch {
+        /* Keep pending paths for the next attempt. */
+      } finally {
+        if (rt.metrics) rt.metrics.checkpointMs += performance.now() - checkpointStarted;
+        this.phase(session.id, rt, "tools");
+      }
+    }
+
+    const check = call.name === "Bash" ? directCheck(call.input) : undefined;
+    const isForegroundShell = call.name === "Bash" && !(call.input as { run_in_background?: boolean } | null)?.run_in_background;
+    const firstShell = rt.workId && isForegroundShell && rt.shellBaseline === undefined;
+    const checkFolder = check && rt.workId ? await evidenceFolder(session.cwd, ctx.shell.cwd) : undefined;
+    const before = firstShell || checkFolder ? await captureEvidenceBasis(session.cwd, ctx.signal) : undefined;
+    if (firstShell) rt.shellBaseline = before ?? null;
+    const checkBasis = checkFolder ? before : undefined;
+    const started = Date.now();
+    let result: ToolResult;
+    let logPath: string | undefined;
+    let status: "ok" | "error" | "denied" = "ok";
+    let dispatched = false;
+    const dispatch = () => {
+      ctx.signal.throwIfAborted();
+      this.operations.dispatch(session.id, assistantId, call.id, mutating);
+      dispatched = true;
+    };
+
+    if (tool) {
+      const exec = await this.registry.execute(call.name, call.input, ctx, call.id, dispatch);
+      result = exec.result;
+      logPath = exec.logPath;
+      status = result.isError ? "error" : "ok";
+    } else if (ctx.mcp?.call && mcpTool) {
+      try {
+        if (ctx.planMode.active && mutating) return deny("Plan mode allows read-only tools.", "policy_blocked");
+        const permission = await ctx.permissions.check(call.name, risk, call.input, ctx, true);
+        if (!permission.allowed) return deny(permission.reason ?? "Permission denied.", permission.code ?? "policy_blocked");
+        if (mcpTool.managedRisk === "destructive-exec" && ctx.permissions.mode !== "yolo"
+          && !await ctx.requestApproval?.("Run fal action", call.name)) {
+          return deny("The fal action was declined.", "declined");
+        }
+        const currentPolicy = ctx.projectPolicy?.();
+        if (currentPolicy) {
+          const reason = await projectToolDenial(currentPolicy, ctx.cwd, call.name, risk, call.input, true);
+          if (reason) return deny(reason, "policy_blocked");
+        }
+        dispatch();
+        result = await ctx.mcp.call(call.name, call.input, ctx.signal);
+        status = result.isError ? "error" : "ok";
+      } catch (err) {
+        result = { content: `MCP tool ${call.name} failed: ${err instanceof Error ? err.message : String(err)}`, isError: true,
+          failure: toolFailure(dispatched && mutating ? "unknown_outcome" : ctx.signal.aborted ? "cancelled" : "execution_failed") };
+        status = "error";
+      }
+    } else {
+      result = { content: `Unknown tool "${call.name}". Use ToolSearch to discover available tools.`, isError: true,
+        failure: toolFailure("tool_missing") };
+      status = "error";
+    }
+
+    const uncertain = dispatched && mutating && Boolean(result.isError)
+      && (ctx.signal.aborted || result.failure?.code === "unknown_outcome" || result.failure?.code === "timeout");
+    if (uncertain) {
+      result = { ...result, failure: toolFailure("unknown_outcome"),
+        content: result.content + "\nInspect the target before retrying. The outcome is unknown." };
+    }
+    this.operations.record(session.id, assistantId, makePart(result), { confirmedRetry: retryingUnknown, uncertain });
+    if (result.failure?.code === "policy_blocked" || result.failure?.code === "declined") status = "denied";
+    this.storage.endToolCall(call.id, status, { content: result.content.slice(0, 2000), failure: result.failure }, logPath);
+    this.emit({
+      type: "tool.end", sessionId: session.id, callId: call.id, name: call.name,
+      result, durationMs: Date.now() - started,
+    });
+
+    // Track what this session actually wrote, so checkpoints and the prompt
+    // never need a whole-tree git scan to know the working set.
+    if (risk !== "read-only") invalidateSearchIndex(session.cwd);
+    const writeMeta = result.metadata as { path?: string } | undefined;
+    if (call.name === "Bash" && rt.workId) {
+      const current = readWork(this.storage, session.id);
+      const versions = current?.fileVersions;
+      if (current && versions) {
+        const changed = Object.fromEntries(Object.entries(versions)
+          .map(([path, version]) => [path, version, fileVersion(session.cwd, path)] as const)
+          .filter(([, before, after]) => before !== after)
+          .map(([path, , after]) => [path, after]));
+        if (Object.keys(changed).length) this.updateWork(session.id, rt, {
+          revision: current.revision + 1,
+          fileVersions: { ...versions, ...changed },
+        });
+      }
+    }
+    if (check && rt.checks) {
+      const durationMs = Date.now() - started;
+      const meta = result.metadata as { exitCode?: number; cwd?: string; timedOut?: boolean; interrupted?: boolean } | undefined;
+      const exitCode = meta?.exitCode;
+      const work = rt.workId ? readWork(this.storage, session.id) : null;
+      const after = work && checkBasis && !ctx.signal.aborted
+        ? await captureEvidenceBasis(session.cwd, ctx.signal) : undefined;
+      const scopeChanged = work && meta?.cwd !== undefined && await evidenceFolder(session.cwd, meta.cwd) !== checkFolder;
+      const checkReason = meta?.timedOut ? "timeout"
+        : ctx.signal.aborted || meta?.interrupted ? "interrupted"
+        : exitCode === 126 || exitCode === 127 ? "runner_unavailable"
+        : exitCode === undefined ? "denied"
+        : work && (scopeChanged || !after || !checkBasis) ? "scope_unavailable"
+        : work && !sameEvidenceBasis(checkBasis, after) ? "workspace_changed" : undefined;
+      const status = checkReason ? "blocked" : exitCode === 0 && !result.isError ? "passed" : "failed";
+      const basis = checkReason ? undefined : after;
+      const scopedKey = !checkFolder || checkFolder === "." ? check.key : sha256(JSON.stringify([check.key, checkFolder]));
+      const prior = work?.evidence.find((entry) => entry.id === scopedKey && sameEvidenceBasis(entry.check?.basis, basis));
+      const flaky = status !== "blocked" && prior && (prior.status === "flaky" || prior.status !== status);
+      const effectiveStatus = flaky ? "flaky" : status;
+      rt.checks.set(scopedKey, { kind: check.label, passed: effectiveStatus === "passed", key: scopedKey });
+      if (status === "failed") rt.failedChecks?.set(scopedKey, (rt.failedChecks.get(scopedKey) ?? 0) + 1);
+      if (work) {
+        const fingerprint = sha256(result.content.slice(0, 2000).replace(/\b\d+(?:\.\d+)?(?:ms|s)\b/g, "[time]"));
+        const baseline = work.revision === 0 && !work.files.length && !work.workspaceChanged
+          && Boolean(basis && rt.shellBaseline && basis.digest === rt.shellBaseline.digest);
+        const existedBeforeEdit = !baseline && status === "failed" && work.evidence.some((entry) =>
+          entry.id === scopedKey && entry.baseline && entry.status === "failed" && entry.fingerprint === fingerprint
+          && entry.check?.basis?.environment === basis?.environment);
+        const evidence: WorkEvidence = {
+          id: scopedKey, label: check.label, status: effectiveStatus, revision: work.revision,
+          at: now(), toolCallId: call.id, fingerprint, baseline, existedBeforeEdit,
+          check: { cwd: checkFolder ?? "outside project",
+            durationMs, exitCode, basis, reason: checkReason },
+        };
+        const next = work.evidence.filter((entry) => entry.id !== scopedKey || entry.revision !== work.revision
+          || (entry.check?.basis && basis && !sameEvidenceBasis(entry.check.basis, basis)));
+        this.updateWork(session.id, rt, {
+          evidence: [...next, evidence].slice(-24),
+          ...(after ? { evidenceBasis: after } : {}),
+        });
+      }
+    }
+    if (risk !== "read-only" && !result.isError && typeof writeMeta?.path === "string" && writeMeta.path) {
+      const file = relative(session.cwd, resolve(session.cwd, writeMeta.path));
+      if (rt.metrics && !rt.metrics.files.includes(file) && rt.metrics.files.length < 100) rt.metrics.files.push(file);
+      const work = rt.workId ? readWork(this.storage, session.id) : null;
+      if (work && !file.startsWith("..") && !file.startsWith(".chorux/")) {
+        this.updateWork(session.id, rt, {
+          revision: work.revision + 1, evidenceBasis: null,
+          files: [...new Set([...work.files, file])].slice(-100),
+          fileVersions: { ...work.fileVersions, [file]: fileVersion(session.cwd, file) },
+        });
+      }
+      rt.touched.add(writeMeta.path);
+      rt.pendingCommit.add(writeMeta.path);
+    } else if (risk !== "read-only") {
+      // Free-form tools (Bash, Task workers, MCP) can change anything: the
+      // next commit falls back to a bounded status stat-scan.
+      rt.dirtyScan = true;
+    }
+
+    const review = call.name === "Workflow" ? result.metadata?.independentReview as {
+      version?: number; basis?: EvidenceBasis; verdict?: "pass" | "findings" | "inconclusive"; durationMs?: number;
+    } | undefined : undefined;
+    if (rt.workId && review?.version === DIFF_REVIEW_POLICY.version && review.basis) {
+      const work = readWork(this.storage, session.id);
+      if (work) this.updateWork(session.id, rt, {
+        evidenceBasis: review.basis,
+        evidence: [...work.evidence.filter((entry) => entry.id !== "independent-review"), {
+          id: "independent-review", label: `Independent review v${review.version} · ${review.verdict === "findings" ? "findings" : review.verdict === "pass" ? "passed" : "inconclusive"}`,
+          status: "captured" as const, reviewVerdict: review.verdict, revision: work.revision, at: now(), toolCallId: call.id,
+          check: { cwd: ".", durationMs: review.durationMs ?? 0, basis: review.basis },
+        }].slice(-24),
+      });
+    }
+    const smoke = call.name === "Browser" && result.metadata?.browserSmoke as { passed?: boolean } | undefined;
+    if (((call.name === "Screenshot" && !result.isError) || smoke) && rt.workId) {
+      const shot = result.attachments?.find((entry) => entry.kind === "image");
+      const work = readWork(this.storage, session.id);
+      if (shot && work) this.updateWork(session.id, rt, { evidence: [
+        ...work.evidence,
+        { id: call.id, label: smoke ? "Browser smoke · " + (smoke.passed ? "passed" : "failed") : shot.label ?? "Screenshot",
+          status: "captured" as const, revision: work.revision, at: now(), toolCallId: call.id },
+      ].slice(-24) });
+    }
+    const loaded: string[] = [];
+    const meta = result.metadata as { loadedTools?: string[]; mcpTools?: string[] } | undefined;
+    if (Array.isArray(meta?.loadedTools)) loaded.push(...meta.loadedTools);
+    if (Array.isArray(meta?.mcpTools)) loaded.push(...meta.mcpTools);
+
+    return {
+      part: {
+        type: "tool_result", id: call.id, name: call.name, content: result.content,
+        isError: result.isError, attachments: result.attachments, failure: result.failure,
+        metadata: { ...(result.metadata ?? {}), toolInput: call.input },
+      },
+      loaded,
+    };
+  }
+
+  /* --------------------------- prompt plumbing ----------------------- */
+
+  private toolDefs(rt: Runtime, allowed?: string[], mcp?: McpRegistry): LlmToolDef[] {
+    const allow = allowed ? new Set(allowed) : null;
+    const defs: LlmToolDef[] = [];
+    const names = [...rt.activeTools].filter((n) => this.registry.get(n) && (!allow || allow.has(n)));
+    for (const d of this.registry.definitions(names)) defs.push(d);
+
+    for (const name of rt.activeTools) {
+      if (this.registry.get(name)) continue;
+      if (allow && !allow.has(name)) continue;
+      const stub = mcp?.load(name);
+      if (stub) defs.push({ name: stub.name, description: stub.description, inputSchema: (stub.schema as Record<string, unknown>) ?? { type: "object" } });
+    }
+    return defs;
+  }
+
+  private toLlmMessages(history: ChatMessage[]): LlmMessage[] {
+    const out: LlmMessage[] = [];
+    const push = (role: "user" | "assistant", blocks: LlmBlock[]) => {
+      if (!blocks.length) return;
+      const last = out.at(-1);
+      if (last && last.role === role) last.content.push(...blocks);
+      else out.push({ role, content: blocks });
+    };
+
+    const recentToolImages = new Set<string>();
+    for (let index = history.length - 1; index >= 0 && recentToolImages.size < 4; index--) {
+      for (const part of [...history[index].parts].reverse()) {
+        if (part.type !== "tool_result") continue;
+        for (const attachment of [...(part.attachments ?? [])].reverse()) {
+          if (attachment.kind === "image" && recentToolImages.size < 4) recentToolImages.add(part.id + ":" + attachment.path);
+        }
+      }
+    }
+    for (const m of history) {
+      if (m.role === "system" || m.meta?.kind === "compact-control") continue;
+      const blocks: LlmBlock[] = [];
+      for (const p of m.parts) {
+        if (p.type === "text") {
+          if (p.providerState || p.text.trim()) blocks.push(p);
+        } else if (p.type === "thinking") {
+          if (p.signature || p.providerScope || p.providerState) blocks.push(p);
+        } else if (p.type === "tool_call") {
+          blocks.push(p);
+        } else if (p.type === "tool_result") {
+          const images = (p.attachments ?? [])
+            .filter((a) => a.kind === "image" && recentToolImages.has(p.id + ":" + a.path))
+            .map((a) => readImageBase64(a.path))
+            .filter(Boolean) as Array<{ mediaType: string; data: string }>;
+          const imageCount = p.attachments?.filter((item) => item.kind === "image").length ?? 0;
+          const content = p.content + (imageCount > images.length ? "\nEarlier images remain available in this chat." : "");
+          blocks.push({ type: "tool_result", id: p.id, name: p.name, content, isError: p.isError, images });
+        } else if (p.type === "attachment") {
+          const a = p.attachment;
+          const parts: string[] = [`[Attached ${a.kind}: ${a.name}${a.path ? ` — ${a.path}` : ""}]`];
+          if (a.text) parts.push(a.text);
+          if (a.kind === "image" && a.path) {
+            const img = readImageBase64(a.path);
+            if (img) blocks.push({ type: "image", ...img });
+          }
+          if (a.kind === "video" && typeof a.meta?.contactSheet === "string") {
+            const img = readImageBase64(a.meta.contactSheet as string);
+            if (img) blocks.push({ type: "image", ...img });
+          }
+          blocks.push({ type: "text", text: parts.join("\n") });
+        }
+      }
+      if (!blocks.length) continue;
+      push(m.role, blocks);
+    }
+
+    // Providers require the conversation to start with a user turn.
+    if (out.length && out[0].role === "assistant") out.unshift({ role: "user", content: [{ type: "text", text: "(session resumed)" }] });
+    return out;
+  }
+
+  private compactContext(session: Session, rt: Runtime): CompactContext {
+    const plan = this.storage.getKV<{ plan: string } | null>(`plan:${session.id}`, null)?.plan;
+    return {
+      cwd: session.cwd, plan: plan?.slice(0, 1600), files: [...rt.touched].slice(-12),
+      pendingTasks: this.storage.listTasks(session.id).filter((task) => task.status !== "completed")
+        .slice(0, 12).map((task) => `${task.title.slice(0, 160)} (${task.status})`),
+      goal: (this.storage.activeGoal(session.id)?.condition ?? readWork(this.storage, session.id)?.objective)?.slice(0, 1600),
+    };
+  }
+
+  private summarizer(session: Session, provider: LlmProvider, signal: AbortSignal, onModel?: (model: string) => void, accounting?: RunAccounting): Summarize {
+    let timeout: AbortSignal | undefined;
+    return async (request) => {
+      if (provider.id === "mock") throw new Error("Intelligent compaction requires a connected model. This chat is using Offline demo.");
+      timeout ??= AbortSignal.any([signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 300_000))]);
+      timeout.throwIfAborted();
+      const context = JSON.stringify(request.context);
+      let usedProvider = provider;
+      let usedConnection: string | undefined;
+      const prompt = `Current harness state (authoritative):
+${context}
+
+Previous continuity note:
+${request.previous || "(none)"}
+
+Additional transcript, in order:
+${request.transcript}`;
+      const estimatedInput = contextTextTokens(COMPACTION_PROMPT) + contextTextTokens(prompt) + 24;
+      const maxTokens = accounting ? accounting.availableOutput(estimatedInput, request.maxTokens) : request.maxTokens;
+      const stream = provider.stream({
+        systemStatic: COMPACTION_PROMPT, systemDynamic: "Produce a continuity note for this session.",
+        messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+        tools: [], effort: "standard", chatGptReasoning: "low", thinkingBudget: 0, maxTokens, signal: timeout,
+        sessionId: `${session.id}:compact`,
+        onProviderAttempt: (candidate, _label, connection) => {
+          accounting?.guardAttempt(estimatedInput, maxTokens);
+          if (candidate.id === "mock") throw new Error("Intelligent compaction requires a connected model.");
+          usedProvider = candidate;
+          usedConnection = connection;
+        },
+      });
+      let text = "";
+      let completed = false;
+      let hasUsage = false;
+      for await (const event of stream) {
+        timeout.throwIfAborted();
+        if (event.type === "text_delta") text += event.text;
+        if (event.type === "tool_call") throw new Error("The summarizer attempted a tool call.");
+        if (event.type === "done") completed = ["end_turn", "stop", "stop_sequence"].includes(event.stopReason);
+        if (event.type === "usage") {
+          const cached = event.cachedTokens ?? 0;
+          const cost = usedProvider.id === "chatgpt" ? 0 : costForModel(usedProvider.model, event.inputTokens, event.outputTokens, cached);
+          const providerId = usedConnection ?? (typeof session.meta?.providerId === "string" ? session.meta.providerId : usedProvider.id);
+          if (accounting) accounting.receipt(usedProvider, providerId, event);
+          else this.storage.addUsage(session.id, event.inputTokens, event.outputTokens, cost, cached, providerId);
+          hasUsage = true;
+        }
+      }
+      if (!hasUsage) accounting?.missing(estimatedInput, maxTokens);
+      if (!completed || !text.trim()) throw new Error("The model returned an incomplete continuity note.");
+      onModel?.(usedProvider.model);
+      return text;
+    };
+  }
+
+  private saveCompaction(sessionId: string, rt: Runtime, result: LayerResult, layer: "auto" | "full", through: string): void {
+    const boundary = { messages: result.messages, at: now(), through };
+    this.storage.setKV(`compact:${sessionId}`, boundary);
+    rt.compacted = boundary;
+    rt.compactor.reset();
+    this.emit({ type: "compaction", sessionId, layer, before: result.before, after: result.after });
+  }
+
+  /** Manual /compact uses the same continuity note even below the automatic threshold. */
+  async forceCompact(sessionId: string): Promise<LayerResult & { model: string; durationMs: number }> {
+    const session = this.storage.getSession(sessionId);
+    if (!session) throw new Error(`No session ${sessionId}`);
+    const rt = this.runtime(session);
+    if (rt.abort || rt.manualCompact) throw new Error("Wait for the current run or compaction to finish.");
+    const started = performance.now();
+    const controller = new AbortController();
+    rt.manualCompact = controller;
+    try {
+      const history = this.legacyHistory(sessionId, rt)?.() ?? this.loadHistory(sessionId, rt);
+      const through = this.storage.lastMessageId(sessionId);
+      const provider = this.deps.providerForSession?.(session) ?? this.deps.provider;
+      const window = Math.min(this.windowFor(session), provider.profile?.contextWindow ?? Infinity);
+      const models = new Set<string>();
+      const summarize = this.summarizer(session, provider, controller.signal, (model) => models.add(model));
+      const result = await rt.compactor.full(history, this.compactContext(session, rt), summarize, window);
+      controller.signal.throwIfAborted();
+      if (result.layer && through) {
+        const autoAt = autoCompactAt(Math.min(window, provider.profile?.maxInput ?? Infinity), this.deps.maxTokens);
+        const dynamic = buildDynamicPrompt({
+          session, storage: this.storage, registry: this.registry,
+          mcpStubs: (this.deps.mcpForSession?.(session) ?? this.deps.mcp)?.stubs(), goal: this.storage.activeGoal(session.id),
+          previewUrl: rt.previewUrl, contextWindow: window,
+        });
+        const overhead = contextTextTokens(STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")) + contextTextTokens(dynamic)
+          + contextTextTokens(JSON.stringify(this.toolDefs(rt)));
+        this.saveContext(sessionId, { tokens: result.after + overhead, at: now(), window, autoAt, through });
+        this.saveCompaction(sessionId, rt, result, "full", through);
+      }
+      return { ...result, model: [...models].join(", "), durationMs: Math.round(performance.now() - started) };
+    } finally {
+      rt.manualCompact = undefined;
+    }
+  }
+
+  private requestApproval(sessionId: string, displaySessionId: string, title: string, detail: string, signal: AbortSignal, integration?: IntegrationId): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    const requestId = id("approval");
+    let settle!: (approved: boolean) => void;
+    const result = new Promise<boolean>((resolve) => { settle = resolve; });
+    const timer = setTimeout(() => { this.finishApproval(requestId, false); }, 5 * 60_000);
+    const onAbort = () => this.finishApproval(requestId, false);
+    const record: PendingApproval = {
+      requestId, sessionId, displaySessionId, title, detail, integration,
+      resolve: (approved) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        settle(approved);
+      },
+      timer,
+    };
+    this.pendingApprovals.set(requestId, record);
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.emit({ type: "approval.request", sessionId: displaySessionId, requestId, title, detail, integration });
+    return result;
+  }
+
+  private finishApproval(requestId: string, approved: boolean): boolean {
+    const record = this.pendingApprovals.get(requestId);
+    if (!record) return false;
+    clearTimeout(record.timer);
+    this.pendingApprovals.delete(requestId);
+    record.resolve(approved);
+    return true;
+  }
+
+  private cancelApprovals(sessionId: string): void {
+    for (const record of [...this.pendingApprovals.values()]) {
+      if (record.sessionId !== sessionId && record.displaySessionId !== sessionId) continue;
+      clearTimeout(record.timer);
+      this.pendingApprovals.delete(record.requestId);
+      record.resolve(false);
+    }
+  }
+
+  private askUser(sessionId: string, payload: AskUserPayload): Promise<string[]> {
+    const requestId = id("ask");
+    let settle!: (answers: string[]) => void;
+    const result = new Promise<string[]>((resolve) => { settle = resolve; });
+    const timer = setTimeout(() => { this.finishAsk(requestId, []); }, 10 * 60_000);
+    const record: PendingAsk = {
+      requestId, sessionId, payload,
+      resolve: (answers) => { clearTimeout(timer); settle(answers); },
+      timer,
+    };
+    this.pendingAsks.set(requestId, record);
+    if (this.activeAsk.has(sessionId)) {
+      const queue = this.askQueues.get(sessionId) ?? [];
+      queue.push(record);
+      this.askQueues.set(sessionId, queue);
+    } else {
+      this.activeAsk.set(sessionId, requestId);
+      this.emitAsk(record);
+    }
+    return result;
+  }
+}
+
+function safeFiles(rt: Runtime): string[] {
+  // Engine-tracked working set — zero git calls, no whole-tree scans.
+  return [...rt.touched].slice(-50);
+}
+
+export { totalTokens, estimateTokens };
+
+function fileVersion(cwd: string, path: string): string {
+  try {
+    const stat = statSync(resolve(cwd, path));
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch { return "missing"; }
+}

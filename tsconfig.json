@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.base.json",
+  "include": [
+    "packages/**/*.ts",
+    "apps/server/**/*.ts",
+    "apps/desktop/src/**/*.ts",
+    "apps/desktop/src/**/*.tsx",
+    "e2e/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "apps/desktop/src-tauri"]
+}

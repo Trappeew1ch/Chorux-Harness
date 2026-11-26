@@ -1,0 +1,519 @@
+import type { WorkRun } from "./work";
+export * from "./work";
+export * from "./review";
+export * from "./recipes";
+export * from "./failures";
+export * from "./project-policy";
+export * from "./performance";
+import type { RuntimeFailure } from "./failures";
+import { createHash, randomUUID } from "node:crypto";
+
+/* ------------------------------------------------------------------ */
+/* Identity & primitives                                               */
+/* ------------------------------------------------------------------ */
+
+export const id = (prefix: string): string => `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+export const now = (): number => Date.now();
+export const sha256 = (data: string | Uint8Array): string =>
+  createHash("sha256").update(data).digest("hex");
+
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(t);
+      reject(new DOMException("Aborted", "AbortError"));
+    }, { once: true });
+  });
+}
+
+/** Rough token estimate used by compaction. ~4 characters per token. */
+export const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
+
+export function truncate(text: string, max: number, tail = ""): string {
+  if (text.length <= max) return text;
+  return text.slice(0, max) + (tail || `\n… [truncated ${text.length - max} chars]`);
+}
+
+export function safeJson(value: unknown, max = 4000): string {
+  try {
+    const s = JSON.stringify(value, null, 2);
+    return s.length > max ? truncate(s, max) : s;
+  } catch {
+    return String(value);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Effort ladder                                                       */
+/* ------------------------------------------------------------------ */
+
+export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";
+
+/** Per-role model routing: architect plans, workers execute, advisor consults. */
+export interface RouteSlot {
+  model: string;
+  providerId?: string;
+  effort?: Effort;
+}
+export interface ChoruxRoutes {
+  architect?: RouteSlot;
+  worker?: RouteSlot;
+  verifier?: RouteSlot;
+  evaluator?: RouteSlot;
+  advisor?: RouteSlot;
+}
+export const ROUTE_SLOTS = ["architect", "worker", "verifier", "evaluator", "advisor"] as const;
+export type RouteSlotName = (typeof ROUTE_SLOTS)[number];
+
+export const EFFORTS: Effort[] = ["auto", "standard", "high", "xhigh", "ultracode"];
+
+/** Thinking-token budgets per the Claude Code effort ladder. Auto is resolved by the harness. */
+export const EFFORT_BUDGETS: Record<Exclude<Effort, "auto">, number> = {
+  standard: 6_000,
+  high: 24_000,
+  xhigh: 64_000,
+  ultracode: 64_000,
+};
+
+export const EFFORT_LABEL: Record<Effort, string> = {
+  auto: "Auto",
+  standard: "Standard",
+  high: "High · ultrathink",
+  xhigh: "xHigh · max reasoning",
+  ultracode: "Ultracode · swarm",
+};
+
+/** Deterministic auto-effort heuristic. */
+export function resolveEffort(requested: Effort, prompt: string): Exclude<Effort, "auto"> {
+  if (requested !== "auto") return requested;
+  const t = prompt.toLowerCase();
+  if (/(architecture|refactor|migrate|design|security|race condition|performance|debug|plan)/.test(t)) {
+    return "xhigh";
+  }
+  if (/(implement|build|create|add|fix|test|review|multi|across)/.test(t)) return "high";
+  return "standard";
+}
+
+/** Extract `ultracode` keyword and strip it, so it acts as a modifier. */
+export function parsePowerKeywords(prompt: string): { prompt: string; ultracode: boolean; goal: boolean } {
+  const ultracode = /\bultracode\b/i.test(prompt);
+  const goal = /\bgoal\s*:/i.test(prompt);
+  return { prompt, ultracode, goal };
+}
+
+/* ------------------------------------------------------------------ */
+/* Risk & tools                                                        */
+/* ------------------------------------------------------------------ */
+
+export type Risk = "read-only" | "reversible-write" | "destructive-exec";
+
+export const RISK_ORDER: Record<Risk, number> = {
+  "read-only": 0,
+  "reversible-write": 1,
+  "destructive-exec": 2,
+};
+
+export type Concurrency = "parallel" | "serial";
+
+export interface ToolResult {
+  failure?: RuntimeFailure;
+  content: string;
+  isError?: boolean;
+  /** Multimodal attachments (absolute paths + media types) returned to the model. */
+  attachments?: AttachmentRef[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface AttachmentRef {
+  kind: "image" | "audio" | "pdf" | "text" | "video";
+  path: string;
+  mediaType?: string;
+  label?: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Messages                                                            */
+/* ------------------------------------------------------------------ */
+
+export type Role = "user" | "assistant" | "system";
+
+/** Opaque state belonging to a particular provider connection and model. */
+export interface ProviderPartState {
+  scope: string;
+  signature?: string;
+  callId?: string;
+}
+
+export interface TextPart { type: "text"; text: string; providerState?: ProviderPartState }
+
+export interface AttachmentPart {
+  type: "attachment";
+  attachment: Attachment;
+}
+
+export interface ToolCallPart {
+  type: "tool_call";
+  id: string;
+  name: string;
+  input: unknown;
+  providerState?: ProviderPartState;
+}
+
+export interface ToolResultPart {
+  failure?: RuntimeFailure;
+  type: "tool_result";
+  id: string;
+  name: string;
+  content: string;
+  isError?: boolean;
+  attachments?: AttachmentRef[];
+  /** Set by MicroCompact. The full history remains in SQLite. */
+  compacted?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ThinkingPart {
+  type: "thinking";
+  text: string;
+  signature?: string;
+  providerScope?: string;
+  providerState?: ProviderPartState;
+  redacted?: boolean;
+}
+
+export type Part = TextPart | AttachmentPart | ToolCallPart | ToolResultPart | ThinkingPart;
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  role: Role;
+  parts: Part[];
+  createdAt: number;
+  turn?: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface Attachment {
+  id: string;
+  kind: "image" | "video" | "folder" | "text" | "pdf" | "audio";
+  name: string;
+  /** Absolute path on disk when materialized. */
+  path?: string;
+  size?: number;
+  text?: string;
+  meta?: Record<string, unknown>;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sessions & goals                                                    */
+/* ------------------------------------------------------------------ */
+
+export interface Session {
+  id: string;
+  title: string;
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+  effort: Effort;
+  model?: string;
+  meta: Record<string, unknown>;
+}
+
+export interface GoalContract {
+  id: string;
+  sessionId: string;
+  condition: string;
+  verifyCommand?: string;
+  maxTurns: number;
+  maxBudgetUsd: number;
+  state: "pursuing" | "paused" | "achieved" | "budget_limited" | "stopped";
+  turns: number;
+  spentUsd: number;
+  lastReason?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface EvaluatorVerdict {
+  achieved: boolean;
+  reason: string;
+  missing_requirements: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Tasks                                                               */
+/* ------------------------------------------------------------------ */
+
+export type TaskStatus = "pending" | "in_progress" | "blocked" | "completed" | "failed" | "stopped";
+
+export interface TaskRecord {
+  id: string;
+  sessionId: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  dependencies: string[];
+  assignedAgent?: string;
+  notes: string;
+  files: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+/* ------------------------------------------------------------------ */
+/* Swarm / ultracode                                                   */
+/* ------------------------------------------------------------------ */
+
+export type SwarmWorkerState = "queued" | "running" | "done" | "failed" | "cancelled";
+
+export interface SwarmWorkerInfo {
+  id: string;
+  runId: string;
+  role: string;
+  label: string;
+  state: SwarmWorkerState;
+  model?: string;
+  currentFile?: string;
+  tokensIn: number;
+  tokensOut: number;
+  startedAt?: number;
+  endedAt?: number;
+  error?: string;
+  resultPreview?: string;
+  progress?: string;
+  status?: "todo" | "in-review" | "done";
+  statusNote?: string;
+  unread?: boolean;
+  worktreeId?: string;
+  worktreePath?: string;
+  planStepId?: string;
+}
+
+export interface SwarmRunInfo {
+  id: string;
+  sessionId: string;
+  scriptName: string;
+  plan?: Array<{ id: string; title: string; dependencies: string[]; writeScope: string[]; tokenBudget: number }>;
+  integration?: { id: string; path: string; branch: string; base: string; commit?: string; targetBranch?: string;
+    state: "assembling" | "conflicted" | "unverified" | "ready" | "applied"; detail?: string };
+  state: "running" | "done" | "failed" | "cancelled";
+  workers: SwarmWorkerInfo[];
+  startedAt: number;
+  endedAt?: number;
+  error?: string;
+  stats: Record<string, number>;
+}
+
+export interface AgentSpec {
+  role: string;
+  prompt: string;
+  label?: string;
+  model?: string;
+  /** Tools the worker may use. Defaults to read-only plus writes inside writeScope. */
+  tools?: string[];
+  /** Globs this worker is allowed to write. Disjoint scopes run in parallel, overlaps are serialized. */
+  writeScope?: string[];
+  /** Run in an isolated git worktree and merge back on success. */
+  isolation?: "worktree" | "shared";
+  maxTurns?: number;
+  tokenBudget?: number;
+}
+
+export interface AgentRunResult {
+  ok: boolean;
+  summary: string;
+  filesTouched: string[];
+  tokensIn: number;
+  tokensOut: number;
+  model?: string;
+  checks?: RunCheck[];
+  error?: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* Events (SSE contract)                                               */
+/* ------------------------------------------------------------------ */
+
+export type RunPhase = "preparing" | "provider" | "thinking" | "responding" | "retrying" | "tools" | "checkpoint";
+export interface RunProgress {
+  phase: RunPhase;
+  since: number;
+  startedAt: number;
+}
+export interface ModelRouteUse {
+  role: RouteSlotName | "main" | "triage" | "recovery";
+  reason?: string;
+  model: string;
+  connection: string;
+  effort: Effort;
+  reasoning?: string;
+}
+
+export interface RunCheck {
+  kind: string;
+  passed: boolean;
+  key?: string;
+}
+
+export interface RunHookResult {
+  id: string;
+  phase: "pre" | "post" | "cancel";
+  version: 1;
+  revision?: string;
+  outcome: "passed" | "blocked" | "failed";
+  detail: string;
+}
+
+export interface RunSummary {
+  recipe?: import("./recipes").ProjectRecipeRef;
+  hooks?: RunHookResult[];
+  toolRepairCount?: number;
+  failure?: RuntimeFailure;
+  usage?: { tokens: number; tokenLimit?: number; missingReceipts?: number; reservedTokens?: number; pricing: "estimated" | "subscription" | "offline" | "unavailable" };
+  kind?: "swarm";
+  reason: "done" | "max_turns" | "aborted" | "error";
+  finishedAt: number;
+  durationMs: number;
+  contextMs: number;
+  firstEventMs?: number;
+  firstTokenMs?: number;
+  firstVisibleMs?: number;
+  retryCount: number;
+  retryWaitMs: number;
+  checkpointMs: number;
+  files: string[];
+  checks: RunCheck[];
+}
+
+export const INTEGRATION_IDS = ["fal", "supabase", "cli-hub"] as const;
+export type IntegrationId = typeof INTEGRATION_IDS[number];
+
+export type ChoruxEvent =
+  | { type: "extensions.updated"; cwd: string }
+  | { type: "work.updated"; sessionId: string; work: WorkRun }
+  | { type: "run.routes"; sessionId: string; routes: ModelRouteUse[] }
+  | { type: "run.progress"; sessionId: string; progress: RunProgress }
+  | { type: "run.summary"; sessionId: string; summary: RunSummary }
+  | { type: "session.updated"; session: Session }
+  | { type: "turn.start"; sessionId: string; turn: number }
+  | { type: "turn.end"; sessionId: string; turn: number; reason: "done" | "max_turns" | "aborted" | "error" }
+  | { type: "message.start"; sessionId: string; message: ChatMessage }
+  | { type: "message.delta"; sessionId: string; messageId: string; text: string }
+  | { type: "message.thinking"; sessionId: string; messageId: string; text: string }
+  | { type: "message.end"; sessionId: string; message: ChatMessage }
+  | { type: "tool.start"; sessionId: string; callId: string; name: string; input: unknown; risk: Risk }
+  | { type: "tool.end"; sessionId: string; callId: string; name: string; result: ToolResult; durationMs: number }
+  | { type: "checkpoint"; sessionId: string; checkpointId: string; label: string; commit: string; turn?: number }
+  | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html" }
+  | { type: "preview.close"; sessionId: string }
+  | { type: "preview.console"; sessionId: string; level: "error" | "warn" | "log"; text: string; url?: string }
+  | { type: "provider.retry"; sessionId: string; attempt: number; attempts: number; waitMs: number; status?: number; reason?: string }
+  | { type: "provider.activity"; sessionId: string }
+  | { type: "provider.rateLimit"; sessionId: string; providerId?: string; info: unknown }
+  | { type: "provider.degraded"; sessionId: string; from: string; to: string; message: string }
+  | { type: "session.stalled"; sessionId: string; idleMs: number }
+  | { type: "suggestions"; sessionId: string; suggestions: Suggestion[] }
+  | { type: "goal.updated"; goal: GoalContract }
+  | { type: "swarm.run"; run: SwarmRunInfo }
+  | { type: "swarm.worker"; runId: string; worker: SwarmWorkerInfo; sessionId?: string }
+  | { type: "worktree.progress"; sessionId: string; jobId: string; phase: string; message: string; path?: string; step?: number; totalSteps?: number; error?: string }
+  | { type: "worktree.conflicts"; sessionId: string; worktreeId: string; conflicts: Array<{ path: string; kind: string; binary: boolean; stages: { base?: string; ours?: string; theirs?: string } }> }
+  | { type: "compaction"; sessionId: string; layer: "micro" | "auto" | "full"; before: number; after: number }
+  | { type: "steering.queued"; sessionId: string; text: string }
+  | { type: "ask.request"; sessionId: string; requestId: string; question: string; header?: string; options: Array<{ label: string; description?: string }>; multiple?: boolean }
+  | { type: "approval.request"; sessionId: string; requestId: string; title: string; detail: string; integration?: IntegrationId }
+  | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
+
+export interface Suggestion {
+  id: string;
+  label: string;
+  icon?: string;
+  prompt: string;
+  kind?: "deploy" | "test" | "polish" | "git" | "custom";
+}
+
+/* ------------------------------------------------------------------ */
+/* Prompt caching boundary                                             */
+/* ------------------------------------------------------------------ */
+
+export const STATIC_PROMPT_BOUNDARY = "<<<STATIC_PROMPT_BOUNDARY>>>";
+
+/* ------------------------------------------------------------------ */
+/* Semaphore                                                           */
+/* ------------------------------------------------------------------ */
+
+export class Semaphore {
+  private active = 0;
+  private waiting: Array<() => void> = [];
+
+  constructor(public readonly limit: number) {}
+
+  async acquire(): Promise<() => void> {
+    if (this.active < this.limit) {
+      this.active++;
+      return () => this.release();
+    }
+    await new Promise<void>((resolve) => this.waiting.push(resolve));
+    this.active++;
+    return () => this.release();
+  }
+
+  private release(): void {
+    this.active--;
+    const next = this.waiting.shift();
+    if (next) next();
+  }
+
+  get inFlight(): number { return this.active; }
+  get queued(): number { return this.waiting.length; }
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal glob matcher (gitignore-flavoured)                          */
+/* ------------------------------------------------------------------ */
+
+export function globToRegExp(pattern: string): RegExp {
+  let p = pattern.replace(/\\/g, "/").trim();
+  if (p.startsWith("./")) p = p.slice(2);
+  let out = "";
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === "*") {
+      if (p[i + 1] === "*") {
+        i++;
+        if (p[i + 1] === "/") { i++; out += "(?:.*/)?"; }
+        else out += ".*";
+      } else out += "[^/]*";
+    } else if (c === "?") out += "[^/]";
+    else if ("+^${}()|[]\\".includes(c)) out += "\\" + c;
+    else out += c;
+  }
+  return new RegExp(out);
+}
+
+export function matchGlob(path: string, pattern: string): boolean {
+  const p = path.replace(/\\/g, "/").replace(/^\/+/, "");
+  const pat = pattern.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!pat.includes("/")) {
+    // bare name matches any segment
+    return pat.split("/").some((seg) => globToRegExp(seg).test(p.split("/").pop() ?? p));
+  }
+  if (globToRegExp(pat).test(p)) return true;
+  // `**/x` should also match top-level x
+  if (pat.startsWith("**/")) return globToRegExp(pat.slice(3)).test(p);
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Redaction for secrets in logs                                       */
+/* ------------------------------------------------------------------ */
+
+const SECRET_RE = /((?:sk|pk|api|key|token|secret|password)[_-]?[A-Za-z0-9]*\s*[:=]\s*["']?)([A-Za-z0-9_\-]{12,})/gi;
+export function redact(text: string): string {
+  return text.replace(SECRET_RE, (_m, prefix, _secret) => `${prefix}[REDACTED]`);
+}
+
+export * from "./persona";
+export * from "./automations";

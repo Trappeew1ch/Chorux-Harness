@@ -1,0 +1,1266 @@
+import type { Effort, TextPart, ThinkingPart, ToolCallPart } from "@chorux/core";
+import { GeminiProvider, GEMINI_API_BASE } from "./gemini";
+import { geminiAccountScope } from "./model-profile";
+import type { ChatGptModel, ChatGptReasoning } from "./chatgpt-models";
+import { createHash, randomUUID } from "node:crypto";
+import { modelProfile, reasoningLevel, type ModelProfile, type WireOverride } from "./model-profile";
+import { httpFailure, MalformedToolArguments, ProviderFailure, streamingFailure } from "./provider-error";
+
+/* ------------------------------------------------------------------ */
+/* Shared wire types                                                   */
+/* ------------------------------------------------------------------ */
+
+export interface LlmToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface LlmImage { mediaType: string; data: string }
+
+export type NativeModelPart = TextPart | ToolCallPart | ThinkingPart;
+
+export type LlmBlock =
+  | NativeModelPart
+  | { type: "image"; mediaType: string; data: string }
+  | { type: "tool_result"; id: string; name: string; content: string; isError?: boolean; images?: LlmImage[] };
+
+export interface LlmMessage {
+  role: "user" | "assistant";
+  content: LlmBlock[];
+}
+
+export interface LlmRequest {
+  systemStatic: string;
+  systemDynamic: string;
+  messages: LlmMessage[];
+  tools: LlmToolDef[];
+  effort: Exclude<Effort, "auto">;
+  chatGptReasoning?: ChatGptReasoning;
+  thinkingBudget: number;
+  maxTokens?: number;
+  temperature?: number;
+  signal?: AbortSignal;
+  sessionId?: string;
+  promptCacheKey?: string;
+  /** surfaced so the harness can show a quiet "waiting for provider" line */
+  onReasoning?: (effective: string) => void;
+  onRetry?: (info: ProviderRetryInfo) => void;
+  /** Normalized rate-limit/quota headers from every HTTP response attempt. */
+  onRateLimit?: (info: ProviderRateLimitInfo) => void;
+  onProviderAttempt?: (provider: LlmProvider, label: string, connectionId?: string) => void;
+  onDegraded?: (info: { from: string; to: string; message: string }) => void;
+}
+
+export interface ProviderRetryInfo {
+  attempt: number;
+  attempts: number;
+  waitMs: number;
+  status?: number;
+  reason?: string;
+}
+
+export interface ProviderRateLimitWindow {
+  limit?: number;
+  remaining?: number;
+  /** Reset value exactly as sent by the provider (duration or HTTP date). */
+  reset?: string;
+  /** Reset interpreted relative to when the response was received. */
+  resetAt?: string;
+  resetAfterMs?: number;
+}
+
+export interface ProviderRateLimitInfo {
+  requests?: ProviderRateLimitWindow;
+  tokens?: ProviderRateLimitWindow;
+  inputTokens?: ProviderRateLimitWindow;
+  outputTokens?: ProviderRateLimitWindow;
+  retryAfterMs?: number;
+  /** Recognized rate-limit/quota headers, lower-cased and unmodified. */
+  headers: Record<string, string>;
+}
+
+export type LlmStreamEvent =
+  /** One-shot signal that text, thinking, or tool activity has started. */
+  | { type: "progress" }
+  | { type: "text_delta"; text: string }
+  | { type: "thinking_delta"; text: string }
+  | { type: "thinking_signature"; signature: string }
+  | { type: "native_parts"; parts: NativeModelPart[] }
+  | { type: "tool_call"; id: string; name: string; input: unknown }
+  | { type: "usage"; inputTokens: number; outputTokens: number; cachedTokens?: number; contextTokens?: number }
+  | { type: "done"; stopReason: string };
+
+export interface LlmProvider {
+  readonly id: string;
+  readonly model: string;
+  readonly supportsVision: boolean;
+  readonly profile?: ModelProfile;
+  stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent>;
+}
+
+/* ------------------------------------------------------------------ */
+/* SSE helper                                                          */
+/* ------------------------------------------------------------------ */
+
+class StreamProgress {
+  private emitted = false;
+  take(): LlmStreamEvent[] {
+    if (this.emitted) return [];
+    this.emitted = true;
+    return [{ type: "progress" }];
+  }
+}
+
+function* parseSseBlock(raw: string): Generator<{ event?: string; data: string }> {
+  let event: string | undefined;
+  const data: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith("event:")) event = line.slice(6).trim() || undefined;
+    else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+  }
+  if (data.length) yield { event, data: data.join("\n") };
+}
+
+export async function* sseEvents(res: Response): AsyncGenerator<{ event?: string; data: string }> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let exhausted = false;
+  try {
+    while (true) {
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
+        throw new ProviderFailure("partial_response", err instanceof Error ? err.message : "The model stream dropped.");
+      }
+      const { done, value } = chunk;
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let match: RegExpExecArray | null;
+      while ((match = /\r?\n\r?\n/.exec(buf)) !== null) {
+        const raw = buf.slice(0, match.index);
+        buf = buf.slice(match.index + match[0].length);
+        yield* parseSseBlock(raw);
+      }
+    }
+    buf += dec.decode();
+    exhausted = true;
+    if (buf) yield* parseSseBlock(buf);
+  } finally {
+    if (!exhausted) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP retry helper                                                   */
+/* ------------------------------------------------------------------ */
+
+const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 529]);
+const RETRYABLE_ERROR = /(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|fetch failed|network|temporarily unavailable)/i;
+
+export interface FetchRetryOptions {
+  attempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  onRetry?: (info: ProviderRetryInfo) => void;
+  onRateLimit?: (info: ProviderRateLimitInfo) => void;
+  skipRetryOnRateLimit?: boolean;
+}
+
+function abortError(): Error {
+  const err = new Error("Request aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; message?: string };
+  return e.name === "AbortError" || /abort/i.test(e.message ?? "");
+}
+
+function isRetryableError(err: unknown): boolean {
+  if (err instanceof Error) {
+    const cause = err.cause instanceof Error ? ` ${err.cause.message}` : "";
+    return RETRYABLE_ERROR.test(`${err.message}${cause}`);
+  }
+  return RETRYABLE_ERROR.test(String(err));
+}
+
+function resetWindow(value: string, receivedAt: number): Pick<ProviderRateLimitWindow, "resetAt" | "resetAfterMs"> {
+  const raw = value.trim();
+  let ms: number | undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    ms = Number(raw) * 1000;
+  } else if (/^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d))+$/.test(raw)) {
+    const units: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+    ms = 0;
+    for (const part of raw.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h|d)/g)) ms += Number(part[1]) * units[part[2]];
+  } else {
+    const at = Date.parse(raw);
+    if (!Number.isNaN(at)) ms = at - receivedAt;
+  }
+  if (ms === undefined || !Number.isFinite(ms)) return {};
+  const resetAfterMs = Math.max(0, ms);
+  return { resetAfterMs, resetAt: new Date(receivedAt + resetAfterMs).toISOString() };
+}
+
+/** Parse OpenAI-style and Anthropic-style quota headers without requiring any of them. */
+export function rateLimitInfoFromHeaders(headers: Headers, receivedAt = Date.now()): ProviderRateLimitInfo | undefined {
+  const rawHeaders: Record<string, string> = {};
+  for (const [name, value] of headers.entries()) {
+    if (/(?:ratelimit|rate-limit|quota|^retry-after$)/i.test(name)) rawHeaders[name.toLowerCase()] = value.trim();
+  }
+  if (!Object.keys(rawHeaders).length) return undefined;
+
+  const info: ProviderRateLimitInfo = { headers: rawHeaders };
+  const windows: Record<string, ProviderRateLimitWindow> = {};
+  for (const [name, value] of Object.entries(rawHeaders)) {
+    const normalized = name.replace(/^x-/, "").replace(/^anthropic-/, "").replace(/^rate-limit/, "ratelimit");
+    const match = /^(?:ratelimit|quota)-(?:(limit|remaining|reset)-)?(requests|tokens|input-tokens|output-tokens)(?:-(limit|remaining|reset))?$/.exec(normalized);
+    if (!match) continue;
+    const field = match[1] ?? match[3];
+    const metric = match[2];
+    const target = metric === "requests" ? "requests"
+      : metric === "tokens" ? "tokens"
+      : metric === "input-tokens" ? "inputTokens" : "outputTokens";
+    const window = windows[target] ??= {};
+    if (field === "reset") {
+      window.reset = value;
+      Object.assign(window, resetWindow(value, receivedAt));
+    } else {
+      const number = Number(value);
+      if (Number.isFinite(number) && number >= 0) window[field as "limit" | "remaining"] = number;
+    }
+  }
+  if (windows.requests) info.requests = windows.requests;
+  if (windows.tokens) info.tokens = windows.tokens;
+  if (windows.inputTokens) info.inputTokens = windows.inputTokens;
+  if (windows.outputTokens) info.outputTokens = windows.outputTokens;
+  const retryAfter = retryAfterValue(rawHeaders["retry-after"], receivedAt);
+  if (retryAfter !== undefined) info.retryAfterMs = retryAfter;
+  return info;
+}
+
+function retryAfterValue(raw: string | undefined, now = Date.now()): number | undefined {
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds)) return Math.min(20_000, Math.max(0, seconds * 1000));
+  const at = Date.parse(raw);
+  if (!Number.isNaN(at)) return Math.min(20_000, Math.max(0, at - now));
+  return undefined;
+}
+
+function retryAfterMs(res: Response): number | undefined {
+  return retryAfterValue(res.headers.get("retry-after") ?? undefined);
+}
+
+/** Abortable sleep; clears its timer and every listener on resolve or abort. */
+function sleep(ms: number, signals: Array<AbortSignal | undefined>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(timer); cleanup(); reject(abortError()); };
+    const cleanup = () => {
+      for (const s of signals) s?.removeEventListener("abort", onAbort);
+    };
+    for (const s of signals) s?.addEventListener("abort", onAbort, { once: true });
+    if (signals.some((s) => s?.aborted)) onAbort();
+  });
+}
+
+/**
+ * fetch with transparent retry for transient provider failures (429, 5xx,
+ * connection drops). Retryable responses are returned once attempts run out,
+ * so callers keep their existing status/error reporting. Aborts are never
+ * retried.
+ */
+export async function fetchWithRetry(
+  input: string,
+  init: RequestInit,
+  opts: FetchRetryOptions = {},
+): Promise<Response> {
+  const attempts = Math.max(1, opts.attempts ?? 6);
+  const envBase = Number(process.env.CHORUX_RETRY_BASE_MS);
+  const baseDelayMs = opts.baseDelayMs ?? (Number.isFinite(envBase) && envBase >= 0 ? envBase : 15_000);
+  const maxDelayMs = opts.maxDelayMs ?? 240_000;
+
+  const signals = [init.signal, opts.signal].filter((s): s is AbortSignal => Boolean(s));
+  const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  const requestInit = !signal || signal === init.signal ? init : { ...init, signal };
+
+  const backoff = (attempt: number) =>
+    Math.min(maxDelayMs, baseDelayMs * 2 ** attempt) + Math.random() * 400;
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (signal?.aborted) throw abortError();
+    let res: Response;
+    try {
+      res = await fetch(input, requestInit);
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      if (!isRetryableError(err)) throw err;
+      if (attempt === attempts - 1) throw new ProviderFailure("unavailable", "Could not reach the model endpoint.");
+      console.warn(`[llm] transient request failure, retrying (${attempt + 1}/${attempts}): ${err instanceof Error ? err.message : String(err)}`);
+      const waitMs = backoff(attempt);
+      opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, reason: err instanceof Error ? err.message : String(err) });
+      await sleep(waitMs, signals);
+      continue;
+    }
+
+    // Capture quota state from every response, including failed and exhausted attempts.
+    const rateLimit = rateLimitInfoFromHeaders(res.headers);
+    if (rateLimit) opts.onRateLimit?.(rateLimit);
+
+    if (!RETRYABLE_STATUS.has(res.status) || attempt === attempts - 1 || (res.status === 429 && opts.skipRetryOnRateLimit)) return res;
+
+    // Release the socket before waiting and trying again.
+    await res.body?.cancel().catch(() => {});
+    const waitMs = retryAfterMs(res) ?? backoff(attempt);
+    console.warn(`[llm] ${res.status} from provider, retrying in ${Math.round(waitMs)}ms (${attempt + 1}/${attempts})`);
+    opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, status: res.status });
+    await sleep(waitMs, signals);
+  }
+
+  throw new Error("fetchWithRetry: attempts exhausted");
+}
+
+/* ------------------------------------------------------------------ */
+/* Anthropic                                                           */
+/* ------------------------------------------------------------------ */
+
+export interface AnthropicConfig {
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+  maxTokens?: number;
+  profile?: ModelProfile;
+}
+
+export class AnthropicProvider implements LlmProvider {
+  readonly id = "anthropic";
+  readonly supportsVision = true;
+  readonly profile: ModelProfile;
+  constructor(private cfg: AnthropicConfig) {
+    this.profile = cfg.profile ?? modelProfile({ protocol: "anthropic", model: cfg.model, baseUrl: cfg.baseUrl });
+  }
+  get model(): string { return this.cfg.model; }
+
+  async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+    const body: Record<string, unknown> = {
+      model: this.cfg.model,
+      max_tokens: req.maxTokens ?? Math.max(8192, req.thinkingBudget + 8192),
+      stream: true,
+      temperature: req.temperature ?? 1,
+      system: [
+        { type: "text", text: req.systemStatic, cache_control: { type: "ephemeral" } },
+        { type: "text", text: req.systemDynamic, cache_control: { type: "ephemeral" } },
+      ],
+      messages: toAnthropicMessages(req.messages, this.profile.scope),
+      tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })),
+    };
+    if (req.thinkingBudget > 0) {
+      body.thinking = { type: "enabled", budget_tokens: req.thinkingBudget };
+      // Extended thinking requires temperature 1 and a larger max_tokens.
+    }
+    req.onReasoning?.(req.thinkingBudget > 0 ? `${req.thinkingBudget.toLocaleString("en-US")} thinking tokens` : "off");
+    const res = await fetchWithRetry(`${this.cfg.baseUrl ?? "https://api.anthropic.com"}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": this.cfg.apiKey,
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "prompt-caching-2024-07-31",
+      },
+      body: JSON.stringify(body),
+      signal: req.signal,
+    }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
+    if (!res.ok) { void res.body?.cancel().catch(() => undefined); throw httpFailure("Anthropic", res.status); }
+
+    const toolBuffers = new Map<number, { id: string; name: string; json: string }>();
+    const signatures = new Map<number, string>();
+    const progress = new StreamProgress();
+    let inputTokens = 0, outputTokens = 0, cachedTokens = 0, contextTokens = 0;
+    let stopReason: string | undefined;
+
+    for await (const ev of sseEvents(res)) {
+      let payload: any;
+      try { payload = JSON.parse(ev.data); } catch { continue; }
+      switch (payload.type) {
+        case "message_start": {
+          inputTokens = payload.message?.usage?.input_tokens ?? 0;
+          cachedTokens = payload.message?.usage?.cache_read_input_tokens ?? 0;
+          contextTokens = inputTokens + cachedTokens + (payload.message?.usage?.cache_creation_input_tokens ?? 0);
+          break;
+        }
+        case "content_block_start": {
+          const cb = payload.content_block;
+          if (cb?.type === "tool_use") toolBuffers.set(payload.index, { id: cb.id, name: cb.name, json: "" });
+          if (cb?.type === "thinking") signatures.set(payload.index, "");
+          break;
+        }
+        case "content_block_delta": {
+          const d = payload.delta;
+          if (d?.type === "text_delta") {
+            yield* progress.take();
+            yield { type: "text_delta", text: d.text };
+          } else if (d?.type === "thinking_delta") {
+            yield* progress.take();
+            yield { type: "thinking_delta", text: d.thinking };
+          } else if (d?.type === "signature_delta") signatures.set(payload.index, d.signature ?? "");
+          else if (d?.type === "input_json_delta") {
+            const b = toolBuffers.get(payload.index);
+            if (b) {
+              yield* progress.take();
+              b.json += d.partial_json;
+            }
+          }
+          break;
+        }
+        case "content_block_stop": {
+          const b = toolBuffers.get(payload.index);
+          if (b) {
+            yield* progress.take();
+            let input: unknown = {};
+            try { input = b.json ? JSON.parse(b.json) : {}; }
+            catch { throw new ProviderFailure("invalid_response", "Anthropic returned malformed tool arguments."); }
+            yield { type: "tool_call", id: b.id, name: b.name, input };
+            toolBuffers.delete(payload.index);
+          }
+          const signature = signatures.get(payload.index);
+          if (signature) {
+            yield* progress.take();
+            yield { type: "thinking_signature", signature };
+          }
+          signatures.delete(payload.index);
+          break;
+        }
+        case "message_delta": {
+          outputTokens = payload.usage?.output_tokens ?? outputTokens;
+          if (payload.delta?.stop_reason) stopReason = payload.delta.stop_reason;
+          break;
+        }
+        case "error": {
+          throw streamingFailure(payload.error, "Anthropic reported a streaming error.");
+        }
+      }
+    }
+    if (inputTokens || outputTokens) yield { type: "usage", inputTokens, outputTokens, cachedTokens, contextTokens: contextTokens || inputTokens };
+    if (!stopReason || toolBuffers.size) throw new ProviderFailure("partial_response", "Anthropic closed the response before it completed.");
+    yield { type: "done", stopReason };
+  }
+}
+
+function toAnthropicMessages(messages: LlmMessage[], scope: string): unknown[] {
+  const out: unknown[] = [];
+  for (const m of messages) {
+    const content = m.content.flatMap((b): unknown[] => {
+      if (b.type === "text") return [{ type: "text", text: b.text }];
+      if (b.type === "image") return [{ type: "image", source: { type: "base64", media_type: b.mediaType, data: b.data } }];
+      if (b.type === "thinking") return b.signature && b.providerScope === scope ? [{ type: "thinking", thinking: b.text, signature: b.signature }] : [];
+      if (b.type === "tool_call") return [{ type: "tool_use", id: b.id, name: b.name, input: b.input ?? {} }];
+      const blocks: unknown[] = [];
+      if (b.content) blocks.push({ type: "text", text: b.content });
+      for (const img of b.images ?? []) blocks.push({ type: "image", source: { type: "base64", media_type: img.mediaType, data: img.data } });
+      if (!blocks.length) blocks.push({ type: "text", text: "(no output)" });
+      return [{ type: "tool_result", tool_use_id: b.id, content: blocks, is_error: b.isError }];
+    });
+    out.push({ role: m.role, content });
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, local)             */
+/* ------------------------------------------------------------------ */
+
+export type OpenAIApiMode = "chat_completions" | "responses";
+
+export interface OpenAICompatConfig {
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+  maxTokens?: number;
+  /** DeepSeek/OpenAI automatic prompt caching key. */
+  promptCacheKey?: string;
+  /** Defaults to the existing Chat Completions wire protocol. */
+  apiMode?: OpenAIApiMode;
+  profile?: ModelProfile;
+}
+
+export class OpenAICompatProvider implements LlmProvider {
+  readonly id = "openai";
+  readonly profile: ModelProfile;
+  constructor(private cfg: OpenAICompatConfig) {
+    this.profile = cfg.profile ?? modelProfile({ protocol: "openai", model: cfg.model, baseUrl: cfg.baseUrl, apiMode: cfg.apiMode });
+  }
+  get supportsVision(): boolean { return this.profile.images === "supported"; }
+  get model(): string { return this.cfg.model; }
+
+  async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+    const baseUrl = this.cfg.baseUrl ?? "https://api.openai.com/v1";
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      authorization: `Bearer ${this.cfg.apiKey}`,
+    };
+    // OpenCode Go/Zen requires a stable session header shaped as session-<uuid>.
+    if (/opencode\.ai/i.test(baseUrl)) {
+      const h = createHash("sha256").update(req.sessionId ?? randomUUID()).digest("hex");
+      const uuid = `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+      headers["x-opencode-session"] = `session-${uuid}`;
+      headers["x-session-affinity"] = `session-${uuid}`;
+    }
+
+    const apiMode = this.profile.mode;
+    const level = reasoningLevel(this.profile, req.effort, req.chatGptReasoning);
+    const maxOutput = Math.min(req.maxTokens ?? this.cfg.maxTokens ?? Infinity, this.profile.maxOutput ?? Infinity);
+    const cacheKey = this.cfg.promptCacheKey ?? (this.profile.wire === "openai" ? req.promptCacheKey : undefined);
+    req.onReasoning?.(level ?? "provider default");
+    let body: Record<string, unknown>;
+    if (apiMode === "responses") {
+      const cacheStableInstructions = this.profile.wire === "openai" && /^gpt-6\.2-(?:astra|sol)(?:-|$)/.test(this.model);
+      const instructions = (cacheStableInstructions ? [req.systemDynamic] : [req.systemStatic, req.systemDynamic]).filter(Boolean).join("\n\n");
+      const input = toResponsesInput(req.messages, { scope: this.profile.scope });
+      if (cacheStableInstructions && req.systemStatic) input.unshift({
+        role: "developer", content: [responseInputText(req.systemStatic)],
+      });
+      body = {
+        model: this.cfg.model,
+        input,
+        stream: true,
+        ...(this.profile.wire === "openai" ? { store: false } : {}),
+        ...(req.tools.length ? {
+          tools: req.tools.map((t) => ({
+            type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false,
+          })),
+          tool_choice: "auto",
+        } : {}),
+        ...(instructions ? { instructions } : {}),
+        ...(level ? { reasoning: { effort: level } } : {}),
+      };
+      if (Number.isFinite(maxOutput)) body.max_output_tokens = maxOutput;
+      if (this.profile.wire === "openai" && level && level !== "none") {
+        body.reasoning = { effort: level, summary: "auto" };
+        body.include = ["reasoning.encrypted_content"];
+      }
+    } else {
+      const scope = this.profile.wire === "deepseek" && level !== "none" && req.tools.length ? this.profile.scope : undefined;
+      body = {
+        model: this.cfg.model,
+        messages: [
+          { role: "system", content: req.systemStatic },
+          { role: "system", content: req.systemDynamic },
+          ...toOpenAIMessages(req.messages, scope),
+        ],
+        stream: true,
+        stream_options: { include_usage: true },
+        ...(req.tools.length ? {
+          tools: req.tools.map((t) => ({
+            type: "function",
+            function: { name: t.name, description: t.description, parameters: t.inputSchema },
+          })),
+          tool_choice: "auto",
+        } : {}),
+      };
+      if (Number.isFinite(maxOutput)) {
+        body[this.profile.wire === "openai" && level ? "max_completion_tokens" : "max_tokens"] = maxOutput;
+      }
+      if (this.profile.wire === "deepseek") body.thinking = { type: level === "none" ? "disabled" : "enabled" };
+      if (level && (this.profile.wire !== "deepseek" || level !== "none")) body.reasoning_effort = level;
+    }
+    if (!level && req.temperature !== undefined) body.temperature = req.temperature;
+    if (cacheKey) body.prompt_cache_key = cacheKey;
+
+    const res = await fetchWithRetry(`${baseUrl}/${apiMode === "responses" ? "responses" : "chat/completions"}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: req.signal,
+    }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
+    if (!res.ok) { void res.body?.cancel().catch(() => undefined); throw httpFailure("Model endpoint", res.status); }
+    if (apiMode === "responses") {
+      yield* streamOpenAIResponses(res);
+      return;
+    }
+
+    const calls = new Map<number, { id: string; name: string; args: string }>();
+    const progress = new StreamProgress();
+    let finish: string | undefined;
+    let doneMarker = false;
+
+    for await (const ev of sseEvents(res)) {
+      if (ev.data === "[DONE]") { doneMarker = true; break; }
+      let p: any;
+      try { p = JSON.parse(ev.data); } catch { continue; }
+      if (p.error) throw streamingFailure(p.error, "The provider reported a streaming error.");
+      if (p.usage) {
+        yield {
+          type: "usage",
+          inputTokens: p.usage.prompt_tokens ?? 0,
+          outputTokens: p.usage.completion_tokens ?? 0,
+          cachedTokens: p.usage.prompt_cache_hit_tokens ?? p.usage.prompt_tokens_details?.cached_tokens ?? 0,
+          contextTokens: p.usage.prompt_tokens ?? 0,
+        };
+      }
+      const choice = p.choices?.[0];
+      if (!choice) continue;
+      const d = choice.delta ?? {};
+      if (d.content) {
+        yield* progress.take();
+        yield { type: "text_delta", text: d.content };
+      }
+      if (d.reasoning_content) {
+        yield* progress.take();
+        yield { type: "thinking_delta", text: d.reasoning_content };
+      }
+      if (Array.isArray(d.tool_calls) && d.tool_calls.length) {
+        yield* progress.take();
+        for (const tc of d.tool_calls) {
+          const idx = tc.index ?? 0;
+          const cur = calls.get(idx) ?? { id: tc.id ?? `call_${idx}`, name: "", args: "" };
+          if (tc.id) cur.id = tc.id;
+          if (tc.function?.name) cur.name += tc.function.name;
+          if (tc.function?.arguments) cur.args += tc.function.arguments;
+          calls.set(idx, cur);
+        }
+      }
+      if (choice.finish_reason) finish = choice.finish_reason;
+    }
+    if (!finish && !doneMarker) throw new ProviderFailure("partial_response", "The model connection closed before completing its response.");
+    const completeToolBatch = finish === "tool_calls" || finish === "function_call" || (!finish && doneMarker);
+    for (const [, c] of completeToolBatch ? [...calls].sort(([left], [right]) => left - right) : []) {
+      if (!c.name) throw new ProviderFailure("invalid_response", "The provider returned an incomplete tool call.");
+      yield* progress.take();
+      let input: unknown = {};
+      try { input = c.args ? JSON.parse(c.args) : {}; }
+      catch { throw new MalformedToolArguments(); }
+      yield { type: "tool_call", id: c.id, name: c.name, input };
+    }
+    yield { type: "done", stopReason: finish ?? "stop" };
+  }
+}
+
+function responseInputText(text: string): { type: "input_text"; text: string } {
+  return { type: "input_text", text };
+}
+
+function responseInputImage(image: LlmImage): { type: "input_image"; image_url: string } {
+  return { type: "input_image", image_url: `data:${image.mediaType};base64,${image.data}` };
+}
+
+function responsesUsage(usage: any): LlmStreamEvent | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const inputTokens = Number(usage.input_tokens) || 0;
+  return {
+    type: "usage",
+    inputTokens,
+    outputTokens: Number(usage.output_tokens) || 0,
+    cachedTokens: Number(usage.input_tokens_details?.cached_tokens) || 0,
+    // Unlike total_tokens, input_tokens excludes this completion's output.
+    contextTokens: inputTokens,
+  };
+}
+
+/** Parse the Responses API's terminal event rather than treating EOF as success. */
+const CHATGPT_RESPONSES_URL = "https://api.openai.com/v1/responses";
+const CHATGPT_TOOL_NAMESPACE = "chorux";
+export const CHATGPT_REASONING_SIGNATURE = "chorux:chatgpt:";
+
+async function chatGptRequestError(response: Response): Promise<ProviderFailure> {
+  const body = await response.json().catch(() => null) as { error?: { code?: unknown; param?: unknown } } | null;
+  const identifier = (value: unknown) => typeof value === "string" && /^[a-z0-9_\-.\[\]]{1,120}$/i.test(value) ? value : undefined;
+  const code = identifier(body?.error?.code);
+  const param = identifier(body?.error?.param);
+  const requestId = identifier(response.headers.get("x-request-id"));
+  const detail = [`HTTP ${response.status}`, code, param, requestId && `request ${requestId}`].filter(Boolean).join(" · ");
+  if (response.status === 429) return httpFailure("ChatGPT", response.status, `ChatGPT usage is limited. Review plan and app limits in ChatGPT settings. (${detail})`);
+  if (code === "subscription_sharing_user_not_eligible") return httpFailure("ChatGPT", response.status, `This ChatGPT account or workspace is ineligible for plan usage. (${detail})`);
+  if (response.status === 401 || response.status === 403) return httpFailure("ChatGPT", response.status, `ChatGPT declined this request. Check plan access in Settings → Connections. (${detail})`);
+  return httpFailure("ChatGPT", response.status, `ChatGPT could not start the response. (${detail})`);
+}
+
+export class ChatGptPlanProvider implements LlmProvider {
+  readonly id = "chatgpt";
+  readonly supportsVision = true;
+  readonly model: string;
+  readonly profile: ModelProfile;
+
+  constructor(
+    private readonly entry: ChatGptModel,
+    private readonly token: (rejected?: string) => Promise<string>,
+    private readonly connectionId: string,
+  ) {
+    this.model = entry.id;
+    this.profile = modelProfile({ protocol: "chatgpt", model: entry.id, connectionId, reasoning: entry.reasoning });
+  }
+
+  async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+    const effort = reasoningLevel(this.profile, req.effort, req.chatGptReasoning);
+    req.onReasoning?.(effort ?? "provider default");
+    const signaturePrefix = `${CHATGPT_REASONING_SIGNATURE}${this.connectionId}:`;
+    const instructions = [req.systemStatic, req.systemDynamic].filter(Boolean).join("\n\n");
+    const body = JSON.stringify({
+      model: this.model,
+      input: toResponsesInput(req.messages, { chatGptSignaturePrefix: signaturePrefix, scope: this.profile.scope }),
+      instructions,
+      stream: true,
+      store: false,
+      ...(effort && this.entry.reasoning.includes(effort) ? { reasoning: { effort } } : {}),
+      include: ["reasoning.encrypted_content"],
+      ...(req.tools.length ? {
+        tools: [{
+          type: "namespace", name: CHATGPT_TOOL_NAMESPACE, description: "Chorux workspace tools",
+          tools: req.tools.map((tool) => ({
+            type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false,
+          })),
+        }],
+        tool_choice: "auto",
+      } : {}),
+    });
+    const send = (token: string) => fetchWithRetry(CHATGPT_RESPONSES_URL, {
+      method: "POST", body, signal: req.signal, redirect: "error",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "text/event-stream" },
+    }, { attempts: 2, skipRetryOnRateLimit: true, onRetry: req.onRetry, onRateLimit: req.onRateLimit });
+    const token = await this.token();
+    let response = await send(token);
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined);
+      response = await send(await this.token(token));
+    }
+    if (!response.ok) throw await chatGptRequestError(response);
+
+    for await (const event of streamOpenAIResponses(response, true)) {
+      yield event.type === "thinking_signature" ? { ...event, signature: signaturePrefix + event.signature } : event;
+    }
+  }
+}
+
+async function* streamOpenAIResponses(res: Response, strictCompletion = false): AsyncGenerator<LlmStreamEvent> {
+  type CallBuffer = { id: string; itemId?: string; name: string; args: string };
+  const calls = new Map<number | string, CallBuffer>();
+  const seenText = new Map<string, string>();
+  const seenThinking = new Map<string, string>();
+  const seenSignatures = new Set<string>();
+  const progress = new StreamProgress();
+  let terminal = false;
+  let sawDoneMarker = false;
+  let stopReason = "stop";
+
+  const deltaEvents = (
+    text: string,
+    key: string,
+    seen: Map<string, string>,
+    type: "text_delta" | "thinking_delta",
+  ): LlmStreamEvent[] => {
+    if (!text) return [];
+    seen.set(key, (seen.get(key) ?? "") + text);
+    const event: LlmStreamEvent = type === "thinking_delta" ? { type, text } : { type, text };
+    return [...progress.take(), event];
+  };
+  const fullTextEvents = (
+    text: unknown,
+    key: string,
+    seen: Map<string, string>,
+    type: "text_delta" | "thinking_delta" = "text_delta",
+  ): LlmStreamEvent[] => {
+    if (typeof text !== "string" || !text || seen.get(key) === text) return [];
+    const prior = seen.get(key) ?? "";
+    return deltaEvents(text.startsWith(prior) ? text.slice(prior.length) : text, key, seen, type);
+  };
+  const eventKey = (payload: any): string =>
+    typeof payload.item_id === "string" ? payload.item_id : `output:${payload.output_index ?? payload.content_index ?? 0}`;
+
+  const upsertCall = (payload: any, item?: any): [number | string, CallBuffer] => {
+    const outputIndex = typeof payload.output_index === "number" ? payload.output_index : undefined;
+    const itemId = typeof item?.id === "string" ? item.id : typeof payload.item_id === "string" ? payload.item_id : undefined;
+    const existingKey = itemId ? [...calls].find(([, call]) => call.itemId === itemId)?.[0] : undefined;
+    const key = existingKey ?? outputIndex ?? (itemId ? `item:${itemId}` : `output:${calls.size}`);
+    const call = calls.get(key) ?? { id: itemId ?? `call_${key}`, itemId, name: "", args: "" };
+    if (typeof item?.call_id === "string") call.id = item.call_id;
+    else if (typeof payload.call_id === "string") call.id = payload.call_id;
+    if (itemId) call.itemId = itemId;
+    if (typeof item?.name === "string") call.name = item.name;
+    else if (typeof payload.name === "string") call.name = payload.name;
+    if (typeof item?.arguments === "string") call.args = item.arguments;
+    calls.set(key, call);
+    return [key, call];
+  };
+  const completedCalls = (): LlmStreamEvent[] => {
+    const ordered = [...calls].sort(([a], [b]) => typeof a === "number" && typeof b === "number" ? a - b : 0);
+    return ordered.map(([, call]) => {
+      if (!call.name || !call.id) throw new ProviderFailure("invalid_response", "OpenAI Responses returned an incomplete tool call.");
+      let input: unknown;
+      try { input = JSON.parse(call.args || "{}"); }
+      catch { throw new MalformedToolArguments("The Responses endpoint returned malformed tool arguments."); }
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        throw new ProviderFailure("invalid_response", `OpenAI Responses returned non-object arguments for ${call.name}.`);
+      }
+      return { type: "tool_call", id: call.id, name: call.name, input };
+    });
+  };
+  const outputItemEvents = (item: any, index?: number): LlmStreamEvent[] => {
+    if (!item || typeof item !== "object") return [];
+    const key = typeof item.id === "string" ? item.id : `output:${index ?? 0}`;
+    if (item.type === "function_call") {
+      upsertCall({ output_index: index }, item);
+      return progress.take();
+    }
+    if (item.type === "message" && Array.isArray(item.content)) {
+      return item.content.flatMap((part: any) => {
+        if (part?.type === "output_text") return fullTextEvents(part.text, key, seenText);
+        if (part?.type === "refusal") return fullTextEvents(part.refusal, key, seenText);
+        return [];
+      });
+    }
+    if (item.type === "reasoning") {
+      const events: LlmStreamEvent[] = [];
+      for (const part of Array.isArray(item.summary) ? item.summary : []) {
+        if (part?.type === "summary_text") events.push(...fullTextEvents(part.text, key, seenThinking, "thinking_delta"));
+      }
+      if (typeof item.encrypted_content === "string" && item.encrypted_content && !seenSignatures.has(item.encrypted_content)) {
+        seenSignatures.add(item.encrypted_content);
+        events.push(...progress.take(), { type: "thinking_signature", signature: item.encrypted_content });
+      }
+      return events;
+    }
+    return [];
+  };
+
+  for await (const ev of sseEvents(res)) {
+    if (ev.data === "[DONE]") {
+      sawDoneMarker = true;
+      break;
+    }
+    let payload: any;
+    try { payload = JSON.parse(ev.data); } catch { continue; }
+    switch (payload.type) {
+      case "response.output_text.delta":
+      case "response.refusal.delta":
+        yield* deltaEvents(typeof payload.delta === "string" ? payload.delta : "", eventKey(payload), seenText, "text_delta");
+        break;
+      case "response.output_text.done":
+        yield* fullTextEvents(payload.text, eventKey(payload), seenText);
+        break;
+      case "response.reasoning_summary_text.delta":
+      case "response.reasoning_text.delta":
+        yield* deltaEvents(typeof payload.delta === "string" ? payload.delta : "", eventKey(payload), seenThinking, "thinking_delta");
+        break;
+      case "response.reasoning_summary_text.done":
+        yield* fullTextEvents(payload.text, eventKey(payload), seenThinking, "thinking_delta");
+        break;
+      case "response.reasoning_summary_part.done":
+        yield* fullTextEvents(payload.part?.text, eventKey(payload), seenThinking, "thinking_delta");
+        break;
+      case "response.output_item.added": {
+        if (payload.item?.type === "function_call") {
+          upsertCall(payload, payload.item);
+          yield* progress.take();
+        }
+        break;
+      }
+      case "response.function_call_arguments.delta": {
+        const [, call] = upsertCall(payload);
+        if (typeof payload.delta === "string" && payload.delta) {
+          yield* progress.take();
+          call.args += payload.delta;
+        }
+        break;
+      }
+      case "response.function_call_arguments.done": {
+        const [, call] = upsertCall(payload);
+        if (typeof payload.arguments === "string") call.args = payload.arguments;
+        break;
+      }
+      case "response.output_item.done":
+        yield* outputItemEvents(payload.item, payload.output_index);
+        break;
+      case "response.completed":
+      case "response.incomplete": {
+        const response = payload.response ?? {};
+        if (strictCompletion && (payload.type !== "response.completed"
+          || (response.status && response.status !== "completed") || response.error)) {
+          throw new ProviderFailure("partial_response", "ChatGPT ended the response before it completed.");
+        }
+        if (response.status === "failed" || response.error) {
+          throw streamingFailure(response.error, `OpenAI Responses stream error: ${response.error?.message ?? "response failed"}`);
+        }
+        for (const [index, item] of (Array.isArray(response.output) ? response.output : []).entries()) {
+          yield* outputItemEvents(item, index);
+        }
+        const incomplete = payload.type === "response.incomplete" || response.status === "incomplete";
+        if (!incomplete && calls.size) yield* completedCalls();
+        const usage = responsesUsage(response.usage);
+        if (usage) yield usage;
+        if (incomplete) {
+          stopReason = response.incomplete_details?.reason === "max_output_tokens" ? "length" : "incomplete";
+        } else {
+          stopReason = calls.size ? "tool_use" : "stop";
+        }
+        terminal = true;
+        break;
+      }
+      case "response.failed":
+        throw streamingFailure(payload.response?.error, `OpenAI Responses stream error: ${payload.response?.error?.message ?? payload.message ?? "response failed"}`);
+      case "error":
+        throw streamingFailure(payload.error ?? payload, `OpenAI Responses stream error: ${payload.message ?? payload.error?.message ?? "response failed"}`);
+    }
+    if (terminal) break;
+  }
+
+  if (!terminal) {
+    if (strictCompletion || !sawDoneMarker) throw new ProviderFailure("partial_response", "OpenAI Responses stream ended before a terminal event");
+    if (calls.size) {
+      throw new ProviderFailure("partial_response", "OpenAI Responses stream ended before a terminal event for tool calls.");
+    }
+  }
+  yield { type: "done", stopReason };
+}
+
+function toResponsesInput(messages: LlmMessage[], options: { scope: string; chatGptSignaturePrefix?: string }): unknown[] {
+  const { scope, chatGptSignaturePrefix } = options;
+  const out: unknown[] = [];
+  for (const message of messages) {
+    let content: unknown[] = [];
+    const flushContent = () => {
+      if (content.length) out.push({ role: message.role, content });
+      content = [];
+    };
+    for (const block of message.content) {
+      if (block.type === "text") {
+        content.push(responseInputText(block.text));
+      } else if (block.type === "image") {
+        content.push(responseInputImage(block));
+      } else if (block.type === "thinking") {
+        if (chatGptSignaturePrefix
+          ? !block.signature?.startsWith(chatGptSignaturePrefix) || Boolean(block.providerScope && block.providerScope !== scope)
+          : block.providerScope !== scope || !block.signature) continue;
+        const signature = chatGptSignaturePrefix ? block.signature?.slice(chatGptSignaturePrefix.length) : block.signature;
+        flushContent();
+        out.push({
+          type: "reasoning",
+          summary: block.text ? [{ type: "summary_text", text: block.text }] : [],
+          ...(signature ? { encrypted_content: signature } : {}),
+        });
+      } else if (block.type === "tool_call") {
+        flushContent();
+        out.push({
+          type: "function_call", call_id: block.id, name: block.name,
+          ...(chatGptSignaturePrefix ? { namespace: CHATGPT_TOOL_NAMESPACE } : {}),
+          arguments: typeof block.input === "string" ? block.input : JSON.stringify(block.input ?? {}),
+        });
+      } else if (block.type === "tool_result") {
+        flushContent();
+        const text = (block.content || "(no output)").slice(0, 60_000);
+        const images = (block.images ?? []).map(responseInputImage);
+        out.push({
+          type: "function_call_output", call_id: block.id,
+          output: images.length ? [responseInputText(text), ...images] : text,
+        });
+      }
+    }
+    flushContent();
+  }
+  return out;
+}
+
+function toOpenAIMessages(messages: LlmMessage[], reasoningScope?: string): unknown[] {
+  const out: unknown[] = [];
+  for (const m of messages) {
+    const textParts: string[] = [];
+    const images: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+    const toolCalls: unknown[] = [];
+    let reasoning = "";
+    const toolImages: Array<{ name: string; image: LlmImage }> = [];
+    for (const b of m.content) {
+      if (b.type === "text") textParts.push(b.text);
+      else if (b.type === "thinking" && reasoningScope && b.providerScope === reasoningScope) reasoning += b.text;
+      else if (b.type === "image") images.push({ type: "image_url", image_url: { url: `data:${b.mediaType};base64,${b.data}` } });
+      else if (b.type === "tool_call") {
+        toolCalls.push({
+          id: b.id, type: "function",
+          function: { name: b.name, arguments: typeof b.input === "string" ? b.input : JSON.stringify(b.input ?? {}) },
+        });
+      } else if (b.type === "tool_result") {
+        const content = b.content || "(no output)";
+        out.push({ role: "tool", tool_call_id: b.id, content: content.slice(0, 60_000) });
+        for (const image of b.images ?? []) toolImages.push({ name: b.name, image });
+      }
+    }
+    if (toolImages.length) {
+      out.push({
+        role: "user",
+        content: toolImages.flatMap(({ name, image }) => [
+          { type: "text", text: `Image output from ${name}:` },
+          { type: "image_url", image_url: { url: `data:${image.mediaType};base64,${image.data}` } },
+        ]),
+      });
+    }
+    if (m.role === "assistant") {
+      out.push({
+        role: "assistant",
+        content: textParts.join("\n") || (toolCalls.length ? null : ""),
+        ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+        ...(reasoningScope ? { reasoning_content: reasoning } : {}),
+      });
+    } else if (textParts.length || images.length) {
+      if (images.length) {
+        out.push({
+          role: "user",
+          content: [
+            ...(textParts.length ? [{ type: "text", text: textParts.join("\n") }] : []),
+            ...images,
+          ],
+        });
+      } else {
+        out.push({ role: "user", content: textParts.join("\n") });
+      }
+    }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mock provider (offline demo + deterministic tests)                  */
+/* ------------------------------------------------------------------ */
+
+export interface MockTurn {
+  text?: string;
+  thinking?: string;
+  toolCalls?: Array<{ id?: string; name: string; input: unknown }>;
+  usage?: { inputTokens: number; outputTokens: number };
+}
+
+export class MockProvider implements LlmProvider {
+  readonly id = "mock";
+  readonly supportsVision = true;
+  private call = 0;
+  constructor(
+    public readonly model = "mock-chorux-1",
+    private script?: MockTurn[],
+  ) {}
+
+  async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+    const turn = this.script?.[this.call] ?? (this.script ? undefined : demoTurn(req, this.call));
+    this.call++;
+    const progress = new StreamProgress();
+    if (!turn) {
+      yield* progress.take();
+      yield { type: "text_delta", text: "(mock provider has no more scripted turns)" };
+      yield { type: "done", stopReason: "stop" };
+      return;
+    }
+    if (turn.thinking) {
+      yield* progress.take();
+      yield { type: "thinking_delta", text: turn.thinking };
+    }
+    const text = turn.text ?? "";
+    for (let i = 0; i < text.length; i += 24) {
+      yield* progress.take();
+      yield { type: "text_delta", text: text.slice(i, i + 24) };
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    for (const [i, tc] of (turn.toolCalls ?? []).entries()) {
+      yield* progress.take();
+      yield { type: "tool_call", id: tc.id ?? `call_mock_${this.call}_${i}`, name: tc.name, input: tc.input };
+    }
+    yield {
+      type: "usage",
+      inputTokens: turn.usage?.inputTokens ?? Math.ceil(JSON.stringify(req.messages).length / 4),
+      outputTokens: turn.usage?.outputTokens ?? Math.ceil(text.length / 4),
+    };
+    yield { type: "done", stopReason: turn.toolCalls?.length ? "tool_use" : "stop" };
+  }
+
+  reset(): void { this.call = 0; }
+}
+
+/** Deterministic offline demo: builds a small dashboard, serves it, then reports. */
+function demoTurn(req: LlmRequest, call: number): MockTurn {
+  const lastUser = [...req.messages].reverse().find((m) => m.role === "user" && m.content.some((b) => b.type === "text"));
+  const text = lastUser?.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n") ?? "";
+  const toolResults = req.messages.flatMap((m) => m.content.filter((b) => b.type === "tool_result")) as Array<{ type: "tool_result"; name: string; content: string }>;
+
+  if (/GOAL MODE/i.test(text)) {
+    return {
+      text: "Goal turn complete. I inspected the workspace and made the smallest change consistent with the contract. The independent evaluator decides whether the end state is now verifiable.",
+      usage: { inputTokens: 800, outputTokens: 80 },
+    };
+  }
+  if (/independent adversarial verifier/i.test(text)) {
+    if (/return a single JSON object with verdict pass, findings, or inconclusive/i.test(text)) {
+      return { text: JSON.stringify({ verdict: "pass", findings: [] }), usage: { inputTokens: 900, outputTokens: 30 } };
+    }
+    return { text: "VERDICT: PASS\n\nNo BLOCKER or MAJOR findings in the supplied diff. Imports resolve, edge cases are covered, and the change stays inside the requested scope.", usage: { inputTokens: 900, outputTokens: 90 } };
+  }
+  if (/read-only reconnaissance|map the directory|survey the repository|probe module/i.test(text)) {
+    return { text: "Reconnaissance report: entry points and modules mapped; conventions noted; no writes performed.", usage: { inputTokens: 700, outputTokens: 60 } };
+  }
+
+  const demoPort = process.env.CHORUX_DEMO_PORT ?? "4173";
+  if (/dashboard|дашборд|лендинг|website|сайт/i.test(text) && !toolResults.length) {
+    return {
+      text: "I'll build the dashboard as static files, then serve it so the Live Preview opens automatically.",
+      toolCalls: [
+        {
+          name: "Write",
+          input: {
+            file_path: "dashboard/index.html",
+            content: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chorux Dashboard</title><link rel="stylesheet" href="styles.css"></head><body><main class="shell"><header><h1>Revenue pulse</h1><span class="live">● live</span></header><section class="grid"><article class="card"><p class="label">MRR</p><p class="value" id="mrr">$48,120</p><p class="delta">+12.4% vs last month</p></article><article class="card"><p class="label">Active users</p><p class="value" id="users">8,942</p><p class="delta">+3.1% this week</p></article><article class="card wide"><canvas id="chart" width="720" height="220"></canvas></article></section><button id="refresh">Refresh</button></main><script src="app.js"></script></body></html>`,
+          },
+        },
+        {
+          name: "Write",
+          input: {
+            file_path: "dashboard/styles.css",
+            content: `:root{color-scheme:dark;--bg:#0b0d12;--panel:#141821;--line:#242a36;--ink:#eef2f8;--muted:#8b94a7;--accent:#7c5cff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1a1640,var(--bg));color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui}.shell{max-width:980px;margin:0 auto;padding:48px 24px}header{display:flex;align-items:center;justify-content:space-between}h1{font-size:32px;letter-spacing:-.03em;margin:0 0 24px}.live{color:#54e6a5;font-size:13px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.card{background:linear-gradient(180deg,#171c27,#12161f);border:1px solid var(--line);border-radius:18px;padding:20px}.card.wide{grid-column:span 2}.label{color:var(--muted);margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.12em}.value{font-size:34px;margin:8px 0 4px;font-variant-numeric:tabular-nums}.delta{color:#54e6a5;margin:0;font-size:13px}button{margin-top:20px;background:var(--accent);color:white;border:0;border-radius:10px;padding:10px 18px;font-weight:600;cursor:pointer}@media(max-width:720px){.grid{grid-template-columns:1fr}.card.wide{grid-column:span 1}}`,
+          },
+        },
+        {
+          name: "Write",
+          input: {
+            file_path: "dashboard/app.js",
+            content: `const canvas=document.getElementById('chart');const ctx=canvas.getContext('2d');const data=Array.from({length:24},(_,i)=>42+Math.sin(i/2.2)*16+Math.random()*10);function draw(){const w=canvas.width,h=canvas.height;ctx.clearRect(0,0,w,h);ctx.strokeStyle='#7c5cff';ctx.lineWidth=3;ctx.beginPath();data.forEach((v,i)=>{const x=(i/(data.length-1))*w;const y=h-(v/90)*h;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y)});ctx.stroke()}draw();document.getElementById('refresh').addEventListener('click',()=>{data.push(data.shift());draw()});console.log('dashboard ready');`,
+          },
+        },
+      ],
+      usage: { inputTokens: 3200, outputTokens: 900 },
+    };
+  }
+
+  if (toolResults.length && !toolResults.some((t) => t.name === "Bash")) {
+    return {
+      text: "Files are written. Starting a local server so you can see it live.",
+      toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
+    };
+  }
+
+  return {
+    text: `Done. ${toolResults.length ? `Verified ${toolResults.length} tool step(s).` : ""}\n\nThe dashboard is generated with a responsive layout, a canvas chart and a refresh action. The Live Preview pane should be showing it now.`,
+    usage: { inputTokens: 1800, outputTokens: 260 },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Config                                                              */
+/* ------------------------------------------------------------------ */
+
+export interface ProviderConfig {
+  provider: "anthropic" | "openai" | "gemini" | "mock";
+  model: string;
+  apiKey?: string;
+  baseUrl?: string;
+  promptCacheKey?: string;
+  maxTokens?: number;
+  /** OpenAI-compatible endpoints default to Chat Completions when omitted. */
+  apiMode?: OpenAIApiMode;
+  wireOverride?: WireOverride;
+  profile?: ModelProfile;
+}
+
+export function providerConfigFromEnv(env: Record<string, string | undefined> = process.env, overrides: Partial<ProviderConfig> = {}): ProviderConfig {
+  const explicit = overrides.provider ?? env.CHORUX_PROVIDER;
+  const anthropicKey = overrides.apiKey ?? env.ANTHROPIC_API_KEY;
+  const openaiKey = env.OPENAI_API_KEY ?? env.DEEPSEEK_API_KEY ?? env.OPENROUTER_API_KEY;
+  if (explicit === "mock" || env.CHORUX_MOCK === "1") {
+    return { provider: "mock", model: overrides.model ?? "mock-chorux-1", ...overrides };
+  }
+  if (explicit === "anthropic" || (!explicit && anthropicKey)) {
+    return {
+      provider: "anthropic",
+      model: overrides.model ?? env.CHORUX_MODEL ?? "claude-sonnet-4-5",
+      apiKey: anthropicKey,
+      baseUrl: overrides.baseUrl ?? env.ANTHROPIC_BASE_URL,
+      maxTokens: overrides.maxTokens,
+    };
+  }
+  if (explicit === "gemini" || explicit === "google-native") {
+    return {
+      provider: "gemini", model: overrides.model ?? env.CHORUX_MODEL ?? "gemini-3.6-flash",
+      apiKey: overrides.apiKey ?? env.GEMINI_API_KEY ?? env.GOOGLE_API_KEY ?? env.GOOGLE_GENERATIVE_AI_API_KEY,
+      baseUrl: overrides.baseUrl ?? GEMINI_API_BASE, maxTokens: overrides.maxTokens,
+    };
+  }
+  if (explicit === "openai" || (!explicit && openaiKey)) {
+    const isDeepSeek = Boolean(env.DEEPSEEK_API_KEY) && !env.OPENAI_API_KEY;
+    return {
+      provider: "openai",
+      model: overrides.model ?? env.CHORUX_MODEL ?? (isDeepSeek ? "deepseek-chat" : "gpt-5.1"),
+      apiKey: overrides.apiKey ?? openaiKey,
+      baseUrl: overrides.baseUrl ?? env.OPENAI_BASE_URL ?? (isDeepSeek ? "https://api.deepseek.com/v1" : undefined),
+      promptCacheKey: overrides.promptCacheKey ?? env.CHORUX_CACHE_KEY,
+      maxTokens: overrides.maxTokens,
+      apiMode: overrides.apiMode ?? ((env.CHORUX_OPENAI_API_MODE ?? env.OPENAI_API_MODE) === "responses" ? "responses" : "chat_completions"),
+    };
+  }
+  return { provider: "mock", model: overrides.model ?? "mock-chorux-1", ...overrides };
+}
+
+export function createProvider(cfg: ProviderConfig): LlmProvider {
+  if (cfg.provider === "gemini") {
+    if (!cfg.apiKey) throw new Error("GEMINI_API_KEY is required");
+    const baseUrl = cfg.baseUrl ?? GEMINI_API_BASE;
+    return new GeminiProvider({
+      model: cfg.model, apiKey: cfg.apiKey, baseUrl, maxTokens: cfg.maxTokens,
+      profile: cfg.profile ?? modelProfile({ protocol: "gemini", model: cfg.model, baseUrl, accountScope: geminiAccountScope(cfg.apiKey) }),
+    });
+  }
+  if (cfg.provider === "anthropic") {
+    if (!cfg.apiKey) throw new Error("ANTHROPIC_API_KEY is required");
+    return new AnthropicProvider({ apiKey: cfg.apiKey, model: cfg.model, baseUrl: cfg.baseUrl, maxTokens: cfg.maxTokens, profile: cfg.profile });
+  }
+  if (cfg.provider === "openai") {
+    if (!cfg.apiKey) throw new Error("OPENAI_API_KEY or DEEPSEEK_API_KEY is required");
+    return new OpenAICompatProvider({
+      apiKey: cfg.apiKey, model: cfg.model, baseUrl: cfg.baseUrl,
+      maxTokens: cfg.maxTokens, promptCacheKey: cfg.promptCacheKey, apiMode: cfg.apiMode,
+      profile: cfg.profile ?? modelProfile({ protocol: "openai", model: cfg.model, baseUrl: cfg.baseUrl, apiMode: cfg.apiMode, wireOverride: cfg.wireOverride }),
+    });
+  }
+  return new MockProvider(cfg.model);
+}
+
+export * from "./presets";
+
+export * from "./context";
+
+/* ------------------------------------------------------------------ */
+/* Provider-priced cost accounting (USD per 1M tokens)                 */
+/* ------------------------------------------------------------------ */
+
+interface ModelPrice { in: number; out: number; cachedIn?: number }
+const PRICES: Array<[RegExp, ModelPrice]> = [
+  [/deepseek-v4\.1-flash|deepseek-v4-flash/i, { in: 0.28, out: 0.42, cachedIn: 0.028 }],
+  [/deepseek-v4-pro/i, { in: 0.84, out: 1.26, cachedIn: 0.084 }],
+  [/glm-5\.3-flash|glm-5\.3/i, { in: 0.14, out: 0.44, cachedIn: 0.014 }],
+  [/glm-5\.1/i, { in: 0.6, out: 2.2, cachedIn: 0.06 }],
+  [/claude-sonnet-5/i, { in: 3, out: 15, cachedIn: 0.3 }],
+  [/claude-haiku-4-5/i, { in: 1, out: 5, cachedIn: 0.1 }],
+  [/claude-opus-4-5/i, { in: 5, out: 25, cachedIn: 0.5 }],
+  [/gpt-5-codex/i, { in: 1.25, out: 10, cachedIn: 0.125 }],
+  [/gpt-5\.1|gpt-5-mini/i, { in: 0.25, out: 2, cachedIn: 0.025 }],
+];
+
+/** Estimated cost based on the embedded pricing table. */
+export function estimateModelCost(model: string, tokensIn: number, tokensOut: number, cachedTokens = 0): number | undefined {
+  const price = PRICES.find(([re]) => re.test(model))?.[1];
+  if (!price) return undefined;
+  const inBilled = Math.max(0, tokensIn - cachedTokens);
+  return (inBilled / 1e6) * price.in
+    + (cachedTokens / 1e6) * (price.cachedIn ?? price.in)
+    + (tokensOut / 1e6) * price.out;
+}
+
+export function costForModel(model: string, tokensIn: number, tokensOut: number, cachedTokens = 0): number {
+  return estimateModelCost(model, tokensIn, tokensOut, cachedTokens) ?? 0;
+}
+
+export * from "./chatgpt-models";
+
+export * from "./model-profile";
+export * from "./provider-error";

@@ -1,0 +1,1762 @@
+import { ProjectPolicySettings } from "./ProjectPolicySettings";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  ArrowLeft, Archive, Bot, Check, ChevronDown, Clock3, Cpu, Download,
+  Eye, EyeOff, FileText, Flame, FolderOpen, GitBranch, KeyRound, Loader2, MessageCircle, Monitor, PackageOpen, Palette, Plug, Plus, Puzzle, RefreshCw,
+  Route, Search, Settings2, ShieldCheck, ShieldQuestion, SlidersHorizontal, Trash2, Zap,
+} from "lucide-react";
+import type {
+  Automation, AutomationScheduleKind, AvailableSkill, Effort, Extensions, InstalledPlugin, InstalledSkillPack, PermissionMode, PluginReview, ProviderPreset, PublicProvider, PublicSettings, Session, SessionDetail, SettingsResponse, SkillPackCatalogEntry, SkillPackReview, SkillPackShare, UiPrefs,
+} from "./types";
+import type { RouteSlot } from "@chorux/core";
+import { api } from "./api";
+import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
+import { PixelMark } from "./PixelMark";
+import { IntegrationsPanel } from "./Integrations";
+import { ChatGptConnection } from "./ChatGptConnection";
+import { baseName, classNames, formatDateTime } from "./util";
+
+interface Props {
+  initialSection?: SettingsSection;
+  onClose: () => void;
+  onSaved: (patch: { provider: string; providerLabel: string; model: string; mock: boolean }, settings: PublicSettings) => void;
+  onToast: (text: string, kind?: "info" | "error" | "success") => void;
+  prefs: UiPrefs;
+  onPrefs: (patch: Partial<UiPrefs>) => void;
+  onSessionsChanged: () => void;
+  defaultCwd?: string;
+  activeId?: string;
+  extensions?: Extensions;
+  onConfigChanged?: () => void;
+}
+
+interface Draft extends PublicProvider {
+  isNew?: boolean;
+  changedFallbacks?: boolean;
+}
+
+export type SettingsSection = "general" | "providers" | "permissions" | "routing" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "automations" | "archive";
+
+export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof Settings2 }> = [
+  { id: "general", label: "General", Icon: SlidersHorizontal },
+  { id: "providers", label: "Providers", Icon: Plug },
+  { id: "permissions", label: "Safety", Icon: ShieldCheck },
+  { id: "routing", label: "Model roles", Icon: Route },
+  { id: "persona", label: "Persona", Icon: Bot },
+  { id: "skillpacks", label: "Skills", Icon: PackageOpen },
+  { id: "integrations", label: "Integrations", Icon: Plug },
+  { id: "plugins", label: "Plugins", Icon: Puzzle },
+  { id: "worktrees", label: "Worktrees", Icon: GitBranch },
+  { id: "interface", label: "Appearance", Icon: Palette },
+  { id: "automations", label: "Automations", Icon: Clock3 },
+  { id: "archive", label: "History", Icon: Archive },
+];
+
+const NAV_GROUPS: SettingsSection[][] = [
+  ["general", "interface"],
+  ["providers", "routing", "permissions"],
+  ["persona", "skillpacks", "plugins", "integrations", "worktrees"],
+  ["automations", "archive"],
+];
+const ACCENTS = [
+  { color: "#b9bec8", label: "Silver" },
+  { color: "#7da9dc", label: "Blue" },
+  { color: "#6fbf8f", label: "Green" },
+  { color: "#b9a2ff", label: "Lavender" },
+  { color: "#dd7c7c", label: "Rose" },
+];
+
+const FEATURED_PROVIDERS = ["chatgpt", "opencode", "anthropic", "openai", "openrouter", "google-native"];
+
+function providerIdentity(provider: { presetId?: string; id: string; protocol: PublicProvider["protocol"]; requiresKey: boolean; local?: boolean }) {
+  if (provider.protocol === "chatgpt") return { Icon: MessageCircle, method: "Subscription" };
+  if (provider.protocol === "mock") return { Icon: Monitor, method: "Local test" };
+  const id = provider.presetId ?? provider.id;
+  if (provider.local || id === "ollama" || id === "lmstudio") return { Icon: Monitor, method: "Local" };
+  const Icon = id === "openrouter" || id === "opencode" ? Route : id === "openai" ? Cpu : Plug;
+  return { Icon, method: provider.requiresKey ? "API key" : "Custom endpoint" };
+}
+
+const EFFORTS: Array<{ value: Effort; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "standard", label: "Balanced" },
+  { value: "high", label: "Deep" },
+  { value: "xhigh", label: "Maximum" },
+  { value: "ultracode", label: "Ultracode" },
+];
+
+const ROUTE_HINTS: Record<string, string> = {
+  architect: "Plans larger Ultracode tasks and assigns the work.",
+  worker: "Executes swarm workers and Task subagents.",
+  verifier: "Runs the adversarial diff review.",
+  evaluator: "Judges /goal completion.",
+  advisor: "Answers /advisor and the Advisor tool.",
+};
+
+const ROUTE_LABELS: Record<string, string> = {
+  architect: "Planner",
+  worker: "Builder",
+  verifier: "Reviewer",
+  evaluator: "Goal judge",
+  advisor: "Advisor",
+};
+
+const PERMISSION_LEVELS: Array<{
+  value: PermissionMode;
+  label: string;
+  hint: string;
+  Icon: typeof Eye;
+  danger?: boolean;
+}> = [
+  { value: "readonly", label: "Explore only", hint: "The agent can look around and explain, but won't change files or run commands.", Icon: Eye },
+  { value: "ask", label: "Ask first", hint: "You approve each file change, command and web request before it happens.", Icon: ShieldQuestion },
+  { value: "auto", label: "Balanced", hint: "Everyday work runs freely. Risky commands and changes outside the project still ask first.", Icon: ShieldCheck },
+  { value: "yolo", label: "Full access", hint: "Runs commands without Chorux prompts. macOS permissions still apply.", Icon: Flame, danger: true },
+];
+
+export function Settings(props: Props) {
+  const [data, setData] = useState<SettingsResponse | null>(null);
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [selected, setSelected] = useState("");
+  const [defaultId, setDefaultId] = useState("");
+  const [effort, setEffort] = useState<Effort>("auto");
+  const [concurrency, setConcurrency] = useState(16);
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  const [showKey, setShowKey] = useState(false);
+  const [showAllProviders, setShowAllProviders] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [testResult, setTestResult] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [busy, setBusy] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [section, setSection] = useState<SettingsSection>(props.initialSection ?? "general");
+  const [settingsSearch, setSettingsSearch] = useState("");
+  const [automations, setAutomations] = useState<Automation[]>([]);
+  const [automationBusy, setAutomationBusy] = useState(false);
+  const [defaultPermissions, setDefaultPermissions] = useState<PermissionMode>("auto");
+  const [macPermissions, setMacPermissions] = useState<Awaited<ReturnType<typeof api.macPermissions>>>();
+  const [routes, setRoutes] = useState<Record<string, Partial<RouteSlot>>>({});
+  const [recentModels, setRecentModels] = useState<string[]>([]);
+  const [routePicker, setRoutePicker] = useState<string | null>(null);
+  const [routeQuery, setRouteQuery] = useState("");
+  const [planLimits, setPlanLimits] = useState<{ tokens5h?: number; tokensWeek?: number }>({});
+  const [archived, setArchived] = useState<Session[]>([]);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const autoFetched = useRef<Set<string>>(new Set());
+  const revealProvider = useRef(false);
+  const editorRow = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    void (async () => {
+      try { apply(await api.settings()); }
+      catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+    })();
+    void api.permissions().then((p) => setDefaultPermissions(p.default)).catch(() => undefined);
+    void api.routes().then(setRoutes).catch(() => undefined);
+    void api.recentModels().then(setRecentModels).catch(() => undefined);
+    void api.plan().then(setPlanLimits).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (section !== "permissions") return;
+    let mounted = true;
+    const refresh = () => {
+      void api.macPermissions().then((result) => { if (mounted) setMacPermissions(result); }).catch(() => undefined);
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      mounted = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [section]);
+
+  function apply(res: SettingsResponse) {
+    setData(res);
+    setDrafts(res.settings.providers.map((p) => ({ ...p, isNew: false })));
+    setDefaultId(res.settings.defaultProviderId ?? res.settings.providers[0]?.id ?? "");
+    setEffort(res.settings.defaultEffort);
+    setConcurrency(res.settings.maxConcurrent);
+    setSelected((id) => res.settings.providers.some((provider) => provider.id === id) ? id : "");
+    setKeys({});
+  }
+
+  async function loadArchived() {
+    setArchiveLoading(true);
+    try { setArchived(await api.archivedSessions()); }
+    catch { /* archive is optional until the server answers */ }
+    finally { setArchiveLoading(false); }
+  }
+
+  async function loadAutomations() {
+    try { setAutomations(await api.automations()); }
+    catch { /* automations are optional until the server answers */ }
+  }
+
+  function goTo(id: SettingsSection) {
+    setShowKey(false);
+    setSection(id);
+    if (id === "automations") void loadAutomations();
+    if (id === "archive") void loadArchived();
+  }
+
+  const current = drafts.find((p) => p.id === selected);
+  const presetById = useMemo(() => new Map(data?.presets.map((p) => [p.id, p]) ?? []), [data]);
+  const preset = current ? presetById.get(current.presetId) : undefined;
+  const custom = current?.presetId === "custom";
+
+  function update(patch: Partial<Draft>, id = selected) {
+    setDrafts((prev) => prev.map((provider) => provider.id === id ? { ...provider, ...patch } : provider));
+  }
+
+  function selectProvider(id: string) {
+    setShowKey(false);
+    setSelected(id);
+  }
+
+  useEffect(() => {
+    if (!selected || !revealProvider.current) return;
+    revealProvider.current = false;
+    editorRow.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
+
+  function addFromPreset(p: ProviderPreset) {
+    const existingDraft = drafts.find((provider) => provider.presetId === p.id && provider.isNew);
+    if (existingDraft) {
+      if (selected === existingDraft.id) editorRow.current?.scrollIntoView({ block: "nearest" });
+      else {
+        revealProvider.current = true;
+        selectProvider(existingDraft.id);
+      }
+      return;
+    }
+    const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+    const localId = p.protocol === "chatgpt" ? `chatgpt_${suffix}` : `new_${suffix}`;
+    const draft: Draft = {
+      id: localId,
+      presetId: p.id,
+      label: p.label,
+      protocol: p.protocol,
+      baseUrl: p.baseUrl,
+      model: p.defaultModel,
+      modelLabel: p.defaultModel,
+      models: [...p.models],
+      enabled: p.protocol !== "chatgpt",
+      hasKey: false,
+      requiresKey: p.requiresKey,
+      isNew: true,
+    };
+    setDrafts((prev) => [...prev, draft]);
+    revealProvider.current = true;
+    selectProvider(localId);
+    if (!defaultId && draft.enabled) setDefaultId(localId);
+  }
+
+  // Supported providers load their model catalogue automatically once a key exists.
+  useEffect(() => {
+    if (!current || !preset || custom || current.protocol === "chatgpt" || current.presetId === "mock" || autoFetched.current.has(current.id)) return;
+    if (!current.hasKey && !keys[current.id]) return;
+    const provider = current;
+    const timer = setTimeout(async () => {
+      autoFetched.current.add(provider.id);
+      try {
+        const res = await api.providerModels({ ...provider, apiKey: keys[provider.id] || undefined } as unknown as PublicProvider);
+        if (!res.models.length) return;
+        setDrafts((prev) => prev.map((p) => p.id === provider.id ? {
+          ...p,
+          models: res.models,
+          model: p.model || preset.defaultModel || res.models[0],
+          modelLabel: p.modelLabel || p.model || res.models[0],
+        } : p));
+      } catch { /* fall back to curated models */ }
+    }, 450);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, current?.hasKey, keys[selected]]);
+
+  function payload() {
+    return {
+      providers: drafts.map((p) => ({
+        id: p.id,
+        presetId: p.presetId,
+        label: p.label,
+        protocol: p.protocol,
+        baseUrl: p.baseUrl,
+        apiKey: keys[p.id] !== undefined ? keys[p.id] : undefined,
+        model: p.model,
+        modelLabel: p.modelLabel,
+        models: p.models,
+        enabled: p.enabled,
+        contextWindow: p.contextWindow,
+        apiMode: p.apiMode,
+        wireOverride: p.wireOverride ?? null,
+        fallbackProviderIds: p.changedFallbacks ? p.fallbackProviderIds : undefined,
+      })),
+      defaultProviderId: defaultId,
+      defaultEffort: effort,
+      maxConcurrent: concurrency,
+    };
+  }
+
+  async function save() {
+    setBusy(true);
+    try {
+      const res = await api.saveSettings(payload());
+      apply({ settings: res.settings, presets: data?.presets ?? [] });
+      props.onSaved({ provider: res.provider, providerLabel: res.providerLabel, model: res.model, mock: res.mock }, res.settings);
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally { setBusy(false); }
+  }
+
+  async function test() {
+    if (!current) return;
+    setTesting(true);
+    try {
+      const res = await api.testProvider({ ...current, apiKey: keys[current.id] || undefined } as unknown as PublicProvider);
+      setTestResult((prev) => ({
+        ...prev,
+        [current.id]: {
+          ok: res.ok,
+          text: res.ok
+            ? `Connected in ${res.latencyMs}ms${res.models?.length ? ` · ${res.models.length} models` : ""}`
+            : `Failed: ${res.error ?? "unknown error"}`,
+        },
+      }));
+    } catch (err) {
+      setTestResult((prev) => ({ ...prev, [current.id]: { ok: false, text: err instanceof Error ? err.message : String(err) } }));
+    } finally { setTesting(false); }
+  }
+
+  async function verifyTools() {
+    if (!current || probing) return;
+    const { id, model, baseUrl, apiMode, wireOverride } = current;
+    setProbing(true);
+    try {
+      const { profile } = await api.probeModel({ ...current, apiKey: keys[id] || undefined });
+      setDrafts((items) => items.map((item) => item.id === id && item.model === model && item.baseUrl === baseUrl
+        && item.apiMode === apiMode && item.wireOverride === wireOverride ? { ...item, profile } : item));
+    } catch (error) { props.onToast(error instanceof Error ? error.message : String(error), "error"); }
+    finally { setProbing(false); }
+  }
+
+  async function fetchModels() {
+    if (!current) return;
+    setFetchingModels(true);
+    try {
+      const res = await api.providerModels({ ...current, apiKey: keys[current.id] || undefined } as unknown as PublicProvider);
+      update({
+        models: res.models,
+        model: current.model || res.models[0] || "",
+        modelLabel: current.modelLabel || current.model || res.models[0] || "",
+      }, current.id);
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally { setFetchingModels(false); }
+  }
+
+  async function importOpenCode() {
+    setBusy(true);
+    try {
+      const res = await api.importOpenCode();
+      apply({ settings: res.settings, presets: data?.presets ?? [] });
+      if (res.provider && res.providerLabel && res.model) {
+        props.onSaved({ provider: res.provider, providerLabel: res.providerLabel, model: res.model, mock: Boolean(res.mock) }, res.settings);
+      }
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally { setBusy(false); }
+  }
+
+  async function pickSlot(slot: string, model: string, providerId?: string): Promise<void> {
+    const selection = { model, providerId, effort: routes[slot]?.effort };
+    setRoutes((prev) => {
+      const next = { ...prev };
+      if (!model) delete next[slot];
+      else next[slot] = selection;
+      return next;
+    });
+    setRoutePicker(null);
+    setRouteQuery("");
+    try {
+      await api.saveRoutes({ [slot]: selection });
+      if (model) {
+        setRecentModels((prev) => [model, ...prev.filter((m) => m !== model)].slice(0, 6));
+      }
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+
+  async function restore(session: Session) {
+    try {
+      await api.patchSession(session.id, { archived: false, unread: false });
+      setArchived((prev) => prev.filter((s) => s.id !== session.id));
+      props.onSessionsChanged();
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+
+  async function removeArchived(session: Session) {
+    if (!window.confirm("Delete this archived session permanently? Files on disk are untouched.")) return;
+    try {
+      await api.deleteSession(session.id);
+      setArchived((prev) => prev.filter((s) => s.id !== session.id));
+      props.onSessionsChanged();
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+
+  if (!data) {
+    return <div className="settings-page"><div className="settings-loading"><Loader2 size={16} className="spin" /> Loading settings…</div></div>;
+  }
+
+  const currentSection = NAV_ITEMS.find((item) => item.id === section)!;
+
+  const providerEditor = section === "providers" && current ? (
+    <>
+      {current.protocol === "chatgpt" ? (
+        <ChatGptConnection
+          key={current.id}
+          provider={current}
+          isDefault={defaultId === current.id}
+          onDefault={() => setDefaultId(current.id)}
+          onUpdate={(patch) => {
+            update(patch);
+            if (patch.enabled === false && defaultId === current.id) {
+              setDefaultId(drafts.find((item) => item.id !== current.id && item.enabled)?.id ?? "");
+            }
+          }}
+          onCatalog={(provider) => {
+            setDrafts((prev) => prev.map((item) => {
+              if (item.id !== provider.id) return item;
+              const model = provider.catalog?.find((entry) => entry.id === item.model);
+              return {
+                ...provider, isNew: false,
+                enabled: item.model ? item.enabled : provider.enabled,
+                model: model?.id ?? provider.model, modelLabel: model?.label ?? provider.modelLabel,
+              };
+            }));
+            props.onConfigChanged?.();
+          }}
+          onRemove={drafts.length > 1 ? () => {
+            const next = drafts.filter((item) => item.id !== current.id);
+            setDrafts(next);
+            selectProvider("");
+            if (defaultId === current.id) setDefaultId(next.find((item) => item.enabled)?.id ?? "");
+          } : undefined}
+        />
+      ) : (
+        <div className="provider-form">
+          {current.protocol !== "mock" && <label className="mini-field key-field">
+            <span><KeyRound size={11} /> {current.requiresKey ? "Secret key" : "Secret key (optional)"}</span>
+            <div className="input-with-action">
+              <input
+                type={showKey ? "text" : "password"}
+                value={keys[current.id] ?? ""}
+                onChange={(e) => setKeys((prev) => ({ ...prev, [current.id]: e.target.value }))}
+                placeholder={current.hasKey ? "Saved — leave blank to keep" : "Paste key"}
+                autoComplete="off"
+              />
+              <button className="icon-btn" onClick={() => setShowKey((v) => !v)} title={showKey ? "Hide" : "Show"}>
+                {showKey ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+              {current.hasKey && (
+                <button className="ghost-mini danger" onClick={() => { setKeys((prev) => ({ ...prev, [current.id]: "" })); update({ hasKey: false }); }}>
+                  Remove
+                </button>
+              )}
+            </div>
+          </label>}
+
+          <div className="provider-test-row">
+            <button className="ghost-mini" onClick={() => void test()} disabled={testing}>
+              {testing ? <Loader2 size={11} className="spin" /> : <Zap size={11} />} Test connection
+            </button>
+          </div>
+
+          {testResult[current.id] && (
+            <div className={classNames("test-result", testResult[current.id].ok ? "ok" : "bad")}>
+              {testResult[current.id].ok && <Check size={12} />}
+              {testResult[current.id].text}
+            </div>
+          )}
+
+          {current.protocol !== "mock" && <div className="archive-row">
+            <div className="archive-main">
+              <b>Model capabilities</b>
+              <span>{current.profile ? [
+                current.profile.wire, current.profile.toolProfile === "compact" && "Compact tools",
+                current.profile.verifiedAt ? "Tool calling checked" : "Tool calling unverified",
+                current.profile.reasoning.length ? `Reasoning ${current.profile.reasoning.join(" / ")}` : "Provider controls reasoning",
+                `${current.profile.contextWindow.toLocaleString()} context tokens`,
+              ].join(" · ") : "Check the selected model with two small requests."}</span>
+            </div>
+            <button className="ghost-mini" disabled={probing || !current.model.trim()} onClick={() => void verifyTools()}>
+              {probing ? "Checking tools…" : "Check tools"}
+            </button>
+          </div>}
+          {current.protocol !== "mock" && drafts.some((item) => item.id !== current.id && item.enabled
+            && item.protocol !== "mock" && item.protocol !== "chatgpt") && <details className="provider-advanced">
+            <summary><ChevronDown size={12} /> Allowed fallback connections</summary>
+            <p className="test-result">Only checked connections may receive this conversation after a temporary provider failure.</p>
+            {drafts.filter((item) => item.id !== current.id && item.enabled && item.protocol !== "mock" && item.protocol !== "chatgpt").map((item) => {
+              const ids = current.fallbackProviderIds ?? [];
+              return <label className="archive-row" key={item.id}>
+                <input type="checkbox" checked={ids.includes(item.id)} onChange={(event) => update({
+                  changedFallbacks: true,
+                  fallbackProviderIds: event.target.checked ? [...ids, item.id] : ids.filter((id) => id !== item.id),
+                })} />
+                <span>{item.label} · {item.model}</span>
+              </label>;
+            })}
+          </details>}
+          <details className="provider-advanced" open={custom || undefined}>
+            <summary><ChevronDown size={12} /> Connection details</summary>
+            <div className="form-grid">
+              <label className="mini-field">
+                <span>Display name</span>
+                <input value={current.label} onChange={(e) => update({ label: e.target.value })} />
+              </label>
+              <label className="mini-field">
+                <span>Model ID</span>
+                <div className="input-with-action">
+                  <input
+                    value={current.model}
+                    list={`models-${current.id}`}
+                    onChange={(e) => update({ model: e.target.value, modelLabel: e.target.value, profile: undefined })}
+                    placeholder={preset?.defaultModel || "model-id"}
+                  />
+                  <datalist id={`models-${current.id}`}>
+                    {[...new Set([...current.models, ...(preset?.models ?? [])])].map((m) => <option key={m} value={m} />)}
+                  </datalist>
+                  <button className="ghost-mini" onClick={() => void fetchModels()} disabled={fetchingModels} title="Fetch models">
+                    <RefreshCw size={11} className={classNames(fetchingModels && "spin")} />
+                  </button>
+                </div>
+              </label>
+              {custom && (
+                <label className="mini-field">
+                  <span>Model display name</span>
+                  <input value={current.modelLabel ?? ""} onChange={(e) => update({ modelLabel: e.target.value })} placeholder="DeepSeek V4" />
+                </label>
+              )}
+              {current.protocol === "openai" && (
+                <label className="mini-field span-2">
+                  <span>Compatibility mode</span>
+                  <select value={current.apiMode ?? "chat_completions"} onChange={(e) => update({ apiMode: e.target.value as "chat_completions" | "responses" })}>
+                    <option value="chat_completions">Chat Completions — most services</option>
+                    <option value="responses">Responses API — newer OpenAI models</option>
+                  </select>
+                </label>
+              )}
+              {current.protocol === "openai" && <label className="mini-field span-2">
+                <span>Wire profile</span>
+                <select value={current.wireOverride ?? ""} onChange={(event) => update({ wireOverride: (event.target.value || undefined) as PublicProvider["wireOverride"], profile: undefined })}>
+                  <option value="">Automatic by endpoint</option>
+                  <option value="compatible">OpenAI-compatible</option>
+                  <option value="deepseek">DeepSeek-compatible reasoning</option>
+                </select>
+              </label>}
+              <label className={classNames("mini-field", !custom && "span-2")}>
+                <span>API address</span>
+                <input
+                  value={current.baseUrl ?? ""}
+                  onChange={(e) => update({ baseUrl: e.target.value, profile: undefined })}
+                  placeholder={preset?.baseUrl ?? "https://api.example.com/v1"}
+                  spellCheck={false}
+                />
+              </label>
+              <label className="mini-field span-2">
+                <span>Context limit</span>
+                <input
+                  value={current.contextWindow ?? ""}
+                  inputMode="numeric"
+                  onChange={(e) => update({ contextWindow: Number(e.target.value.replace(/\D/g, "")) || undefined })}
+                  placeholder="Automatic from the model catalogue"
+                />
+              </label>
+            </div>
+          </details>
+
+          <div className="provider-toggles">
+            <label className="toggle">
+              <input type="checkbox" checked={current.enabled} onChange={(e) => {
+                const enabled = e.target.checked;
+                update({ enabled });
+                if (!enabled && defaultId === current.id) {
+                  const next = drafts.find((p) => p.id !== current.id && p.enabled);
+                  if (next) setDefaultId(next.id);
+                }
+              }} />
+              <span>Enabled</span>
+            </label>
+            <label className="toggle">
+              <input type="checkbox" checked={defaultId === current.id} disabled={!current.enabled} onChange={(e) => { if (e.target.checked) setDefaultId(current.id); }} />
+              <span>Use as default</span>
+            </label>
+            {drafts.length > 1 && (
+              <button className="ghost-mini danger" onClick={() => {
+                const next = drafts.filter((p) => p.id !== current.id);
+                setDrafts(next);
+                selectProvider("");
+                if (defaultId === current.id) setDefaultId(next.find((item) => item.enabled)?.id ?? "");
+              }}>
+                <Trash2 size={12} /> Remove connection
+              </button>
+            )}
+          </div>
+
+        </div>
+      )}
+    </>
+  ) : null;
+
+  return (
+    <div className="settings-page">
+      <div className="settings-body">
+        <aside className="settings-nav">
+          <div className="settings-navigation-head">
+            <button className="settings-back" aria-label="Back to workspace" title="Back to workspace" onClick={props.onClose}><ArrowLeft size={17} /></button>
+            <strong>Settings</strong>
+          </div>
+          <label className="settings-search">
+            <Search size={14} aria-hidden="true" />
+            <input placeholder="Find a section" aria-label="Find a settings section" value={settingsSearch}
+              onChange={(event) => setSettingsSearch(event.target.value)} />
+          </label>
+          <nav className="settings-sections" aria-label="Settings sections">
+            {NAV_GROUPS.map((group) => {
+              const matches = group.flatMap((id) => {
+                const item = NAV_ITEMS.find((entry) => entry.id === id)!;
+                return item.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()) ? [item] : [];
+              });
+              return matches.length > 0 && (
+                <div className="settings-nav-group" key={group[0]}>
+                  {matches.map(({ id, label, Icon }) => (
+                    <button key={id} className={classNames("settings-section", section === id && "active")}
+                      aria-current={section === id ? "page" : undefined} onClick={() => goTo(id)}
+                      title={label} aria-label={label}>
+                      <Icon size={15} aria-hidden="true" /><span>{label}</span>
+                    </button>
+                  ))}
+                </div>
+              );
+            })}
+          </nav>
+        </aside>
+
+        <main className="settings-content" key={section}>
+          <header className="settings-pane-head">
+            <h1 className="settings-title">{currentSection.label}</h1>
+            <div className="settings-actions">
+              {section === "providers" && (
+                <button className="ghost-mini" onClick={() => void importOpenCode()} disabled={busy}><Download size={13} /> Import OpenCode</button>
+              )}
+              {(section === "general" || section === "providers") && (
+                <button className="primary-mini" onClick={() => void save()} disabled={busy || !drafts.length}>{busy ? "Saving…" : "Save changes"}</button>
+              )}
+              {section === "routing" && (
+                <button className="primary-mini" onClick={() => {
+                  void api.saveRoutes(routes).then(setRoutes).then(() => api.savePlan(planLimits))
+                    .then(() => props.onToast("Routing saved", "success"))
+                    .catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
+                }}>Save routing</button>
+              )}
+            </div>
+          </header>
+          {section === "general" && (
+            <section className="settings-panel">
+              <h2 className="settings-group-title">Execution defaults</h2>
+              <div className="settings-group settings-defaults">
+                <label className="settings-choice">
+                  <div className="settings-choice-copy">
+                    <span>Default connection</span>
+                    <small>Primary provider and model used when starting a new session.</small>
+                  </div>
+                  <select value={defaultId} onChange={(e) => setDefaultId(e.target.value)}>
+                    {drafts.filter((p) => p.enabled).map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </label>
+                <label className="settings-choice">
+                  <div className="settings-choice-copy">
+                    <span>Thinking depth</span>
+                    <small>Default reasoning budget before per-prompt overrides.</small>
+                  </div>
+                  <select value={effort} onChange={(e) => setEffort(e.target.value as Effort)}>
+                    {EFFORTS.map((e) => <option key={e.value} value={e.value}>{e.label}</option>)}
+                  </select>
+                </label>
+                <label className="settings-choice">
+                  <div className="settings-choice-copy">
+                    <span>Parallel workers</span>
+                    <small>Maximum concurrent subagents allowed during Ultracode runs (1–64).</small>
+                  </div>
+                  <input type="number" min={1} max={64} value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} />
+                </label>
+              </div>
+            </section>
+          )}
+
+          {section === "providers" && (
+            <ProviderDirectory
+              providers={drafts}
+              presets={data.presets}
+              selected={selected}
+              defaultId={defaultId}
+              editorRow={editorRow}
+              editor={providerEditor}
+              showAll={showAllProviders}
+              onShowAll={() => setShowAllProviders((value) => !value)}
+              onSelect={selectProvider}
+              onConnect={addFromPreset}
+            />
+          )}
+
+          {section === "permissions" && (
+            <section className="settings-panel">
+              <h2 className="settings-group-title">Default execution policy</h2>
+              <div className="permission-list settings-permissions">
+                {PERMISSION_LEVELS.map(({ value, label, hint, Icon, danger }) => (
+                  <button
+                    key={value}
+                    className={classNames("permission-card", defaultPermissions === value && "active", danger && "danger")}
+                    title={hint} aria-description={hint} aria-pressed={defaultPermissions === value}
+                    onClick={() => {
+                      void api.savePermissions(value).then(() => setDefaultPermissions(value))
+                        .catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
+                    }}
+                  >
+                    <span className={classNames("permission-icon-well", danger && "danger")}>
+                      <Icon size={16} className={classNames("permission-bare", danger && "danger")} />
+                    </span>
+                    <span className="permission-text">
+                      <span className="permission-title-row">
+                        <b>{label}</b>
+                        {danger && <em className="permission-danger-pill">No confirmations</em>}
+                      </span>
+                      <span className="permission-hint">{hint}</span>
+                    </span>
+                    {defaultPermissions === value && <span className="permission-check-badge"><Check size={12} /></span>}
+                  </button>
+                ))}
+              </div>
+              {props.activeId && <ProjectPolicySettings key={props.activeId} sessionId={props.activeId}
+                providers={data?.settings.providers ?? []} />}
+              {macPermissions?.macOS && (
+                <>
+                  <h2 className="settings-group-title" style={{ marginTop: 26 }}>macOS system permissions</h2>
+                  <div className="settings-group">
+                    <div className="settings-row">
+                      <div><b>Browser screenshots</b><span>{macPermissions.browser ? "Browser available" : "Chrome, Chromium or Edge required"}</span></div>
+                    </div>
+                    <div className="settings-row">
+                      <div><b>Screen Recording</b><span>{macPermissions.screenRecording ? "Allowed" : "Grant in macOS to capture the desktop"}</span></div>
+                      <button className="ghost-mini" onClick={() => void api.openMacPermissions("screen").catch((error) => props.onToast(error.message, "error"))}>Open System Settings</button>
+                    </div>
+                    <div className="settings-row">
+                      <div><b>Full Disk Access</b><span>Access to protected files and folders</span></div>
+                      <button className="ghost-mini" onClick={() => void api.openMacPermissions("files").catch((error) => props.onToast(error.message, "error"))}>Open System Settings</button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+          )}
+
+          {section === "routing" && (
+            <section className="settings-panel">
+              <h2 className="settings-group-title">Role routing</h2>
+              <div className="settings-group settings-route-list">
+                {Object.keys(ROUTE_HINTS).map((slot) => {
+                  const current = routes[slot]?.model ?? "";
+                  const open = routePicker === slot;
+                  const q = routeQuery.trim().toLowerCase();
+                  const groups: Array<{ label: string; models: string[]; providerId?: string }> = [];
+                  if (recentModels.length) groups.push({ label: "Recent", models: recentModels });
+                  for (const p of data.settings.providers.filter((x) => x.enabled)) {
+                    groups.push({ label: p.label, models: p.models ?? [], providerId: p.id });
+                  }
+                  return (
+                    <div className="route-row" key={slot}>
+                      <div className="route-text">
+                        <b>{ROUTE_LABELS[slot] ?? slot}</b>
+                        <span>{ROUTE_HINTS[slot]}</span>
+                      </div>
+                      <div className="route-controls">
+                        {current && (
+                          <select
+                            className="route-effort"
+                            aria-label={`${ROUTE_LABELS[slot] ?? slot} reasoning`}
+                            value={routes[slot].effort ?? ""}
+                            onChange={(event) => {
+                              const effort = event.target.value as Effort | "";
+                              setRoutes((previous) => ({ ...previous, [slot]: { ...previous[slot], effort: effort || undefined } }));
+                            }}
+                          >
+                            <option value="">Default reasoning</option>
+                            {EFFORTS.filter((effort) => effort.value !== "ultracode").map((effort) => (
+                              <option key={effort.value} value={effort.value}>{effort.label}</option>
+                            ))}
+                          </select>
+                        )}
+                        <div className="route-picker">
+                          <button className={classNames("route-current", open && "active")} onClick={() => { setRoutePicker(open ? null : slot); setRouteQuery(""); }}>
+                            <span>{current || "session default"}</span>
+                            <ChevronDown size={13} className={classNames("chev", open && "chev-open")} />
+                          </button>
+                          {open && (
+                            <div className="route-menu">
+                              <input
+                                autoFocus value={routeQuery}
+                                placeholder="Search models…"
+                                onChange={(e) => setRouteQuery(e.target.value)}
+                                onKeyDown={(e) => { if (e.key === "Escape") setRoutePicker(null); }}
+                              />
+                              {current && (
+                                <button className="route-option muted" onClick={() => { void pickSlot(slot, "", undefined); }}>
+                                  <span>session default</span>
+                                </button>
+                              )}
+                              {groups.map((g) => {
+                                const models = g.models.filter((m) => !q || m.toLowerCase().includes(q));
+                                if (!models.length) return null;
+                                return (
+                                  <div key={`${slot}-${g.label}`}>
+                                    <div className="route-group">{g.label}</div>
+                                    {models.slice(0, q ? 60 : 12).map((m) => (
+                                      <button key={`${g.label}-${m}`} className={classNames("route-option", m === current && "active")} onClick={() => { void pickSlot(slot, m, g.providerId); }}>
+                                        <span>{m}</span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                );
+                              })}
+                              {!q && groups.every((g) => !g.models.length) && (
+                                <div className="route-empty">No models yet — add a provider key first.</div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Usage budget</h2>
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div><b>Plan limits</b><span>Token thresholds for 5-hour and weekly usage rings</span></div>
+                  <div className="plan-inputs">
+                    <input value={planLimits.tokens5h ?? ""} placeholder="5h" inputMode="numeric"
+                      onChange={(e) => setPlanLimits((prev) => ({ ...prev, tokens5h: Number(e.target.value.replace(/\D/g, "")) || undefined }))} />
+                    <input value={planLimits.tokensWeek ?? ""} placeholder="week" inputMode="numeric"
+                      onChange={(e) => setPlanLimits((prev) => ({ ...prev, tokensWeek: Number(e.target.value.replace(/\D/g, "")) || undefined }))} />
+                  </div>
+                </div>
+              </div>
+
+
+            </section>
+          )}
+
+          {section === "persona" && (props.activeId ? (
+            <PersonaSection sessionId={props.activeId} onToast={props.onToast} />
+          ) : (
+            <div className="settings-panel-empty">Open a session to edit its project persona.</div>
+          ))}
+
+          {section === "skillpacks" && (props.activeId ? (
+            <SkillPacksSection key={props.activeId} sessionId={props.activeId} skills={props.extensions?.skills ?? []} onToast={props.onToast} onChanged={props.onConfigChanged} />
+          ) : (
+            <div className="settings-panel-empty">Open a chat to manage its workspace skills.</div>
+          ))}
+
+          {section === "integrations" && (props.activeId
+            ? <IntegrationsPanel key={props.activeId} sessionId={props.activeId} />
+            : <div className="settings-panel-empty">Open a chat to manage workspace integrations.</div>)}
+
+          {section === "plugins" && (props.activeId ? (
+            <PluginsSection key={props.activeId} sessionId={props.activeId} onToast={props.onToast} onChanged={props.onConfigChanged} />
+          ) : (
+            <div className="settings-panel-empty">Open a session to manage its project plugins.</div>
+          ))}
+
+          {section === "worktrees" && (props.activeId ? (
+            <WorktreesSection sessionId={props.activeId} onToast={props.onToast} />
+          ) : (
+            <div className="settings-panel-empty">Open a session to manage its project worktrees.</div>
+          ))}
+
+          {section === "interface" && (
+            <section className="settings-panel">
+              <div className="appearance-preview" aria-label="Appearance preview">
+                <div className={classNames("appearance-avatar", props.prefs.agentAvatar)}>
+                  {props.prefs.agentAvatar === "pixel" ? <PixelMark size={26} />
+                    : props.prefs.agentAvatar === "initial" ? props.prefs.agentName.slice(0, 1).toUpperCase() : <span />}
+                </div>
+                <div><b>{props.prefs.agentName}</b><span><i /> Ready for instructions</span></div>
+              </div>
+              <h2 className="settings-group-title" style={{ marginTop: 22 }}>Agent identity</h2>
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div><b>Agent name</b><span>Displayed on the welcome screen and status bar</span></div>
+                  <input className="settings-inline-input" value={props.prefs.agentName} maxLength={32} onChange={(e) => props.onPrefs({ agentName: e.target.value || "Chorux" })} />
+                </div>
+                <div className="settings-row">
+                  <div><b>Avatar</b><span>Visual mark shown on new chats and agent status</span></div>
+                  <div className="segmented">
+                    {(["pixel", "orb", "initial"] as const).map((avatar) => (
+                      <button key={avatar} className={classNames(props.prefs.agentAvatar === avatar && "active")} onClick={() => props.onPrefs({ agentAvatar: avatar })}>{avatar === "pixel" ? "Pixel" : avatar === "orb" ? "Orb" : "Initial"}</button>
+                    ))}
+                  </div>
+                </div>
+                <div className="settings-row">
+                  <div><b>Accent</b><span>Highlights active sessions, rings, and focus states</span></div>
+                  <div className="accent-swatches">
+                    {ACCENTS.map(({ color, label }) => (
+                      <button key={color} title={label} aria-label={`Accent ${label}`}
+                        aria-pressed={props.prefs.agentAccent === color}
+                        className={classNames(props.prefs.agentAccent === color && "active")}
+                        style={{ background: color }} onClick={() => props.onPrefs({ agentAccent: color })}>
+                        {props.prefs.agentAccent === color && <Check size={13} />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Workspace & transcript</h2>
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div><b>Density</b><span>Adjust padding and spacing across messages and sidebars</span></div>
+                  <div className="segmented">
+                    <button className={classNames(props.prefs.density === "comfortable" && "active")} onClick={() => props.onPrefs({ density: "comfortable" })}>Comfortable</button>
+                    <button className={classNames(props.prefs.density === "compact" && "active")} onClick={() => props.onPrefs({ density: "compact" })}>Compact</button>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div><b>Motion</b><span>Smooth transitions and pulse indicators</span></div>
+                  <div className="segmented">
+                    <button className={classNames(props.prefs.motion === "full" && "active")} onClick={() => props.onPrefs({ motion: "full" })}>Full</button>
+                    <button className={classNames(props.prefs.motion === "reduced" && "active")} onClick={() => props.onPrefs({ motion: "reduced" })}>Reduced</button>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div><b>Sidebar on launch</b><span>Initial state of the session list when opening Chorux</span></div>
+                  <div className="segmented">
+                    <button className={classNames(props.prefs.sidebar === "open" && "active")} onClick={() => props.onPrefs({ sidebar: "open" })}>Open</button>
+                    <button className={classNames(props.prefs.sidebar === "closed" && "active")} onClick={() => props.onPrefs({ sidebar: "closed" })}>Closed</button>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div><b>Tool transcript</b><span>Choose full inline tool cards or compact single-line steps</span></div>
+                  <div className="segmented">
+                    <button className={classNames(props.prefs.transcript !== "casual" && "active")} onClick={() => props.onPrefs({ transcript: "detailed" })}>Detailed</button>
+                    <button className={classNames(props.prefs.transcript === "casual" && "active")} onClick={() => props.onPrefs({ transcript: "casual" })}>Casual</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {section === "automations" && (
+            <section className="settings-panel">
+              <AutomationsSection
+                rows={automations}
+                busy={automationBusy}
+                defaultCwd={props.defaultCwd}
+                providers={data.settings.providers.filter((p) => p.enabled)}
+                onReload={() => void loadAutomations()}
+                onBusy={setAutomationBusy}
+                onToast={props.onToast}
+                onSessionsChanged={props.onSessionsChanged}
+              />
+            </section>
+          )}
+
+          {section === "archive" && (
+            <section className="settings-panel">
+              {archiveLoading ? (
+                <div className="settings-panel-empty"><Loader2 size={14} className="spin" /> Loading archive…</div>
+              ) : archived.length === 0 ? (
+                <div className="settings-panel-empty">Nothing archived yet.</div>
+              ) : (
+                <div className="archive-list">
+                  {archived.map((session) => (
+                    <div className="archive-row" key={session.id}>
+                      <div className="archive-main">
+                        <b>{session.title}</b>
+                        <span>
+                          {baseName(session.cwd)} · archived {formatDateTime(Number(session.meta?.archivedAt ?? session.updatedAt))}
+                        </span>
+                      </div>
+                      <button className="ghost-mini" onClick={() => void restore(session)}>Restore</button>
+                      <button className="ghost-mini danger" onClick={() => void removeArchived(session)}>Delete</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+interface ProviderDirectoryProps {
+  providers: Draft[];
+  presets: ProviderPreset[];
+  selected: string;
+  defaultId: string;
+  editorRow: RefObject<HTMLDivElement | null>;
+  editor: ReactNode;
+  showAll: boolean;
+  onShowAll: () => void;
+  onSelect: (id: string) => void;
+  onConnect: (preset: ProviderPreset) => void;
+}
+
+function ProviderDirectory(props: ProviderDirectoryProps) {
+  const featured = FEATURED_PROVIDERS.flatMap((id) => props.presets.filter((preset) => preset.id === id));
+  const other = props.presets.filter((preset) => !FEATURED_PROVIDERS.includes(preset.id));
+  const visiblePresets = props.showAll ? [...featured, ...other] : featured;
+
+  return (
+    <div className="provider-directory">
+      <section aria-labelledby="your-providers-title">
+        <h2 id="your-providers-title">Your providers</h2>
+        <div className="provider-list">
+          {!props.providers.length && <p className="provider-list-empty">No providers configured.</p>}
+          {props.providers.map((provider) => {
+            const open = provider.id === props.selected;
+            const { Icon, method } = providerIdentity(provider);
+            const status = provider.isNew ? "Unsaved" : !provider.enabled ? "Disabled"
+              : provider.requiresKey && !provider.hasKey ? "Key required"
+              : provider.id === props.defaultId ? "Default" : undefined;
+            return (
+              <div className="provider-list-entry" key={provider.id} ref={open ? props.editorRow : undefined}>
+                <button
+                  className="provider-list-row provider-list-edit"
+                  aria-label={`Edit ${provider.label}`}
+                  aria-expanded={open}
+                  aria-controls={open ? "provider-editor" : undefined}
+                  onClick={() => props.onSelect(open ? "" : provider.id)}
+                >
+                  <span className="provider-icon-badge"><Icon className="provider-list-icon" size={16} aria-hidden="true" /></span>
+                  <span className="provider-list-name">
+                    <strong>{provider.label}</strong>
+                    <small>{method}</small>
+                  </span>
+                  {provider.model && <span className="provider-list-model" title={provider.model}>{provider.modelLabel || provider.model}</span>}
+                  {status && (
+                    <span className={classNames(
+                      "provider-list-status",
+                      status === "Default" ? "is-default" : status === "Key required" || status === "Unsaved" ? "is-warn" : "is-muted",
+                    )}>{status}</span>
+                  )}
+                  <ChevronDown className="provider-list-chevron" size={15} aria-hidden="true" />
+                </button>
+                {open && <div id="provider-editor" className="provider-list-editor">{props.editor}</div>}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      <section aria-labelledby="available-providers-title">
+        <h2 id="available-providers-title">Available providers</h2>
+        <div className="provider-list" id="available-providers">
+          {visiblePresets.map((preset) => {
+            const { Icon, method } = providerIdentity(preset);
+            const exists = props.providers.some((provider) => provider.presetId === preset.id && !provider.isNew);
+            return (
+              <div className="provider-list-entry provider-list-row" key={preset.id}>
+                <span className="provider-icon-badge"><Icon className="provider-list-icon" size={16} aria-hidden="true" /></span>
+                <span className="provider-list-name">
+                  <strong>{preset.label}</strong>
+                  <small>{method}</small>
+                </span>
+                <button className="provider-list-connect" aria-label={`Connect ${preset.label}`} onClick={() => props.onConnect(preset)}>
+                  <Plus size={14} /> {exists ? "Add another" : "Connect"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        {other.length > 0 && (
+          <button className="provider-list-more" aria-controls="available-providers" aria-expanded={props.showAll} onClick={props.onShowAll}>
+            {props.showAll ? "Show fewer providers" : "Show all providers"} <ChevronDown size={14} />
+          </button>
+        )}
+      </section>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Worktrees: base refs, progress and conflict resolution               */
+/* ------------------------------------------------------------------ */
+
+function WorktreesSection(props: { sessionId: string; onToast: (text: string, kind?: "info" | "error" | "success") => void }) {
+  const [data, setData] = useState<Awaited<ReturnType<typeof api.worktrees>> | null>(null);
+  const [worktreeId, setWorktreeId] = useState("");
+  const [startFrom, setStartFrom] = useState("");
+  const [resolutions, setResolutions] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try { setData(await api.worktrees(props.sessionId)); }
+    catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+  }
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => { if (data?.jobs.some((job) => job.state === "running")) void load(); }, 1000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.sessionId, data?.jobs.some((job) => job.state === "running")]);
+
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true);
+    try { await fn(); await load(); }
+    catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+    finally { setBusy(false); }
+  }
+
+  if (!data) return <section className="settings-panel"><div className="settings-loading"><Loader2 size={15} className="spin" /> Loading worktrees…</div></section>;
+
+  return (
+    <section className="settings-panel">
+      {data.refs.length === 0 ? (
+        <div className="settings-panel-empty">This project is not a git repository yet. Worktree isolation becomes available after the first commit.</div>
+      ) : (
+        <>
+          <div className="settings-card">
+            <div className="settings-card-head"><h2>Base branch</h2><GitBranch size={17} /></div>
+            <div className="skillpack-share-row">
+              <select value={data.baseRef ?? data.config?.baseRef ?? "origin/main"} onChange={(e) => setStartFrom(e.target.value)}>
+                {data.refs.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
+              </select>
+              <button className="primary-mini" disabled={busy} onClick={() => void act(() => api.saveWorktreeBaseRef(props.sessionId, startFrom || data.baseRef || "origin/main"))}>Save base</button>
+            </div>
+          </div>
+
+          <div className="settings-card">
+            <div className="settings-card-head"><h2>Create in the background</h2><Plus size={17} /></div>
+            <div className="skillpack-share-row">
+              <input value={worktreeId} onChange={(e) => setWorktreeId(e.target.value)} placeholder="worktree-id" />
+              <select value={startFrom} onChange={(e) => setStartFrom(e.target.value)}>
+                <option value="">Project default</option>
+                {data.refs.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
+              </select>
+              <button className="primary-mini" disabled={busy || !worktreeId.trim()} onClick={() => void act(async () => { await api.createWorktree(props.sessionId, worktreeId.trim(), startFrom || undefined); setWorktreeId(""); })}>Create</button>
+            </div>
+            {data.jobs.map((job) => (
+              <div className="worktree-job" key={job.id}>
+                <span className={classNames("status-dot", job.state === "done" ? "ok" : job.state === "failed" ? "bad" : "warn")} />
+                <div><b>{job.id}</b><span>{job.progress ?? job.error ?? job.result?.path ?? job.state}</span></div>
+              </div>
+            ))}
+          </div>
+
+          {data.config && (
+            <div className="settings-note">
+              Shared: {data.config.sharedDirectories.map((entry) => `${entry.path} (${entry.mode})`).join(", ") || "none"}.
+              Private includes: {data.config.includePaths.join(", ") || "none"}.
+              {data.config.setupHook ? ` Setup: ${data.config.setupHook.command}` : ""}
+            </div>
+          )}
+
+          {data.conflicts?.inMerge && (
+            <div className="settings-card">
+              <div className="settings-card-head"><h2>Merge conflicts</h2><GitBranch size={17} /></div>
+              {data.conflicts.conflicts.map((conflict) => (
+                <div className="worktree-conflict" key={conflict.path}>
+                  <b>{conflict.path}</b><span>{conflict.kind}{conflict.binary ? " · binary" : ""}</span>
+                  <div className="skillpack-share-row">
+                    <button className="ghost-mini" disabled={busy || !conflict.stages.ours} onClick={() => void act(() => api.resolveWorktreeConflict(props.sessionId, conflict.path, "ours"))}>Keep ours</button>
+                    <button className="ghost-mini" disabled={busy || !conflict.stages.theirs} onClick={() => void act(() => api.resolveWorktreeConflict(props.sessionId, conflict.path, "theirs"))}>Keep theirs</button>
+                    <textarea value={resolutions[conflict.path] ?? ""} onChange={(e) => setResolutions((prev) => ({ ...prev, [conflict.path]: e.target.value }))} placeholder="Or write the resolved text" />
+                    <button className="ghost-mini" disabled={busy || conflict.binary} onClick={() => void act(() => api.resolveWorktreeConflict(props.sessionId, conflict.path, { content: resolutions[conflict.path] ?? "" }))}>Use text</button>
+                  </div>
+                </div>
+              ))}
+              <button className="primary-mini" disabled={busy || data.conflicts.conflicts.length > 0} onClick={() => void act(() => api.continueWorktreeMerge(props.sessionId))}>Continue merge</button>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Plugins: data-only themes, commands and skills                      */
+/* ------------------------------------------------------------------ */
+
+async function pickExtensionFolder(purpose: "skill" | "plugin"): Promise<string | undefined> {
+  try {
+    const selected = await openFolderDialog({ directory: true, multiple: false, title: `Choose a ${purpose} folder` });
+    if (selected === null) return;
+    if (typeof selected === "string") return selected;
+  } catch { /* Use the sidecar dialog when Tauri IPC is unavailable. */ }
+  return (await api.chooseFolder(purpose)).cwd;
+}
+
+function PluginsSection(props: { sessionId: string; onToast: (text: string, kind?: "info" | "error" | "success") => void; onChanged?: () => void }) {
+  const [installed, setInstalled] = useState<InstalledPlugin[]>([]);
+  const [catalog, setCatalog] = useState<Array<{ id: string; version: string; source: { url: string; commit: string }; contentHash: string }>>([]);
+  const [source, setSource] = useState("");
+  const [review, setReview] = useState<PluginReview | null>(null);
+  const [pendingSource, setPendingSource] = useState<unknown>();
+  const [pendingCatalog, setPendingCatalog] = useState<unknown>();
+  const [pendingUpdateId, setPendingUpdateId] = useState<string>();
+  const [updateReasons, setUpdateReasons] = useState<string[]>([]);
+  const [catalogError, setCatalogError] = useState<string>();
+  const [catalogSignature, setCatalogSignature] = useState<{ keyId: string; revision: number }>();
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try {
+      const res = await api.plugins(props.sessionId);
+      setInstalled(res.installed);
+      setCatalog(res.catalog);
+      setCatalogError(res.catalogError);
+      setCatalogSignature(res.catalogSignature);
+    } catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+  }
+
+  useEffect(() => { void load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [props.sessionId]);
+
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true);
+    try { await fn(); await load(); props.onChanged?.(); }
+    catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+    finally { setBusy(false); }
+  }
+
+  async function reviewSource(value: string) {
+    setReview(null);
+    const candidate = await api.preparePlugin(props.sessionId, value);
+    setPendingSource(value);
+    setPendingCatalog(undefined);
+    setPendingUpdateId(undefined);
+    setUpdateReasons([]);
+    setReview(candidate);
+  }
+
+  return (
+    <section className="settings-panel">
+      <div className="extension-toolbar">
+        <button className="primary-mini" disabled={busy} onClick={() => void act(async () => {
+          const folder = await pickExtensionFolder("plugin");
+          if (folder) await reviewSource(folder);
+        })}><FolderOpen size={15} /> Choose plugin folder</button>
+      </div>
+      <form className="skillpack-share-row" onSubmit={(event) => {
+        event.preventDefault();
+        if (source.trim() && !busy) void act(() => reviewSource(source.trim()));
+      }}>
+        <input aria-label="Plugin source" value={source} onChange={(e) => setSource(e.target.value)} placeholder="Paste a Git URL with a commit or a folder path" />
+        <button className="ghost-mini" disabled={busy || !source.trim()}>Review plugin</button>
+      </form>
+
+      {review && (
+        <div className="skillpack-review settings-card">
+          <div className="settings-card-head"><div><h2>{review.id}@{review.version}</h2><p>{review.publisher} · {review.trustTier}</p></div><Puzzle size={17} /></div>
+          <div className="plugin-capabilities">{review.capabilities.map((capability) => <code key={capability}>{capability}</code>)}</div>
+          <ul className="extension-review-list">
+            {review.contributions.theme && <li>Theme <code>{review.contributions.theme.file}</code></li>}
+            {review.contributions.commands.map((command) => (
+              <li key={command.id}><code>/{command.id}</code> {command.title}{command.tools.length > 0 && <small>{command.tools.join(", ")}</small>}</li>
+            ))}
+            {review.contributions.skills.map((skill) => <li key={skill.path}>Skill <code>{skill.path}</code></li>)}
+          </ul>
+          {updateReasons.length > 0 && <ul className="extension-review-list">{updateReasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>}
+          {review.warnings.length > 0 && <div className="test-result bad">{review.warnings.join(" · ")}</div>}
+          <div className="persona-editor-foot">
+            <button className="ghost-mini" disabled={busy} onClick={() => setReview(null)}>Cancel</button>
+            <button className="primary-mini" disabled={busy} onClick={() => void act(async () => {
+              if (pendingUpdateId) {
+                if (!review.reviewHash) throw new Error("Review has expired. Open the target version again.");
+                await api.updatePlugin(props.sessionId, pendingUpdateId, pendingSource, {
+                  catalogEntry: pendingCatalog, reviewedHash: review.reviewHash,
+                });
+              } else {
+                await api.installPlugin(props.sessionId, pendingSource, pendingCatalog, review.contentHash, review.reviewHash);
+              }
+              setReview(null);
+              setPendingSource(undefined);
+              setPendingCatalog(undefined);
+              setPendingUpdateId(undefined);
+              setSource("");
+            })}>{pendingUpdateId ? "Apply update" : "Install & enable"}</button>
+          </div>
+        </div>
+      )}
+
+      {catalogError && <div className="test-result bad" role="alert">{catalogError}</div>}
+      {catalog.length > 0 && (
+        <>
+          <div className="settings-card-head"><h2>Pinned catalog</h2>
+            {catalogSignature && <small>Signed by {catalogSignature.keyId} · Rev {catalogSignature.revision}</small>}
+          </div>
+          <div className="skillpack-grid">
+            {catalog.map((entry) => (
+              <div className="skillpack-card" key={`${entry.id}:${entry.version}`}>
+                <div><h3>{entry.id}</h3><p>{entry.version} · {entry.source.url}</p></div>
+                <div className="skillpack-card-foot"><code>{entry.contentHash.slice(0, 18)}…</code><button className="ghost-mini"
+                  disabled={busy || installed.some((plugin) => plugin.id === entry.id && plugin.version === entry.version)}
+                  onClick={() => void act(async () => {
+                    const prior = installed.find((plugin) => plugin.id === entry.id);
+                    setPendingSource(undefined);
+                    setPendingCatalog(entry);
+                    setPendingUpdateId(prior?.id);
+                    if (prior) {
+                      const result = await api.updatePlugin(props.sessionId, prior.id, undefined, { catalogEntry: entry });
+                      setUpdateReasons(result.reasons);
+                      setReview(result.reprompt ? result.review : null);
+                    } else {
+                      setUpdateReasons([]);
+                      setReview(await api.preparePlugin(props.sessionId, undefined, entry));
+                    }
+                  })}>{installed.some((plugin) => plugin.id === entry.id) ? "Review version" : "Review"}</button></div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      <div className="settings-card-head" style={{ marginTop: 24 }}><h2>Installed plugins</h2></div>
+      {installed.length === 0 ? <div className="settings-panel-empty">No plugins installed.</div> : installed.map((plugin) => (
+        <div className="archive-row" key={plugin.id}>
+          <div className="archive-main"><b>{plugin.id}@{plugin.version}</b><span>{plugin.publisher} · {plugin.enabled ? "enabled" : "disabled"} · {plugin.review.capabilities.join(", ")}</span></div>
+          <button className="ghost-mini" disabled={busy} onClick={() => void act(() => plugin.enabled ? api.disablePlugin(props.sessionId, plugin.id) : api.enablePlugin(props.sessionId, plugin.id, plugin.contentHash))}>{plugin.enabled ? "Disable" : "Enable"}</button>
+          <button className="ghost-mini" disabled={busy} onClick={() => void act(async () => {
+            const result = await api.updatePlugin(props.sessionId, plugin.id, plugin.source);
+            if (result.reprompt) {
+              setPendingSource(plugin.source);
+              setPendingCatalog(undefined);
+              setPendingUpdateId(plugin.id);
+              setUpdateReasons(result.reasons);
+              setReview(result.review);
+            }
+          })}>Update</button>
+          <button className="ghost-mini danger" disabled={busy} onClick={() => { if (window.confirm(`Uninstall ${plugin.id}?`)) void act(() => api.uninstallPlugin(props.sessionId, plugin.id)); }}>Remove</button>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Skill packs: reviewed, exact-version, opt-in                        */
+/* ------------------------------------------------------------------ */
+
+function SkillPacksSection(props: { sessionId: string; skills: AvailableSkill[]; onChanged?: () => void; onToast: (text: string, kind?: "info" | "error" | "success") => void }) {
+  const [catalog, setCatalog] = useState<SkillPackCatalogEntry[]>([]);
+  const [catalogSignature, setCatalogSignature] = useState<{ keyId: string; revision: number }>();
+  const [catalogError, setCatalogError] = useState<string>();
+  const [installed, setInstalled] = useState<InstalledSkillPack[]>([]);
+  const [guides, setGuides] = useState<Array<{ topic: string; version: string; title?: string }>>([]);
+  const [review, setReview] = useState<SkillPackReview | null>(null);
+  const [share, setShare] = useState<SkillPackShare | null>(null);
+  const [sharedToken, setSharedToken] = useState("");
+  const [reviewToken, setReviewToken] = useState<string>();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try {
+      const res = await api.skillPacks(props.sessionId);
+      setCatalog(res.catalog);
+      setCatalogSignature(res.catalogSignature);
+      setCatalogError(res.catalogError);
+      setInstalled(res.installed);
+      setGuides(res.guides);
+    } catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+  }
+
+  useEffect(() => { void load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [props.sessionId]);
+
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true);
+    try { await fn(); props.onChanged?.(); await load(); }
+    catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <section className="settings-panel">
+      <div className="extension-toolbar">
+        <button className="primary-mini" disabled={busy} onClick={() => fileInput.current?.click()}><FileText size={15} /> Add Markdown file</button>
+        <button className="ghost-mini" disabled={busy} onClick={() => void act(async () => {
+          const folder = await pickExtensionFolder("skill");
+          if (folder) await api.importSkill(props.sessionId, { folder });
+        })}><FolderOpen size={15} /> Add skill folder</button>
+        <input ref={fileInput} type="file" accept=".md,text/markdown" aria-label="Skill Markdown file" hidden onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (!file) return;
+          void act(async () => {
+            if (file.size > 256 * 1024) throw new Error("Choose a Markdown file up to 256 KB.");
+            await api.importSkill(props.sessionId, { content: await file.text(), filename: file.name });
+          });
+        }} />
+      </div>
+      <div className="settings-card-head"><h2>Available skills</h2></div>
+      {props.skills.length === 0 && <div className="settings-panel-empty">No skills available in this workspace.</div>}
+      {props.skills.map((skill) => (
+        <div className="archive-row" key={skill.name}>
+          <div className="archive-main"><b>{skill.name}</b><span>{skill.description || skill.pluginId}</span></div>
+          <button className="ghost-mini" title="Copy command" onClick={() => void navigator.clipboard.writeText(`/skill ${skill.name}`).catch(() => props.onToast("Could not copy the skill command.", "error"))}><code>/skill {skill.name}</code></button>
+        </div>
+      ))}
+      <div className="settings-card-head extension-catalog-heading"><h2>Skill packs</h2>
+        {catalogSignature && <small>Signed by {catalogSignature.keyId} · Rev {catalogSignature.revision}</small>}
+      </div>
+      {catalogError && <div className="test-result bad" role="alert">{catalogError}</div>}
+      <div className="skillpack-share-row">
+        <input value={sharedToken} onChange={(e) => setSharedToken(e.target.value)} placeholder="Paste an unlisted skill-pack link or token" />
+        <button className="ghost-mini" disabled={busy || !sharedToken.trim()} onClick={() => void act(async () => {
+          const token = sharedToken.trim().split("/").at(-1) ?? sharedToken.trim();
+          const res = await api.reviewSharedSkillPack(props.sessionId, token);
+          setReview(res.review);
+          setReviewToken(token);
+        })}>Review exact version</button>
+      </div>
+
+      {review && (
+        <div className="skillpack-review settings-card">
+          <div className="settings-card-head"><div><h2>{review.name}</h2><p>{review.publisher} · {review.target.id}@{review.target.version}</p></div><PackageOpen size={17} /></div>
+          <pre>{review.text}</pre>
+          {!review.installable && <div className="test-result bad">{review.blockers.join("; ")}</div>}
+          <div className="persona-editor-foot">
+            <span>Nothing is installed until you approve this exact digest.</span>
+            <button className="primary-mini" disabled={busy || !review.installable} onClick={() => void act(async () => {
+              if (reviewToken) await api.installSharedSkillPack(props.sessionId, reviewToken, review.reviewDigest);
+              else await api.installSkillPack(props.sessionId, review.target, review.reviewDigest);
+              setReview(null);
+            })}>Install reviewed pack</button>
+          </div>
+        </div>
+      )}
+
+      {share && (
+        <div className="automation-webhook-info">
+          <div><b>Unlisted share link ready</b><span>Revocable and pinned to {share.target.id}@{share.target.version}. Expires {formatDateTime(Date.parse(share.expiresAt))}.</span></div>
+          <code>{share.url}</code>
+          <button className="ghost-mini" onClick={() => void navigator.clipboard.writeText(share.url).catch(() => undefined)}>Copy link</button>
+          <button className="ghost-mini" disabled={busy} onClick={() => void act(async () => { await api.revokeSharedSkillPack(props.sessionId, share.token); setShare(null); })}>Revoke</button>
+        </div>
+      )}
+
+      <div className="settings-card-head"><h2>Reviewed catalog</h2></div>
+      <div className="skillpack-grid">
+        {catalog.map((entry) => {
+          const isInstalled = installed.some((item) => item.target.kind === entry.target.kind && item.target.id === entry.target.id && item.target.version === entry.target.version);
+          return (
+            <div className="skillpack-card" key={`${entry.target.kind}:${entry.target.id}:${entry.target.version}`}>
+              <div><h3>{entry.name}</h3><p>{entry.publisher} · {entry.target.version}</p></div>
+              <div className="skillpack-card-foot"><code>{entry.target.id}@{entry.target.version}</code><button className="ghost-mini" disabled={busy} onClick={() => void act(async () => { setReview(await api.previewSkillPack(props.sessionId, entry.target)); setReviewToken(undefined); })}>{isInstalled ? "Review update" : "Review"}</button></div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="settings-card-head" style={{ marginTop: 24 }}><h2>Installed packs</h2></div>
+      {installed.length === 0 ? <div className="settings-panel-empty">No skill packs installed.</div> : installed.map((item) => (
+        <div className="archive-row" key={`${item.target.kind}:${item.target.id}:${item.target.version}`}>
+          <div className="archive-main"><b>{item.name}</b><span>{item.publisher} · {item.skills.map((skill) => skill.id).join(", ")}</span></div>
+          <button className="ghost-mini" disabled={busy} onClick={() => void act(async () => setShare(await api.shareSkillPack(props.sessionId, item.target)))}>Share</button>
+          <button className="ghost-mini danger" disabled={busy} onClick={() => void act(() => api.uninstallSkillPack(props.sessionId, item.target))}>Remove</button>
+        </div>
+      ))}
+
+      <div className="settings-card-head" style={{ marginTop: 24 }}><h2>Built-in guides</h2></div>
+      <div className="skillpack-guides">{guides.map((guide) => <code key={`${guide.topic}:${guide.version}`}>{guide.topic}@{guide.version}</code>)}</div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Persona: plain Markdown identity and memory                          */
+/* ------------------------------------------------------------------ */
+
+function PersonaSection(props: { sessionId: string; onToast: (text: string, kind?: "info" | "error" | "success") => void }) {
+  const [files, setFiles] = useState<{ agent: string; memory: string }>({ agent: "", memory: "" });
+  const [templates, setTemplates] = useState<Array<{ id: string; label: string; description: string; content: string }>>([]);
+  const [tab, setTab] = useState<"agent" | "memory">("agent");
+  const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    void api.persona(props.sessionId).then((res) => {
+      setFiles(res.files);
+      setTemplates(res.templates);
+      setLoaded(true);
+    }).catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.sessionId]);
+
+  async function save() {
+    setBusy(true);
+    try {
+      const res = await api.savePersona(props.sessionId, { [tab]: files[tab] });
+      setFiles(res.files);
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally { setBusy(false); }
+  }
+
+  if (!loaded) return <section className="settings-panel"><div className="settings-loading"><Loader2 size={15} className="spin" /> Loading persona…</div></section>;
+
+  return (
+    <section className="settings-panel">
+      <div className="persona-layout">
+        <aside className="persona-tabs">
+          <button className={classNames(tab === "agent" && "active")} onClick={() => setTab("agent")}><Bot size={15} /><span><b>Agent persona</b></span></button>
+          <button className={classNames(tab === "memory" && "active")} onClick={() => setTab("memory")}><Check size={15} /><span><b>Memory</b></span></button>
+        </aside>
+        <div className="persona-editor settings-card">
+          <div className="settings-card-head">
+            <div>
+              <h2>{tab === "agent" ? "AGENT.md" : "MEMORY.md"}</h2>
+            </div>
+          </div>
+          {tab === "agent" && (
+            <label className="settings-choice persona-template">
+              <span>Start from a template</span>
+              <select defaultValue="" onChange={(e) => {
+                const template = templates.find((item) => item.id === e.target.value);
+                if (template) setFiles((prev) => ({ ...prev, agent: template.content }));
+              }}>
+                <option value="" disabled>Choose a starting point…</option>
+                {templates.map((template) => <option key={template.id} value={template.id}>{template.label} — {template.description}</option>)}
+              </select>
+            </label>
+          )}
+          <textarea className="persona-textarea" value={files[tab]} onChange={(e) => setFiles((prev) => ({ ...prev, [tab]: e.target.value }))} spellCheck={false} placeholder={tab === "agent" ? "# Agent persona\n\n- Be concise and evidence-first." : "- Uses Bun\n- Prefers small, tested changes"} />
+          <div className="persona-editor-foot">
+            <span>{tab === "memory" ? "Facts only — no secrets or temporary task notes." : "Scheduled and read-only work defaults to report-first."}</span>
+            <button className="primary-mini" disabled={busy} onClick={() => void save()}>{busy ? "Saving…" : "Save persona"}</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Automations: scheduled prompts                                      */
+/* ------------------------------------------------------------------ */
+
+const AUTOMATION_KINDS: Array<{ value: AutomationScheduleKind; label: string; needsTime: boolean }> = [
+  { value: "hourly", label: "Hourly", needsTime: false },
+  { value: "daily", label: "Daily", needsTime: true },
+  { value: "weekdays", label: "Weekdays", needsTime: true },
+  { value: "weekly", label: "Weekly (Mon)", needsTime: true },
+  { value: "cron", label: "Cron", needsTime: false },
+];
+
+function automationScheduleLabel(a: Automation): string {
+  if (a.scheduleKind === "hourly") return "hourly";
+  if (a.scheduleKind === "cron") return `cron ${a.cron ?? ""}`;
+  return `${a.scheduleKind} ${a.scheduleTime}`;
+}
+
+const AUTOMATION_OUTCOME: Record<string, string> = {
+  succeeded: "ok", failed: "bad", skipped: "idle", running: "warn",
+};
+
+function AutomationsSection(props: {
+  rows: Automation[];
+  busy: boolean;
+  defaultCwd?: string;
+  providers: PublicProvider[];
+  onReload: () => void;
+  onBusy: (busy: boolean) => void;
+  onToast: (text: string, kind?: "info" | "error" | "success") => void;
+  onSessionsChanged: () => void;
+}) {
+  const [draft, setDraft] = useState<Partial<Automation> | null>(null);
+  const [webhookInfo, setWebhookInfo] = useState<{ name: string; secret: string; path: string } | null>(null);
+  const isNew = Boolean(draft && !draft.id);
+  const draftProvider = props.providers.find((p) => p.id === draft?.providerId) ?? props.providers[0];
+
+  function startNew() {
+    setDraft({
+      name: "",
+      prompt: "",
+      cwd: props.defaultCwd ?? "",
+      scheduleKind: "daily",
+      scheduleTime: "09:00",
+      cron: "",
+      precheck: "",
+      reuseSession: true,
+      providerId: props.providers[0]?.id,
+      model: props.providers[0]?.model,
+      effort: "high",
+    });
+  }
+
+  async function save() {
+    if (!draft) return;
+    props.onBusy(true);
+    try {
+      const payload: Partial<Automation> = {
+        name: draft.name?.trim(),
+        prompt: draft.prompt?.trim(),
+        cwd: draft.cwd?.trim(),
+        scheduleKind: draft.scheduleKind,
+        scheduleTime: draft.scheduleKind === "hourly" || draft.scheduleKind === "cron" ? "09:00" : draft.scheduleTime,
+        cron: draft.scheduleKind === "cron" ? draft.cron : null,
+        precheck: draft.precheck?.trim() || null,
+        reuseSession: draft.reuseSession ?? true,
+        providerId: draft.providerId || null,
+        model: draft.model || null,
+        effort: draft.effort || null,
+      };
+      if (!payload.name || !payload.prompt || !payload.cwd) {
+        props.onToast("Name, prompt and project folder are required.", "error");
+        return;
+      }
+      if (isNew) await api.createAutomation(payload);
+      else await api.patchAutomation(draft.id!, payload);
+      setDraft(null);
+      props.onReload();
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      props.onBusy(false);
+    }
+  }
+
+  async function act(fn: () => Promise<unknown>) {
+    props.onBusy(true);
+    try { await fn(); props.onReload(); }
+    catch (err) { props.onToast(err instanceof Error ? err.message : String(err), "error"); }
+    finally { props.onBusy(false); }
+  }
+
+  async function configureWebhook(a: Automation, rotate = false) {
+    props.onBusy(true);
+    try {
+      const res = await api.patchAutomation(a.id, { webhook: true, rotateWebhook: rotate });
+      if (res.webhookSecret) setWebhookInfo({ name: a.name, secret: res.webhookSecret, path: res.webhookPath ?? `/api/automations/${a.id}/webhook` });
+      props.onReload();
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      props.onBusy(false);
+    }
+  }
+
+  const kind = AUTOMATION_KINDS.find((k) => k.value === draft?.scheduleKind);
+
+  return (
+    <div className="automations-wrap">
+      <div className="automations-actions">
+        <span>{props.rows.length} automation{props.rows.length === 1 ? "" : "s"}</span>
+        <button className={classNames("primary-mini", props.busy && "disabled")} onClick={startNew}>New automation</button>
+      </div>
+
+      {webhookInfo && (
+        <div className="automation-webhook-info">
+          <div><b>Webhook ready — {webhookInfo.name}</b><span>Sign each request with HMAC-SHA256. This secret is shown only once.</span></div>
+          <code>{webhookInfo.path}</code>
+          <code>{webhookInfo.secret}</code>
+          <button className="ghost-mini" onClick={() => void navigator.clipboard.writeText(webhookInfo.secret).catch(() => undefined)}>Copy secret</button>
+          <button className="ghost-mini" onClick={() => setWebhookInfo(null)}>Done</button>
+        </div>
+      )}
+
+      {draft && (
+        <div className="automation-form">
+          <div className="field-row">
+            <div className="field"><span>Name</span>
+              <input value={draft.name ?? ""} autoFocus placeholder="Nightly flaky-test sweep" onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></div>
+            <div className="field"><span>Project folder</span>
+              <input value={draft.cwd ?? ""} placeholder={props.defaultCwd ?? "/path/to/project"} onChange={(e) => setDraft({ ...draft, cwd: e.target.value })} /></div>
+          </div>
+          <div className="field"><span>Prompt</span>
+            <textarea value={draft.prompt ?? ""} placeholder="Rerun the flaky e2e specs and fix the worst one." onChange={(e) => setDraft({ ...draft, prompt: e.target.value })} /></div>
+          <div className="field-row">
+            <div className="field"><span>Schedule</span>
+              <select value={draft.scheduleKind ?? "daily"} onChange={(e) => setDraft({ ...draft, scheduleKind: e.target.value as AutomationScheduleKind })}>
+                {AUTOMATION_KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
+              </select></div>
+            {kind?.needsTime && (
+              <div className="field"><span>Time (local)</span>
+                <input value={draft.scheduleTime ?? "09:00"} placeholder="09:00" onChange={(e) => setDraft({ ...draft, scheduleTime: e.target.value })} /></div>
+            )}
+            {draft.scheduleKind === "cron" && (
+              <div className="field"><span>Cron (minute hour * * dow)</span>
+                <input value={draft.cron ?? ""} placeholder="*/30 8-20 * * 1-5" onChange={(e) => setDraft({ ...draft, cron: e.target.value })} /></div>
+            )}
+            <div className="field"><span>Connection</span>
+              <select value={draft.providerId ?? ""} onChange={(e) => {
+                const provider = props.providers.find((p) => p.id === e.target.value);
+                setDraft({ ...draft, providerId: e.target.value, model: provider?.model ?? draft.model });
+              }}>
+                {props.providers.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </select></div>
+            <div className="field"><span>Model</span>
+              <input list="automation-models" value={draft.model ?? ""} placeholder="Session default" onChange={(e) => setDraft({ ...draft, model: e.target.value })} />
+              <datalist id="automation-models">
+                {(draftProvider?.models ?? []).map((m) => <option key={m} value={m} />)}
+              </datalist></div>
+            <div className="field"><span>Effort</span>
+              <select value={draft.effort ?? ""} onChange={(e) => setDraft({ ...draft, effort: e.target.value || null })}>
+                <option value="">session default</option>
+                {EFFORTS.filter((e) => e.value !== "ultracode").map((e) => <option key={e.value} value={e.value}>{e.label}</option>)}
+              </select></div>
+          </div>
+          <div className="field"><span>Precheck command</span>
+            <input value={draft.precheck ?? ""} placeholder="git diff --quiet origin/main" onChange={(e) => setDraft({ ...draft, precheck: e.target.value })} /></div>
+          <label className="automation-reuse">
+            <input type="checkbox" checked={draft.reuseSession ?? true} onChange={(e) => setDraft({ ...draft, reuseSession: e.target.checked })} />
+            <span>Reuse session</span>
+          </label>
+          <div className="automation-form-actions">
+            <button className="ghost-mini" onClick={() => setDraft(null)}>Cancel</button>
+            <button className="primary-mini" disabled={props.busy} onClick={() => void save()}>{isNew ? "Create" : "Save"}</button>
+          </div>
+        </div>
+      )}
+
+      {props.rows.length === 0 && !draft && (
+        <p className="automations-empty">
+          No automations yet. Create one to run a prompt on a schedule — nightly dependency
+          bumps, weekly triage, flaky-test sweeps. Runs land in a normal session you can open.
+        </p>
+      )}
+
+      {props.rows.map((a) => (
+        <div className={classNames("automation-row", !a.enabled && "off")} key={a.id}>
+          <span className={classNames("status-dot", AUTOMATION_OUTCOME[a.lastOutcome ?? ""] ?? "idle")} title={a.lastError ?? a.lastOutcome ?? "never run"} />
+          <div className="automation-main">
+            <b>{a.name}</b>
+            <span>{automationScheduleLabel(a)} · {baseName(a.cwd)}{a.lastRunAt ? ` · last run ${formatDateTime(a.lastRunAt)}` : " · never run"}</span>
+          </div>
+          <div className="automation-actions-row">
+            <button className="ghost-mini" disabled={props.busy} onClick={() => void act(() => api.runAutomation(a.id).then(() => props.onSessionsChanged()))}>Run now</button>
+            <button className="ghost-mini" disabled={props.busy} onClick={() => void act(() => api.patchAutomation(a.id, { enabled: !a.enabled }))}>{a.enabled ? "Pause" : "Resume"}</button>
+            <button className="ghost-mini" onClick={() => setDraft(a)}>Edit</button>
+            <button className="ghost-mini" disabled={props.busy} onClick={() => void configureWebhook(a, a.webhookConfigured)}>{a.webhookConfigured ? "Rotate webhook" : "Enable webhook"}</button>
+            <button className="ghost-mini danger" disabled={props.busy} onClick={() => { if (window.confirm(`Delete automation "${a.name}"?`)) void act(() => api.deleteAutomation(a.id)); }}>Delete</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}

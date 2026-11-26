@@ -1,0 +1,477 @@
+import type { WorkStep } from "@chorux/core";
+import { z } from "zod";
+import {
+  type ChoruxEvent, type IntegrationId, type AgentRunResult, type AgentSpec, type Risk, type Suggestion, type ToolResult,
+  type AttachmentRef, type ProjectPolicy, type ToolFailureCode, matchGlob, toolFailure,
+} from "@chorux/core";
+import type { Storage } from "@chorux/storage";
+import { createHash } from "node:crypto";
+import { mkdirSync, existsSync, readFileSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { PersistentShell } from "./shell";
+import type { BackgroundProcesses } from "./shell";
+import { projectToolDenial } from "./project-policy";
+
+/* ------------------------------------------------------------------ */
+/* Context                                                             */
+/* ------------------------------------------------------------------ */
+
+export interface PlanModeState {
+  active: boolean;
+  plan?: string;
+  approved?: boolean;
+}
+
+export interface McpStub {
+  name: string;
+  server: string;
+  description: string;
+  schema: unknown;
+  managedRisk?: Risk;
+}
+
+export interface McpRegistry {
+  stubs(): McpStub[];
+  load(name: string): McpStub | undefined;
+  call?(name: string, input: unknown, signal?: AbortSignal): Promise<ToolResult>;
+}
+
+export interface AskUserPayload {
+  question: string;
+  header?: string;
+  options: Array<{ label: string; description?: string }>;
+  multiple?: boolean;
+}
+
+export interface AdvisorPayload {
+  question: string;
+  context?: string[];
+}
+
+export interface ToolContext {
+  sessionId: string;
+  cwd: string;
+  signal: AbortSignal;
+  storage: Storage;
+  emit: (event: ChoruxEvent) => void;
+  fileState: FileStateTracker;
+  permissions: PermissionGate;
+  projectPolicy?: () => ProjectPolicy | undefined;
+  planMode: PlanModeState;
+  shell: PersistentShell;
+  background: BackgroundProcesses;
+  tmpDir: string;
+  attachmentsDir?: string;
+  skillsDir?: string;
+  listSkills?: () => Promise<import("./skills").SkillInfo[]>;
+  installSkill?: (input: import("./skills").InstallSkillRequest, signal: AbortSignal) => Promise<ToolResult>;
+  spawnAgent?: (spec: AgentSpec, opts?: { sessionId?: string }) => Promise<AgentRunResult>;
+  askUser?: (payload: AskUserPayload) => Promise<string[]>;
+  updatePlan?: (steps: WorkStep[]) => ToolResult;
+  reviewChanges?: (focus: string) => Promise<ToolResult>;
+  scheduleLoop?: (task: string, intervalMs: number, runs: number) => ToolResult;
+  requestApproval?: (title: string, detail: string, integration?: IntegrationId) => Promise<boolean>;
+  integrationReady?: (id: IntegrationId) => Promise<boolean>;
+  /** Ask a stronger advisor model for help without leaving the run. */
+  askAdvisor?: (payload: AdvisorPayload) => Promise<string>;
+  advisorPending?: () => boolean;
+  recipe?: import("@chorux/core").ProjectRecipeRef;
+  mcp?: McpRegistry;
+  /** Optional LSP bridge; returns diagnostics for a file after a write. */
+  diagnostics?: (path: string, content: string) => Promise<string | null>;
+  /** Open a URL or HTML document in the Live Preview pane. */
+  openPreview?: (url: string, kind?: "url" | "html") => void;
+  /** Registry used by Task/ToolSearch (set by the harness). */
+  registry?: ToolRegistry;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tool definition                                                     */
+/* ------------------------------------------------------------------ */
+
+export interface ToolDefinition<S extends z.ZodType = z.ZodType> {
+  name: string;
+  description: string;
+  schema: S;
+  risk: Risk;
+  riskFor?(input: unknown): Risk;
+  concurrency: "parallel" | "serial";
+  /** Tools in the golden seven are always sent to the model. */
+  core?: boolean;
+  maxResultChars?: number;
+  execute(input: z.infer<S>, ctx: ToolContext): Promise<ToolResult>;
+  preUse?(input: z.infer<S>, ctx: ToolContext): Promise<void>;
+  postUse?(input: z.infer<S>, result: ToolResult, ctx: ToolContext): Promise<void>;
+}
+
+export type AnyTool = ToolDefinition<any>;
+
+export function operationRisk(tool: AnyTool | undefined, input: unknown): Risk | undefined {
+  return tool?.riskFor?.(input) ?? tool?.risk;
+}
+
+export interface LlmToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface ToolExecution {
+  result: ToolResult;
+  risk: Risk;
+  logPath?: string;
+  spilled: boolean;
+  durationMs: number;
+}
+
+/* ------------------------------------------------------------------ */
+/* File state tracker (Read-before-Edit + staleness)                   */
+/* ------------------------------------------------------------------ */
+
+export class FileStateTracker {
+  private memory = new Map<string, { sha: string; mtimeMs: number }>();
+
+  constructor(private storage: Storage, private sessionId: string) {}
+
+  key(path: string): string { return resolve(path); }
+
+  async recordRead(path: string): Promise<{ sha: string; mtimeMs: number }> {
+    const abs = this.key(path);
+    const { readFileSync, statSync } = await import("node:fs");
+    const buf = readFileSync(abs);
+    const s = { sha: createHash("sha256").update(buf).digest("hex"), mtimeMs: statSync(abs).mtimeMs };
+    this.memory.set(abs, s);
+    this.storage.recordRead(this.sessionId, abs, s.sha, s.mtimeMs);
+    return s;
+  }
+
+  recordWrite(path: string): void {
+    const abs = this.key(path);
+    try {
+      const buf = readFileSync(abs);
+      const s = { sha: createHash("sha256").update(buf).digest("hex"), mtimeMs: statSync(abs).mtimeMs };
+      this.memory.set(abs, s);
+      this.storage.recordRead(this.sessionId, abs, s.sha, s.mtimeMs);
+    } catch { /* deleted */ }
+  }
+
+  /** Throws a descriptive error when Edit/Write must be refused. */
+  assertFresh(path: string, requireRead = true): void {
+    const abs = this.key(path);
+    if (!existsSync(abs)) return;
+    const known = this.memory.get(abs) ?? this.storage.getRead(this.sessionId, abs);
+    if (!known) {
+      if (requireRead) {
+        throw new Error(`File has not been read in this session: ${path}. Call Read first.`);
+      }
+      return;
+    }
+    const buf = readFileSync(abs);
+    const sha = createHash("sha256").update(buf).digest("hex");
+    if (sha !== known.sha) {
+      throw new Error(
+        `File has been modified since last read: ${path}. Call Read again before editing (external change or another agent wrote it).`,
+      );
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Permission gate + OS sandbox policy                                 */
+/* ------------------------------------------------------------------ */
+
+export type PermissionMode = "readonly" | "ask" | "auto" | "yolo";
+
+const DANGEROUS = [
+  /\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+\/(?:\s|$)/i,
+  /\bmkfs\./i, /\bdd\s+.*of=\/dev\//i, /\b(shutdown|reboot|halt)\b/i,
+  /\bgit\s+push\s+.*--force\b/i, /\bgit\s+reset\s+--hard\b/i,
+  /\bsudo\b/i, /\bcurl\b[^|]*\|\s*(?:ba)?sh/i, /\bchmod\s+-R\s+777\s+\//i,
+];
+
+export class PermissionGate {
+  constructor(
+    public mode: PermissionMode = "auto",
+    public allow: string[] = [],
+    public deny: string[] = [],
+  ) {}
+
+  async check(tool: string, risk: Risk, input: unknown, ctx?: ToolContext, mcp = false): Promise<{ allowed: boolean; reason?: string; code?: "policy_blocked" | "declined" }> {
+    const project = ctx?.projectPolicy?.();
+    if (project && ctx) {
+      const reason = await projectToolDenial(project, ctx.cwd, tool, risk, input, mcp);
+      if (reason) return { allowed: false, code: "policy_blocked", reason };
+    }
+    if (this.deny.some((p) => matchGlob(tool, p))) return { allowed: false, code: "policy_blocked", reason: `Tool "${tool}" is denied by policy.` };
+
+    const args = input as { action?: string; url?: string; target?: string } | undefined;
+    const internet = tool === "Browser" || tool === "WebSearch" || tool === "WebFetch" || (tool === "Screenshot" && Boolean(args?.url));
+    const screenCapture = tool === "Screenshot" && args?.target === "screen";
+    const fileTool = tool === "Edit" || tool === "Write" || tool === "NotebookEdit";
+
+    if (this.mode === "readonly") {
+      if (risk !== "read-only" || internet || screenCapture) {
+        return { allowed: false, code: "policy_blocked", reason: "Read-only mode is active. The agent can inspect files but cannot write, run commands, or use the internet." };
+      }
+      return { allowed: true };
+    }
+
+    // Full access: nothing is ever confirmed.
+    if (this.mode === "yolo") return { allowed: true };
+
+    // Confirm edits: every write, command and web request needs approval.
+    if (this.mode === "ask") {
+      if (tool === "Bash") {
+        const command = String((input as { command?: string })?.command ?? "");
+        const ok = await this.approve(ctx, "Run command", command);
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the command." };
+      }
+      if (tool === "InstallSkill") {
+        const source = String((input as { source?: string })?.source ?? "");
+        const ok = await this.approve(ctx, "Install skill", source);
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied skill installation." };
+      }
+      if (fileTool) {
+        const file = String((input as { file_path?: string; notebook_path?: string })?.file_path
+          ?? (input as { notebook_path?: string })?.notebook_path ?? "");
+        const ok = await this.approve(ctx, "Edit file", file);
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the file change." };
+      }
+      if (screenCapture) {
+        const ok = await this.approve(ctx, "Capture the screen", "Capture the main display as an image.");
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied screen capture." };
+      }
+      if (internet) {
+        const query = String((input as { query?: string; url?: string })?.query
+          ?? (input as { url?: string })?.url ?? args?.action ?? "");
+        const ok = await this.approve(ctx, "Web access", query);
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied web access." };
+      }
+      return { allowed: true };
+    }
+
+    // Confirm risky (default): dangerous commands and writes outside the workspace.
+    if (tool === "Bash") {
+      const command = String((input as { command?: string })?.command ?? "");
+      const bad = DANGEROUS.find((re) => re.test(command));
+      if (bad) {
+        if (!ctx?.requestApproval) {
+          return { allowed: false, code: "policy_blocked", reason: `Command blocked by safety policy: ${command.slice(0, 200)}` };
+        }
+        const ok = await this.approve(ctx, "Dangerous command", command);
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the dangerous command." };
+      }
+      return { allowed: true };
+    }
+    if (fileTool && ctx?.cwd) {
+      const raw = String((input as { file_path?: string })?.file_path
+        ?? (input as { notebook_path?: string })?.notebook_path ?? "");
+      const file = resolve(ctx.cwd, raw);
+      if (!file.startsWith(resolve(ctx.cwd) + "/") && file !== resolve(ctx.cwd)) {
+        const ok = await this.approve(ctx, "Write outside workspace", file);
+        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the write outside the workspace." };
+      }
+    }
+    return { allowed: true };
+  }
+
+  private async approve(ctx: ToolContext | undefined, title: string, detail: string): Promise<boolean> {
+    if (!ctx?.requestApproval) return false;
+    return ctx.requestApproval(title, detail.slice(0, 400));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Spill-to-file                                                       */
+/* ------------------------------------------------------------------ */
+
+export const SPILL_THRESHOLD_CHARS = 100_000;
+export const SPILL_LOG_LIMIT = 500_000;
+const HEAD_LINES = 100;
+const TAIL_LINES = 100;
+const MAX_PREVIEW_CHARS = 8_000;
+
+function boundSection(text: string, fromEnd: boolean): string {
+  if (text.length <= MAX_PREVIEW_CHARS) return text;
+  return fromEnd
+    ? `… (truncated; showing last ${MAX_PREVIEW_CHARS.toLocaleString()} chars)\n` + text.slice(-MAX_PREVIEW_CHARS)
+    : text.slice(0, MAX_PREVIEW_CHARS) + `\n… (truncated; showing first ${MAX_PREVIEW_CHARS.toLocaleString()} chars)`;
+}
+
+export function spillOutput(callId: string, name: string, content: string, tmpDir: string): { content: string; logPath?: string } {
+  if (content.length <= SPILL_THRESHOLD_CHARS) return { content };
+  const dir = join(tmpDir, "tool_outputs");
+  mkdirSync(dir, { recursive: true });
+  const logPath = join(dir, `${callId}.log`);
+  writeFileSync(logPath, content, "utf8");
+
+  const lines = content.split("\n");
+  const head = boundSection(lines.slice(0, HEAD_LINES).join("\n"), false);
+  const tail = boundSection(lines.slice(-TAIL_LINES).join("\n"), true);
+  const structure = summarizeStructure(content);
+  const summary = [
+    `[Output from ${name} exceeded ${SPILL_THRESHOLD_CHARS.toLocaleString()} chars and was spilled to disk — nothing was discarded from the log.]`,
+    `Full output (${lines.length.toLocaleString()} lines, ${content.length.toLocaleString()} chars) saved to ${logPath}.`,
+    structure,
+    ``,
+    `--- first ${HEAD_LINES} lines ---`,
+    head,
+    ``,
+    `--- last ${TAIL_LINES} lines ---`,
+    tail,
+    ``,
+    `Use Read with offset/limit or Grep on ${logPath} to inspect other sections.`,
+  ].filter(Boolean).join("\n");
+  return { content: summary, logPath };
+}
+
+function summarizeStructure(content: string): string {
+  const lines = content.split("\n");
+  const buckets = new Map<string, number>();
+  for (const line of lines) {
+    const m = line.match(/^(?:\s*)([A-Z][A-Za-z0-9 _-]{2,40}):/);
+    if (m) buckets.set(m[1], (buckets.get(m[1]) ?? 0) + 1);
+  }
+  const top = [...buckets.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  if (!top.length) return "";
+  return `Structure map (recurring line prefixes): ${top.map(([k, v]) => `${k}×${v}`).join(", ")}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Registry                                                            */
+/* ------------------------------------------------------------------ */
+
+export class ToolRegistry {
+  private tools = new Map<string, AnyTool>();
+
+  register(tool: AnyTool): this {
+    if (this.tools.has(tool.name)) throw new Error(`Duplicate tool: ${tool.name}`);
+    this.tools.set(tool.name, tool);
+    return this;
+  }
+
+  registerAll(tools: AnyTool[]): this {
+    for (const t of tools) this.register(t);
+    return this;
+  }
+
+  get(name: string): AnyTool | undefined { return this.tools.get(name); }
+  list(): AnyTool[] { return [...this.tools.values()]; }
+  names(): string[] { return [...this.tools.keys()]; }
+
+  core(): AnyTool[] { return this.list().filter((t) => t.core); }
+  deferred(): AnyTool[] { return this.list().filter((t) => !t.core); }
+
+  definitions(names?: string[]): LlmToolDef[] {
+    const tools = names ? names.map((n) => this.tools.get(n)).filter(Boolean) as AnyTool[] : this.list();
+    return tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: z.toJSONSchema(t.schema, { io: "input", unrepresentable: "any" }) as Record<string, unknown>,
+    }));
+  }
+
+  /** One-line stubs for lazy loading. */
+  stubs(): Array<{ name: string; description: string; risk: Risk }> {
+    return this.list().map((t) => ({ name: t.name, description: t.description.split("\n")[0].slice(0, 200), risk: t.risk }));
+  }
+
+  async execute(
+    name: string,
+    rawInput: unknown,
+    ctx: ToolContext,
+    callId = `call_${Date.now().toString(36)}`,
+    beforeDispatch?: () => void,
+  ): Promise<ToolExecution> {
+    const started = Date.now();
+    const tool = this.tools.get(name);
+    const risk = operationRisk(tool, rawInput) ?? "read-only";
+    const failed = (content: string, code: ToolFailureCode): ToolExecution => ({
+      result: { content, isError: true, failure: toolFailure(code) },
+      risk, spilled: false, durationMs: Date.now() - started,
+    });
+    if (!tool) return failed(`Unknown tool: ${name}. Available: ${this.names().join(", ")}`, "tool_missing");
+    const parsed = tool.schema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map((issue: z.core.$ZodIssue) => `${issue.path.join(".") || "input"}: ${issue.message}`);
+      return failed(`Invalid input for ${name}: ${issues.join("; ")}`, "invalid_input");
+    }
+    if (ctx.planMode.active && risk !== "read-only") {
+      return failed(`Blocked: plan mode is read-only. Finish the plan and call ExitPlanMode before using ${name}.`, "policy_blocked");
+    }
+    try {
+      ctx.signal.throwIfAborted();
+      const permission = await ctx.permissions.check(name, risk, parsed.data, ctx);
+      ctx.signal.throwIfAborted();
+      if (!permission.allowed) return failed(`Denied: ${permission.reason}`, permission.code ?? "policy_blocked");
+      const currentPolicy = ctx.projectPolicy?.();
+      if (currentPolicy) {
+        const reason = await projectToolDenial(currentPolicy, ctx.cwd, name, risk, parsed.data);
+        if (reason) return failed(reason, "policy_blocked");
+      }
+      beforeDispatch?.();
+      await tool.preUse?.(parsed.data, ctx);
+      const result = await tool.execute(parsed.data, ctx);
+      await tool.postUse?.(parsed.data, result, ctx);
+      const spilled = spillOutput(callId, name, result.content, ctx.tmpDir);
+      return {
+        result: { ...result, content: spilled.content,
+          failure: result.failure ?? (result.isError ? toolFailure("execution_failed") : undefined) },
+        risk, logPath: spilled.logPath, spilled: Boolean(spilled.logPath),
+        durationMs: Date.now() - started,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return failed(`Error from ${name}: ${message}`, ctx.signal.aborted ? "cancelled" : "execution_failed");
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers shared by tools                                             */
+/* ------------------------------------------------------------------ */
+
+export function resolvePath(ctx: { cwd: string }, p: string): string {
+  return isAbsolute(p) ? p : resolve(ctx.cwd, p);
+}
+
+export function relPath(ctx: { cwd: string }, p: string): string {
+  return relative(ctx.cwd, p) || ".";
+}
+
+export function previewSuggestion(sessionId: string, items: Array<Omit<Suggestion, "id">>): Suggestion[] {
+  return items.map((s, i) => ({ ...s, id: `${sessionId}_s${Date.now().toString(36)}_${i}` }));
+}
+
+export function saveVersion(tmpDir: string, path: string, content: string): string {
+  const h = createHash("sha1").update(path + content).digest("hex").slice(0, 16);
+  const dir = join(tmpDir, "file_versions", h.split("")[0]);
+  mkdirSync(dir, { recursive: true });
+  const out = join(dir, h + ".bak");
+  if (!existsSync(out)) writeFileSync(out, content);
+  return out;
+}
+
+export function logEvent(ctx: ToolContext, event: ChoruxEvent): void {
+  try { ctx.emit(event); } catch { /* listeners are best-effort */ }
+}
+
+export function appendBgLog(path: string, chunk: string): void {
+  try { appendFileSync(path, chunk); } catch { /* ignore */ }
+}
+
+export * from "./files";
+export { invalidateSearchIndex, searchFiles } from "./file-search-client";
+export * from "./shell";
+export * from "./tasks";
+export * from "./plan";
+export * from "./collab";
+export * from "./skills";
+export { browserSmoke, closeBrowsers, probeBrowser, readBrowserSmoke } from "./browser";
+export * from "./search";
+export * from "./frames";
+export * from "./registry";
+
+export { screenshotBrowser, screenCaptureAllowed } from "./screenshots";
+
+export { projectToolDenial } from "./project-policy";

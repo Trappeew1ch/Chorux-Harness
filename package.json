@@ -1,0 +1,36 @@
+{
+  "name": "chorux",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "CHORUX_DEV=1 bun apps/server/src/index.ts",
+    "dev:web": "bun run --cwd apps/desktop dev",
+    "start": "bun apps/server/src/index.ts",
+    "cli": "bun scripts/chorux.ts",
+    "build:ui": "bun run --cwd apps/desktop build",
+    "test": "bun test packages",
+    "test:e2e": "bun test e2e",
+    "test:all": "bun test packages && bun test e2e",
+    "typecheck": "bun x tsc -p tsconfig.json --noEmit",
+    "dev:desktop": "bash scripts/dev-desktop.sh",
+    "build:desktop": "bun run --cwd apps/desktop tauri:build",
+    "build:desktop:debug": "bun run --cwd apps/desktop tauri:build -- --debug --bundles app"
+  },
+  "dependencies": {
+    "hono": "^4.10.7",
+    "zod": "^4.1.13"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.2",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.4"
+  }
+}
