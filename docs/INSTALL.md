@@ -40,4 +40,5 @@ The debug bundle is for local builds. Signed distributables appear in [Releases]
 - If port 4317 is occupied, start the web workspace with `CHORUX_PORT=4318 bun run dev` and open that port. The default Tauri development launcher uses port 4317.
 - If the app cannot find the UI, rebuild it from the repository root, then restart the local server.
 - If a model is unavailable, check the provider connection and refresh its model list. The mock demo lets you verify the workspace without a paid provider.
+- Install FFmpeg and make sure `ffmpeg` and `ffprobe` are on PATH to process video attachments and resize images.
 - Back up the data directory, `~/.chorux` by default, before switching builds. It can contain conversations and connection configuration.

@@ -33,6 +33,20 @@ jobs:
       - name: Check shell syntax
         run: bash -n scripts/*.sh
 
+      - name: Install media test tools
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              sudo apt-get update
+              sudo apt-get install -y ffmpeg
+            else
+              brew install ffmpeg
+            fi
+          fi
+          command -v ffmpeg
+          command -v ffprobe
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 

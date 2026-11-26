@@ -7,6 +7,7 @@ Thanks for helping improve Chorux. This guide covers local development, tests, s
 - [Bun](https://bun.sh) **1.4.4**, matching CI and `bun.lock`.
 - Git.
 - Python 3 for the local preview server used by the acceptance tests.
+- FFmpeg with `ffmpeg` and `ffprobe` on PATH for the media tests.
 - For desktop development on macOS: Rust and Xcode Command Line Tools.
 - For Linux desktop development: Rust and the Tauri 2 WebKitGTK development packages for your distribution.
 
