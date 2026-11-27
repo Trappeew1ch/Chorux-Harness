@@ -17,5 +17,5 @@ try {
   assert.equal(second.exitCode, 7, second.stdout);
 } finally {
   shell.dispose();
-  await rm(directory, { recursive: true, force: true });
+  await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 });
 }
