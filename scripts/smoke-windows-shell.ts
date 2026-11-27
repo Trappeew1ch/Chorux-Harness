@@ -1,0 +1,19 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { PersistentShell } from "../packages/tools/src/shell";
+
+const directory = await mkdtemp(join(tmpdir(), "chorux windows shell "));
+const shell = new PersistentShell(directory);
+try {
+  const first = await shell.run('mkdir child && cd child && printf "chorux-shell-ready"');
+  assert.equal(first.exitCode, 0, first.stdout);
+  assert.match(first.stdout, /chorux-shell-ready/);
+  assert.equal(relative(join(directory, "child"), first.cwd), "");
+  const second = await shell.run("(test -d ../child || exit 1; exit 7)");
+  assert.equal(second.exitCode, 7, second.stdout);
+} finally {
+  shell.dispose();
+  await rm(directory, { recursive: true, force: true });
+}

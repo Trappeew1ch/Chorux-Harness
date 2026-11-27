@@ -1,4 +1,4 @@
-name: Signed macOS release candidate
+name: Desktop release
 
 on:
   push:
@@ -10,13 +10,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: signed-release-${{ github.ref }}
+  group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   signed-macos:
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    name: Signed macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: aarch64
+          - runner: macos-15-intel
+            arch: x86_64
     environment: release
     timeout-minutes: 45
     env:
@@ -28,6 +37,7 @@ jobs:
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
       APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
       CARGO_INCREMENTAL: 0
+      RELEASE_ARCH: ${{ matrix.arch }}
     steps:
       - name: Require signing secrets
         env:
@@ -74,27 +84,29 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
           security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
-      - name: Build signed app and DMG
-        run: bun run --cwd apps/desktop tauri build --bundles app,dmg
-
-      - name: Notarize and staple app
+      - name: Build and notarize app
         run: |
           set -euo pipefail
-          APP="apps/desktop/src-tauri/target/release/bundle/macos/Chorux.app"
-          printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
-          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+          VERSION="${GITHUB_REF_NAME#v}"
+          CONFIG_VERSION="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          [[ "$VERSION" == "$CONFIG_VERSION" ]]
+          [[ "$(rustc -vV | sed -n 's/^host: //p')" == "${RELEASE_ARCH}-apple-darwin" ]]
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          umask 077
+          printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$APPLE_API_KEY_PATH"
+          umask 022
+          bun run --cwd apps/desktop tauri build --bundles app,dmg -- --locked
+
+      - name: Verify app and notarize DMG
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          BUNDLE="apps/desktop/src-tauri/target/release/bundle"
+          APP="$BUNDLE/macos/Chorux.app"
+          DMG="$BUNDLE/dmg/Chorux_${VERSION}_${RELEASE_ARCH}.dmg"
           codesign --verify --deep --strict --verbose=2 "$APP"
-          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/Chorux.app.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/Chorux.app.zip" \
-            --issuer "$APPLE_API_ISSUER" --key "$APPLE_API_KEY" --key-path "$RUNNER_TEMP/AuthKey.p8" --wait
-          xcrun stapler staple "$APP"
           xcrun stapler validate "$APP"
           spctl --assess --type execute --verbose=4 "$APP"
-
-      - name: Notarize and staple DMG
-        run: |
-          set -euo pipefail
-          DMG="apps/desktop/src-tauri/target/release/bundle/dmg/Chorux_0.1.0_aarch64.dmg"
           xcrun notarytool submit "$DMG" \
             --issuer "$APPLE_API_ISSUER" --key "$APPLE_API_KEY" --key-path "$RUNNER_TEMP/AuthKey.p8" --wait
           xcrun stapler staple "$DMG"
@@ -110,17 +122,17 @@ jobs:
           BUNDLE="apps/desktop/src-tauri/target/release/bundle"
           mkdir -p "$STAGE"
           cp LICENSE SECURITY.md "$STAGE/"
-          cp "$BUNDLE/dmg/Chorux_${VERSION}_aarch64.dmg" "$STAGE/"
-          COPYFILE_DISABLE=1 tar -cf - -C "$BUNDLE/macos" Chorux.app | gzip -n > "$STAGE/Chorux_${VERSION}_aarch64.app.tar.gz"
+          cp "$BUNDLE/dmg/Chorux_${VERSION}_${RELEASE_ARCH}.dmg" "$STAGE/"
+          COPYFILE_DISABLE=1 tar -cf - -C "$BUNDLE/macos" Chorux.app | gzip -n > "$STAGE/Chorux_${VERSION}_${RELEASE_ARCH}.app.tar.gz"
           git archive --format=tar --prefix="chorux-${VERSION}/" HEAD | gzip -n > "$STAGE/chorux-${VERSION}-source.tar.gz"
-          EXPECTED_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY%% (*}" scripts/verify-release.sh --platform macos --arch aarch64 "$VERSION" "$STAGE" > "$STAGE/SHA256SUMS"
+          EXPECTED_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY%% (*}" scripts/verify-release.sh --platform macos --arch "$RELEASE_ARCH" "$VERSION" "$STAGE" > "$STAGE/SHA256SUMS"
           mkdir -p artifacts
           cp -R "$STAGE/." artifacts/
 
       - name: Upload verified release candidate
         uses: actions/upload-artifact@v4
         with:
-          name: chorux-signed-macos-${{ github.ref_name }}
+          name: chorux-macos-${{ matrix.arch }}-candidate
           path: artifacts/
           if-no-files-found: error
 
@@ -129,4 +141,103 @@ jobs:
         run: |
           set +e
           security delete-keychain "$RUNNER_TEMP/chorux-signing.keychain-db"
-          rm -f "$RUNNER_TEMP/chorux-signing.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/Chorux.app.zip"
+          rm -f "$RUNNER_TEMP/chorux-signing.p12" "$RUNNER_TEMP/AuthKey.p8"
+
+  windows:
+    name: Windows x64 installer
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CHORUX_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install locked dependencies and check types
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+
+      - name: Verify Git Bash on Windows
+        run: |
+          bun scripts/smoke-windows-shell.ts
+
+      - name: Build NSIS installer
+        run: |
+          $version = bun -p "require('./apps/desktop/src-tauri/tauri.conf.json').version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match app version $version"
+          }
+          if (-not (rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$')) {
+            throw 'The Windows build requires the native x64 MSVC toolchain'
+          }
+          bun run --cwd apps/desktop tauri build --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = "Chorux_${version}_x64-setup.exe"
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          Copy-Item "apps/desktop/src-tauri/target/release/bundle/nsis/$installer" artifacts
+          Add-Content -Path $env:GITHUB_ENV -Value "CHORUX_INSTALLER=$installer"
+
+      - name: Install and launch Chorux in an isolated runner
+        run: ./scripts/smoke-windows-install.ps1 "artifacts/$env:CHORUX_INSTALLER"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chorux-windows-x64-candidate
+          path: artifacts/*.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified installers
+    needs: [signed-macos, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chorux-*-candidate
+          path: candidates
+
+      - name: Verify hashes and collect release assets
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir release-assets
+          for ARCH in aarch64 x86_64; do
+            DIR="candidates/chorux-macos-${ARCH}-candidate"
+            (cd "$DIR" && sha256sum -c SHA256SUMS)
+            cp "$DIR/Chorux_${VERSION}_${ARCH}.dmg" release-assets/
+          done
+          cp candidates/chorux-macos-aarch64-candidate/"chorux-${VERSION}-source.tar.gz" release-assets/
+          cp candidates/chorux-windows-x64-candidate/"Chorux_${VERSION}_x64-setup.exe" release-assets/
+          (cd release-assets && sha256sum -- * > SHA256SUMS)
+          awk -v version="$VERSION" '
+            $0 == "## " version { show = 1; next }
+            /^## / && show { exit }
+            show { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+
+      - name: Upload and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          if STATUS="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$STATUS" != "true" ]]; then
+              echo "Release $TAG is already public"
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --title "Chorux $TAG" --notes-file release-notes.md
+          fi
+          gh release upload "$TAG" release-assets/* --clobber
+          gh release edit "$TAG" --draft=false --latest

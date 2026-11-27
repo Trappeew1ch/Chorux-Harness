@@ -64,6 +64,10 @@ Delete temporary keychains, certificates, and `.p8` files in an always-run clean
 
 ## 4. Stage and verify artifacts
 
+Use `gh workflow run release.yml --ref main` to build and smoke-test the Windows x64 NSIS candidate. The Windows runner installs it into a temporary directory, launches the installed desktop app and verifies that the bundled UI loads. It also checks the Git Bash command runner. Download the candidate with `gh run download --name chorux-windows-x64-candidate RUN_ID`.
+
+A stable version tag runs the Windows checks and the signed macOS jobs for Apple Silicon and Intel. The publish job verifies the short list of artifacts, stages a GitHub Release as a draft, uploads the installers and checksums, and publishes the draft. Maintain a matching `## VERSION` entry in [CHANGELOG.md](../CHANGELOG.md).
+
 The verifier's required contract is:
 
 | Platform | Required artifacts |
