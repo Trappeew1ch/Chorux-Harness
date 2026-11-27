@@ -287,8 +287,10 @@ test("LspManager spawns mock stdio LSP server, runs handshake, syncs versions, a
     const runningStatus = lsp.status().find((s) => s.language === "typescript");
     expect(runningStatus).toMatchObject({ language: "typescript", available: true, running: true });
 
-    // 2. syncDocument sends didChange with incremented version (v2 -> v3)
-    await lsp.syncDocument(filePath, "function greet() {}\nconst clean = true;\n");
+    // 2. Sync the saved edit and verify diagnostics for document version 2.
+    const clean = "function greet() {}\nconst clean = true;\n";
+    writeFileSync(filePath, clean, "utf8");
+    await lsp.syncDocument(filePath, clean);
     const diagsV2 = await lsp.diagnostics(filePath);
     expect(diagsV2).toEqual([]);
 
