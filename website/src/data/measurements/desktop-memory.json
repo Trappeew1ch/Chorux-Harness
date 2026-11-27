@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "date": "2026-11-26",
+  "platform": "macOS",
+  "cpu": "Apple M5",
+  "method": "vmmap -summary, current physical footprint",
+  "scope": "Single snapshot of the open desktop process and its bundled Bun sidecar. Separate WebKit processes are outside this sample.",
+  "samples": [
+    {
+      "id": "desktop",
+      "mib": 66.4
+    },
+    {
+      "id": "runtime",
+      "mib": 24.2
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "date": "2026-11-26",
+  "provider": "OpenCode Go",
+  "model": "deepseek-v4.1-flash",
+  "fixture": "invoice-line-discounts",
+  "environment": {
+    "platform": "darwin",
+    "osRelease": "25.6.0",
+    "cpu": "Apple M5"
+  },
+  "timing": "submission to terminal run on the already running Chorux desktop backend; verifier excluded",
+  "results": [
+    {
+      "trial": 1,
+      "outcome": "pass",
+      "elapsedMs": 71540,
+      "input": 204027,
+      "output": 6849,
+      "total": 210876,
+      "retryCount": 0,
+      "effort": "standard"
+    },
+    {
+      "trial": 2,
+      "outcome": "pass",
+      "elapsedMs": 53939,
+      "input": 124766,
+      "output": 4664,
+      "total": 129430,
+      "retryCount": 0,
+      "effort": "standard"
+    },
+    {
+      "trial": 3,
+      "outcome": "pass",
+      "elapsedMs": 33925,
+      "input": 96014,
+      "output": 3286,
+      "total": 99300,
+      "retryCount": 0,
+      "effort": "standard"
+    }
+  ],
+  "verification": {
+    "casesPerTrial": 6,
+    "passedTrials": 3,
+    "grading": "Replayed the independent verifier on all three retained trial workspaces. The verifier ignores the harness-owned .chorux state directory and still requires the seeded tests and package manifest to remain byte-identical."
+  },
+  "runner": "Chorux"
+}

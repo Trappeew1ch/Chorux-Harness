@@ -19,7 +19,7 @@
   --accent-dim: rgba(255, 255, 255, 0.1);
   --green: #6fbf8f;
   --violet: #a89bdd;
-  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --mono: var(--sans);
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --r: 8px;
   --r-lg: 12px;

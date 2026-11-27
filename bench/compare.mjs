@@ -13,9 +13,11 @@ const { values } = parseArgs({ args: process.argv.slice(2), options: {
 } });
 const repetitions = Number(values.repeat);
 assert.ok(Number.isInteger(repetitions) && repetitions > 0 && repetitions <= 5);
-const model = "nemotron-3.5-lightning-free";
-const apiKey = process.env.OPENCODE_API_KEY || "public";
-const endpoint = "https://opencode.ai/inference/openai/v1/chat/completions";
+const model = "deepseek-v4.1-flash";
+const apiKey = process.env.OPENCODE_GO_API_KEY;
+assert.ok(apiKey, "Set OPENCODE_GO_API_KEY in your local environment to run this benchmark.");
+const endpoint = "https://opencode.ai/inference/go/openai/v1/chat/completions";
+const openCodeModel = `opencode-go/${model}`;
 const totalRunSeconds = 120;
 const maximumCalls = 8;
 const maximumOutput = 8000;
@@ -79,12 +81,12 @@ async function run(runner, repetition) {
       try {
         const body = await request.json();
         if (body.model !== model) return new Response("Unexpected model", { status: 422 });
-        // Send both harnesses to the documented public route with the same output cap
+        // Send both harnesses to the documented OpenCode Go route with the same output cap
         // and default model sampling. The tools and messages come from each harness.
         for (const key of ["reasoning", "reasoning_effort", "temperature", "top_p", "max_completion_tokens"]) delete body[key];
         body.max_tokens = maximumOutput;
         if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
-        const upstream = await fetch(endpoint, { method: "POST", body: JSON.stringify(body), signal,
+        const upstream = await fetch(endpoint, { method: "POST", body: JSON.stringify(body), signal, redirect: "error",
           headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` } });
         entry.status = upstream.status;
         if ([401, 403, 429].includes(entry.status)) {
@@ -110,7 +112,7 @@ async function run(runner, repetition) {
       daemon = Bun.spawn([process.execPath, "apps/server/src/index.ts"], { cwd: root,
         env: { ...minimalEnvironment, CHORUX_HOST: "127.0.0.1", CHORUX_PORT: String(port),
           CHORUX_DATA_DIR: join(directory, "data"), CHORUX_CWD: cwd, CHORUX_PROVIDER: "opencode", CHORUX_MODEL: model,
-          OPENCODE_API_KEY: "public", CHORUX_PROVIDER_BASE_URL: base, CHORUX_EFFORT: "standard" },
+          OPENCODE_API_KEY: "benchmark-proxy", CHORUX_PROVIDER_BASE_URL: base, CHORUX_EFFORT: "standard" },
         stdout: "ignore", stderr: "ignore" });
       let ready = false;
       for (let i = 0; i < 100; i++) {
@@ -125,14 +127,14 @@ async function run(runner, repetition) {
       });
     } else {
       const config = {
-        autoupdate: false, share: "disabled", small_model: `opencode/${model}`,
-        provider: { opencode: { options: { baseURL: base, apiKey: "public" } } },
+        autoupdate: false, share: "disabled", small_model: openCodeModel,
+        provider: { "opencode-go": { options: { baseURL: base, apiKey: "benchmark-proxy" } } },
         permission: {
           external_directory: "deny", webfetch: "deny", websearch: "deny",
           bash: { "*": "deny", "node --test example.test.js": "allow" },
         },
       };
-      agent = Bun.spawn([openCode, "run", "--pure", "--dir", cwd, "--model", `opencode/${model}`, "--format", "json", prompt], {
+      agent = Bun.spawn([openCode, "run", "--pure", "--dir", cwd, "--model", openCodeModel, "--format", "json", prompt], {
         cwd, env: { ...minimalEnvironment, XDG_CONFIG_HOME: join(directory, "config"), XDG_DATA_HOME: join(directory, "opencode-data"),
           XDG_CACHE_HOME: join(directory, "cache"), XDG_STATE_HOME: join(directory, "state"), OPENCODE_CONFIG_CONTENT: JSON.stringify(config) },
         stdout: "ignore", stderr: "ignore", signal,
@@ -141,7 +143,8 @@ async function run(runner, repetition) {
     exitCode = await agent.exited;
     elapsedMs = Math.round(performance.now() - started);
     await Promise.all(pending);
-    const check = Bun.spawn([node, join(root, "bench/verify.mjs"), cwd], {
+    const verifierArgs = runner === "chorux" ? [cwd, "--chorux"] : [cwd];
+    const check = Bun.spawn([node, join(root, "bench/verify.mjs"), ...verifierArgs], {
       cwd, env: minimalEnvironment, stdout: "ignore", stderr: "ignore", signal: AbortSignal.timeout(10000),
     });
     const passed = await check.exited === 0;
@@ -180,7 +183,7 @@ benchmark: for (let repetition = 1; repetition <= repetitions; repetition++) {
     results.push(result);
     writeFileSync(values.output, JSON.stringify({
       version: 1, date: new Date().toISOString().slice(0, 10), fixture: "invoice-line-discounts", cases: 6,
-      model, provider: "OpenCode Zen", endpoint, versions, repetitions, status: results.length === repetitions * 2 ? "complete" : "incomplete", limits: { totalRunSeconds, maximumCalls, maximumOutput },
+      model, provider: "OpenCode Go", endpoint, versions, repetitions, status: results.length === repetitions * 2 ? "complete" : "incomplete", limits: { totalRunSeconds, maximumCalls, maximumOutput },
       environment: { platform: process.platform, architecture: process.arch, osRelease: release(), cpu: cpus()[0]?.model, bun: Bun.version },
       results,
     }, null, 2) + "\n");

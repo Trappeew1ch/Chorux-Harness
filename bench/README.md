@@ -4,7 +4,8 @@
 
 - [Chat switch timings and raw samples](../website/src/data/measurements/chat-switch.json)
 - [Offline harness scenario report](../website/src/data/measurements/offline-harness.json)
-- [Shared-model invoice pilot and provider outcomes](../website/src/data/measurements/invoice-comparison.json)
+- [Three invoice runs with DeepSeek V4.1 Flash via OpenCode Go](../website/src/data/measurements/chorux-go-invoice.json)
+- [macOS window and runtime physical memory](../website/src/data/measurements/desktop-memory.json)
 
 Each report records the fixture, environment, and revision or source hash. The chart and links on the homepage use the same files.
 
@@ -33,21 +34,35 @@ bun scripts/eval-harness.ts --output /tmp/offline-harness.json
 
 This suite scripts the provider response and exercises work plans, terminal conditions, recovery, evidence invalidation, provenance, and usage persistence. The pass count is a regression measure for the harness.
 
-## Shared-model invoice task
+## DeepSeek V4.1 Flash invoice task
 
-The [fixture](fixture.mjs) seeds a small JavaScript project with a buggy invoice discount calculation. Each run gets a clean workspace and the same prompt. The [external verifier](verify.mjs) runs six cases, checks that the sample tests and package file are intact, rejects unexpected files, and checks that the implementation preserves the input. The timer includes launching the harness, software setup within the run, tool calls and model inference. It stops before the independent verifier runs.
+The [fixture](fixture.mjs) seeds a small JavaScript project with a buggy invoice discount calculation. Each run gets a clean workspace and the same prompt. The [external verifier](verify.mjs) runs six cases, checks that the sample tests and package file are intact, rejects unexpected files, and checks that the implementation preserves the input. Use `--chorux` to allow the harness-owned `.chorux` state directory.
 
-The runner rotates order between Chorux and OpenCode. Both send calls to the same OpenCode Zen Chat Completions endpoint using the same model ID, provider-default sampling, an eight-request cap, an 8,000-token per-request output cap, and a 120-second timeout. It sums provider-reported input and output across successful requests. Cached input is reported separately when supplied. Missing usage stays `null`. Don’t treat retry waits, incomplete runs, or unverified changes as successful task times.
+### Published Chorux samples
+
+The three measurements use an already running desktop backend, the standard effort setting, and DeepSeek V4.1 Flash through a configured OpenCode Go connection. Elapsed time starts at prompt submission and ends at the terminal session state. The independent verifier runs afterwards. The token counts come from the session and run usage records. All three trial workspaces passed the six-case verifier when regraded with the harness state directory allowed.
+
+Run with Chorux open and the Go connection set to `deepseek-v4.1-flash`. Each repetition creates a temporary workspace and a separate benchmark chat.
+
+```sh
+node bench/live-chorux.mjs --repeat 3 --output /tmp/chorux-go-invoice.json
+```
+
+### Matched Chorux and OpenCode trials
+
+This runner alternates which harness goes first and includes startup in both timings. Both send to the documented Go Chat Completions endpoint with the same model ID, provider-default sampling, an eight-request cap, an 8,000-token output cap per request, and a 120-second timeout. It records input and output usage reported by the provider. Failed and timed-out runs retain their outcome in the report.
+
+With a Go account that has access to the model, set `OPENCODE_GO_API_KEY` in your shell and run:
 
 ```sh
 bun bench/compare.mjs --repeat 3 --output /tmp/invoice-comparison.json
 ```
 
-The default route uses the provider’s public credential for the pinned free model. If your OpenCode Zen account has direct access, export its `OPENCODE_API_KEY` through your normal local secret mechanism before running the command. The runner never reads another agent’s credential store, forwards the key only to the fixed Zen endpoint, and leaves it out of logs and reports. A 401, 403, or 429 stops the shared-route run. Verify the current provider terms and model availability before running. [OpenCode Console models](https://opencode.ai/docs/console/models/)
+The runner forwards the key only to OpenCode Go. HTTP 401, 403, and 429 stop the run. The [earlier Zen pilot](../website/src/data/measurements/invoice-comparison.json) is retained as a historical record. It did not produce comparable task times. Matched Go trials are pending. [OpenCode Go model and endpoint reference](https://opencode.ai/docs/console/go)
 
-### November 26 pilot
+## Physical memory on macOS
 
-The shared direct route returned HTTP 429. A separate, short OpenCode-native connectivity check succeeded with the same model ID. The blocked rows record provider errors, not comparable task latency or model output. Codex and Claude Code require a compatible route for the same model before they can join this experiment. Comparative claims require fully observed repeat runs. A single task is a pilot for the wider suite.
+The published samples are physical footprint measurements from `/usr/bin/vmmap -summary <pid>` for the desktop window process and Bun sidecar on an Apple M5. Run the command separately for each process and record the current and peak physical footprints along with the OS version and machine. These samples cover two processes. WebKit starts its own helper processes.
 
 ## Propose a benchmark
 

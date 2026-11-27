@@ -1,169 +1,155 @@
+import { useId, useState } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { useI18n } from "../i18n/I18n";
 import { HTML_LANGUAGE } from "../i18n/locale";
 import { REPOSITORY_URL } from "../data/github";
 import chat from "../data/measurements/chat-switch.json";
 import offline from "../data/measurements/offline-harness.json";
-import invoice from "../data/measurements/invoice-comparison.json";
+import invoice from "../data/measurements/chorux-go-invoice.json";
+import memory from "../data/measurements/desktop-memory.json";
 
-type Result = {
-  runner: "chorux" | "opencode";
-  outcome: string;
-  elapsedMs: number | null;
-  input: number | null;
-  output: number | null;
-};
+type Bar = { label: string; value: number; muted?: boolean };
 
 const COPY = {
   en: {
-    title: "Measured performance",
-    description: "Switching chats, completing a coding task, and verifying a result are three different measurements.",
-    chatTitle: "Time to display a chat",
-    chatDescription: (chats: number, messages: number, cpu: string) => `${chats} chats, ${messages} messages each. First visible content in the browser on ${cpu}.`,
-    cached: "Cached", cold: "First open", ms: "ms", samples: "samples", p50: "Median", p95: "95th percentile",
-    quality: "Harness checks",
-    qualityDescription: "Scripted offline scenarios check whether unfinished work continues, failed tests are rerun, and edits invalidate earlier verification.",
-    checks: "scenarios passed", rawChat: "Raw timings", rawOffline: "Scenario results",
-    compare: "One task, one shared model",
-    comparisonDescription: "The invoice patch is graded by six independent cases. Runtime includes launch and model calls. Token counts come from the provider.",
-    runner: "Harness", passed: "Passed", time: "Median time", tokens: "Median tokens", sec: "s",
-    wait: "Awaiting a compatible route for the same model",
-    noResults: "The public Zen endpoint returned HTTP 429 during the shared-model pilot. OpenCode answered a separate connectivity check through its native client. The coding fixture has no comparable result yet.",
-    provider: "Provider and model",
-    comparisonNote: "Single-task pilot on a free model. Timing and token medians use passing runs. See the raw results for every attempt and the separate input and output counts.",
-    rawComparison: "All attempts", methods: "Reproduce these measurements",
+    title: "Chorux in numbers", intro: "Measured on Apple M5. Download the samples or repeat the tests yourself.",
+    load: "Time to first chat content", cached: "Cached", cold: "First open", ms: "ms",
+    loadNote: "30 chats, 160 messages each. The charts show median and 95th percentile.",
+    quality: "Harness scenarios passed",
+    qualityNote: "Scripted tests cover recovery after a failure, continuing unfinished work, and invalidating evidence after an edit.",
+    work: "Fix an invoice calculation", workNote: "DeepSeek V4.1 Flash · OpenCode Go. Three runs in Chorux. Six independent checks per run.",
+    time: "Time", tokens: "Tokens", sec: "s", trial: "Run", medianTime: "Median time", medianTokens: "Median tokens", pass: "Runs passed",
+    peer: "The published measurements cover Chorux. Matching runs in the other harnesses are pending.",
+    memory: "Physical memory", ui: "Window", runtime: "Bun runtime", mib: "MiB",
+    memoryNote: "Single macOS snapshot. WebKit helper processes are outside these two measurements.",
+    samples: "Raw results", methods: "Reproduce the tests",
   },
   ru: {
-    title: "Производительность в цифрах",
-    description: "Скорость открытия чата, время решения задачи и качество проверок измеряем отдельно.",
-    chatTitle: "Время открытия чата",
-    chatDescription: (chats: number, messages: number, cpu: string) => `${chats} чатов по ${messages} сообщений. Замеряли появление первого содержимого в браузере на ${cpu}.`,
-    cached: "Из кеша", cold: "Первое открытие", ms: "мс", samples: "замеров", p50: "Медиана", p95: "95-й перцентиль",
-    quality: "Проверки харнеса",
-    qualityDescription: "Офлайн-сценарии проверяют, что агент продолжает незавершённую работу, повторяет упавшие тесты и помечает прежнюю проверку устаревшей после новой правки.",
-    checks: "сценариев пройдено", rawChat: "Исходные замеры", rawOffline: "Результаты сценариев",
-    compare: "Одна задача, одна модель",
-    comparisonDescription: "Правку расчёта скидок проверяют шесть независимых тестов. Время включает запуск и вызовы модели. Токены считаем по данным провайдера.",
-    runner: "Харнес", passed: "Пройдено", time: "Время, медиана", tokens: "Токены, медиана", sec: "с",
-    wait: "Ждём совместимый маршрут к той же модели",
-    noResults: "На общем прямом маршруте Zen ответил HTTP 429. OpenCode ответил на отдельный пробный запрос в своём клиенте. Сопоставимого результата решения задачи пока нет.",
-    provider: "Провайдер и модель",
-    comparisonNote: "Пилот на одной задаче и бесплатной модели. Медианы времени и токенов считаются по успешным прогонам. В исходных данных есть все попытки и разбивка токенов по входу и выходу.",
-    rawComparison: "Все попытки", methods: "Как воспроизвести замеры",
+    title: "Chorux в цифрах", intro: "Замеры на Apple M5. Можно скачать исходные данные и повторить тесты.",
+    load: "До первого содержимого чата", cached: "Из кеша", cold: "Первое открытие", ms: "мс",
+    loadNote: "30 чатов по 160 сообщений. Показаны медиана и 95-й перцентиль.",
+    quality: "Сценариев харнеса пройдено",
+    qualityNote: "Офлайн-сценарии проверяют восстановление после сбоя, продолжение незавершённой работы и актуальность проверок после правок.",
+    work: "Исправление расчёта скидок", workNote: "DeepSeek V4.1 Flash · OpenCode Go. Три прогона в Chorux, по шесть независимых тестов на каждый.",
+    time: "Время", tokens: "Токены", sec: "с", trial: "Прогон", medianTime: "Медиана времени", medianTokens: "Медиана токенов", pass: "Прогонов пройдено",
+    peer: "Здесь результаты Chorux. Сопоставимые прогоны в других харнесах ещё предстоит провести.",
+    memory: "Физическая память", ui: "Окно", runtime: "Рантайм Bun", mib: "MiB",
+    memoryNote: "Один снимок macOS для процессов окна и рантайма. WebKit запускает собственные вспомогательные процессы.",
+    samples: "Исходные данные", methods: "Повторить тесты",
   },
   zh: {
-    title: "可复现的性能数据",
-    description: "分别测量聊天加载速度、完成编程任务的时间和任务验证行为。",
-    chatTitle: "聊天首次显示耗时",
-    chatDescription: (chats: number, messages: number, cpu: string) => `${chats} 个会话，每个 ${messages} 条消息。在 ${cpu} 上测量浏览器首次显示内容所需的时间。`,
-    cached: "已缓存", cold: "首次打开", ms: "毫秒", samples: "次测量", p50: "中位数", p95: "第 95 百分位",
-    quality: "运行框架检查",
-    qualityDescription: "离线脚本检查未完成任务能否继续、失败的测试会不会重跑，以及编辑后先前的验证是否失效。",
-    checks: "个场景通过", rawChat: "原始计时", rawOffline: "场景结果",
-    compare: "同一任务，同一模型",
-    comparisonDescription: "用六项独立测试验证发票折扣修复。耗时包含启动与模型调用，令牌数来自模型服务。",
-    runner: "运行框架", passed: "通过", time: "耗时中位数", tokens: "令牌数中位数", sec: "秒",
-    wait: "等待支持同一模型的连接方式",
-    noResults: "公共 Zen 接口在试跑时返回 HTTP 429。OpenCode 原生客户端通过了单独的连通性测试，编程任务仍缺少可比结果。",
-    provider: "服务和模型",
-    comparisonNote: "这是使用免费模型的单任务试验。中位数基于通过的运行，原始数据包含全部尝试以及输入、输出令牌数。",
-    rawComparison: "所有运行", methods: "复现测试",
+    title: "Chorux 实测数据", intro: "在 Apple M5 上测量。可下载原始数据并复现测试。",
+    load: "聊天首屏内容耗时", cached: "已缓存", cold: "首次打开", ms: "毫秒",
+    loadNote: "30 个会话，每个包含 160 条消息。图表展示中位数及第 95 百分位。",
+    quality: "运行框架场景通过",
+    qualityNote: "离线测试覆盖失败后恢复、继续未完成的任务，以及编辑后将先前的检查标记为过期。",
+    work: "修复折扣计算", workNote: "DeepSeek V4.1 Flash · OpenCode Go。Chorux 运行三次，每次包含六项独立检查。",
+    time: "耗时", tokens: "令牌", sec: "秒", trial: "运行", medianTime: "耗时中位数", medianTokens: "令牌中位数", pass: "运行通过",
+    peer: "此处展示 Chorux 的测量结果，其他框架的可比数据有待测量。",
+    memory: "物理内存", ui: "窗口", runtime: "Bun 运行时", mib: "MiB",
+    memoryNote: "一次 macOS 快照。两项测量均未计入 WebKit 辅助进程。",
+    samples: "原始数据", methods: "复现测试",
   },
 };
 
-const RESULT_NAMES = { chorux: "Chorux", opencode: "OpenCode" } as const;
+function Chart({ bars, maximum, unit }: { bars: Bar[]; maximum: number; unit: string }) {
+  const id = useId();
+  const { lang } = useI18n();
+  const number = new Intl.NumberFormat(HTML_LANGUAGE[lang], { maximumFractionDigits: 1 });
+  return (
+    <div className="column-chart" aria-labelledby={id}>
+      <span className="chart-unit" id={id}>{unit}</span>
+      <div className="chart-body">
+        <div className="chart-grid" aria-hidden="true">{[1, 0.75, 0.5, 0.25, 0].map((fraction) =>
+          <div key={fraction}><span>{number.format(maximum * fraction)}</span></div>)}</div>
+        <ul className="chart-columns">{bars.map(({ label, value, muted }) => (
+          <li key={label} className={muted ? "muted" : undefined}>
+            <div className="chart-column-well">
+              <div className="chart-column" style={{ height: `${value / maximum * 100}%` }}>
+                <strong>{number.format(value)}</strong>
+              </div>
+            </div>
+            <span>{label}</span>
+          </li>
+        ))}</ul>
+      </div>
+    </div>
+  );
+}
+
+function DataLink({ file, label }: { file: string; label: string }) {
+  return <a className="product-feature-link" href={`${import.meta.env.BASE_URL}benchmarks/${file}.json`}>{label}<ArrowUpRight size={14}/></a>;
+}
+
+export function MemoryChart() {
+  const { lang } = useI18n();
+  const t = COPY[lang];
+  return (
+    <section className="chart-panel">
+      <h3>{t.memory}</h3>
+      <Chart maximum={80} unit={t.mib} bars={memory.samples.map((sample) => ({
+        value: sample.mib, label: sample.id === "desktop" ? t.ui : t.runtime,
+        muted: sample.id === "runtime",
+      }))}/>
+      <p>{t.memoryNote}</p>
+      <DataLink file="desktop-memory" label={t.samples}/>
+    </section>
+  );
+}
 
 function median(values: number[]) {
-  if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
   const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
 }
 
 export function BenchmarkSection() {
   const { lang } = useI18n();
-  const c = COPY[lang];
-  const base = import.meta.env.BASE_URL;
-  const raw = (name: string) => `${base}benchmarks/${name}.json`;
-  const number = new Intl.NumberFormat(HTML_LANGUAGE[lang], { maximumFractionDigits: 1 });
-  const maximum = Math.ceil(Math.max(...chat.metrics.map((entry) => entry.p95Ms)) / 10) * 10;
-  const comparison = invoice.results as Result[];
-  const hasComparableRuns = Object.keys(RESULT_NAMES).every((runner) => comparison.some((run) => run.runner === runner && run.outcome === "pass"));
-  const rows = Object.entries(RESULT_NAMES).map(([id, name]) => {
-    const runs = comparison.filter((result) => result.runner === id);
-    const passed = runs.filter(({ outcome }) => outcome === "pass");
-    const elapsed = median(passed.flatMap(({ elapsedMs }) => elapsedMs === null ? [] : [elapsedMs / 1000]));
-    const tokens = median(passed.flatMap(({ input, output }) => input === null || output === null ? [] : [input + output]));
-    return { name, runs: runs.length, passed: passed.length, elapsed, tokens };
+  const t = COPY[lang];
+  const [metric, setMetric] = useState<"time" | "tokens">("time");
+  const n = new Intl.NumberFormat(HTML_LANGUAGE[lang], { maximumFractionDigits: 1 });
+  const taskBars: Bar[] = invoice.results.map((result) => ({
+    label: `${t.trial} ${result.trial}`, value: metric === "time" ? result.elapsedMs / 1000 : result.total,
+  }));
+  const chatBars: Bar[] = chat.metrics.flatMap((entry) => {
+    const label = entry.metric === "chat_first_content_cached" ? t.cached : t.cold;
+    return [
+      { label: `${label} · p50`, value: entry.p50Ms },
+      { label: `${label} · p95`, value: entry.p95Ms, muted: true },
+    ];
   });
-
   return (
-    <section className="section launch-benchmarks" id="benchmarks" aria-labelledby="benchmark-heading">
+    <section className="product-benchmarks" id="benchmarks">
       <div className="wrap">
-        <header className="launch-section-heading">
-          <h2 id="benchmark-heading" className="display">{c.title}</h2>
-          <p className="lede">{c.description}</p>
-        </header>
-        <div className="bench-grid">
-          <figure className="bench-panel">
-            <figcaption>
-              <h3>{c.chatTitle}</h3>
-              <p>{c.chatDescription(chat.fixture.chats, chat.fixture.messagesPerChat, chat.environment.cpu)}</p>
-            </figcaption>
-            <div className="bench-series">
-              {chat.metrics.map(({ metric, p50Ms, p95Ms, count }) => (
-                <div className="bench-reading" key={metric}>
-                  <div><strong>{metric === "chat_first_content_cached" ? c.cached : c.cold}</strong><small>{count} {c.samples}</small></div>
-                  <div className="bench-track" aria-hidden="true">
-                    <span className="bench-range" style={{ width: `${p95Ms / maximum * 100}%` }} />
-                    <span className="bench-median" style={{ width: `${p50Ms / maximum * 100}%` }} />
-                  </div>
-                  <div className="bench-values"><span>{c.p50} <b>{p50Ms} {c.ms}</b></span><span>{c.p95} <b>{p95Ms} {c.ms}</b></span></div>
-                </div>
-              ))}
+        <header className="benchmark-heading"><h2>{t.title}</h2><p>{t.intro}</p></header>
+        <article className="chart-panel task-benchmark">
+          <div className="task-benchmark-head">
+            <div><h3>{t.work}</h3><p>{t.workNote}</p></div>
+            <div className="metric-toggle" role="group" aria-label={t.work}>
+              {(["time", "tokens"] as const).map((name) => <button type="button" key={name} aria-pressed={metric === name} onClick={() => setMetric(name)}>{t[name]}</button>)}
             </div>
-            <a className="bench-link" href={raw("chat-switch")}>{c.rawChat}<ArrowUpRight size={13} aria-hidden="true" /></a>
-          </figure>
-          <article className="bench-panel bench-quality">
-            <h3>{c.quality}</h3>
-            <p className="bench-score">{offline.passed}<span>/{offline.total}</span></p>
-            <p className="bench-score-label">{c.checks}</p>
-            <p className="bench-muted">{c.qualityDescription}</p>
-            <a className="bench-link" href={raw("offline-harness")}>{c.rawOffline}<ArrowUpRight size={13} aria-hidden="true" /></a>
+          </div>
+          <div className="task-summary">
+            <div><strong>{n.format(median(invoice.results.map((r) => r.elapsedMs / 1000)))} {t.sec}</strong><span>{t.medianTime}</span></div>
+            <div><strong>{n.format(median(invoice.results.map((r) => r.total)))}</strong><span>{t.medianTokens}</span></div>
+            <div><strong>{invoice.results.filter((r) => r.outcome === "pass").length}/{invoice.results.length}</strong><span>{t.pass}</span></div>
+          </div>
+          <Chart bars={taskBars} maximum={metric === "time" ? 80 : 240000} unit={metric === "time" ? t.sec : t.tokens}/>
+          <p>{t.peer}</p>
+          <DataLink file="chorux-go-invoice" label={t.samples}/>
+        </article>
+        <div className="benchmark-grid">
+          <article className="chart-panel"><h3>{t.load}</h3><p>{t.loadNote}</p>
+            <Chart bars={chatBars} maximum={80} unit={t.ms}/>
+            <DataLink file="chat-switch" label={t.samples}/>
+          </article>
+          <article className="chart-panel quality-panel">
+            <strong>{offline.passed}<span>/{offline.total}</span></strong>
+            <h3>{t.quality}</h3><p>{t.qualityNote}</p>
+            <DataLink file="offline-harness" label={t.samples}/>
           </article>
         </div>
-        <article className="bench-panel bench-comparison">
-          <h3>{c.compare}</h3>
-          <p className="bench-muted">{c.comparisonDescription}</p>
-          <p className="bench-model">{c.provider} <code>OpenCode Zen · {invoice.model}</code></p>
-          {hasComparableRuns ? (
-            <>
-              <div className="bench-table-wrap">
-                <table className="bench-table">
-                  <thead><tr><th scope="col">{c.runner}</th><th scope="col">{c.passed}</th><th scope="col">{c.time}</th><th scope="col">{c.tokens}</th></tr></thead>
-                  <tbody>
-                    {rows.map(({ name, passed, runs, elapsed, tokens }) => (
-                      <tr key={name}><th scope="row">{name}</th><td>{runs ? `${passed}/${runs}` : "—"}</td>
-                        <td>{elapsed === null ? "—" : `${number.format(elapsed)} ${c.sec}`}</td>
-                        <td>{tokens === null ? "—" : number.format(tokens)}</td></tr>
-                    ))}
-                    {["Codex", "Claude Code"].map((name) => <tr key={name}><th scope="row">{name}</th><td colSpan={3} className="bench-pending">{c.wait}</td></tr>)}
-                  </tbody>
-                </table>
-              </div>
-              <p className="bench-muted">{c.comparisonNote}</p>
-            </>
-          ) : (
-            <>
-              <p className="bench-muted">{c.noResults}</p>
-              <p className="bench-pending">Codex · Claude Code — {c.wait}</p>
-            </>
-          )}
-          <div className="bench-links">
-            {comparison.length > 0 && <a className="bench-link" href={raw("invoice-comparison")}>{c.rawComparison}<ArrowUpRight size={13} aria-hidden="true" /></a>}
-            <a className="bench-link" href={`${REPOSITORY_URL}/blob/main/bench/README.md`}>{c.methods}<ArrowUpRight size={13} aria-hidden="true" /></a>
-          </div>
-        </article>
+        <a className="product-feature-link benchmark-method" href={`${REPOSITORY_URL}/blob/main/bench/README.md`}>{t.methods}<ArrowUpRight size={15}/></a>
       </div>
     </section>
   );

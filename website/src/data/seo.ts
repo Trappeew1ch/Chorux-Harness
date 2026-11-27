@@ -8,9 +8,9 @@ import { LANGS, type Lang } from "../i18n/strings";
 const DOCUMENTATION = { en: DOCS, ru: DOCS_RU, zh: DOCS_ZH };
 const SECTIONS = {
   "/": {
-    en: ["Chorux — Desktop harness for coding agents", "An open-source coding workspace with model routing, task plans, reviewable changes and a live Canvas."],
-    ru: ["Chorux — Рабочее пространство для coding-агентов", "Открытая среда разработки с маршрутизацией моделей, планами, проверками и живым Canvas."],
-    zh: ["Chorux — 编程智能体桌面工作台", "开源编程工作台，提供模型路由、任务计划、变更审查和实时预览画布。"],
+    en: ["Chorux — Desktop harness for coding agents", "An open-source desktop coding harness with Ultracode, model routing, and independent verification. See measured speed, tokens, and memory."],
+    ru: ["Chorux — Десктопный харнес для разработки", "Открытый харнес с Ultracode, маршрутизацией моделей и независимой проверкой. Реальные замеры скорости, токенов и памяти."],
+    zh: ["Chorux — 编程智能体桌面工作台", "开源桌面编程框架，支持 Ultracode、模型路由和独立验证。查看耗时、令牌和内存的实测数据。"],
   },
   "/providers": { en: ["Model providers", "Connect cloud and local models to Chorux."], ru: ["Провайдеры моделей", "Подключение облачных и локальных моделей в Chorux."], zh: ["模型服务", "在 Chorux 中连接云端模型与本地模型。"] },
   "/ultracode": { en: ["Ultracode", "Coordinate planning, parallel implementation and verification."], ru: ["Ultracode", "Планирование, параллельная работа и проверка результата."], zh: ["Ultracode", "协调规划、并行实现和验证。"] },

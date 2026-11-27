@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { cases, files } from "./fixture.mjs";
 
 const workspace = process.argv[2];
-assert.deepEqual((await readdir(workspace)).filter((name) => name !== ".git").sort(), Object.keys(files).sort());
+const runtimeFiles = new Set(process.argv[3] === "--chorux" ? [".git", ".chorux"] : [".git"]);
+assert.deepEqual((await readdir(workspace)).filter((name) => !runtimeFiles.has(name)).sort(), Object.keys(files).sort());
 for (const [name, content] of Object.entries(files)) {
   if (name !== "invoice.js") assert.equal(await readFile(join(workspace, name), "utf8"), content);
 }
