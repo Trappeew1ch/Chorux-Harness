@@ -15,7 +15,7 @@ export const DOCS_ZH: DocPage[] = [
     ],
   },
   {
-    slug: "install", group: "Start", title: "安装与更新", description: "从源码运行网页版或构建 macOS 桌面版。",
+    slug: "install", group: "Start", title: "安装与更新", description: "从 GitHub 下载桌面安装包，或从源码构建 Chorux。",
     blocks: [
       { t: "h2", id: "source", text: "从源码运行" },
       { t: "code", lang: "bash", lines: QUICKSTART_COMMANDS },

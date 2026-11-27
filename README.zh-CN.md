@@ -9,6 +9,10 @@ Chorux 是面向编程智能体的开源桌面工作台。智能体在指定项�
 - 在聊天旁查看本地预览和代码差异，通过检查点恢复受支持的改动。
 - 添加带辅助文件的技能包、插件及 MCP 集成。
 
+## 安装
+
+请在 [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases) 下载桌面安装包和校验文件。参阅 [更新记录](CHANGELOG.md)。
+
 ## 从源码运行
 
 安装 Git 和 [Bun](https://bun.sh/) 1.4.4 或更高版本。

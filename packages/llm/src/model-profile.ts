@@ -51,6 +51,7 @@ interface CatalogLimits {
   context?: number;
   input?: number;
   output?: number;
+  images?: boolean;
 }
 
 // models.dev provider catalog snapshot. Use exact model IDs on the matching
@@ -115,8 +116,10 @@ export function modelProfile(input: ModelProfileInput): ModelProfile {
     : wire === "compatible" ? "unknown" : "documented";
   const detectedWindow = limits?.context ?? contextWindowFor(modelId, wire === "compatible" ? 32_000 : knownGemini ? 1_048_576 : 128_000);
   const contextWindow = input.contextWindow ?? (compact ? Math.min(detectedWindow, 16_384) : detectedWindow);
-  const images = knownGemini || wire === "mock" || wire === "anthropic" || wire === "chatgpt" ? "supported"
-    : wire === "openai" && /^gpt-(4o|4\.1|5|6)/.test(model) ? "supported" : "unknown";
+  const images = wire === "mock" ? "supported"
+    : limits?.images !== undefined ? (limits.images ? "supported" : "unsupported")
+    : knownGemini || wire === "anthropic" || wire === "chatgpt" ? "supported"
+    : wire === "openai" && /^(?:gpt-(?:4o|4\.1|5|6)|o1(?!-mini)|o3|o4-mini)/.test(model) ? "supported" : "unknown";
   return {
     version: 1, model, wire, mode, contextWindow, reasoning, source, scope, images,
     tools: wire === "compatible" || (wire === "gemini" && !knownGemini) ? "unknown" : "supported",

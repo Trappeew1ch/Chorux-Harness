@@ -6,6 +6,7 @@ import { DOCS, DOC_GROUPS, type DocBlock } from "../data/docs";
 import { DOCS_RU } from "../data/docs.ru";
 import { DOCS_ZH } from "../data/docs.zh";
 import { useI18n } from "../i18n/I18n";
+import { ReleaseDownloads } from "../components/ReleaseDownloads";
 
 const GROUP_TITLES = {
   en: { Start: "Start", Engine: "Engine", Workflows: "Workflows", Reference: "Reference" },
@@ -176,6 +177,7 @@ export function Docs() {
         <article className="docs-body">
           <h1>{page.title}</h1>
           <p className="intro">{page.description}</p>
+          {page.slug === "install" && <ReleaseDownloads />}
           {page.blocks.map((block, i) => (
             <Block key={i} block={block} />
           ))}

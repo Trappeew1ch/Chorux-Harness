@@ -11,20 +11,43 @@ export class SandboxPolicyError extends Error {
 
 export const DEFAULT_SANDBOX_ENV_ALLOWLIST: readonly string[] = Object.freeze([
   "PATH",
+  "HOME",
+  "SHELL",
   "LANG",
   "LC_ALL",
   "LC_CTYPE",
   "TERM",
+  "TERM_PROGRAM",
   "TZ",
   "USER",
   "LOGNAME",
+  "TMPDIR",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "NPM_CONFIG_CACHE",
+  "BUN_INSTALL",
+  "HOMEBREW_PREFIX",
+  "GOPATH",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "PYENV_ROOT",
+  "NVM_DIR",
+  "SSH_AUTH_SOCK",
+  "DOCKER_HOST",
+  "GH_TOKEN",
+  "NO_PROXY",
+  "no_proxy",
+  "SUDO_ASKPASS",
 ]);
 
 export interface NormalizedSandboxPolicy {
   projectRoot: string;
   tempDirs: readonly string[];
   readOnlyPaths: readonly string[];
+  trustedPaths: readonly string[];
   allowNetwork: boolean;
+  allowAppleEvents: boolean;
+  allowPasteboard: boolean;
   envAllowList: readonly string[];
 }
 
@@ -62,13 +85,23 @@ export function normalizeSandboxPolicy(policy: SandboxPolicy): NormalizedSandbox
     }
   }
   const readOnlyPaths = unique((policy.readOnlyPaths ?? []).map((path) => normalizeDirectory(path, "Read-only path")));
+  const trustedPaths = unique((policy.trustedPaths ?? []).map((path) => normalizeDirectory(path, "Trusted path")));
   const envAllowList = unique(policy.envAllowList ?? DEFAULT_SANDBOX_ENV_ALLOWLIST);
   for (const name of envAllowList) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) {
       throw new SandboxPolicyError(`Invalid environment variable name: ${name}`);
     }
   }
-  return { projectRoot, tempDirs, readOnlyPaths, allowNetwork: policy.allowNetwork === true, envAllowList };
+  return {
+    projectRoot,
+    tempDirs,
+    readOnlyPaths,
+    trustedPaths,
+    allowNetwork: policy.allowNetwork === true,
+    allowAppleEvents: policy.allowAppleEvents === true,
+    allowPasteboard: policy.allowPasteboard === true,
+    envAllowList,
+  };
 }
 
 /** Resolve symlinks before generating a profile, then re-check all boundaries. */
@@ -85,12 +118,33 @@ export function canonicalizeSandboxPolicy(policy: SandboxPolicy, dependencies: S
     if (!isDirectory(resolved)) throw new SandboxPolicyError(`${label} must be a directory.`);
     return resolved;
   };
+  const optionalCanonical = (path: string, label: string): string | undefined => {
+    normalizeDirectory(path, label);
+    let resolved: string;
+    try {
+      resolved = realpath(path);
+    } catch {
+      // Optional user-configured trusted paths may point to removable/deleted folders.
+      return undefined;
+    }
+    let dir: boolean;
+    try {
+      dir = isDirectory(resolved);
+    } catch {
+      return undefined;
+    }
+    if (!dir) throw new SandboxPolicyError(`${label} must be a directory.`);
+    return resolved;
+  };
 
   return normalizeSandboxPolicy({
     ...policy,
     projectRoot: canonical(policy.projectRoot, "Project root"),
     tempDirs: (policy.tempDirs ?? []).map((path) => canonical(path, "Temp directory")),
     readOnlyPaths: (policy.readOnlyPaths ?? []).map((path) => canonical(path, "Read-only path")),
+    trustedPaths: (policy.trustedPaths ?? [])
+      .map((path) => optionalCanonical(path, "Trusted path"))
+      .filter((path): path is string => path !== undefined),
   });
 }
 

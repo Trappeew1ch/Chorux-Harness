@@ -107,10 +107,10 @@ export class Integrations {
         const stub = item?.client.load(name);
         return stub && item ? annotate(item.id, stub) : legacy?.load(name);
       },
-      call: async (name, input, signal) => {
+      call: async (name, input, signal, attachmentsDir) => {
         const item = entry(name);
-        if (item) return item.client.call(name, input, signal);
-        return await legacy?.call?.(name, input, signal) ?? { content: "This connection is no longer available.", isError: true };
+        if (item) return item.client.call(name, input, signal, attachmentsDir);
+        return await legacy?.call?.(name, input, signal, attachmentsDir) ?? { content: "This connection is no longer available.", isError: true };
       },
     };
   }

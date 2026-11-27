@@ -15,7 +15,7 @@ export const START_EN: DocPage[] = [
     ],
   },
   {
-    slug: "install", group: "Start", title: "Install and update", description: "Run the local web workspace or build the native macOS app from source.",
+    slug: "install", group: "Start", title: "Install and update", description: "Get the desktop installer from GitHub or build Chorux from source.",
     blocks: [
       { t: "h2", id: "source", text: "Run from source" },
       { t: "code", lang: "bash", lines: QUICKSTART_COMMANDS },
@@ -44,7 +44,7 @@ export const START_RU: DocPage[] = [
     ],
   },
   {
-    slug: "install", group: "Start", title: "Установка и обновление", description: "Запустите локальный веб-интерфейс или соберите десктопное приложение для macOS.",
+    slug: "install", group: "Start", title: "Установка и обновление", description: "Скачайте установщик с GitHub или соберите Chorux из исходников.",
     blocks: [
       { t: "h2", id: "source", text: "Запуск из исходников" },
       { t: "code", lang: "bash", lines: QUICKSTART_COMMANDS },

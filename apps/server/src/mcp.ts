@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import type { McpServerConfigEntry, McpServerRuntimeStatus } from "@chorux/core";
 import {
   OAuthManager,
   connectMcpClient,
@@ -12,6 +14,7 @@ import {
   type OAuthStoredSession,
   type OAuthTokenStore,
 } from "@chorux/mcp";
+import type { McpRegistry as ToolMcpRegistry, McpStub } from "@chorux/tools";
 import { createSecretStore } from "@chorux/security";
 
 const execFileAsync = promisify(execFile);
@@ -38,45 +41,337 @@ export class KeychainOAuthStore implements OAuthTokenStore {
   }
 }
 
-interface McpConfigServer {
-  name: string;
-  transport: "stdio" | "http";
-  command?: string;
+interface McpConfigServerRaw {
+  name?: string;
+  transport?: "stdio" | "http" | "sse";
+  type?: "stdio" | "http" | "sse" | "local" | "remote";
+  command?: string | string[];
   args?: string[];
   env?: Record<string, string>;
+  environment?: Record<string, string>;
   url?: string;
   headers?: Record<string, string>;
   oauth?: boolean;
+  enabled?: boolean;
 }
 
-export async function loadMcpRegistry(cwd: string): Promise<McpRegistry | undefined> {
-  const path = join(cwd, ".chorux", "mcp.json");
-  if (!existsSync(path)) return undefined;
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { servers?: McpConfigServer[] };
-  if (!Array.isArray(parsed.servers)) throw new Error(".chorux/mcp.json must contain a servers array");
+function validServerName(name: string): boolean {
+  return Boolean(name) && /^[a-zA-Z0-9._:-]+$/.test(name);
+}
+
+export function globalMcpConfigPath(): string {
+  return join(homedir(), ".chorux", "mcp.json");
+}
+
+export function projectMcpConfigPath(cwd: string): string {
+  return join(resolve(cwd), ".chorux", "mcp.json");
+}
+
+function normalizeRawServer(
+  rawName: string,
+  raw: McpConfigServerRaw,
+  scope: "global" | "project",
+  source: string,
+): McpServerConfigEntry | undefined {
+  const name = (raw.name ?? rawName).trim();
+  if (!validServerName(name)) return undefined;
+  let command = Array.isArray(raw.command) ? raw.command[0] : raw.command;
+  let args = Array.isArray(raw.command) ? [...raw.command.slice(1), ...(raw.args ?? [])] : [...(raw.args ?? [])];
+  const url = raw.url?.trim() || undefined;
+  const inferredTransport: "stdio" | "http" | "sse" =
+    raw.transport === "http" || raw.transport === "sse" || raw.transport === "stdio"
+      ? raw.transport
+      : raw.type === "http" || raw.type === "remote"
+        ? "http"
+        : raw.type === "sse"
+          ? "sse"
+          : url && !command
+            ? "http"
+            : "stdio";
+  if (inferredTransport === "stdio" && !command) return undefined;
+  if (inferredTransport !== "stdio" && !url) return undefined;
+  return {
+    name,
+    transport: inferredTransport,
+    ...(command ? { command } : {}),
+    ...(args.length ? { args } : {}),
+    ...(raw.env || raw.environment ? { env: { ...(raw.environment ?? {}), ...(raw.env ?? {}) } } : {}),
+    ...(url ? { url } : {}),
+    ...(raw.headers ? { headers: raw.headers } : {}),
+    enabled: raw.enabled !== false,
+    scope,
+    source,
+  };
+}
+
+function readConfigFile(path: string, scope: "global" | "project"): McpServerConfigEntry[] {
+  if (!existsSync(path)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+      servers?: McpConfigServerRaw[];
+      mcpServers?: Record<string, McpConfigServerRaw>;
+      mcp?: Record<string, McpConfigServerRaw>;
+    };
+    const out: McpServerConfigEntry[] = [];
+    if (Array.isArray(parsed.servers)) {
+      for (const s of parsed.servers) {
+        const entry = normalizeRawServer(s.name ?? "", s, scope, path);
+        if (entry) out.push(entry);
+      }
+    }
+    const objMap = parsed.mcpServers ?? parsed.mcp;
+    if (objMap && typeof objMap === "object" && !Array.isArray(objMap)) {
+      for (const [key, s] of Object.entries(objMap)) {
+        if (!s || typeof s !== "object") continue;
+        const entry = normalizeRawServer(key, s, scope, path);
+        if (entry) out.push(entry);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function listConfiguredMcpServers(cwd: string): McpServerConfigEntry[] {
+  const byKey = new Map<string, McpServerConfigEntry>();
+  for (const item of readConfigFile(globalMcpConfigPath(), "global")) {
+    byKey.set(`global:${item.name}`, item);
+  }
+  const dotMcp = join(resolve(cwd), ".mcp.json");
+  for (const item of readConfigFile(dotMcp, "project")) {
+    byKey.set(`project:${item.name}`, item);
+  }
+  for (const item of readConfigFile(projectMcpConfigPath(cwd), "project")) {
+    byKey.set(`project:${item.name}`, item);
+  }
+  return [...byKey.values()];
+}
+
+function writeScopeServers(path: string, servers: McpServerConfigEntry[]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const payload = {
+    servers: servers.map((s) => ({
+      name: s.name,
+      transport: s.transport,
+      ...(s.command ? { command: s.command } : {}),
+      ...(s.args?.length ? { args: s.args } : {}),
+      ...(s.env && Object.keys(s.env).length ? { env: s.env } : {}),
+      ...(s.url ? { url: s.url } : {}),
+      ...(s.headers && Object.keys(s.headers).length ? { headers: s.headers } : {}),
+      ...(s.enabled === false ? { enabled: false } : {}),
+    })),
+  };
+  writeFileSync(path, JSON.stringify(payload, null, 2) + "\n", "utf8");
+}
+
+export function saveMcpServerConfig(cwd: string, entry: McpServerConfigEntry): McpServerConfigEntry[] {
+  const name = entry.name.trim();
+  if (!validServerName(name)) throw new Error("Invalid MCP server name (use letters, digits, ., _, :, -)");
+  if (entry.transport === "stdio" && !entry.command?.trim()) throw new Error("Command is required for stdio MCP server");
+  if (entry.transport !== "stdio" && !entry.url?.trim()) throw new Error("URL is required for HTTP/SSE MCP server");
+
+  const path = entry.scope === "global" ? globalMcpConfigPath() : projectMcpConfigPath(cwd);
+  const current = readConfigFile(path, entry.scope);
+  const cleaned: McpServerConfigEntry = { ...entry, name, enabled: entry.enabled !== false, source: path };
+  const idx = current.findIndex((s) => s.name === name);
+  if (idx >= 0) current[idx] = cleaned;
+  else current.push(cleaned);
+  writeScopeServers(path, current);
+  return listConfiguredMcpServers(cwd);
+}
+
+export function removeMcpServerConfig(cwd: string, name: string, scope: "global" | "project"): McpServerConfigEntry[] {
+  const path = scope === "global" ? globalMcpConfigPath() : projectMcpConfigPath(cwd);
+  const current = readConfigFile(path, scope).filter((s) => s.name !== name);
+  writeScopeServers(path, current);
+  return listConfiguredMcpServers(cwd);
+}
+
+export function importExternalMcpServers(cwd: string, scope: "global" | "project" = "global"): {
+  imported: string[];
+  skipped: string[];
+  servers: McpServerConfigEntry[];
+} {
+  const candidates = [
+    join(homedir(), ".claude.json"),
+    join(homedir(), ".claude", "mcp.json"),
+    join(homedir(), ".config", "opencode", "opencode.json"),
+    join(resolve(cwd), ".mcp.json"),
+  ];
+  const existing = new Set(listConfiguredMcpServers(cwd).filter((s) => s.scope === scope).map((s) => s.name));
+  const imported: string[] = [];
+  const skipped: string[] = [];
+
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    for (const server of readConfigFile(file, scope)) {
+      if (existing.has(server.name)) {
+        skipped.push(server.name);
+        continue;
+      }
+      saveMcpServerConfig(cwd, { ...server, scope });
+      existing.add(server.name);
+      imported.push(server.name);
+    }
+  }
+  return { imported, skipped, servers: listConfiguredMcpServers(cwd) };
+}
+
+async function connectConfiguredEntries(entries: McpServerConfigEntry[]): Promise<{
+  registry?: McpRegistry;
+  errors: Map<string, string>;
+}> {
+  // Project entries shadow global entries of the same name when active
+  const merged = new Map<string, McpServerConfigEntry>();
+  for (const s of entries) {
+    if (s.enabled === false) continue;
+    if (s.scope === "global" && !merged.has(s.name)) merged.set(s.name, s);
+    if (s.scope === "project") merged.set(s.name, s);
+  }
+
   const connected: Array<{ name: string; client: Awaited<ReturnType<typeof connectMcpClient>> }> = [];
-  for (const server of parsed.servers) {
-    if (!server.name || !/^[a-zA-Z0-9._:-]+$/.test(server.name)) throw new Error("Invalid MCP server name");
+  const errors = new Map<string, string>();
+
+  for (const server of merged.values()) {
     let config: McpServerConfig;
     if (server.transport === "stdio") {
-      if (!server.command) throw new Error(`MCP server ${server.name} requires a command`);
-      config = { name: server.name, transport: "stdio", command: server.command, args: server.args ?? [], env: server.env ?? {} };
+      if (!server.command) continue;
+      config = {
+        name: server.name,
+        transport: "stdio",
+        command: server.command,
+        args: server.args ?? [],
+        env: server.env ?? {},
+      };
     } else {
-      if (!server.url) throw new Error(`MCP server ${server.name} requires a URL`);
-      const oauth = server.oauth ? new OAuthManager({
+      if (!server.url) continue;
+      const oauth = new OAuthManager({
         tokenStore: new KeychainOAuthStore(),
         openBrowser: (url) => { void execFileAsync("open", [url]).catch(() => undefined); },
-      }) : undefined;
-      config = { name: server.name, transport: "http", url: server.url, headers: server.headers, oauth };
+      });
+      config = {
+        name: server.name,
+        transport: "http",
+        url: server.url,
+        headers: server.headers,
+        oauth,
+      };
     }
     try {
       connected.push({ name: server.name, client: await connectMcpClient(config) });
     } catch (err) {
-      console.error(`[chorux] MCP server ${server.name} failed to connect:`, err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.set(server.name, msg);
+      console.error(`[chorux] MCP server ${server.name} failed to connect:`, msg);
     }
   }
-  if (!connected.length) return undefined;
+
+  if (!connected.length) return { errors };
   const registry = createMcpRegistry(connected);
   await registry.refresh();
+  return { registry, errors };
+}
+
+export async function loadMcpRegistry(cwd: string): Promise<McpRegistry | undefined> {
+  const entries = listConfiguredMcpServers(cwd);
+  if (!entries.length) return undefined;
+  const { registry } = await connectConfiguredEntries(entries);
   return registry;
+}
+
+export class McpManager {
+  private readonly caches = new Map<string, {
+    registry?: McpRegistry;
+    errors: Map<string, string>;
+    loading?: Promise<void>;
+  }>();
+
+  private key(cwd: string): string {
+    return resolve(cwd);
+  }
+
+  async ensureLoaded(cwd: string): Promise<void> {
+    const k = this.key(cwd);
+    let slot = this.caches.get(k);
+    if (slot && !slot.loading) return;
+    if (slot?.loading) return slot.loading;
+    const loading = (async () => {
+      const entries = listConfiguredMcpServers(k);
+      const { registry, errors } = entries.length
+        ? await connectConfiguredEntries(entries)
+        : { registry: undefined, errors: new Map<string, string>() };
+      const existing = this.caches.get(k);
+      if (existing?.registry && existing.registry !== registry) {
+        await existing.registry.close().catch(() => {});
+      }
+      this.caches.set(k, { registry, errors });
+    })();
+    slot = { errors: new Map(), loading };
+    this.caches.set(k, slot);
+    await loading;
+  }
+
+  async reload(cwd: string): Promise<void> {
+    const k = this.key(cwd);
+    const existing = this.caches.get(k);
+    if (existing?.registry) await existing.registry.close().catch(() => {});
+    this.caches.delete(k);
+    await this.ensureLoaded(k);
+  }
+
+  async reloadAll(): Promise<void> {
+    const keys = [...this.caches.keys()];
+    await Promise.all(keys.map((k) => this.reload(k)));
+  }
+
+  /** Synchronous view for engine sessions; kicks off lazy load if workspace hasn't loaded yet. */
+  registryFor(cwd: string): ToolMcpRegistry {
+    const k = this.key(cwd);
+    if (!this.caches.has(k)) void this.ensureLoaded(k).catch(() => {});
+    const current = () => this.caches.get(k)?.registry;
+    return {
+      stubs: (): McpStub[] => current()?.stubs() ?? [],
+      load: (name: string): McpStub | undefined => current()?.load(name),
+      call: async (name, input, signal, attachmentsDir) => {
+        await this.ensureLoaded(k);
+        const reg = current();
+        if (!reg) return { content: "No MCP servers connected for this workspace.", isError: true };
+        return reg.call(name, input, signal, attachmentsDir);
+      },
+    };
+  }
+
+  async status(cwd: string): Promise<McpServerRuntimeStatus[]> {
+    await this.ensureLoaded(cwd);
+    const k = this.key(cwd);
+    const entries = listConfiguredMcpServers(k);
+    const slot = this.caches.get(k);
+    const stubs = slot?.registry?.stubs() ?? [];
+    return entries.map((entry) => {
+      const tools = stubs
+        .filter((s) => s.server === entry.name)
+        .map((s) => ({
+          name: s.originalName ?? s.name,
+          fullName: s.name,
+          description: s.description,
+        }));
+      const error = entry.enabled === false ? "Disabled" : slot?.errors.get(entry.name);
+      const connected = entry.enabled !== false && !error && (tools.length > 0 || Boolean(slot?.registry));
+      return {
+        ...entry,
+        connected,
+        toolCount: tools.length,
+        tools,
+        ...(error ? { error } : {}),
+      };
+    });
+  }
+
+  async closeAll(): Promise<void> {
+    for (const slot of this.caches.values()) {
+      await slot.registry?.close().catch(() => {});
+    }
+    this.caches.clear();
+  }
 }

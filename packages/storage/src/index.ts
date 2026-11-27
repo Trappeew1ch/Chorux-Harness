@@ -468,7 +468,7 @@ export class Storage {
     if (!r) return null;
     return {
       id: String(r.id), sessionId: String(r.session_id), turn: Number(r.turn), label: String(r.label),
-      commit: String(r.commit), patch: String(r.patch ?? ""), createdAt: Number(r.created_at),
+      commit: String(r.git_ref), patch: String(r.patch ?? ""), createdAt: Number(r.created_at),
     };
   }
 
@@ -894,6 +894,157 @@ export class Storage {
     }
     this.updateSession(fork.id, { meta: { ...fork.meta, forkedMessages: this.listMessages(fork.id).length } });
     return this.getSession(fork.id);
+  }
+
+  /** Truncate messages created after a target timestamp/message for /rewind. */
+  truncateMessagesAfter(sessionId: string, opts: { messageId?: string; afterCreatedAt?: number; inclusive?: boolean }): number {
+    let cutoff = opts.afterCreatedAt;
+    let targetRowId: number | undefined;
+    if (opts.messageId) {
+      const row = this.db.query(`SELECT rowid, created_at FROM messages WHERE id=? AND session_id=?`)
+        .get(opts.messageId, sessionId) as { rowid?: number; created_at?: number } | null;
+      if (!row || row.created_at === undefined) return 0;
+      cutoff = Number(row.created_at);
+      targetRowId = Number(row.rowid ?? 0);
+    }
+    if (cutoff === undefined) return 0;
+
+    const existing = this.db.query(`SELECT rowid, id, created_at FROM messages WHERE session_id=? ORDER BY created_at ASC, rowid ASC`)
+      .all(sessionId) as Array<{ rowid: number; id: string; created_at: number }>;
+    const dropIds: string[] = [];
+    for (const row of existing) {
+      const gtTime = row.created_at > cutoff;
+      const eqTimePastTarget = row.created_at === cutoff && (
+        opts.messageId
+          ? (opts.inclusive ? row.rowid >= (targetRowId ?? 0) : row.rowid > (targetRowId ?? 0))
+          : Boolean(opts.inclusive)
+      );
+      if (gtTime || eqTimePastTarget) dropIds.push(row.id);
+    }
+    if (!dropIds.length) return 0;
+
+    const placeholders = dropIds.map(() => "?").join(",");
+    this.db.query(`DELETE FROM messages WHERE session_id=? AND id IN (${placeholders})`).run(sessionId, ...dropIds);
+    this.db.query(`DELETE FROM tool_calls WHERE session_id=? AND started_at>?`).run(sessionId, cutoff);
+    this.db.query(`DELETE FROM checkpoints WHERE session_id=? AND created_at>?`).run(sessionId, cutoff);
+    this.touchSession(sessionId);
+    return dropIds.length;
+  }
+
+  /** Replace bulky tool outputs older than keepRecentMessages with compact placeholders to reclaim context. */
+  pruneToolOutputs(sessionId: string, opts: { keepRecentMessages?: number; minChars?: number } = {}): { pruned: number; savedChars: number } {
+    const keepRecent = Math.max(2, opts.keepRecentMessages ?? 6);
+    const minChars = Math.max(400, opts.minChars ?? 1_500);
+    const all = this.listMessages(sessionId);
+    if (all.length <= keepRecent) return { pruned: 0, savedChars: 0 };
+
+    const cutoffIndex = all.length - keepRecent;
+    let pruned = 0;
+    let savedChars = 0;
+    const stmt = this.db.query(`UPDATE messages SET parts=? WHERE id=? AND session_id=?`);
+
+    for (let i = 0; i < cutoffIndex; i++) {
+      const msg = all[i];
+      if (!msg.parts.some((p) => p.type === "tool_result" && p.content.length >= minChars && !p.metadata?.pruned)) continue;
+      let changed = false;
+      const nextParts = msg.parts.map((part) => {
+        if (part.type !== "tool_result" || part.content.length < minChars || part.metadata?.pruned) return part;
+        const beforeLen = part.content.length;
+        const head = part.content.slice(0, 220).trim();
+        const stub = `[Pruned ${beforeLen.toLocaleString()} chars from ${part.name} output to save context]\n${head}${beforeLen > 220 ? "\n…" : ""}`;
+        savedChars += Math.max(0, beforeLen - stub.length);
+        pruned++;
+        changed = true;
+        return {
+          ...part,
+          content: stub,
+          metadata: { ...(part.metadata ?? {}), pruned: true, originalChars: beforeLen },
+        };
+      });
+      if (changed) stmt.run(JSON.stringify(nextParts), msg.id, sessionId);
+    }
+    if (pruned > 0) this.touchSession(sessionId);
+    return { pruned, savedChars };
+  }
+
+  /** Aggregate usage and tool telemetry for /insights across recent sessions. */
+  analyticsSummary(days = 30): {
+    sessionCount: number;
+    messageCount: number;
+    toolStats: Array<{ name: string; calls: number; errors: number; avgMs: number }>;
+    modelStats: Array<{ model: string; calls: number; costUsd: number }>;
+    daily: Array<{ date: string; sessions: number; turns: number; costUsd: number }>;
+    totals: { tokensIn: number; tokensOut: number; cachedTokens: number; costUsd: number };
+  } {
+    const since = now() - Math.max(1, days) * 86_400_000;
+    const sessionCount = Number((this.db.query(`SELECT COUNT(*) as c FROM sessions`).get() as Row)?.c ?? 0);
+    const messageCount = Number((this.db.query(`SELECT COUNT(*) as c FROM messages`).get() as Row)?.c ?? 0);
+    const toolStats = (this.db.query(`
+      SELECT name,
+             COUNT(*) as calls,
+             SUM(CASE WHEN status IN ('error','denied') THEN 1 ELSE 0 END) as errors,
+             AVG(CASE WHEN ended_at IS NOT NULL AND started_at IS NOT NULL THEN MAX(0, ended_at - started_at) ELSE 0 END) as avg_ms
+      FROM tool_calls
+      WHERE started_at >= ?
+      GROUP BY name
+      ORDER BY calls DESC
+      LIMIT 25
+    `).all(since) as Row[]).map((r) => ({
+      name: String(r.name),
+      calls: Number(r.calls ?? 0),
+      errors: Number(r.errors ?? 0),
+      avgMs: Math.round(Number(r.avg_ms ?? 0)),
+    }));
+    const modelStats = (this.db.query(`
+      SELECT COALESCE(NULLIF(s.model, ''), 'unknown') as model,
+             COUNT(*) as calls,
+             COALESCE(SUM(u.cost_usd), 0) as cost_usd
+      FROM usage u
+      LEFT JOIN sessions s ON s.id = u.session_id
+      WHERE (u.ts >= ? OR u.ts = 0)
+      GROUP BY model
+      ORDER BY cost_usd DESC, calls DESC
+    `).all(since) as Row[]).map((r) => ({
+      model: String(r.model),
+      calls: Number(r.calls ?? 0),
+      costUsd: Number(r.cost_usd ?? 0),
+    }));
+    const totalsRow = (this.db.query(`
+      SELECT COALESCE(SUM(tokens_in),0) as tin,
+             COALESCE(SUM(tokens_out),0) as tout,
+             COALESCE(SUM(cached_tokens),0) as tc,
+             COALESCE(SUM(cost_usd),0) as c
+      FROM usage
+      WHERE (ts >= ? OR ts = 0)
+    `).get(since) as Row) ?? {};
+    const dailyRows = this.db.query(`
+      SELECT day,
+             COUNT(DISTINCT session_id) as sessions,
+             COUNT(*) as turns,
+             COALESCE(SUM(cost_usd), 0) as cost_usd
+      FROM usage
+      WHERE (ts >= ? OR ts = 0)
+      GROUP BY day
+      ORDER BY day ASC
+    `).all(since) as Row[];
+    return {
+      sessionCount,
+      messageCount,
+      toolStats,
+      modelStats,
+      daily: dailyRows.filter((r) => r.day).map((r) => ({
+        date: String(r.day),
+        sessions: Number(r.sessions ?? 0),
+        turns: Number(r.turns ?? 0),
+        costUsd: Number(r.cost_usd ?? 0),
+      })),
+      totals: {
+        tokensIn: Number(totalsRow.tin ?? 0),
+        tokensOut: Number(totalsRow.tout ?? 0),
+        cachedTokens: Number(totalsRow.tc ?? 0),
+        costUsd: Number(totalsRow.c ?? 0),
+      },
+    };
   }
 
   close(): void { this.db.close(); }

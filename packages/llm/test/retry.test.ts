@@ -14,6 +14,17 @@ afterAll(() => {
 });
 
 describe("fetchWithRetry", () => {
+  test("identifies a refused socket and leaves retry to the user", async () => {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+    const url = `http://127.0.0.1:${server.port}`;
+    await server.stop(true);
+    let retries = 0;
+    await expect(fetchWithRetry(url, {}, {
+      attempts: 3, baseDelayMs: 0, onRetry: () => { retries++; },
+    })).rejects.toMatchObject({ code: "connection_refused" });
+    expect(retries).toBe(0);
+  });
+
   test("retries 429 responses and returns the successful response", async () => {
     let hits = 0;
     const server = serve(() => {

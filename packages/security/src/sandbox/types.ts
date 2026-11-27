@@ -9,8 +9,14 @@ export interface SandboxPolicy {
   tempDirs?: readonly string[];
   /** Existing absolute directories that additionally receive read-only access. */
   readOnlyPaths?: readonly string[];
+  /** Optional user-trusted absolute directories that receive read/write access. */
+  trustedPaths?: readonly string[];
   /** Network is denied unless this is explicitly true. */
   allowNetwork?: boolean;
+  /** Allow macOS AppleEvents IPC (`appleevent-send`) when true. */
+  allowAppleEvents?: boolean;
+  /** Allow macOS pasteboard Mach IPC when true. */
+  allowPasteboard?: boolean;
   /** Source values. Only names in envAllowList are copied. */
   env?: Readonly<Record<string, string | undefined>>;
   envAllowList?: readonly string[];

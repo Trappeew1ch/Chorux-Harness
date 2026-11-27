@@ -1,6 +1,16 @@
-import { memo } from "react";
-import { useState, type ReactNode } from "react";
-import { Check, Copy } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, Copy, Hash } from "lucide-react";
+import { ArtifactLink, isArtifactPath, splitNamedFiles } from "./ArtifactLink";
+import { normalizeSyntaxLanguage, renderHighlightedLine } from "./syntax";
+import { classNames, copyText } from "./util";
+
+export interface MarkdownProps {
+  text: string;
+  onLink?: (href: string) => void;
+  onOpenFile?: (path: string, mediaType?: string) => void;
+  onOpenLink?: (href: string) => void;
+  linkFiles?: boolean;
+}
 
 function linkProps(href: string, onLink?: (href: string) => void) {
   return {
@@ -14,56 +24,154 @@ function linkProps(href: string, onLink?: (href: string) => void) {
   };
 }
 
-function inline(text: string, keyPrefix: string, onLink?: (href: string) => void): ReactNode[] {
+function inline(
+  text: string,
+  keyPrefix: string,
+  onLink?: (href: string) => void,
+  linkFiles = false,
+  onOpenFile?: (path: string, mediaType?: string) => void,
+): ReactNode[] {
+  const openFile = onOpenFile ?? onLink;
+  const fileLink = (path: string, key: string, label?: string) => (
+    <ArtifactLink key={key} path={path} label={label ?? path} onOpen={openFile!} />
+  );
+  const linkedText = (value: string, key: string) =>
+    linkFiles && openFile
+      ? splitNamedFiles(value).map((part, index) => (part.path ? fileLink(part.path, `${key}-${index}`) : part.text))
+      : value;
   const out: ReactNode[] = [];
-  const re = /(\*\*\s*(?:https?:\/\/)[^*\s]+\s*\*\*|(?:https?:\/\/)[^\s<>\)\]\"]+|\*\*[^*]+\*\*|`[^`\n]+`|\[[^\]]+\]\([^)\s]+\))/g;
+  const re = /(\*\*\s*(?:https?:\/\/)[^*\s]+\s*\*\*|(?:https?:\/\/)[^\s<>\)\]\"]+|\*\*[^*]+\*\*|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|[^)\s]+)\))/g;
   let last = 0;
   let match: RegExpExecArray | null;
   let i = 0;
   while ((match = re.exec(text))) {
-    if (match.index > last) out.push(text.slice(last, match.index));
+    if (match.index > last) out.push(linkedText(text.slice(last, match.index), `${keyPrefix}-text-${i}`));
     const token = match[0];
     const key = `${keyPrefix}-${i++}`;
     if (token.startsWith("**")) {
       const inner = token.slice(2, -2).trim();
-      out.push(/^https?:\/\//.test(inner)
-        ? <a key={key} {...linkProps(inner, onLink)}><strong>{inner}</strong></a>
-        : <strong key={key}>{token.slice(2, -2)}</strong>);
+      out.push(
+        linkFiles && openFile && /^https?:\/\//.test(inner) && isArtifactPath(inner)
+          ? fileLink(inner, key)
+          : /^https?:\/\//.test(inner)
+            ? <a key={key} {...linkProps(inner, onLink)}><strong>{inner}</strong></a>
+            : <strong key={key}>{inline(token.slice(2, -2), key, onLink, linkFiles, onOpenFile)}</strong>,
+      );
     } else if (token.startsWith("http://") || token.startsWith("https://")) {
       const clean = token.replace(/[.,;:!]+$/, "");
-      out.push(<a key={key} {...linkProps(clean, onLink)}>{clean}</a>);
-    } else if (token.startsWith("`")) out.push(<code key={key}>{token.slice(1, -1)}</code>);
-    else {
-      const link = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-      out.push(link ? <a key={key} {...linkProps(link[2], onLink)}>{link[1]}</a> : token);
+      out.push(
+        linkFiles && openFile && isArtifactPath(clean)
+          ? fileLink(clean, key)
+          : <a key={key} {...linkProps(clean, onLink)}>{clean}</a>,
+      );
+    } else if (token.startsWith("`")) {
+      const literal = token.slice(1, -1);
+      out.push(linkFiles && openFile && isArtifactPath(literal) ? fileLink(literal, key) : <code key={key}>{literal}</code>);
+    } else {
+      const link = token.match(/^\[([^\]]+)\]\((?:<([^>]+)>|([^)]+))\)$/);
+      const path = link && (link[2] ?? link[3]);
+      out.push(
+        path && link
+          ? linkFiles && openFile && isArtifactPath(path)
+            ? fileLink(path, key, link[1])
+            : <a key={key} {...linkProps(path, onLink)}>{link[1]}</a>
+          : token,
+      );
     }
     last = match.index + token.length;
   }
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(linkedText(text.slice(last), `${keyPrefix}-tail`));
   return out;
 }
 
 function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   const [copied, setCopied] = useState(false);
+  const [showLines, setShowLines] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+
+  const normalized = normalizeSyntaxLanguage(lang);
+  const badge = normalized !== "text"
+    ? normalized
+    : (lang?.trim().toLowerCase() || "text");
+  const lines = useMemo(() => code.split("\n"), [code]);
+  const highlighted = useMemo(
+    () => lines.map((line) => renderHighlightedLine(line, lang || normalized)),
+    [lines, lang, normalized],
+  );
+
+  async function handleCopy() {
+    const ok = await copyText(code);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimer.current = null;
+    }, 1500);
+  }
+
   return (
     <div className="codeblock">
       <div className="codeblock-head">
-        <span>{lang || "code"}</span>
-        <button
-          className="codeblock-copy"
-          onClick={async () => {
-            try { await navigator.clipboard.writeText(code); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* ignore */ }
-          }}
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? "Copied" : "Copy"}
-        </button>
+        <span className="codeblock-lang">{badge}</span>
+        <div className="codeblock-actions">
+          <button
+            type="button"
+            className={classNames("codeblock-btn", "codeblock-lines-btn", showLines && "active")}
+            aria-pressed={showLines}
+            title={showLines ? "Hide line numbers" : "Show line numbers"}
+            onClick={() => setShowLines((v) => !v)}
+          >
+            <Hash size={11} /> Lines
+          </button>
+          <button
+            type="button"
+            className={classNames("codeblock-copy", copied && "copied")}
+            onClick={() => void handleCopy()}
+            title="Copy code"
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
       </div>
-      <pre><code>{code}</code></pre>
+      <pre className={classNames(showLines && "has-lines")}>
+        <code>
+          {showLines ? (
+            <span className="codeblock-lines">
+              {highlighted.map((nodes, idx) => (
+                <span key={idx} className="codeblock-line">
+                  <span className="codeblock-ln" aria-hidden="true">{idx + 1}</span>
+                  <span className="codeblock-code">{nodes || " "}{idx < highlighted.length - 1 ? "\n" : ""}</span>
+                </span>
+              ))}
+            </span>
+          ) : (
+            highlighted.map((nodes, idx) => (
+              <span key={idx} className="codeblock-line-inline">
+                {nodes}
+                {idx < highlighted.length - 1 ? "\n" : ""}
+              </span>
+            ))
+          )}
+        </code>
+      </pre>
     </div>
   );
 }
 
-export const Markdown = memo(function Markdown({ text, onLink }: { text: string; onLink?: (href: string) => void }) {
+export const Markdown = memo(function Markdown({
+  text,
+  onLink,
+  onOpenFile,
+  onOpenLink,
+  linkFiles = false,
+}: MarkdownProps) {
+  const linkHandler = onLink ?? onOpenLink;
+  const enableFileLinks = linkFiles || Boolean(onOpenFile);
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -86,7 +194,7 @@ export const Markdown = memo(function Markdown({ text, onLink }: { text: string;
     if (heading) {
       const level = Math.min(6, heading[1].length + 2);
       const Tag = (`h${level}`) as "h3" | "h4" | "h5" | "h6";
-      blocks.push(<Tag key={`h${key++}`}>{inline(heading[2], `h${key}`, onLink)}</Tag>);
+      blocks.push(<Tag key={`h${key++}`}>{inline(heading[2], `h${key}`, linkHandler, enableFileLinks, onOpenFile)}</Tag>);
       i++;
       continue;
     }
@@ -96,7 +204,7 @@ export const Markdown = memo(function Markdown({ text, onLink }: { text: string;
       while (i < lines.length && /^[-*]\s+/.test(lines[i])) items.push(lines[i++].replace(/^[-*]\s+/, ""));
       blocks.push(
         <ul key={`u${key++}`}>
-          {items.map((it, n) => <li key={n}>{inline(it, `u${key}-${n}`, onLink)}</li>)}
+          {items.map((it, n) => <li key={n}>{inline(it, `u${key}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</li>)}
         </ul>,
       );
       continue;
@@ -107,7 +215,7 @@ export const Markdown = memo(function Markdown({ text, onLink }: { text: string;
       while (i < lines.length && /^\d+\.\s+/.test(lines[i])) items.push(lines[i++].replace(/^\d+\.\s+/, ""));
       blocks.push(
         <ol key={`o${key++}`}>
-          {items.map((it, n) => <li key={n}>{inline(it, `o${key}-${n}`, onLink)}</li>)}
+          {items.map((it, n) => <li key={n}>{inline(it, `o${key}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</li>)}
         </ol>,
       );
       continue;
@@ -116,7 +224,7 @@ export const Markdown = memo(function Markdown({ text, onLink }: { text: string;
     if (/^>\s?/.test(line)) {
       const quote: string[] = [];
       while (i < lines.length && /^>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^>\s?/, ""));
-      blocks.push(<blockquote key={`q${key++}`}>{inline(quote.join(" "), `q${key}`, onLink)}</blockquote>);
+      blocks.push(<blockquote key={`q${key++}`}>{inline(quote.join(" "), `q${key}`, linkHandler, enableFileLinks, onOpenFile)}</blockquote>);
       continue;
     }
 
@@ -137,10 +245,10 @@ export const Markdown = memo(function Markdown({ text, onLink }: { text: string;
       blocks.push(
         <div className="md-table" key={`t${key++}`}>
           <table>
-            <thead><tr>{header.map((h, n) => <th key={n}>{inline(h, `th${key}-${n}`, onLink)}</th>)}</tr></thead>
+            <thead><tr>{header.map((h, n) => <th key={n}>{inline(h, `th${key}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</th>)}</tr></thead>
             <tbody>
               {rows.map((row, r) => (
-                <tr key={r}>{row.map((c, n) => <td key={n}>{inline(c, `td${key}-${r}-${n}`, onLink)}</td>)}</tr>
+                <tr key={r}>{row.map((c, n) => <td key={n}>{inline(c, `td${key}-${r}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</td>)}</tr>
               ))}
             </tbody>
           </table>
@@ -153,7 +261,7 @@ export const Markdown = memo(function Markdown({ text, onLink }: { text: string;
     while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|[-*]\s|\d+\.\s|>\s?|```|---+$)/.test(lines[i])) {
       para.push(lines[i++]);
     }
-    if (para.length) blocks.push(<p key={`p${key++}`}>{inline(para.join("\n"), `p${key}`, onLink)}</p>);
+    if (para.length) blocks.push(<p key={`p${key++}`}>{inline(para.join("\n"), `p${key}`, linkHandler, enableFileLinks, onOpenFile)}</p>);
   }
 
   return <div className="md">{blocks}</div>;

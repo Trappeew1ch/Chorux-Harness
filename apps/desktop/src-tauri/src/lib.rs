@@ -15,9 +15,10 @@ fn server_up() -> bool {
 }
 
 fn sidecar_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let sidecar = format!("chorux-server{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [dir.join("chorux-server"), dir.join("chorux-server-aarch64-apple-darwin"), dir.join("chorux-server-x86_64-apple-darwin")] {
+            for candidate in [dir.join(&sidecar), dir.join("chorux-server-aarch64-apple-darwin"), dir.join("chorux-server-x86_64-apple-darwin")] {
                 if candidate.exists() {
                     return Some(candidate);
                 }
@@ -25,7 +26,7 @@ fn sidecar_path(app: &tauri::AppHandle) -> Option<PathBuf> {
         }
     }
     if let Ok(resources) = app.path().resource_dir() {
-        for name in ["chorux-server", "binaries/chorux-server", "binaries/chorux-server-aarch64-apple-darwin", "binaries/chorux-server-x86_64-apple-darwin"] {
+        for name in [sidecar.as_str(), &format!("binaries/{sidecar}"), "binaries/chorux-server-aarch64-apple-darwin", "binaries/chorux-server-x86_64-apple-darwin"] {
             let candidate = resources.join(name);
             if candidate.exists() {
                 return Some(candidate);
@@ -58,8 +59,9 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
         cmd
     };
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let workspace = PathBuf::from(&home).join("Documents").join("Chorux");
+    let workspace = app.path().document_dir()
+        .unwrap_or_else(|_| data_dir.clone())
+        .join("Chorux");
     std::fs::create_dir_all(&workspace).ok();
 
     command
@@ -75,6 +77,13 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
         if ui.exists() {
             command.env("CHORUX_UI_DIR", ui);
         }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 
     command.spawn().map(Some).map_err(|e| format!("failed to start the Chorux server: {e}"))

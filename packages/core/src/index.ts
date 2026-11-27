@@ -343,7 +343,7 @@ export interface RunProgress {
   startedAt: number;
 }
 export interface ModelRouteUse {
-  role: RouteSlotName | "main" | "triage" | "recovery";
+  role: RouteSlotName | "main" | "triage" | "recovery" | "vision";
   reason?: string;
   model: string;
   connection: string;
@@ -406,8 +406,10 @@ export type ChoruxEvent =
   | { type: "tool.start"; sessionId: string; callId: string; name: string; input: unknown; risk: Risk }
   | { type: "tool.end"; sessionId: string; callId: string; name: string; result: ToolResult; durationMs: number }
   | { type: "checkpoint"; sessionId: string; checkpointId: string; label: string; commit: string; turn?: number }
-  | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html" }
-  | { type: "preview.close"; sessionId: string }
+  | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html"; live?: false }
+  | { type: "preview.close"; sessionId: string; url?: string }
+  | { type: "preview.file"; sessionId: string; path: string }
+  | { type: "background.changed"; sessionId: string }
   | { type: "preview.console"; sessionId: string; level: "error" | "warn" | "log"; text: string; url?: string }
   | { type: "provider.retry"; sessionId: string; attempt: number; attempts: number; waitMs: number; status?: number; reason?: string }
   | { type: "provider.activity"; sessionId: string }
@@ -423,8 +425,26 @@ export type ChoruxEvent =
   | { type: "compaction"; sessionId: string; layer: "micro" | "auto" | "full"; before: number; after: number }
   | { type: "steering.queued"; sessionId: string; text: string }
   | { type: "ask.request"; sessionId: string; requestId: string; question: string; header?: string; options: Array<{ label: string; description?: string }>; multiple?: boolean }
-  | { type: "approval.request"; sessionId: string; requestId: string; title: string; detail: string; integration?: IntegrationId }
+  | {
+      type: "approval.request";
+      sessionId: string;
+      requestId: string;
+      title: string;
+      detail: string;
+      integration?: IntegrationId;
+      toolName?: string;
+      pattern?: string;
+      suggestedPattern?: string;
+      diffPreview?: string;
+      riskLevel?: "read-only" | "reversible-write" | "destructive-exec" | "external";
+      riskReasons?: string[];
+      categories?: string[];
+      outsideWorkspace?: boolean;
+    }
+  | { type: "hook.fired"; sessionId: string; record: import("./harness").HookExecutionRecord }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
+
+export * from "./harness";
 
 export interface Suggestion {
   id: string;

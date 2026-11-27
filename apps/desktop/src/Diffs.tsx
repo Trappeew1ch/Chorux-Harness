@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import { MessageSquarePlus, RefreshCw, RotateCcw, X } from "lucide-react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import {
+  Check, Columns2, GitCommitHorizontal, MessageSquarePlus, PanelLeft,
+  RefreshCw, RotateCcw, Rows2, Search, Undo2, X,
+} from "lucide-react";
 import type { Checkpoint } from "./types";
 import { api } from "./api";
-import { classNames, timeAgo } from "./util";
+import { renderHighlightedLine } from "./syntax";
+import { baseName, classNames, timeAgo } from "./util";
 
 export interface DiffReviewNote {
   file: string;
@@ -60,7 +64,48 @@ interface StoredReview {
   notes: StoredNote[];
 }
 
+type FileStatus = "M" | "A" | "D" | "R" | "?";
+
+interface ParsedHunk {
+  id: string;
+  headerIndex: number;
+  startIndex: number;
+  endIndex: number;
+  headerText: string;
+  patch: string;
+}
+
+interface ParsedDiffFile {
+  path: string;
+  status: FileStatus;
+  adds: number;
+  dels: number;
+  headerStartIndex: number;
+  endIndex: number;
+  hunks: ParsedHunk[];
+  hasPatchRows: boolean;
+}
+
+interface SplitPair {
+  leftIndex: number | null;
+  rightIndex: number | null;
+}
+
+interface GitStatusSummary {
+  branch?: string;
+  stagedCount: number;
+  changedCount: number;
+  stagedFiles: Set<string>;
+}
+
+type ConfirmAction =
+  | { kind: "file"; file: string }
+  | { kind: "hunk"; hunkId: string; file: string; patch: string }
+  | { kind: "checkpoint"; checkpoint: Checkpoint }
+  | null;
+
 const STORAGE_PREFIX = "chorux.diff-review.v1";
+const VIEWED_STORAGE_PREFIX = "chorux.diff-viewed.v1";
 
 /** Stable across refreshes; line numbers and diff headers are deliberately excluded. */
 export function stableHash(value: string): string {
@@ -78,6 +123,36 @@ export function diffReviewStorageKey(sessionId: string, checkpointId: string, di
 
 function reviewStoragePrefix(sessionId: string): string {
   return `${STORAGE_PREFIX}:${encodeURIComponent(sessionId)}:`;
+}
+
+function viewedStorageKey(sessionId: string): string {
+  return `${VIEWED_STORAGE_PREFIX}:${encodeURIComponent(sessionId)}`;
+}
+
+function readViewedFiles(sessionId: string | undefined): Record<string, boolean> {
+  if (!sessionId || typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(viewedStorageKey(sessionId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === true) out[k] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeViewedFiles(sessionId: string | undefined, map: Record<string, boolean>): void {
+  if (!sessionId || typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(viewedStorageKey(sessionId), JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function isStoredNote(value: unknown): value is StoredNote {
@@ -366,6 +441,194 @@ export function hunkJumpTarget(rows: DiffRow[], currentIndex: number, direction:
   return null;
 }
 
+function parseDiffSections(rows: DiffRow[], extraFiles: string[]): ParsedDiffFile[] {
+  const parsed: ParsedDiffFile[] = [];
+  const seen = new Set<string>();
+
+  let i = 0;
+  while (i < rows.length) {
+    const startRow = rows[i];
+    if (!startRow.text.startsWith("diff --git")) {
+      i++;
+      continue;
+    }
+    const path = startRow.file || `file-${i}`;
+    seen.add(path);
+    const headerStartIndex = i;
+    const fileHeaderLines: string[] = [];
+    let status: FileStatus = "M";
+    let adds = 0;
+    let dels = 0;
+    const hunks: ParsedHunk[] = [];
+
+    let j = i;
+    while (j < rows.length && (j === i || !rows[j].text.startsWith("diff --git"))) {
+      const r = rows[j];
+      if (r.cls === "diff-hunk") break;
+      fileHeaderLines.push(r.text);
+      if (r.text.startsWith("new file mode") || r.text === "--- /dev/null") status = "A";
+      else if (r.text.startsWith("deleted file mode") || r.text === "+++ /dev/null") status = "D";
+      else if (r.text.startsWith("rename from")) status = "R";
+      j++;
+    }
+
+    // Ensure patch headers always contain --- and +++ lines for git apply
+    const hasOld = fileHeaderLines.some((l) => l.startsWith("--- "));
+    const hasNew = fileHeaderLines.some((l) => l.startsWith("+++ "));
+    if (!hasOld) fileHeaderLines.push(status === "A" ? "--- /dev/null" : `--- a/${path}`);
+    if (!hasNew) fileHeaderLines.push(status === "D" ? "+++ /dev/null" : `+++ b/${path}`);
+    const fileHeaderPrefix = fileHeaderLines.join("\n");
+
+    while (j < rows.length && !rows[j].text.startsWith("diff --git")) {
+      const r = rows[j];
+      if (r.cls === "diff-hunk") {
+        const headerIndex = j;
+        const hunkLines: string[] = [r.text];
+        j++;
+        while (j < rows.length && !rows[j].text.startsWith("diff --git") && rows[j].cls !== "diff-hunk") {
+          const hr = rows[j];
+          hunkLines.push(hr.text);
+          if (hr.cls === "diff-add") adds++;
+          else if (hr.cls === "diff-del") dels++;
+          j++;
+        }
+        hunks.push({
+          id: `${path}:${headerIndex}`,
+          headerIndex,
+          startIndex: headerIndex + 1,
+          endIndex: j - 1,
+          headerText: r.text,
+          patch: `${fileHeaderPrefix}\n${hunkLines.join("\n")}\n`,
+        });
+      } else {
+        j++;
+      }
+    }
+
+    parsed.push({
+      path,
+      status,
+      adds,
+      dels,
+      headerStartIndex,
+      endIndex: j - 1,
+      hunks,
+      hasPatchRows: true,
+    });
+    i = j;
+  }
+
+  for (const extra of extraFiles) {
+    if (!extra || seen.has(extra)) continue;
+    seen.add(extra);
+    parsed.push({
+      path: extra,
+      status: "M",
+      adds: 0,
+      dels: 0,
+      headerStartIndex: -1,
+      endIndex: -1,
+      hunks: [],
+      hasPatchRows: false,
+    });
+  }
+
+  return parsed;
+}
+
+function buildSplitPairs(rows: DiffRow[], start: number, end: number): SplitPair[] {
+  const pairs: SplitPair[] = [];
+  let i = start;
+  while (i <= end) {
+    const row = rows[i];
+    if (!row || row.cls === "diff-file" || row.cls === "diff-hunk") {
+      i++;
+      continue;
+    }
+    if (!row.nottable) {
+      pairs.push({ leftIndex: i, rightIndex: null });
+      i++;
+      continue;
+    }
+    if (row.cls === "") {
+      pairs.push({ leftIndex: i, rightIndex: i });
+      i++;
+      continue;
+    }
+    const dels: number[] = [];
+    const adds: number[] = [];
+    while (i <= end && rows[i]?.cls === "diff-del") {
+      dels.push(i);
+      i++;
+    }
+    while (i <= end && rows[i]?.cls === "diff-add") {
+      adds.push(i);
+      i++;
+    }
+    const count = Math.max(dels.length, adds.length);
+    for (let k = 0; k < count; k++) {
+      pairs.push({
+        leftIndex: dels[k] ?? null,
+        rightIndex: adds[k] ?? null,
+      });
+    }
+  }
+  return pairs;
+}
+
+function parseGitStatusPayload(payload: unknown, fallbackChanged: number): GitStatusSummary {
+  const obj = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
+  if (!obj) return { stagedCount: 0, changedCount: fallbackChanged, stagedFiles: new Set() };
+
+  const branch = typeof obj.branch === "string" ? obj.branch : undefined;
+  const stagedFiles = new Set<string>();
+  let stagedCount = 0;
+  let changedCount = fallbackChanged;
+
+  if (Array.isArray(obj.staged)) {
+    for (const item of obj.staged) {
+      if (typeof item === "string") stagedFiles.add(item);
+      else if (item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string") {
+        stagedFiles.add((item as { path: string }).path);
+      }
+    }
+    stagedCount = obj.staged.length;
+  } else if (typeof obj.staged === "number") {
+    stagedCount = obj.staged;
+  } else if (typeof obj.stagedCount === "number") {
+    stagedCount = obj.stagedCount;
+  }
+
+  if (typeof obj.changedCount === "number") changedCount = obj.changedCount;
+  else if (typeof obj.changed === "number") changedCount = obj.changed;
+  else if (Array.isArray(obj.files)) {
+    changedCount = obj.files.length;
+    for (const f of obj.files) {
+      if (f && typeof f === "object") {
+        const entry = f as { path?: unknown; staged?: unknown };
+        if (entry.staged === true && typeof entry.path === "string") {
+          stagedFiles.add(entry.path);
+        }
+      }
+    }
+    if (stagedFiles.size > 0 && stagedCount === 0) stagedCount = stagedFiles.size;
+  }
+
+  return { branch, stagedCount, changedCount, stagedFiles };
+}
+
+function renderDiffLineSource(row: DiffRow, highlighted: ReactNode): ReactNode {
+  if (!row.nottable) return row.text || " ";
+  const hasSigil = row.text.startsWith("+") || row.text.startsWith("-") || row.text.startsWith(" ");
+  const sigil = hasSigil ? row.text[0] : " ";
+  return (
+    <>
+      <span className="diff-sigil" aria-hidden="true">{sigil}</span>
+      <span className="diff-code">{highlighted || " "}</span>
+    </>
+  );
+}
+
 export function Diffs(props: Props) {
   const [diff, setDiff] = useState("");
   const [files, setFiles] = useState<string[]>([]);
@@ -376,9 +639,25 @@ export function Diffs(props: Props) {
   const [currentIndex, setCurrentIndex] = useState(-1);
   const [loadedDiff, setLoadedDiff] = useState<{ sessionId: string; identity: string } | null>(null);
   const gutterRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const fileRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const loadRequest = useRef(0);
   const sending = useRef(false);
   const [isSending, setIsSending] = useState(false);
+
+  const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
+  const [showSidebar, setShowSidebar] = useState(true);
+  const [fileFilter, setFileFilter] = useState("");
+  const [activeFile, setActiveFile] = useState<string | null>(null);
+  const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>(() => readViewedFiles(props.sessionId));
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const [revertingKey, setRevertingKey] = useState<string | null>(null);
+
+  const [gitStatus, setGitStatus] = useState<GitStatusSummary | null>(null);
+  const [gitBusy, setGitBusy] = useState(false);
+  const [commitOpen, setCommitOpen] = useState(false);
+  const [commitMessage, setCommitMessage] = useState("");
+  const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
+  const [gitNotice, setGitNotice] = useState("");
 
   const checkpointId = props.checkpoints[0]?.id ?? "working-tree";
   const diffIdentity = useMemo(() => `diff-${stableHash(diff)}`, [diff]);
@@ -389,11 +668,34 @@ export function Diffs(props: Props) {
   }));
   const notes = review.key === storageKey ? review.notes : [];
 
+  useEffect(() => {
+    setViewedFiles(readViewedFiles(props.sessionId));
+    setConfirmAction(null);
+    setCommitOpen(false);
+    setCommitMessage("");
+    setGitNotice("");
+  }, [props.sessionId]);
+
+  async function fetchGitStatus(sessionId: string, fallbackChanged: number, request: number) {
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/git/status`);
+      if (!res.ok) return;
+      const body = await res.json();
+      if (request !== loadRequest.current) return;
+      const summary = parseGitStatusPayload(body, fallbackChanged);
+      setGitStatus(summary);
+      if (summary.stagedCount > 0) setStageAllOnCommit(false);
+    } catch {
+      // Optional status route; degrade cleanly to diff file count.
+    }
+  }
+
   async function load() {
     if (!props.sessionId) return;
     const sessionId = props.sessionId;
     const request = ++loadRequest.current;
-    setLoading(true); setError("");
+    setLoading(true);
+    setError("");
     try {
       const res = await api.diff(sessionId);
       if (request !== loadRequest.current) return;
@@ -401,6 +703,7 @@ export function Diffs(props: Props) {
       setDiff(nextDiff);
       setFiles(res.files);
       setLoadedDiff({ sessionId, identity: `diff-${stableHash(nextDiff)}` });
+      void fetchGitStatus(sessionId, res.files.length, request);
     } catch (err) {
       if (request !== loadRequest.current) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -412,6 +715,7 @@ export function Diffs(props: Props) {
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 160);
     return () => { window.clearTimeout(timer); loadRequest.current++; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.sessionId, props.refreshToken]);
 
   useEffect(() => {
@@ -420,8 +724,24 @@ export function Diffs(props: Props) {
   }, [props.sessionId, storageKey]);
 
   const rows = useMemo(() => numberLines(diff).slice(0, 20_000), [diff]);
-  const adds = rows.filter((r) => r.cls === "diff-add").length;
-  const dels = rows.filter((r) => r.cls === "diff-del").length;
+  const adds = useMemo(() => rows.filter((r) => r.cls === "diff-add").length, [rows]);
+  const dels = useMemo(() => rows.filter((r) => r.cls === "diff-del").length, [rows]);
+  const parsedFiles = useMemo(() => parseDiffSections(rows, files), [rows, files]);
+  const filteredFiles = useMemo(() => {
+    const q = fileFilter.trim().toLowerCase();
+    return q ? parsedFiles.filter((f) => f.path.toLowerCase().includes(q)) : parsedFiles;
+  }, [parsedFiles, fileFilter]);
+
+  const highlightedRows = useMemo(
+    () => rows.map((row) => {
+      if (!row.nottable) return null;
+      const hasSigil = row.text.startsWith("+") || row.text.startsWith("-") || row.text.startsWith(" ");
+      const source = hasSigil ? row.text.slice(1) : row.text;
+      return source ? renderHighlightedLine(source, row.file) : "";
+    }),
+    [rows],
+  );
+
   const placedNotes = useMemo(() => reanchorReviewNotes(notes, rows), [notes, rows]);
   const noteAfter = useMemo(() => {
     const map = new Map<number, PlacedNote[]>();
@@ -488,8 +808,8 @@ export function Diffs(props: Props) {
       writeStoredNotes(props.sessionId, storageKey, diffIdentity, keep(readStoredNotes(props.sessionId, storageKey)));
       setReview((previous) => ({ ...previous, notes: keep(previous.notes) }));
       setDraft(null);
-    } catch (error) {
-      props.onToast(error instanceof Error ? error.message : String(error), "error");
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : String(err), "error");
     } finally {
       sending.current = false;
       setIsSending(false);
@@ -503,7 +823,7 @@ export function Diffs(props: Props) {
     setCurrentIndex(target);
     const gutter = gutterRefs.current[target];
     gutter?.focus({ preventScroll: true });
-    gutter?.closest(".diff-line-wrap")?.scrollIntoView({ block: "center" });
+    gutter?.closest(".diff-line-wrap, .diff-split-row")?.scrollIntoView({ block: "center" });
   }
 
   function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -518,12 +838,119 @@ export function Diffs(props: Props) {
     }
   }
 
+  function toggleViewed(filePath: string) {
+    setViewedFiles((prev) => {
+      const next = { ...prev };
+      if (next[filePath]) delete next[filePath];
+      else next[filePath] = true;
+      writeViewedFiles(props.sessionId, next);
+      return next;
+    });
+  }
+
+  function selectSidebarFile(filePath: string) {
+    setActiveFile(filePath);
+    const el = fileRefs.current[filePath];
+    el?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+
+  async function executeRevert(target: Exclude<ConfirmAction, null | { kind: "checkpoint" }>) {
+    if (!props.sessionId || revertingKey) return;
+    const key = target.kind === "file" ? `file:${target.file}` : `hunk:${target.hunkId}`;
+    setRevertingKey(key);
+    setError("");
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/git/revert`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          target.kind === "file"
+            ? { file: target.file }
+            : { file: target.file, patch: target.patch },
+        ),
+      });
+      const text = await res.text();
+      let parsed: { error?: string; detail?: string } | null = null;
+      try { parsed = text ? JSON.parse(text) as { error?: string; detail?: string } : null; } catch { /* ignore */ }
+      if (!res.ok) throw new Error(parsed?.error ?? parsed?.detail ?? `Revert failed (${res.status})`);
+      setConfirmAction(null);
+      setGitNotice(target.kind === "file" ? `Reverted ${baseName(target.file)}` : "Reverted hunk");
+      props.onToast(target.kind === "file" ? `Reverted ${target.file}` : "Reverted hunk", "success");
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      props.onToast(msg, "error");
+    } finally {
+      setRevertingKey(null);
+    }
+  }
+
+  async function handleStageAll() {
+    if (!props.sessionId || gitBusy) return;
+    setGitBusy(true);
+    setError("");
+    setGitNotice("");
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/git/stage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ all: true }),
+      });
+      const text = await res.text();
+      let parsed: { error?: string; detail?: string } | null = null;
+      try { parsed = text ? JSON.parse(text) as { error?: string; detail?: string } : null; } catch { /* ignore */ }
+      if (!res.ok) throw new Error(parsed?.error ?? parsed?.detail ?? `Stage failed (${res.status})`);
+      setGitNotice("Staged all changes");
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      props.onToast(msg, "error");
+    } finally {
+      setGitBusy(false);
+    }
+  }
+
+  async function handleCommit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!props.sessionId || gitBusy || !commitMessage.trim()) return;
+    setGitBusy(true);
+    setError("");
+    setGitNotice("");
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(props.sessionId)}/git/commit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          message: commitMessage.trim(),
+          stageAll: stageAllOnCommit,
+        }),
+      });
+      const text = await res.text();
+      let parsed: { error?: string; detail?: string; commit?: string } | null = null;
+      try { parsed = text ? JSON.parse(text) as { error?: string; detail?: string; commit?: string } : null; } catch { /* ignore */ }
+      if (!res.ok) throw new Error(parsed?.error ?? parsed?.detail ?? `Commit failed (${res.status})`);
+      setCommitMessage("");
+      setCommitOpen(false);
+      setGitNotice(parsed?.commit ? `Committed ${parsed.commit.slice(0, 7)}` : "Committed");
+      props.onToast("Changes committed", "success");
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      props.onToast(msg, "error");
+    } finally {
+      setGitBusy(false);
+    }
+  }
+
   function renderNote(note: PlacedNote, unplaced = false) {
     return (
       <div className="diff-note" key={note.id}>
         <div className="diff-note-head">
           <b>{note.file}:{note.lineLabel}{unplaced ? " (not in current diff)" : ""}</b>
-          <button title="Resolve this note" onClick={() => resolveNote(note.id)}><X size={11} /></button>
+          <button type="button" title="Resolve this note" onClick={() => resolveNote(note.id)}><X size={11} /></button>
         </div>
         <pre className="diff-note-quote">{note.quote}</pre>
         <p>{note.comment}</p>
@@ -531,91 +958,544 @@ export function Diffs(props: Props) {
     );
   }
 
+  function renderDraftEditor() {
+    if (!draft) return null;
+    return (
+      <div className="diff-note-editor">
+        <textarea
+          autoFocus
+          value={draft.text}
+          placeholder={`Note on ${draft.file}:${rows[Math.min(draft.start, draft.end)]?.label ?? ""} — what should the agent change?`}
+          onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveDraft(); }
+            if (e.key === "Escape") setDraft(null);
+          }}
+        />
+        <div className="diff-note-actions">
+          <span>⌘↵ save · Esc cancel · Shift-click lines to extend</span>
+          <button type="button" className="ghost-mini" onClick={() => setDraft(null)}>Cancel</button>
+          <button type="button" className="primary-mini" onClick={saveDraft}>Save note</button>
+        </div>
+      </div>
+    );
+  }
+
+  const changedCount = gitStatus?.changedCount ?? parsedFiles.length;
+  const stagedCount = gitStatus?.stagedCount ?? 0;
+  const viewedCount = parsedFiles.filter((f) => viewedFiles[f.path]).length;
+
   return (
     <div className="diff-pane" tabIndex={0} aria-label="Diff review" onKeyDown={onKeyDown}>
-      <div className="diff-stats">
-        <span>{files.length} changed file{files.length === 1 ? "" : "s"}</span>
+      <div className="diff-stats diff-git-bar">
+        <button
+          type="button"
+          className={classNames("icon-btn", showSidebar && "active")}
+          title={showSidebar ? "Hide changed files sidebar" : "Show changed files sidebar"}
+          aria-pressed={showSidebar}
+          onClick={() => setShowSidebar((v) => !v)}
+        >
+          <PanelLeft size={13} />
+        </button>
+        {gitStatus?.branch && <span className="diff-branch" title="Current branch">{gitStatus.branch}</span>}
+        <span>{changedCount} changed file{changedCount === 1 ? "" : "s"}</span>
+        {stagedCount > 0 && <span className="diff-staged-pill">{stagedCount} staged</span>}
         <span className="add-text">+{adds}</span>
         <span className="del-text">−{dels}</span>
-        {notes.length > 0 && (
-          <button className="primary-mini diff-send" onClick={() => void sendNotes()} disabled={isSending} title="Send all notes as one message to the agent">
-            <MessageSquarePlus size={12} /> Send {notes.length} note{notes.length > 1 ? "s" : ""}
-          </button>
+        {parsedFiles.length > 0 && (
+          <span className="diff-viewed-count" title="Reviewed files">{viewedCount}/{parsedFiles.length} viewed</span>
         )}
-        <button className="icon-btn diff-refresh" onClick={() => void load()} title="Refresh"><RefreshCw size={13} className={classNames(loading && "spin")} /></button>
+        {gitNotice && <span className="diff-git-notice" role="status">{gitNotice}</span>}
+
+        <div className="diff-toolbar-right">
+          <div className="diff-view-toggle" role="group" aria-label="Diff layout">
+            <button
+              type="button"
+              className={classNames("ghost-mini", viewMode === "unified" && "active")}
+              aria-pressed={viewMode === "unified"}
+              onClick={() => setViewMode("unified")}
+              title="Unified diff view"
+            >
+              <Rows2 size={11} /> Unified
+            </button>
+            <button
+              type="button"
+              className={classNames("ghost-mini", viewMode === "split" && "active")}
+              aria-pressed={viewMode === "split"}
+              onClick={() => setViewMode("split")}
+              title="Side-by-side split diff view"
+            >
+              <Columns2 size={11} /> Split
+            </button>
+          </div>
+
+          {props.sessionId && parsedFiles.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="ghost-mini"
+                disabled={gitBusy || loading}
+                onClick={() => void handleStageAll()}
+                title="Stage all changes"
+              >
+                Stage All
+              </button>
+              <button
+                type="button"
+                className={classNames("ghost-mini", commitOpen && "active")}
+                disabled={gitBusy}
+                aria-expanded={commitOpen}
+                onClick={() => setCommitOpen((v) => !v)}
+                title="Commit changes"
+              >
+                <GitCommitHorizontal size={12} /> Commit…
+              </button>
+            </>
+          )}
+
+          {notes.length > 0 && (
+            <button
+              type="button"
+              className="primary-mini diff-send"
+              onClick={() => void sendNotes()}
+              disabled={isSending}
+              title="Send all notes as one message to the agent"
+            >
+              <MessageSquarePlus size={12} /> Send {notes.length} note{notes.length > 1 ? "s" : ""}
+            </button>
+          )}
+          <button type="button" className="icon-btn diff-refresh" onClick={() => void load()} title="Refresh">
+            <RefreshCw size={13} className={classNames(loading && "spin")} />
+          </button>
+        </div>
       </div>
 
-      {props.checkpoints.length > 0 && <button className="checkpoints-toggle" aria-expanded={showCheckpoints} onClick={() => setShowCheckpoints((v) => !v)}>
-        <RotateCcw size={12} /> Checkpoints ({props.checkpoints.length}) {showCheckpoints ? "▾" : "▸"}
-      </button>}
+      {commitOpen && (
+        <form className="diff-commit-form" onSubmit={(e) => void handleCommit(e)}>
+          <input
+            type="text"
+            className="diff-commit-input"
+            aria-label="Commit message"
+            placeholder="Commit message…"
+            autoFocus
+            value={commitMessage}
+            onChange={(e) => setCommitMessage(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setCommitOpen(false);
+              }
+            }}
+          />
+          <label className="diff-commit-stage-check">
+            <input
+              type="checkbox"
+              checked={stageAllOnCommit}
+              onChange={(e) => setStageAllOnCommit(e.target.checked)}
+            />
+            <span>Stage all</span>
+          </label>
+          <button
+            type="submit"
+            className="primary-mini"
+            disabled={gitBusy || !commitMessage.trim()}
+          >
+            {gitBusy ? "Committing…" : "Commit"}
+          </button>
+          <button
+            type="button"
+            className="ghost-mini"
+            disabled={gitBusy}
+            onClick={() => setCommitOpen(false)}
+          >
+            Cancel
+          </button>
+        </form>
+      )}
+
+      {props.checkpoints.length > 0 && (
+        <button
+          type="button"
+          className="checkpoints-toggle"
+          aria-expanded={showCheckpoints}
+          onClick={() => setShowCheckpoints((v) => !v)}
+        >
+          <RotateCcw size={12} /> Checkpoints ({props.checkpoints.length}) {showCheckpoints ? "▾" : "▸"}
+        </button>
+      )}
       {showCheckpoints && props.checkpoints.length > 0 && (
         <div className="checkpoint-list">
-          {props.checkpoints.slice(0, 12).map((c) => (
-            <div className="checkpoint-row" key={c.id}>
-              <span className="cp-commit">{c.commit.slice(0, 7)}</span>
-              <span className="cp-label">{c.label}</span>
-              <span className="cp-time">{timeAgo(c.createdAt)}</span>
-              <button className="ghost-mini" onClick={() => {
-                if (window.confirm(`Restore the working tree to "${c.label}"? Files changed after this point will be rolled back.`)) props.onRestore(c);
-              }}>Restore</button>
-            </div>
-          ))}
+          {props.checkpoints.slice(0, 12).map((c) => {
+            const confirming = confirmAction?.kind === "checkpoint" && confirmAction.checkpoint.id === c.id;
+            return (
+              <div className="checkpoint-row" key={c.id}>
+                <span className="cp-commit">{c.commit.slice(0, 7)}</span>
+                <span className="cp-label">{c.label}</span>
+                <span className="cp-time">{timeAgo(c.createdAt)}</span>
+                {confirming ? (
+                  <span className="diff-confirm-inline">
+                    <span>Restore?</span>
+                    <button
+                      type="button"
+                      className="primary-mini"
+                      onClick={() => { setConfirmAction(null); props.onRestore(c); }}
+                    >
+                      Confirm
+                    </button>
+                    <button type="button" className="ghost-mini" onClick={() => setConfirmAction(null)}>Cancel</button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="ghost-mini"
+                    onClick={() => setConfirmAction({ kind: "checkpoint", checkpoint: c })}
+                  >
+                    Restore
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 
-      <div className="diff-body">
-        {error && <div className="diff-error">{error}</div>}
-        {!error && !diff.trim() && !loading && <p className="canvas-empty">No file changes yet.</p>}
-        {diff.trim() && (
-          <div className="diff-full">
-            {rows.map((row, i) => (
-              <div key={i} className="diff-line-wrap">
-                <div
-                  className={classNames("diff-line", row.cls)}
-                  aria-current={currentIndex === i ? "true" : undefined}
-                  onClick={() => {
-                    if (!row.nottable) return;
-                    setCurrentIndex(i);
-                    gutterRefs.current[i]?.focus({ preventScroll: true });
-                  }}
-                >
-                  {row.nottable && (
+      <div className={classNames("diff-workspace", showSidebar && parsedFiles.length > 0 && "with-sidebar")}>
+        {showSidebar && parsedFiles.length > 0 && (
+          <aside className="diff-sidebar" aria-label="Changed files">
+            <div className="diff-sidebar-search">
+              <Search size={11} aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="Filter changed files"
+                placeholder="Filter files…"
+                value={fileFilter}
+                onChange={(e) => setFileFilter(e.target.value)}
+              />
+              {fileFilter && (
+                <button type="button" className="icon-btn" aria-label="Clear filter" onClick={() => setFileFilter("")}>
+                  <X size={10} />
+                </button>
+              )}
+            </div>
+            <div className="diff-sidebar-list">
+              {filteredFiles.map((f) => {
+                const isViewed = Boolean(viewedFiles[f.path]);
+                const isSelected = activeFile === f.path;
+                return (
+                  <div
+                    key={f.path}
+                    className={classNames("diff-sidebar-item", isSelected && "active", isViewed && "viewed")}
+                  >
                     <button
-                      ref={(element) => { gutterRefs.current[i] = element; }}
-                      className="diff-gutter"
-                      title="Add a review note on this line (c; Shift-click to extend the range)"
-                      onFocus={() => setCurrentIndex(i)}
-                      onClick={(e) => startNote(i, e.shiftKey)}
-                    >+</button>
-                  )}
-                  <span className="diff-text">{row.text || " "}</span>
-                </div>
-                {draft && i === draft.end && (
-                  <div className="diff-note-editor">
-                    <textarea
-                      autoFocus
-                      value={draft.text}
-                      placeholder={`Note on ${draft.file}:${rows[Math.min(draft.start, draft.end)]?.label ?? ""} — what should the agent change?`}
-                      onChange={(e) => setDraft({ ...draft, text: e.target.value })}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveDraft(); }
-                        if (e.key === "Escape") setDraft(null);
-                      }}
-                    />
-                    <div className="diff-note-actions">
-                      <span>⌘↵ save · Esc cancel · Shift-click lines to extend</span>
-                      <button className="ghost-mini" onClick={() => setDraft(null)}>Cancel</button>
-                      <button className="primary-mini" onClick={saveDraft}>Save note</button>
-                    </div>
+                      type="button"
+                      className={classNames("diff-viewed-btn", isViewed && "checked")}
+                      aria-pressed={isViewed}
+                      title={isViewed ? "Mark as unviewed" : "Mark as viewed"}
+                      onClick={() => toggleViewed(f.path)}
+                    >
+                      <Check size={10} />
+                    </button>
+                    <button
+                      type="button"
+                      className="diff-sidebar-file-btn"
+                      onClick={() => selectSidebarFile(f.path)}
+                      title={f.path}
+                    >
+                      <span className={classNames("git-badge", `git-badge-${f.status.toLowerCase()}`)}>{f.status}</span>
+                      <span className="diff-sidebar-name">{baseName(f.path)}</span>
+                      <span className="diff-sidebar-counts">
+                        {f.adds > 0 && <em className="add-text">+{f.adds}</em>}
+                        {f.dels > 0 && <em className="del-text">−{f.dels}</em>}
+                      </span>
+                    </button>
                   </div>
-                )}
-                {noteAfter.get(i)?.map((note) => renderNote(note))}
-              </div>
-            ))}
-            {diff.split("\n").length > 20_000 && <div className="diff-more">Diff truncated at 20,000 lines.</div>}
-          </div>
+                );
+              })}
+              {filteredFiles.length === 0 && (
+                <p className="diff-sidebar-empty">No files match.</p>
+              )}
+            </div>
+          </aside>
         )}
-        {unplacedNotes.map((note) => renderNote(note, true))}
+
+        <div className="diff-body">
+          {error && <div className="diff-error">{error}</div>}
+          {!error && !diff.trim() && !loading && files.length === 0 && <p className="canvas-empty">No file changes yet.</p>}
+          {!error && !diff.trim() && !loading && files.length > 0 && (
+            <div className="diff-file-only-list">
+              {parsedFiles.map((file) => (
+                <div
+                  key={file.path}
+                  ref={(el) => { fileRefs.current[file.path] = el; }}
+                  className="diff-file-card"
+                >
+                  <div className="diff-file-header">
+                    <span className={classNames("git-badge", `git-badge-${file.status.toLowerCase()}`)}>{file.status}</span>
+                    <span className="diff-file-path">{file.path}</span>
+                    {props.sessionId && (
+                      confirmAction?.kind === "file" && confirmAction.file === file.path ? (
+                        <span className="diff-confirm-inline">
+                          <span>Revert file?</span>
+                          <button
+                            type="button"
+                            className="primary-mini"
+                            disabled={revertingKey === `file:${file.path}`}
+                            onClick={() => void executeRevert({ kind: "file", file: file.path })}
+                          >
+                            {revertingKey === `file:${file.path}` ? "Reverting…" : "Confirm"}
+                          </button>
+                          <button type="button" className="ghost-mini" onClick={() => setConfirmAction(null)}>Cancel</button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ghost-mini diff-revert-btn"
+                          onClick={() => setConfirmAction({ kind: "file", file: file.path })}
+                        >
+                          <Undo2 size={11} /> Revert
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {diff.trim() && (
+            <div className={classNames("diff-full", viewMode === "split" && "split")}>
+              {parsedFiles.filter((f) => f.hasPatchRows).map((file) => {
+                const isViewed = Boolean(viewedFiles[file.path]);
+                const confirmingFile = confirmAction?.kind === "file" && confirmAction.file === file.path;
+                return (
+                  <section
+                    key={file.path}
+                    ref={(el) => { fileRefs.current[file.path] = el as HTMLDivElement | null; }}
+                    className="diff-file-section"
+                  >
+                    <div className="diff-file-header">
+                      <button
+                        type="button"
+                        className={classNames("diff-viewed-btn", isViewed && "checked")}
+                        aria-pressed={isViewed}
+                        title={isViewed ? "Viewed" : "Mark as viewed"}
+                        onClick={() => toggleViewed(file.path)}
+                      >
+                        <Check size={10} />
+                      </button>
+                      <span className={classNames("git-badge", `git-badge-${file.status.toLowerCase()}`)}>{file.status}</span>
+                      <span className="diff-file-path" title={file.path}>{file.path}</span>
+                      <span className="diff-file-counts">
+                        <span className="add-text">+{file.adds}</span>
+                        <span className="del-text">−{file.dels}</span>
+                      </span>
+                      {props.sessionId && (
+                        confirmingFile ? (
+                          <span className="diff-confirm-inline">
+                            <span>Revert all changes in {baseName(file.path)}?</span>
+                            <button
+                              type="button"
+                              className="primary-mini"
+                              disabled={revertingKey === `file:${file.path}`}
+                              onClick={() => void executeRevert({ kind: "file", file: file.path })}
+                            >
+                              {revertingKey === `file:${file.path}` ? "Reverting…" : "Confirm"}
+                            </button>
+                            <button type="button" className="ghost-mini" onClick={() => setConfirmAction(null)}>Cancel</button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ghost-mini diff-revert-btn"
+                            title={`Revert ${file.path}`}
+                            onClick={() => setConfirmAction({ kind: "file", file: file.path })}
+                          >
+                            <Undo2 size={11} /> Revert
+                          </button>
+                        )
+                      )}
+                    </div>
+
+                    {file.hunks.map((hunk) => {
+                      const confirmingHunk = confirmAction?.kind === "hunk" && confirmAction.hunkId === hunk.id;
+                      const splitPairs = viewMode === "split"
+                        ? buildSplitPairs(rows, hunk.startIndex, hunk.endIndex)
+                        : null;
+
+                      return (
+                        <div key={hunk.id} className="diff-hunk-block">
+                          <div className="diff-line diff-hunk diff-hunk-bar">
+                            <span className="diff-hunk-title">{hunk.headerText}</span>
+                            {props.sessionId && (
+                              confirmingHunk ? (
+                                <span className="diff-confirm-inline">
+                                  <span>Revert hunk?</span>
+                                  <button
+                                    type="button"
+                                    className="primary-mini"
+                                    disabled={revertingKey === `hunk:${hunk.id}`}
+                                    onClick={() => void executeRevert({
+                                      kind: "hunk",
+                                      hunkId: hunk.id,
+                                      file: file.path,
+                                      patch: hunk.patch,
+                                    })}
+                                  >
+                                    {revertingKey === `hunk:${hunk.id}` ? "Reverting…" : "Confirm"}
+                                  </button>
+                                  <button type="button" className="ghost-mini" onClick={() => setConfirmAction(null)}>Cancel</button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="ghost-mini diff-hunk-revert-btn"
+                                  title="Revert this hunk"
+                                  onClick={() => setConfirmAction({
+                                    kind: "hunk",
+                                    hunkId: hunk.id,
+                                    file: file.path,
+                                    patch: hunk.patch,
+                                  })}
+                                >
+                                  <Undo2 size={10} /> Revert hunk
+                                </button>
+                              )
+                            )}
+                          </div>
+
+                          {viewMode === "unified" ? (
+                            rows.slice(hunk.startIndex, hunk.endIndex + 1).map((row, offset) => {
+                              const i = hunk.startIndex + offset;
+                              return (
+                                <div key={i} className="diff-line-wrap">
+                                  <div
+                                    className={classNames("diff-line", row.cls)}
+                                    aria-current={currentIndex === i ? "true" : undefined}
+                                    onClick={() => {
+                                      if (!row.nottable) return;
+                                      setCurrentIndex(i);
+                                      gutterRefs.current[i]?.focus({ preventScroll: true });
+                                    }}
+                                  >
+                                    {row.nottable && (
+                                      <button
+                                        ref={(element) => { gutterRefs.current[i] = element; }}
+                                        type="button"
+                                        className="diff-gutter"
+                                        title="Add a review note on this line (c; Shift-click to extend the range)"
+                                        onFocus={() => setCurrentIndex(i)}
+                                        onClick={(e) => startNote(i, e.shiftKey)}
+                                      >+</button>
+                                    )}
+                                    <span className="diff-ln-col" aria-hidden="true">{row.oldLine ?? ""}</span>
+                                    <span className="diff-ln-col" aria-hidden="true">{row.newLine ?? ""}</span>
+                                    <span className="diff-text">{renderDiffLineSource(row, highlightedRows[i])}</span>
+                                  </div>
+                                  {draft && i === draft.end && renderDraftEditor()}
+                                  {noteAfter.get(i)?.map((note) => renderNote(note))}
+                                </div>
+                              );
+                            })
+                          ) : (
+                            <div className="diff-split-table">
+                              {splitPairs!.map((pair, pairIdx) => {
+                                const leftRow = pair.leftIndex !== null ? rows[pair.leftIndex] : null;
+                                const rightRow = pair.rightIndex !== null ? rows[pair.rightIndex] : null;
+                                const showDraft = draft && (draft.end === pair.leftIndex || draft.end === pair.rightIndex);
+                                const rowNotes: PlacedNote[] = [];
+                                if (pair.leftIndex !== null) rowNotes.push(...(noteAfter.get(pair.leftIndex) ?? []));
+                                if (pair.rightIndex !== null && pair.rightIndex !== pair.leftIndex) {
+                                  rowNotes.push(...(noteAfter.get(pair.rightIndex) ?? []));
+                                }
+                                return (
+                                  <div key={pairIdx} className="diff-split-row-wrap">
+                                    <div className="diff-split-row">
+                                      <div
+                                        className={classNames(
+                                          "diff-split-cell diff-split-left",
+                                          leftRow?.cls,
+                                          !leftRow && "empty",
+                                        )}
+                                        aria-current={pair.leftIndex !== null && currentIndex === pair.leftIndex ? "true" : undefined}
+                                        onClick={() => {
+                                          if (pair.leftIndex !== null && leftRow?.nottable) {
+                                            setCurrentIndex(pair.leftIndex);
+                                            gutterRefs.current[pair.leftIndex]?.focus({ preventScroll: true });
+                                          }
+                                        }}
+                                      >
+                                        {leftRow?.nottable && pair.leftIndex !== null && (
+                                          <button
+                                            ref={(element) => {
+                                              if (pair.leftIndex !== null) gutterRefs.current[pair.leftIndex] = element;
+                                            }}
+                                            type="button"
+                                            className="diff-gutter"
+                                            title="Add a review note on this line"
+                                            onFocus={() => pair.leftIndex !== null && setCurrentIndex(pair.leftIndex)}
+                                            onClick={(e) => pair.leftIndex !== null && startNote(pair.leftIndex, e.shiftKey)}
+                                          >+</button>
+                                        )}
+                                        <span className="diff-ln-col" aria-hidden="true">{leftRow?.oldLine ?? ""}</span>
+                                        <span className="diff-text">
+                                          {leftRow && pair.leftIndex !== null
+                                            ? renderDiffLineSource(leftRow, highlightedRows[pair.leftIndex])
+                                            : " "}
+                                        </span>
+                                      </div>
+
+                                      <div
+                                        className={classNames(
+                                          "diff-split-cell diff-split-right",
+                                          rightRow?.cls,
+                                          !rightRow && "empty",
+                                        )}
+                                        aria-current={pair.rightIndex !== null && currentIndex === pair.rightIndex ? "true" : undefined}
+                                        onClick={() => {
+                                          if (pair.rightIndex !== null && rightRow?.nottable) {
+                                            setCurrentIndex(pair.rightIndex);
+                                            gutterRefs.current[pair.rightIndex]?.focus({ preventScroll: true });
+                                          }
+                                        }}
+                                      >
+                                        {rightRow?.nottable && pair.rightIndex !== null && pair.rightIndex !== pair.leftIndex && (
+                                          <button
+                                            ref={(element) => {
+                                              if (pair.rightIndex !== null) gutterRefs.current[pair.rightIndex] = element;
+                                            }}
+                                            type="button"
+                                            className="diff-gutter"
+                                            title="Add a review note on this line"
+                                            onFocus={() => pair.rightIndex !== null && setCurrentIndex(pair.rightIndex)}
+                                            onClick={(e) => pair.rightIndex !== null && startNote(pair.rightIndex, e.shiftKey)}
+                                          >+</button>
+                                        )}
+                                        <span className="diff-ln-col" aria-hidden="true">{rightRow?.newLine ?? ""}</span>
+                                        <span className="diff-text">
+                                          {rightRow && pair.rightIndex !== null
+                                            ? renderDiffLineSource(rightRow, highlightedRows[pair.rightIndex])
+                                            : " "}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    {showDraft && renderDraftEditor()}
+                                    {rowNotes.map((note) => renderNote(note))}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </section>
+                );
+              })}
+              {diff.split("\n").length > 20_000 && <div className="diff-more">Diff truncated at 20,000 lines.</div>}
+            </div>
+          )}
+          {unplacedNotes.map((note) => renderNote(note, true))}
+        </div>
       </div>
     </div>
   );

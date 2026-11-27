@@ -165,6 +165,7 @@ export interface RelatedSession {
 export interface BackgroundTask {
   id: string;
   command: string;
+  description?: string;
   cwd: string;
   status: "running" | "exited" | "killed";
   startedAt: number;
@@ -405,6 +406,14 @@ export interface ApprovalRequest {
   requestId: string;
   title: string;
   detail: string;
+  toolName?: string;
+  pattern?: string;
+  suggestedPattern?: string;
+  diffPreview?: string;
+  riskLevel?: "read-only" | "reversible-write" | "destructive-exec" | "external";
+  riskReasons?: string[];
+  categories?: string[];
+  outsideWorkspace?: boolean;
 }
 
 export interface AskRequest {
@@ -431,8 +440,10 @@ export type ChoruxEvent =
   | { type: "tool.start"; sessionId: string; callId: string; name: string; input: unknown; risk: Risk }
   | { type: "tool.end"; sessionId: string; callId: string; name: string; result: { content: string; isError?: boolean; failure?: RuntimeFailure; attachments?: AttachmentRef[]; metadata?: Record<string, unknown> }; durationMs: number }
   | { type: "checkpoint"; sessionId: string; checkpointId: string; label: string; commit: string; turn?: number }
-  | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html" }
-  | { type: "preview.close"; sessionId: string }
+  | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html"; live?: false }
+  | { type: "preview.close"; sessionId: string; url?: string }
+  | { type: "preview.file"; sessionId: string; path: string }
+  | { type: "background.changed"; sessionId: string }
   | { type: "preview.console"; sessionId: string; level: "error" | "warn" | "log"; text: string; url?: string }
   | { type: "provider.retry"; sessionId: string; attempt: number; attempts: number; waitMs: number; status?: number; reason?: string }
   | { type: "provider.activity"; sessionId: string }
@@ -448,7 +459,23 @@ export type ChoruxEvent =
   | { type: "compaction"; sessionId: string; layer: "micro" | "auto" | "full"; before: number; after: number }
   | { type: "steering.queued"; sessionId: string; text: string }
   | { type: "ask.request"; sessionId: string; requestId: string; question: string; header?: string; options: Array<{ label: string; description?: string }>; multiple?: boolean }
-  | { type: "approval.request"; sessionId: string; requestId: string; title: string; detail: string; integration?: import("@chorux/core").IntegrationId }
+  | {
+      type: "approval.request";
+      sessionId: string;
+      requestId: string;
+      title: string;
+      detail: string;
+      integration?: import("@chorux/core").IntegrationId;
+      toolName?: string;
+      pattern?: string;
+      suggestedPattern?: string;
+      diffPreview?: string;
+      riskLevel?: "read-only" | "reversible-write" | "destructive-exec" | "external";
+      riskReasons?: string[];
+      categories?: string[];
+      outsideWorkspace?: boolean;
+    }
+  | { type: "hook.fired"; sessionId: string; record: HookExecutionRecord }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
 
 export interface LiveTool {
@@ -553,6 +580,7 @@ export interface InstalledPlugin {
 export interface FileView {
   path: string;
   size: number;
+  mediaType?: string;
   content?: string;
   truncated?: boolean;
   tooLarge?: boolean;
@@ -569,4 +597,150 @@ export interface VoiceStatus {
   version?: string;
   models?: VoiceModelInfo[];
   languages?: string[];
+  fallbackAvailable?: boolean;
+}
+
+export interface ApprovalMetadataInfo {
+  toolName?: string;
+  summary?: string;
+  command?: string;
+  filePath?: string;
+  pattern?: string;
+  suggestedPattern?: string;
+  diffPreview?: string;
+  riskLevel?: "read-only" | "reversible-write" | "destructive-exec" | "external";
+  riskReasons?: string[];
+  categories?: string[];
+  outsideWorkspace?: boolean;
+}
+
+export interface MacOsPermissionItem {
+  id: "accessibility" | "automation" | "fullDisk" | "screenRecording" | "microphone" | "notifications";
+  label: string;
+  status: "granted" | "denied" | "unknown" | "not-applicable";
+  detail: string;
+  settingsPane: string;
+  critical?: boolean;
+}
+
+export interface PermissionAllowRule {
+  id: string;
+  pattern: string;
+  scope: "global" | "workspace";
+  cwd?: string;
+  createdAt: number;
+  note?: string;
+}
+
+export interface McpServerConfigEntry {
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  scope: "global" | "project";
+  source?: string;
+}
+
+export interface McpServerRuntimeStatus extends McpServerConfigEntry {
+  connected: boolean;
+  toolCount: number;
+  tools: Array<{ name: string; fullName: string; description: string }>;
+  error?: string;
+}
+
+export type LifecycleHookEvent =
+  | "PreToolUse"
+  | "PostToolUse"
+  | "UserPromptSubmit"
+  | "Stop"
+  | "Notification";
+
+export interface CommandHookMatcher {
+  matcher?: string;
+  command: string;
+  timeoutMs?: number;
+  enabled?: boolean;
+  description?: string;
+}
+
+export type LifecycleHooksConfig = Partial<Record<LifecycleHookEvent, CommandHookMatcher[]>>;
+
+export interface HookExecutionRecord {
+  event: LifecycleHookEvent;
+  matcher?: string;
+  command: string;
+  toolName?: string;
+  blocked: boolean;
+  exitCode: number;
+  stdout?: string;
+  stderr?: string;
+  durationMs: number;
+  createdAt: number;
+}
+
+export interface LspServerStatus {
+  language: string;
+  command: string;
+  available: boolean;
+  running: boolean;
+  root?: string;
+  error?: string;
+}
+
+export interface ContextBreakdown {
+  tokens: number;
+  window: number;
+  percent: number;
+  autoCompactAt: number;
+  model: string;
+  cachedTokens: number;
+  cacheRate: number;
+  compacted: boolean;
+  sections: {
+    systemPrompt: number;
+    memoryAndRules: number;
+    toolsAndMcp: number;
+    userMessages: number;
+    assistantAndThinking: number;
+    toolOutputs: number;
+    attachments: number;
+  };
+  largestToolOutputs: Array<{
+    messageId: string;
+    toolId: string;
+    name: string;
+    tokens: number;
+    preview: string;
+  }>;
+}
+
+export interface BtwResponse {
+  question: string;
+  answer: string;
+  model: string;
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
+  durationMs: number;
+}
+
+export interface InsightsReport {
+  generatedAt: number;
+  sessionCount: number;
+  messageCount: number;
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  costUsd: number;
+  cacheHitRate: number;
+  topTools: Array<{ name: string; calls: number; errors: number; avgMs: number }>;
+  topModels: Array<{ model: string; calls: number; costUsd: number }>;
+  dailyActivity: Array<{ date: string; sessions: number; turns: number; costUsd: number }>;
+  frictionPoints: Array<{ kind: string; detail: string; count: number }>;
+  recommendations: string[];
+  htmlReportPath?: string;
 }

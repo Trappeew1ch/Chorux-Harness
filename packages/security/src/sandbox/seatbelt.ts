@@ -13,8 +13,11 @@ import type {
 } from "./types";
 
 const SYSTEM_READ_ROOTS: readonly string[] = [
+  "/Applications",
   "/Library",
+  "/Library/Apple",
   "/System",
+  "/System/Applications",
   "/usr",
   "/bin",
   "/sbin",
@@ -45,9 +48,14 @@ export function generateSeatbeltProfile(policy: SandboxPolicy): string {
     ...normalized.readOnlyPaths,
     normalized.projectRoot,
     ...normalized.tempDirs,
+    ...normalized.trustedPaths,
     ...SYSTEM_READ_ROOTS,
   ]);
-  const writeRoots = uniqueSorted([normalized.projectRoot, ...normalized.tempDirs]);
+  const writeRoots = uniqueSorted([
+    normalized.projectRoot,
+    ...normalized.tempDirs,
+    ...normalized.trustedPaths,
+  ]);
   const lines = [
     "(version 1)",
     "(deny default)",
@@ -61,6 +69,14 @@ export function generateSeatbeltProfile(policy: SandboxPolicy): string {
     "",
     "; Networking is opt-in.",
     normalized.allowNetwork ? "(allow network*)" : "(deny network*)",
+  ];
+  if (normalized.allowPasteboard) {
+    lines.push("", "; Pasteboard access is opt-in.", '(allow mach-lookup (global-name "com.apple.pasteboard.1"))');
+  }
+  if (normalized.allowAppleEvents) {
+    lines.push("", "; AppleEvents IPC is opt-in.", "(allow appleevent-send)");
+  }
+  lines.push(
     "",
     "; System libraries plus explicitly approved readable roots.",
     "(allow file-read*",
@@ -68,13 +84,24 @@ export function generateSeatbeltProfile(policy: SandboxPolicy): string {
     ...DEVICE_READS.map((path) => `    (subpath ${profileString(path)})`),
     ")",
     "",
-    "; Writes are confined to the project and explicitly approved temp directories.",
+    "; Writes are confined to the project and explicitly approved temp/trusted directories.",
     "(allow file-write*",
     ...writeRoots.map((root) => `    (subpath ${profileString(root)})`),
     '    (literal "/dev/null")',
     ")",
-  ];
+  );
   return `${lines.join("\n")}\n`;
+}
+
+const SANDBOX_DENIAL_RE = /operation not permitted|sandbox-exec|deny\(|\bEPERM\b/i;
+
+/**
+ * Inspect command error output for macOS Seatbelt denials and return an
+ * actionable hint pointing to Trusted Paths or Full Access when needed.
+ */
+export function diagnoseSandboxDenial(stderr: string, exitCode?: number): string | undefined {
+  if (exitCode === 0 || !stderr || !SANDBOX_DENIAL_RE.test(stderr)) return undefined;
+  return "[Sandbox hint] Command was blocked by the macOS Seatbelt sandbox. Add the required folder as a Trusted Path in Safety Settings or switch to Full Access if legitimate OS access outside the workspace is needed.";
 }
 
 export interface SeatbeltAdapterOptions extends SandboxPathDependencies {}

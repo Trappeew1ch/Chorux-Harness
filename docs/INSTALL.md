@@ -2,6 +2,15 @@
 
 [Русский](https://trappeew1ch.github.io/Chorux-Harness/ru/docs/install/) · [简体中文](https://trappeew1ch.github.io/Chorux-Harness/zh/docs/install/)
 
+## Desktop installer
+
+Download the installer for your platform from [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases). Installed builds include the agent engine and desktop interface.
+
+- **macOS** · Choose the Apple Silicon or Intel `.dmg`, open it, and drag Chorux to Applications.
+- **Windows x64** · Run the NSIS `-setup.exe`. Git for Windows supplies Git and Bash for coding tasks.
+
+Available platforms and signature status are listed in each release. Verify the downloaded file against its published `SHA256SUMS`.
+
 ## Local web workspace
 
 Install Git and [Bun](https://bun.sh/) 1.4.4 or later. Then build the workspace.
@@ -32,7 +41,7 @@ Install [Rust with rustup](https://rustup.rs/) and run `xcode-select --install` 
 | `bun run dev:desktop` | Runs the development Tauri shell with its local server |
 | `bun run build:desktop:debug` | Builds a local debug app in `apps/desktop/src-tauri/target/debug/bundle/macos/` |
 
-The debug bundle is for local builds. Signed distributables appear in [Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases) when available. Windows and Linux desktop installers are outside this release.
+The debug bundle is for local builds. Use the releases page for published installers and their signature status.
 
 ## Update and troubleshoot
 

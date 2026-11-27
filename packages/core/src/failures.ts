@@ -1,6 +1,6 @@
 export type ProviderFailureCode =
   | "cancelled" | "timeout" | "rate_limit" | "authorization" | "authorization_expired"
-  | "unavailable" | "invalid_request" | "invalid_response" | "partial_response"
+  | "unavailable" | "connection_refused" | "invalid_request" | "invalid_response" | "partial_response"
   | "unconfigured" | "rejected" | "policy_blocked" | "budget_exhausted" | "unknown";
 
 export type ToolFailureCode =

@@ -140,10 +140,10 @@ function isProbablyBinary(buf: Buffer): boolean {
 /* Read                                                                */
 /* ------------------------------------------------------------------ */
 
-const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"]);
+const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MEDIA_TYPE: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-  ".gif": "image/gif", ".bmp": "image/bmp", ".svg": "image/svg+xml", ".pdf": "application/pdf",
+  ".gif": "image/gif", ".pdf": "application/pdf",
 };
 
 const ReadInput = z.object({

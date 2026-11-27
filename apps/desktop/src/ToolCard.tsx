@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { attachmentUrl } from "./api";
+import { attachmentUrl, fileRawUrl } from "./api";
+import { ArtifactLink } from "./ArtifactLink";
 import { failureLabel } from "./failures";
+import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import type { AttachmentRef, Risk, ToolResultLike } from "./tool-types";
 import { classNames, fmtDuration, stringifyInput, toolSubject, toolVerb } from "./util";
 
@@ -66,11 +68,15 @@ export function ToolCard(props: {
   startedAt?: number;
   defaultOpen?: boolean;
   loadOutput?: (signal: AbortSignal) => Promise<ToolResultLike>;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, mediaType?: string) => void;
+  sessionId?: string;
+  /** Opens the fullscreen screenshot viewer with these images, starting at index. */
+  onViewShots?: (images: LightboxImage[], index: number) => void;
 }) {
   const [open, setOpen] = useState(Boolean(props.defaultOpen || props.result?.isError));
   const [expanded, setExpanded] = useState(false);
   const [showInput, setShowInput] = useState(false);
+  const [lightbox, setLightbox] = useState<number | null>(null);
   const liveNow = Boolean(props.live && !props.result);
   const [output, setOutput] = useState<ToolResultLike>();
   const [loadError, setLoadError] = useState(false);
@@ -97,6 +103,16 @@ export function ToolCard(props: {
   const shown = expanded ? content : content.slice(0, 5500);
   const truncated = content.length > shown.length;
   const attachments = (result?.attachments ?? []) as AttachmentRef[];
+  // Thumbnails for image attachments (screenshots, inspected video frames).
+  // The attachment endpoint covers the private attachments dir and .chorux/tmp;
+  // files elsewhere (workspace, MCP artifacts) fall back to the session file route.
+  const images = attachments.filter((item) => item.kind === "image" && !/^https?:/i.test(item.path));
+  const imageList = images.map((image) => ({
+    src: attachmentUrl(image.path),
+    label: image.label ?? image.path.split("/").at(-1),
+    path: image.path,
+    mediaType: image.mediaType,
+  }));
   const counts = (result?.metadata?.diffCounts as { adds: number; dels: number } | undefined) ?? (isDiff ? diffCounts(content) : undefined);
   const bullet = liveNow
     ? "running"
@@ -127,11 +143,30 @@ export function ToolCard(props: {
         <div className="tool-preview"><span className="tree-glyph">⎿</span><span>{resultSummary(props.name, content)}</span></div>
       )}
 
-      {props.name === "Screenshot" && attachments.filter((item) => item.kind === "image").map((image) => (
-        <a key={image.path} className="tool-screenshot" href={attachmentUrl(image.path)} download={image.path.split("/").pop()}>
-          <img src={attachmentUrl(image.path)} alt={image.label ?? "Screenshot"} loading="lazy" />
-        </a>
-      ))}
+      {imageList.length > 0 && (
+        <div className="tool-screenshots" aria-label="Screenshots">
+          {imageList.map((image, i) => (
+            <button key={images[i].path} type="button" className="tool-screenshot" title={`${image.label} · click to view fullscreen`}
+              onClick={() => (props.onViewShots ? props.onViewShots(imageList, i) : setLightbox(i))}>
+              <img src={image.src} alt={image.label} loading="lazy" onError={(event) => {
+                const node = event.currentTarget;
+                if (node.dataset.fallback) return;
+                node.dataset.fallback = "1";
+                node.src = fileRawUrl(images[i].path, props.sessionId);
+              }} />
+            </button>
+          ))}
+        </div>
+      )}
+      {lightbox !== null && imageList.length > 0 && (
+        <ImageLightbox images={imageList} index={lightbox} onClose={() => setLightbox(null)} onOpenFile={props.onOpenFile} />
+      )}
+
+      {attachments.length > images.length && <div className="toolcard-attachments" aria-label="Tool files">
+        {attachments.filter((file) => file.kind !== "image" || /^https?:/i.test(file.path)).map((file) => props.onOpenFile
+          ? <ArtifactLink key={file.path} {...file} onOpen={props.onOpenFile} />
+          : <span key={file.path} className="attachment-ref" title={file.path}>{file.label ?? file.path.split("/").at(-1)}</span>)}
+      </div>}
 
       {open && (
         <div className="toolcard-body">
@@ -149,13 +184,7 @@ export function ToolCard(props: {
           )}
           {content && (isDiff ? <DiffView text={shown} /> : <pre className="toolcard-pre">{shown}</pre>)}
           {truncated && <button className="ghost-mini" onClick={() => setExpanded(true)}>Show full output ({content.length.toLocaleString()} chars)</button>}
-          {attachments.length > 0 && (
-            <div className="toolcard-attachments">
-              {attachments.map((a, i) => (
-                <span key={i} className="attachment-ref" title={a.path}>{a.label ?? a.kind} · {a.path.split("/").pop()}</span>
-              ))}
-            </div>
-          )}
+
         </div>
       )}
     </div>

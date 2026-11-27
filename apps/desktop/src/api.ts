@@ -237,8 +237,13 @@ export const api = {
     fetch(`/api/sessions/${id}/background/${taskId}/stop`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
   backgroundStart: (id: string, command: string) =>
     fetch(`/api/sessions/${id}/background/start`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command }) }).then((r) => json<{ task: { id: string; command: string } }>(r)),
-  macPermissions: () => fetch("/api/permissions/macos").then((r) => json<{ macOS: boolean; screenRecording: boolean; browser: boolean }>(r)),
-  openMacPermissions: (pane: "screen" | "files") => fetch("/api/permissions/macos", {
+  macPermissions: () => fetch("/api/permissions/macos").then((r) => json<{
+    macOS: boolean;
+    screenRecording: boolean;
+    browser: boolean;
+    items?: import("./types").MacOsPermissionItem[];
+  }>(r)),
+  openMacPermissions: (pane: string) => fetch("/api/permissions/macos", {
     method: "POST", headers: { "content-type": "application/json", "x-chorux-macos": "1" }, body: JSON.stringify({ pane }),
   }).then((r) => json<{ ok: boolean }>(r)),
   permissions: () => fetch("/api/permissions").then((r) => json<import("./types").PermissionsInfo>(r)),
@@ -293,8 +298,22 @@ export const api = {
   abort: (id: string) => fetch(`/api/sessions/${id}/abort`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
   answer: (id: string, request: AskRequest, answers: string[]) =>
     fetch(`/api/sessions/${id}/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: request.requestId, answers }) }).then((r) => json<{ ok: boolean }>(r)),
-  approve: (id: string, requestId: string, approved: boolean) =>
-    fetch(`/api/sessions/${id}/approval`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId, approved }) }).then((r) => json<{ ok: boolean }>(r)),
+  approve: (
+    id: string,
+    requestId: string,
+    decisionOrApproved: boolean | "deny" | "once" | "session" | "always",
+    opts?: { pattern?: string; trustPath?: string },
+  ) => {
+    const decision = typeof decisionOrApproved === "boolean"
+      ? (decisionOrApproved ? "once" : "deny")
+      : decisionOrApproved;
+    const approved = decision !== "deny";
+    return fetch(`/api/sessions/${id}/approval`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requestId, approved, decision, pattern: opts?.pattern, trustPath: opts?.trustPath }),
+    }).then((r) => json<{ ok: boolean }>(r));
+  },
 
   upload: async (sessionId: string, files: Array<{ file: File; path: string }>): Promise<Attachment[]> => {
     const form = new FormData();
@@ -327,6 +346,28 @@ export const api = {
 
   previewErrors: (id: string, errors: string[]) =>
     fetch(`/api/sessions/${id}/preview-errors`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ errors }) }).then((r) => json<{ ok: boolean }>(r)),
+
+  runInlineBash: (sessionId: string, command: string) =>
+    runInlineBash(sessionId, command),
+  saveMemoryFact: (sessionId: string, fact: string) =>
+    saveMemoryFact(sessionId, fact),
+  rewind: (sessionId: string, opts: { checkpointId?: string; messageId?: string; scope: "both" | "code" | "chat" }) =>
+    rewindSession(sessionId, opts),
+  redoRewind: (sessionId: string) =>
+    redoRewind(sessionId),
+  btw: (sessionId: string, question: string) =>
+    askBtw(sessionId, question),
+  contextBreakdown: (sessionId: string) =>
+    contextBreakdown(sessionId),
+  pruneContext: (sessionId: string) =>
+    pruneContextOutputs(sessionId),
+  permissionRules: () => permissionRules(),
+  addPermissionRule: (pattern: string, scope: "global" | "workspace" = "global", cwd?: string, note?: string) =>
+    addPermissionRule(pattern, scope, cwd, note),
+  removePermissionRule: (id: string) => removePermissionRule(id),
+  addTrustedPath: (path: string) => addTrustedPath(path),
+  removeTrustedPath: (path: string) => removeTrustedPath(path),
+  insights: (days = 30) => fetchInsights(days),
 
   suggestions: (detail: SessionDetail): Suggestion[] => detail.suggestions ?? [],
   messages: (detail: SessionDetail): ChatMessage[] => detail.messages ?? [],
@@ -376,6 +417,188 @@ export async function runUltracode(sessionId: string, task: string, script?: str
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ task, script }),
   });
+}
+
+export async function macosPermissions(): Promise<{
+  macOS: boolean;
+  screenRecording: boolean;
+  browser: boolean;
+  items?: import("./types").MacOsPermissionItem[];
+}> {
+  const r = await fetch("/api/permissions/macos");
+  return json(r);
+}
+
+export async function openMacosPermission(pane: string): Promise<{ ok: boolean }> {
+  const r = await fetch("/api/permissions/macos", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-chorux-macos": "1" },
+    body: JSON.stringify({ pane }),
+  });
+  return json(r);
+}
+
+export async function permissionRules(): Promise<{
+  rules: import("./types").PermissionAllowRule[];
+  trustedPaths: string[];
+}> {
+  return json(await fetch("/api/permissions/rules"));
+}
+
+export async function addPermissionRule(pattern: string, scope: "global" | "workspace" = "global", cwd?: string, note?: string) {
+  const r = await fetch("/api/permissions/rules", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pattern, scope, cwd, note }),
+  });
+  return json<{ rules: import("./types").PermissionAllowRule[]; trustedPaths: string[] }>(r);
+}
+
+export async function removePermissionRule(id: string) {
+  const r = await fetch(`/api/permissions/rules/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return json<{ rules: import("./types").PermissionAllowRule[]; trustedPaths: string[] }>(r);
+}
+
+export async function addTrustedPath(path: string) {
+  const r = await fetch("/api/permissions/trusted-paths", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  return json<{ rules: import("./types").PermissionAllowRule[]; trustedPaths: string[] }>(r);
+}
+
+export async function removeTrustedPath(path: string) {
+  const r = await fetch("/api/permissions/trusted-paths", {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  return json<{ rules: import("./types").PermissionAllowRule[]; trustedPaths: string[] }>(r);
+}
+
+export async function rewindSession(
+  sessionId: string,
+  opts: { checkpointId?: string; messageId?: string; scope: "both" | "code" | "chat" },
+) {
+  const r = await fetch(`/api/sessions/${sessionId}/rewind`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(opts),
+  });
+  return json<{ ok: boolean; result: string; messagesTruncated: number }>(r);
+}
+
+export async function redoRewind(sessionId: string) {
+  const r = await fetch(`/api/sessions/${sessionId}/redo`, { method: "POST" });
+  return json<{ ok: boolean; result: string }>(r);
+}
+
+export async function askBtw(sessionId: string, question: string) {
+  const r = await fetch(`/api/sessions/${sessionId}/btw`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ question }),
+  });
+  return json<import("./types").BtwResponse>(r);
+}
+
+export async function contextBreakdown(sessionId: string) {
+  return json<import("./types").ContextBreakdown>(await fetch(`/api/sessions/${sessionId}/context`));
+}
+
+export async function pruneContextOutputs(sessionId: string) {
+  return json<{ pruned: number; savedChars: number; breakdown: import("./types").ContextBreakdown }>(
+    await fetch(`/api/sessions/${sessionId}/prune`, { method: "POST" }),
+  );
+}
+
+export async function runInlineBash(sessionId: string, command: string) {
+  return json<{ stdout: string; stderr: string; exitCode: number; cwd: string; durationMs: number }>(
+    await fetch(`/api/sessions/${sessionId}/bash`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command }),
+    }),
+  );
+}
+
+export async function saveMemoryFact(sessionId: string, fact: string) {
+  return json<{ ok: boolean; path: string }>(
+    await fetch(`/api/sessions/${sessionId}/memory`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ fact }),
+    }),
+  );
+}
+
+export async function mcpStatus(cwd?: string) {
+  const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+  return json<{ servers: import("./types").McpServerRuntimeStatus[] }>(await fetch(`/api/mcp${q}`));
+}
+
+export async function mcpSaveServer(cwd: string, server: import("./types").McpServerConfigEntry) {
+  return json<{ servers: import("./types").McpServerRuntimeStatus[] }>(
+    await fetch("/api/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd, server }),
+    }),
+  );
+}
+
+export async function mcpRemoveServer(cwd: string, name: string, scope: "global" | "project") {
+  return json<{ servers: import("./types").McpServerRuntimeStatus[] }>(
+    await fetch(`/api/mcp/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd)}&scope=${scope}`, { method: "DELETE" }),
+  );
+}
+
+export async function mcpReload(cwd?: string) {
+  return json<{ servers: import("./types").McpServerRuntimeStatus[] }>(
+    await fetch("/api/mcp/reload", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd }),
+    }),
+  );
+}
+
+export async function mcpImportExternal(cwd: string, scope: "global" | "project" = "global") {
+  return json<{ imported: string[]; skipped: string[]; servers: import("./types").McpServerRuntimeStatus[] }>(
+    await fetch("/api/mcp/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd, scope }),
+    }),
+  );
+}
+
+export async function hooksStatus(cwd: string) {
+  return json<{
+    project: import("./types").LifecycleHooksConfig;
+    global: import("./types").LifecycleHooksConfig;
+    merged: import("./types").LifecycleHooksConfig;
+  }>(await fetch(`/api/hooks?cwd=${encodeURIComponent(cwd)}`));
+}
+
+export async function hooksSave(cwd: string, hooks: import("./types").LifecycleHooksConfig, scope: "project" | "global" = "project") {
+  return json<{ ok: boolean }>(
+    await fetch("/api/hooks", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd, scope, hooks }),
+    }),
+  );
+}
+
+export async function lspStatus(cwd?: string) {
+  const q = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+  return json<{ servers: import("./types").LspServerStatus[] }>(await fetch(`/api/lsp/status${q}`));
+}
+
+export async function fetchInsights(days = 30) {
+  return json<import("./types").InsightsReport>(await fetch(`/api/insights?days=${days}`));
 }
 
 export type { SwarmRun };

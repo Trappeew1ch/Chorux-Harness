@@ -6,7 +6,7 @@
   "build": {
     "devUrl": "http://localhost:4317",
     "frontendDist": "../dist",
-    "beforeBuildCommand": "bun run build && ../../scripts/build-sidecar.sh"
+    "beforeBuildCommand": "bun run build:bundle"
   },
   "app": {
     "windows": [

@@ -16,5 +16,13 @@
     <string>Chorux opens projects on network volumes you use as workspaces.</string>
     <key>NSRemovableVolumesUsageDescription</key>
     <string>Chorux opens projects on removable drives you use as workspaces.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Chorux sends Apple Events to automate macOS applications when you explicitly ask it to control or inspect them.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Chorux captures screenshots of your display or application windows only when you request visual inspection or screenshot tools.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Chorux uses your microphone only when you start voice dictation to transcribe prompts.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Chorux reads UI accessibility trees when you ask it to inspect or interact with macOS application interfaces.</string>
 </dict>
 </plist>

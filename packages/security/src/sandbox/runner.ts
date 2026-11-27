@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
+import { diagnoseSandboxDenial } from "./seatbelt";
 import type { PreparedSandboxCommand, SandboxPreparation, UnsupportedSandboxCommand } from "./types";
+
+export { diagnoseSandboxDenial } from "./seatbelt";
 
 export interface SandboxExecution {
   supported: true;
@@ -9,6 +12,7 @@ export interface SandboxExecution {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  denialHint?: string;
 }
 
 export interface SandboxRunOptions {
@@ -62,14 +66,17 @@ export const spawnSandboxProcess: SandboxProcessRunner = (command, options) => {
       if (settled) return;
       settled = true;
       cleanup();
+      const stderrText = Buffer.concat(stderr).toString("utf8");
+      const denialHint = diagnoseSandboxDenial(stderrText, exitCode ?? undefined);
       resolve({
         supported: true,
         backend: command.backend,
         stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
+        stderr: stderrText,
         exitCode,
         signal: exitSignal,
         timedOut,
+        ...(denialHint ? { denialHint } : {}),
       });
     };
     const onAbort = (): void => {

@@ -2,9 +2,11 @@ import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ApprovalMetadata } from "@chorux/core";
+import { suggestAllowPattern } from "@chorux/security";
 import { Storage } from "@chorux/storage";
 import {
-  createToolRegistry, FileStateTracker, PermissionGate, PersistentShell, BackgroundProcesses,
+  createToolRegistry, FileStateTracker, matchPermissionRule, PermissionGate, PersistentShell, BackgroundProcesses,
   type ToolContext, spillOutput, ToolRegistry,
 } from "../src/index";
 import { BrowserTool } from "../src/browser";
@@ -164,19 +166,26 @@ describe("Bash persistent session", () => {
   }, 15_000);
 
   test("foreground commands open preview only for a reachable declared port", async () => {
-    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const probe = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const port = probe.port;
+    probe.stop(true);
+    const unusedProbe = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const unusedPort = unusedProbe.port;
+    unusedProbe.stop(true);
+    writeFileSync(join(dir, "index.html"), "ok");
     const opened: string[] = [];
     ctx.openPreview = (url) => opened.push(url);
+    let pid = "";
     try {
-      await registry.execute("Bash", { command: `printf 'ready\\n' # --port ${probe.port}` }, ctx);
-      expect(opened).toEqual([`http://localhost:${probe.port}`]);
-      const unusedProbe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
-      const unusedPort = unusedProbe.port;
-      unusedProbe.stop(true);
+      await registry.execute("Bash", {
+        command: `python3 -u -m http.server ${port} --bind 127.0.0.1 --directory ${JSON.stringify(dir)} >/dev/null 2>&1 & echo $! > server.pid; sleep 0.5`,
+      }, ctx);
+      pid = readFileSync(join(dir, "server.pid"), "utf8").trim();
+      expect(opened).toEqual([`http://localhost:${port}`]);
       await registry.execute("Bash", { command: `printf 'ready\\n' # --port ${unusedPort}` }, ctx);
-      expect(opened).toEqual([`http://localhost:${probe.port}`]);
+      expect(opened).toEqual([`http://localhost:${port}`]);
     } finally {
-      probe.stop(true);
+      if (pid) process.kill(Number(pid), "SIGTERM");
     }
   }, 15_000);
 
@@ -313,4 +322,179 @@ describe("Screenshot", () => {
     expect((await registry.execute("Screenshot", { target: "screen" }, ctx)).result.isError).toBe(true);
     expect(requests).toHaveLength(1);
   });
+});
+
+describe("Permission rules, ApprovalResponsePayload & trusted paths", () => {
+  test("matchPermissionRule matches exact tools, prefixes, domains, and paths safely", () => {
+    expect(matchPermissionRule("Bash", "Bash", { command: "ls" }, dir)).toBe(true);
+    expect(matchPermissionRule("Edit", "NotebookEdit", { notebook_path: "a.ipynb" }, dir)).toBe(false);
+    expect(matchPermissionRule("Writ*", "Write", { file_path: "a.ts" }, dir)).toBe(true);
+    expect(matchPermissionRule("mcp__github__*", "mcp__github__list_issues", {}, dir)).toBe(true);
+
+    expect(matchPermissionRule("Bash(git status:*)", "Bash", { command: "git status" }, dir)).toBe(true);
+    expect(matchPermissionRule("Bash(git status:*)", "Bash", { command: "git status --short" }, dir)).toBe(true);
+    expect(matchPermissionRule("Bash(git status:*)", "Bash", { command: "git status2" }, dir)).toBe(false);
+    expect(matchPermissionRule("Bash(git status:*)", "Bash", { command: "git status && rm -rf /" }, dir)).toBe(false);
+    expect(matchPermissionRule("Bash(echo:*)", "Bash", { command: "echo $(id)" }, dir)).toBe(false);
+
+    expect(matchPermissionRule("WebFetch(github.com)", "WebFetch", { url: "https://github.com/org/repo" }, dir)).toBe(true);
+    expect(matchPermissionRule("WebFetch(github.com)", "WebFetch", { url: "https://api.github.com/repos" }, dir)).toBe(true);
+    expect(matchPermissionRule("WebFetch(github.com)", "WebFetch", { url: "https://evilgithub.com/foo" }, dir)).toBe(false);
+    expect(matchPermissionRule("WebFetch(*.github.com)", "WebFetch", { url: "https://raw.github.com/a" }, dir)).toBe(true);
+
+    expect(matchPermissionRule("Edit(/dir/*)", "Edit", { file_path: "/dir/a.ts" }, dir)).toBe(true);
+    expect(matchPermissionRule("Edit(/dir/*)", "Edit", { file_path: "/dir/sub/a.ts" }, dir)).toBe(false);
+    expect(matchPermissionRule("Edit(/dir/**)", "Edit", { file_path: "/dir/sub/a.ts" }, dir)).toBe(true);
+    expect(matchPermissionRule("Edit(/dir/*)", "Edit", { file_path: "/other/dir/a.ts" }, dir)).toBe(false);
+    expect(matchPermissionRule("Write(src/**/*.ts)", "Write", { file_path: "src/a/b.ts" }, dir)).toBe(true);
+    expect(matchPermissionRule("Read(/etc/hosts)", "Read", { file_path: "/etc/hosts" }, dir)).toBe(true);
+    expect(matchPermissionRule("FileOps(/opt/data/*)", "FileOps", { path: "/opt/data/item.json" }, dir)).toBe(true);
+
+    const bashRule = suggestAllowPattern("Bash", { command: "bun test packages/tools" }, dir);
+    expect(matchPermissionRule(bashRule, "Bash", { command: "bun test packages/tools" }, dir)).toBe(true);
+    const webRule = suggestAllowPattern("WebFetch", { url: "https://github.com/foo" }, dir);
+    expect(matchPermissionRule(webRule, "WebFetch", { url: "https://github.com/foo" }, dir)).toBe(true);
+    const editRule = suggestAllowPattern("Edit", { file_path: "/outside/folder/a.ts" }, dir);
+    expect(matchPermissionRule(editRule, "Edit", { file_path: "/outside/folder/a.ts" }, dir)).toBe(true);
+  });
+
+  test("deny beats allow, and allow/sessionAllow bypass ask prompts while DANGEROUS still prompts", async () => {
+    const gate = new PermissionGate("ask", ["Bash(git status:*)"], ["Bash(rm:*)"]);
+    const prompts: string[] = [];
+    ctx.permissions = gate;
+    ctx.requestApproval = async (title) => {
+      prompts.push(title);
+      return false;
+    };
+
+    const blocked = await gate.check("Bash", "destructive-exec", { command: "rm -rf /tmp/x" }, ctx);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.code).toBe("policy_blocked");
+
+    const allowed = await gate.check("Bash", "destructive-exec", { command: "git status --short" }, ctx);
+    expect(allowed.allowed).toBe(true);
+    expect(prompts).toHaveLength(0);
+
+    const dangerous = await gate.check("Bash", "destructive-exec", { command: "sudo echo hi" }, ctx);
+    expect(dangerous.allowed).toBe(false);
+    expect(prompts).toEqual(["Dangerous command"]);
+  });
+
+  test("PermissionGate check attaches ApprovalMetadata with inline diff preview for Edit and Write", async () => {
+    const gate = new PermissionGate("ask");
+    ctx.permissions = gate;
+    let capturedMeta: ApprovalMetadata | undefined;
+    ctx.requestApproval = async (_title, _detail, _integration, meta) => {
+      capturedMeta = meta;
+      return false;
+    };
+
+    const res = await gate.check("Edit", "reversible-write", {
+      file_path: "src/app.ts",
+      old_string: "const x = 1;",
+      new_string: "const x = 2;",
+    }, ctx);
+    expect(res.meta?.diffPreview).toContain("- const x = 1;");
+    expect(res.meta?.diffPreview).toContain("+ const x = 2;");
+    expect(capturedMeta?.riskLevel).toBe("reversible-write");
+    expect(capturedMeta?.suggestedPattern).toBe("Edit");
+  });
+
+  test("isPathTrusted respects workspace, trustedPaths, and /tmp", () => {
+    const outside = mkdtempSync(join(tmpdir(), "chorux-trusted-check-"));
+    try {
+      const gate = new PermissionGate("auto", [], [], { trustedPaths: [outside] });
+      expect(gate.isPathTrusted(join(dir, "a.ts"), dir)).toBe(true);
+      expect(gate.isPathTrusted(join(outside, "b.ts"), dir)).toBe(true);
+      expect(gate.isPathTrusted("/tmp/chorux-scratch.txt", dir)).toBe(true);
+      expect(gate.isPathTrusted("/etc/passwd", dir)).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("ToolRegistry.execute persists session, always, and trustPath approval decisions", async () => {
+    const persistedRules: string[] = [];
+    const persistedPaths: string[] = [];
+    const outside = mkdtempSync(join(tmpdir(), "chorux-trust-outside-"));
+    try {
+      ctx.permissions = new PermissionGate("ask", [], [], {
+        onPersistAllowRule: (rule) => persistedRules.push(rule),
+        onPersistTrustedPath: (dirPath) => persistedPaths.push(dirPath),
+      });
+
+      let prompts = 0;
+      ctx.requestApproval = async () => {
+        prompts++;
+        return { requestId: `req_${prompts}`, approved: true, decision: "session" };
+      };
+      const first = await registry.execute("Bash", { command: "echo one" }, ctx);
+      expect(first.result.isError).toBeFalsy();
+      expect(ctx.permissions.sessionAllow).toContain("Bash(echo:*)");
+      const second = await registry.execute("Bash", { command: "echo two" }, ctx);
+      expect(second.result.isError).toBeFalsy();
+      expect(prompts).toBe(1);
+
+      ctx.requestApproval = async () => ({
+        requestId: "req_always",
+        approved: true,
+        decision: "always",
+        pattern: "Bash(printf:*)",
+      });
+      const third = await registry.execute("Bash", { command: "printf ok" }, ctx);
+      expect(third.result.isError).toBeFalsy();
+      expect(persistedRules).toEqual(["Bash(printf:*)"]);
+      expect(ctx.permissions.allow).toContain("Bash(printf:*)");
+
+      ctx.permissions.mode = "auto";
+      ctx.requestApproval = async () => ({
+        requestId: "req_trust",
+        approved: true,
+        decision: "always",
+        trustPath: outside,
+      });
+      const outFile1 = join(outside, "first.txt");
+      const outFile2 = join(outside, "second.txt");
+      const w1 = await registry.execute("Write", { file_path: outFile1, content: "one\n" }, ctx);
+      expect(w1.result.isError).toBeFalsy();
+      expect(persistedPaths).toEqual([outside]);
+
+      ctx.requestApproval = async () => { throw new Error("should not prompt again for trusted folder"); };
+      const w2 = await registry.execute("Write", { file_path: outFile2, content: "two\n" }, ctx);
+      expect(w2.result.isError).toBeFalsy();
+      expect(readFileSync(outFile2, "utf8")).toBe("two\n");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform !== "darwin")("BashTool wires trustedPaths into Seatbelt and appends denial hints when blocked", async () => {
+    const trustedOutside = mkdtempSync(join(tmpdir(), "chorux-sb-trusted-"));
+    const blockedOutside = mkdtempSync(join(tmpdir(), "chorux-sb-blocked-"));
+    try {
+      ctx.permissions = new PermissionGate("auto", [], [], { trustedPaths: [trustedOutside] });
+      const allowedWrite = await registry.execute("Bash", {
+        command: `touch ${JSON.stringify(join(trustedOutside, "ok.txt"))}`,
+      }, ctx);
+      expect(allowedWrite.result.isError, allowedWrite.result.content).toBeFalsy();
+      expect(existsSync(join(trustedOutside, "ok.txt"))).toBe(true);
+
+      const deniedWrite = await registry.execute("Bash", {
+        command: `touch ${JSON.stringify(join(blockedOutside, "nope.txt"))}`,
+      }, ctx);
+      expect(deniedWrite.result.isError).toBe(true);
+      expect(deniedWrite.result.content).toContain("[Sandbox hint]");
+      expect(deniedWrite.result.metadata?.sandboxDenied).toBe(true);
+      expect(existsSync(join(blockedOutside, "nope.txt"))).toBe(false);
+    } finally {
+      rmSync(trustedOutside, { recursive: true, force: true });
+      rmSync(blockedOutside, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("BashTool sudo does not hang on /dev/tty in yolo mode", async () => {
+    ctx.permissions = new PermissionGate("yolo");
+    const res = await registry.execute("Bash", { command: "sudo echo yolo", timeout: 5_000 }, ctx);
+    expect(res.result.metadata?.timedOut).toBeFalsy();
+  }, 10_000);
 });

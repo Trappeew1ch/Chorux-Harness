@@ -1,15 +1,17 @@
 import { workCompleted, type WorkEvidence, type WorkRun } from "../../../packages/core/src/work";
 import { WorkProgress } from "./WorkProgress";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
-  Activity, AlertTriangle, ArrowLeftRight, Bot, Diff, Eye, EyeOff, GitBranch, Network, PanelLeft, PanelRight, Pause, Play, Plus, RotateCw, Target, X,
+  Activity, AlertTriangle, ArrowLeftRight, Bot, Columns2, Diff, Eye, EyeOff, FileDiff, FileText,
+  FolderTree, GitBranch, Globe2, Image, Keyboard, Maximize2, Minimize2, Network, PanelLeft, PanelRight, PanelRightClose,
+  Pause, Play, Plus, RotateCcw, RotateCw, SquareTerminal, Table2, Target, Terminal, Video, X,
 } from "lucide-react";
 import type {
   ChoruxEvent, ApprovalRequest, AskRequest, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
-  Attachment, BackgroundTask, FileView, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
+  Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
-import { api, eventSource, attachmentUrl, fetchText, fileRawUrl } from "./api";
+import { api, eventSource, attachmentUrl } from "./api";
 import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar } from "./Sidebar";
@@ -18,30 +20,56 @@ import { Composer } from "./Composer";
 import { QueueTray, type QueuedMessage } from "./QueueTray";
 import { ChatViews, rememberChat, rememberedChat } from "./chat-view";
 import { Settings, NAV_ITEMS, type SettingsSection } from "./Settings";
-import { Preview, type PreviewEntry } from "./Preview";
+import { Preview, type PreviewEntry, type PreviewSnapPayload } from "./Preview";
+import { PreviewWorkspace } from "./PreviewWorkspace";
+import { BackgroundPanel } from "./BackgroundPanel";
+import { CanvasHome } from "./CanvasHome";
+import { closePreviewTab, openPreviewTab, remoteMediaType, websiteTab, type CanvasPreviewTab, type PreviewTabs } from "./canvas-tabs";
 import { Swarm } from "./Swarm";
 import { Diffs } from "./Diffs";
 import { ContextMeter } from "./ContextMeter";
+import { FilesPanel } from "./FilesPanel";
+import { TerminalPanel } from "./TerminalPanel";
+import { ShortcutsModal } from "./ShortcutsModal";
+import { RewindModal } from "./RewindModal";
+import type { BtwState } from "./BtwPopover";
 import { PixelMark } from "./PixelMark";
-import { Markdown } from "./Markdown";
 import { failureLabel } from "./failures";
 import { baseName, classNames, timeAgo } from "./util";
 
-type RightTab = "run" | "preview" | "swarm" | "agents" | "diff" | "background" | "file" | "overview";
+type RightTab = "home" | "run" | "preview" | "files" | "terminal" | "swarm" | "agents" | "diff" | "background" | "overview";
 
 const TAB_TITLES: Record<RightTab, string> = {
-  run: "Run", preview: "Preview", swarm: "Swarm", agents: "Agents",
-  diff: "Diffs", background: "Background", file: "File", overview: "Overview",
+  home: "New Tab", run: "Run", preview: "Preview", files: "Files", terminal: "Terminal",
+  swarm: "Swarm", agents: "Agents", diff: "Review", background: "Background", overview: "New Tab",
 };
-const CANVAS_TABS: RightTab[] = ["run", "preview", "swarm", "agents", "diff", "file", "background"];
-const IMAGE_IN_CANVAS = /\.(png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i;
-const MARKDOWN_IN_CANVAS = /(^https?:\/\/)|\.(md|markdown)$/i;
+const CANVAS_TABS: RightTab[] = ["home", "run", "preview", "files", "terminal", "swarm", "agents", "diff", "background"];
+
+function previewTabTitle(tab: CanvasPreviewTab): string {
+  if (tab.kind === "site") {
+    try {
+      const url = new URL(tab.url);
+      return url.pathname === "/" ? url.host : url.host + url.pathname;
+    } catch { return tab.url; }
+  }
+  const filename = baseName(tab.path.split(/[?#]/, 1)[0]);
+  try { return decodeURIComponent(filename); } catch { return filename; }
+}
+
+function previewTabIcon(tab: CanvasPreviewTab) {
+  if (tab.kind === "site") return Globe2;
+  const path = tab.path.split(/[?#]/, 1)[0];
+  if (/\.(png|jpe?g|webp|gif|svg|avif|bmp)$/i.test(path)) return Image;
+  if (/\.(mp4|webm|mov|m4v|ogv)$/i.test(path)) return Video;
+  if (/\.(csv|tsv|xlsx)$/i.test(path)) return Table2;
+  return FileText;
+}
+const CanvasFile = lazy(() => import("./CanvasFile").then(({ CanvasFile }) => ({ default: CanvasFile })));
 
 interface CanvasView {
   open: boolean;
   tab: RightTab;
-  file: FileView | null;
-  previewUrl?: string;
+  previews: PreviewTabs;
 }
 
 
@@ -194,7 +222,10 @@ export default function App() {
   const [goal, setGoal] = useState<Goal | null>(null);
   const [swarm, setSwarm] = useState<SwarmRun | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | undefined>();
-  const [consoleEntries, setConsoleEntries] = useState<PreviewEntry[]>([]);
+  const [previews, setPreviews] = useState<PreviewTabs>({ tabs: [] });
+  const [previewConsoles, setPreviewConsoles] = useState<Record<string, PreviewEntry[]>>({});
+  const activePreview = previews.tabs.find((tab) => tab.id === previews.activeId);
+  const consoleEntries = activePreview?.kind === "site" ? previewConsoles[activePreview.url] ?? [] : [];
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunProgress | null>(null);
   const [summary, setSummary] = useState<RunSummary | null>(null);
@@ -217,7 +248,7 @@ export default function App() {
     setAttentionSession(undefined);
   }, [attentionSession, activeId, ask, approval]);
   const [notice, setNotice] = useState<{ id: number; text: string } | null>(null);
-  const [rightTab, setRightTab] = useState<RightTab>("preview");
+  const [rightTab, setRightTab] = useState<RightTab>("home");
   const [runSection, setRunSection] = useState<RunSection>();
   const [rightOpen, setRightOpen] = useState(false);
   const canvasViews = useRef(new Map<string, CanvasView>());
@@ -230,11 +261,20 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [rewindOpen, setRewindOpen] = useState(false);
+  const [rewindTarget, setRewindTarget] = useState<Checkpoint | null>(null);
+  const [rewindBusy, setRewindBusy] = useState(false);
+  const [btwState, setBtwState] = useState<BtwState | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   useEffect(() => {
     const open = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setSearchOpen((value) => !value);
+      } else if ((event.metaKey || event.ctrlKey) && event.key === "/") {
+        event.preventDefault();
+        setShortcutsOpen((value) => !value);
       }
     };
     window.addEventListener("keydown", open);
@@ -243,6 +283,10 @@ export default function App() {
   const [tabVisible, setTabVisible] = useState(true);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [background, setBackground] = useState<BackgroundTask[]>([]);
+  const runningBackground = background.filter((task) => task.status === "running");
+  const [backgroundHidden, setBackgroundHidden] = useState(() => {
+    try { return localStorage.getItem("chorux:background:hidden") === "1"; } catch { return false; }
+  });
   const [usageWindow, setUsageWindow] = useState<UsageWindow | null>(null);
   const [accounts, setAccounts] = useState<Array<{ id: string; label: string; model: string; default: boolean; todayTokens?: number; todayCostUsd?: number; resetInMs?: number | null }>>([]);
   const [checkOutput, setCheckOutput] = useState<{
@@ -256,7 +300,6 @@ export default function App() {
   const [providerDegraded, setProviderDegraded] = useState<{ from: string; to: string; message: string } | null>(null);
   const [stalledIdleMs, setStalledIdleMs] = useState<number | null>(null);
   const [worktreeProgress, setWorktreeProgress] = useState<{ jobId: string; message: string; phase: string } | null>(null);
-  const [fileView, setFileView] = useState<FileView | null>(null);
   const [messageQueue, setMessageQueue] = useState<QueuedMessage[]>([]);
   const dispatching = useRef(new Set<string>());
   const [chaptersOpen, setChaptersOpen] = useState(false);
@@ -292,7 +335,7 @@ export default function App() {
   const [splitTabs, setSplitTabs] = useState<RightTab[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("chorux:canvas-panes") ?? "[]") as RightTab[];
-      return Array.isArray(saved) ? saved.filter((tab) => CANVAS_TABS.includes(tab)).slice(0, 2) : [];
+      return Array.isArray(saved) ? saved.filter((tab) => CANVAS_TABS.includes(tab) && tab !== "home").slice(0, 2) : [];
     } catch { return []; }
   });
   const [splitMenuOpen, setSplitMenuOpen] = useState(false);
@@ -318,8 +361,11 @@ export default function App() {
   const errorBuffer = useRef<string[]>([]);
   const errorTimer = useRef<number | null>(null);
 
-  const addConsole = useCallback((level: "error" | "warn" | "log", text: string, autoQueue = false) => {
-    setConsoleEntries((prev) => [...prev.slice(-300), { id: Math.random().toString(36).slice(2), level, text, at: Date.now() }]);
+  const addConsole = useCallback((level: "error" | "warn" | "log", text: string, autoQueue = false, url = previewRef.current) => {
+    if (!url) return;
+    const entry = { id: Math.random().toString(36).slice(2), level, text, at: Date.now() };
+    const address = new URL(url).href;
+    setPreviewConsoles((prev) => ({ ...prev, [address]: [...(prev[address] ?? []).slice(-300), entry] }));
     if (!autoQueue || level !== "error") return;
     const session = activeIdRef.current;
     if (!session) return;
@@ -525,14 +571,14 @@ export default function App() {
     const owner = canvasOwner.current;
     if (owner) {
       canvasViews.current.delete(owner);
-      canvasViews.current.set(owner, { open: rightOpen, tab: rightTab, file: fileView, previewUrl });
+      canvasViews.current.set(owner, { open: rightOpen, tab: rightTab, previews });
       if (canvasViews.current.size > 32) canvasViews.current.delete(canvasViews.current.keys().next().value!);
     }
     const canvas = activeId ? canvasViews.current.get(activeId) : undefined;
     restoredCanvas.current = Boolean(canvas);
     canvasOwner.current = activeId;
     setRightOpen(canvas?.open ?? false);
-    setRightTab(canvas?.tab ?? "preview");
+    setRightTab(canvas?.tab ?? "home");
     setDetail(cached?.detail ?? null);
     setMessages(cached?.messages ?? []);
     setOlderCursor(cached?.before);
@@ -543,9 +589,13 @@ export default function App() {
     setCheckpoints(cached?.checkpoints ?? []);
     setGoal(cached?.goal ?? null);
     setSwarm(cached?.swarm ?? null);
-    setPreviewUrl(canvas?.previewUrl ?? cached?.previewUrl);
-    previewRef.current = cached?.previewUrl;
-    setConsoleEntries([]);
+    setPreviewUrl(cached?.previewUrl);
+    previewRef.current = canvas ? cached?.previewUrl : undefined;
+    setPreviews(canvas?.previews ?? { tabs: [] });
+    setPreviewConsoles({});
+    if (errorTimer.current !== null) window.clearTimeout(errorTimer.current);
+    errorTimer.current = null;
+    errorBuffer.current = [];
     setAskQueue([]);
     setApproval(null);
     setRunning(cached?.running ?? false);
@@ -564,7 +614,6 @@ export default function App() {
     setStalledIdleMs(null);
     setLoadingOlder(false);
     showHistorical(false);
-    setFileView(canvas?.file ?? null);
     setWorktreeProgress(null);
     setChaptersOpen(false);
     setLoadingSession(Boolean(activeId && !cached));
@@ -693,10 +742,20 @@ export default function App() {
         setSuggestions(next.suggestions ?? []);
         setCheckpoints(next.checkpoints);
         setGoal(next.goal);
-        if (!restoredCanvas.current || !canvasViews.current.get(id)?.previewUrl) setPreviewUrl(next.previewUrl);
-        // Only a running session pulls the canvas open for its preview: reopening
-        // a parked session must not pop a dead localhost frame over the chat.
-        if (next.previewUrl && previewRef.current !== next.previewUrl && !restoredCanvas.current && next.running) {
+        setPreviewUrl(next.previewUrl);
+        const liveUrls = new Set((next.background ?? []).filter((task) => task.status === "running" && task.port)
+          .map((task) => new URL(`http://localhost:${task.port}`).href));
+        if (next.previewUrl) liveUrls.add(new URL(next.previewUrl).href);
+        const incoming = next.previewUrl;
+        const isNew = incoming && previewRef.current !== incoming && !restoredCanvas.current;
+        setPreviews((previous) => {
+          let result = previous;
+          for (const tab of previous.tabs) {
+            if (tab.kind === "site" && tab.live && !liveUrls.has(tab.url)) result = closePreviewTab(result, tab.id);
+          }
+          return isNew && incoming ? openPreviewTab(result, websiteTab(incoming, true), next.running) : result;
+        });
+        if (isNew && next.running) {
           setRightTab("preview");
           setRightOpen(true);
         }
@@ -876,6 +935,14 @@ export default function App() {
         setDiffToken((n) => n + 1);
         void refreshDetail();
         void loadStats();
+        if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+          try {
+            const note = new Notification("Chorux finished turn", {
+              body: sessions.find((s) => s.id === activeIdRef.current)?.title || "Ready for review",
+            });
+            note.onclick = () => { window.focus(); };
+          } catch { /* ignore */ }
+        }
         break;
       case "message.start":
         if (historicalRef.current) break;
@@ -938,20 +1005,31 @@ export default function App() {
         }
         break;
       case "preview.open":
-        if (previewRef.current !== event.url) {
-          previewRef.current = event.url;
-                  }
+        if (event.live === false) { openLinkInCanvas(event.url); break; }
+        if (previewRef.current !== event.url) showWebsite(event.url, true);
+        previewRef.current = event.url;
         setPreviewUrl(event.url);
-        setRightTab("preview");
-        setRightOpen(true);
-        setPreviewNonce((n) => n + 1);
         break;
-      case "preview.close":
-        setPreviewUrl(undefined);
-        previewRef.current = undefined;
+      case "preview.close": {
+        const url = event.url ?? previewRef.current;
+        if (url) setPreviews((previous) => {
+          const tab = previous.tabs.find((item) => item.id === websiteTab(url).id);
+          return tab?.kind === "site" && tab.live ? closePreviewTab(previous, tab.id) : previous;
+        });
+        if (url === previewRef.current) {
+          setPreviewUrl(undefined);
+          previewRef.current = undefined;
+        }
+        break;
+      }
+      case "preview.file":
+        openFileInCanvas(event.path);
         break;
       case "preview.console":
-        addConsole(event.level, event.text);
+        addConsole(event.level, event.text, false, event.url);
+        break;
+      case "background.changed":
+        void refreshBackground();
         break;
       case "suggestions":
         setSuggestions(event.suggestions);
@@ -987,8 +1065,27 @@ export default function App() {
         break;
       }
       case "approval.request":
-        setApproval({ requestId: event.requestId, title: event.title, detail: event.detail, integration: event.integration });
+        setApproval({
+          requestId: event.requestId,
+          title: event.title,
+          detail: event.detail,
+          integration: event.integration,
+          toolName: event.toolName,
+          pattern: event.pattern,
+          suggestedPattern: event.suggestedPattern,
+          diffPreview: event.diffPreview,
+          riskLevel: event.riskLevel,
+          riskReasons: event.riskReasons,
+          categories: event.categories,
+          outsideWorkspace: event.outsideWorkspace,
+        });
         patchSessionLocal(activeIdRef.current, { status: "attention", unread: false });
+        if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+          try {
+            const note = new Notification("Chorux needs approval", { body: event.title });
+            note.onclick = () => { window.focus(); };
+          } catch { /* ignore */ }
+        }
         break;
       case "error":
         toast(event.message, "error");
@@ -998,6 +1095,45 @@ export default function App() {
 
   async function send(payload: { text: string; attachments: Attachment[]; effort: Effort }, sessionId = activeId) {
     if (!sessionId || sessionId !== activeIdRef.current || readySession.current !== sessionId) throw new Error("Wait for the chat to connect.");
+    const trimmed = payload.text.trim();
+    if (/^\/btw\s+([\s\S]+)$/i.test(trimmed)) {
+      const question = trimmed.replace(/^\/btw\s+/i, "").trim();
+      setBtwState({ loading: true, question });
+      try {
+        const res = await api.btw(sessionId, question);
+        setBtwState({ loading: false, question, answer: res.answer, model: res.model, durationMs: res.durationMs });
+      } catch (err) {
+        setBtwState({ loading: false, question, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+    if (/^\/rewind$/i.test(trimmed)) {
+      setRewindTarget(checkpoints[checkpoints.length - 1] ?? null);
+      setRewindOpen(true);
+      return;
+    }
+    if (/^\/mcp$/i.test(trimmed)) {
+      setSettingsSection("mcp");
+      setSettingsOpen(true);
+      return;
+    }
+    if (/^\/hooks$/i.test(trimmed)) {
+      setSettingsSection("hooks");
+      setSettingsOpen(true);
+      return;
+    }
+    if (/^\/insights(?:\s+\d+)?$/i.test(trimmed)) {
+      const daysMatch = /^\/insights\s+(\d+)$/i.exec(trimmed);
+      const report = await api.insights(daysMatch ? Number(daysMatch[1]) : 30);
+      toast(`Insights ready (${report.sessionCount} sessions · $${report.costUsd.toFixed(2)})`, "success");
+      if (report.htmlReportPath) {
+        openFileInCanvas(report.htmlReportPath);
+      }
+      return;
+    }
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      void Notification.requestPermission().catch(() => undefined);
+    }
     // Ultracode is a one-shot action for this message only. The session's
     // reasoning level stays normal, so a follow-up like "не понял" is a chat
     // message instead of another fleet.
@@ -1178,10 +1314,16 @@ export default function App() {
     }
   }
 
+  const backgroundRequest = useRef(0);
+
   async function refreshBackground() {
     const id = activeIdRef.current;
     if (!id) return;
-    try { setBackground((await api.backgroundTasks(id)).tasks); } catch { /* ignore */ }
+    const request = ++backgroundRequest.current;
+    try {
+      const { tasks } = await api.backgroundTasks(id);
+      if (request === backgroundRequest.current && activeIdRef.current === id) setBackground(tasks);
+    } catch { /* the session snapshot will reconcile the list */ }
   }
 
   async function restartBackground(command: string) {
@@ -1189,76 +1331,102 @@ export default function App() {
     if (!id) return;
     try {
       await api.backgroundStart(id, command);
-      await refreshBackground();
-          } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
+      if (activeIdRef.current === id) await refreshBackground();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
     }
   }
 
-  async function openFileInCanvas(path: string) {
-    const sessionId = activeIdRef.current;
-    try {
-      const view = await api.file(path, sessionId);
-      if (activeIdRef.current !== sessionId) return;
-      setFileView(view);
-      setRightTab("file");
-      setRightOpen(true);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
-    }
+  function showPreview(tab: CanvasPreviewTab) {
+    setPreviews((previous) => openPreviewTab(previous, tab));
+    setRightTab("preview");
+    setSplitTabs((previous) => previous.filter((pane) => pane !== "preview"));
+    setRightOpen(true);
   }
 
-  /**
-   * A fetched markdown link (GitHub raw and friends) is shown as a document:
-   * in a preview frame those sites refuse embedding and the canvas stays blank.
-   */
-  async function openRemoteInCanvas(url: string) {
-    try {
-      const doc = await fetchText(url);
-      setFileView({ path: doc.url, size: doc.content.length, content: doc.content, truncated: doc.truncated });
-      setRightTab("file");
-      setRightOpen(true);
-    } catch {
-      setPreviewUrl(url);
-      setPreviewNonce((n) => n + 1);
-      setRightTab("preview");
-      setRightOpen(true);
+  function closeCanvasPreviewTab(tabId: string) {
+    setPreviews((previous) => {
+      const next = closePreviewTab(previous, tabId);
+      if (next.tabs.length === 0 && rightTab === "preview") setRightTab("home");
+      return next;
+    });
+  }
+
+  function navigatePreviewTab(tabId: string, url: string) {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return; }
+    if (!["http:", "https:"].includes(parsed.protocol)) return;
+    setPreviews((previous) => ({
+      ...previous,
+      tabs: previous.tabs.map((item) => item.id === tabId && item.kind === "site"
+        ? { ...item, url: parsed.href, live: false }
+        : item),
+    }));
+  }
+
+  function showWebsite(url: string, live?: boolean) {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return; }
+    if (!["http:", "https:"].includes(parsed.protocol)) return;
+    showPreview(websiteTab(parsed.href, live));
+  }
+
+  function openFileInCanvas(path: string, mediaType?: string) {
+    const remote = /^https?:\/\//i.test(path);
+    if (/^file:\/\//i.test(path)) {
+      try {
+        const file = new URL(path);
+        if (file.hostname && file.hostname !== "localhost") return;
+        path = decodeURIComponent(file.pathname);
+      } catch { return; }
     }
+    showPreview({ id: `file:${path}`, kind: "file", path, remote, mediaType });
   }
 
   const openLinkInCanvas = useCallback((href: string) => {
-    // A link the agent wrote to a workspace file must open as a file. Routed
-    // through the web preview it becomes a localhost frame that reports
-    // "nothing available", which is exactly how opened files broke.
-    const cleaned = href.replace(/^file:\/\//, "");
-    const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(cleaned);
+    const cleaned = href.trim();
     if (/^https?:\/\//i.test(cleaned)) {
-      if (/\.(md|markdown|txt|log)(\?|#|$)/i.test(cleaned) || /^raw\.githubusercontent\.com$/i.test(new URL(cleaned).hostname)) {
-        void openRemoteInCanvas(cleaned);
-        return;
-      }
-      setPreviewUrl(cleaned);
-      setPreviewNonce((n) => n + 1);
-      setRightTab("preview");
-      setRightOpen(true);
+      let url: URL;
+      try { url = new URL(cleaned); } catch { return; }
+      const rawHost = /^(raw\.githubusercontent\.com|gist\.githubusercontent\.com)$/.test(url.hostname);
+      if (remoteMediaType(url.pathname) || /\.(docx|xlsx)$/i.test(url.pathname) || rawHost || (url.hostname === "github.com" && /\.(md|markdown|txt|log)$/i.test(url.pathname))) {
+        openFileInCanvas(url.href);
+      } else showWebsite(url.href);
       return;
     }
-    if (hasScheme) {
-      window.open(cleaned, "_blank", "noopener");
+    if (/^(localhost|127\.0\.0\.1):\d+(?:[/?#]|$)/i.test(cleaned)) { showWebsite(`http://${cleaned}`); return; }
+    if (/^file:\/\//i.test(cleaned)) {
+      try {
+        const file = new URL(cleaned);
+        if (!file.hostname || file.hostname === "localhost") openFileInCanvas(decodeURIComponent(file.pathname));
+      } catch { /* invalid file URL */ }
       return;
     }
-    void openFileInCanvas(cleaned.replace(/^\.\/(\s|$)/, "").replace(/^\//, ""));
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(cleaned) && cleaned) {
+      try { openFileInCanvas(decodeURIComponent(cleaned)); } catch { openFileInCanvas(cleaned); }
+    }
+  }, []);
+
+  const readBackgroundLog = useCallback((taskId: string) => {
+    const id = activeIdRef.current;
+    return id ? api.backgroundLog(id, taskId).then((result) => result.log) : Promise.resolve("");
   }, []);
 
   async function stopBackgroundTask(taskId: string) {
-    if (!activeId) return;
+    const id = activeIdRef.current;
+    if (!id) return;
     try {
-      await api.backgroundStop(activeId, taskId);
-      const res = await api.backgroundTasks(activeId);
-      setBackground(res.tasks);
-          } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
+      await api.backgroundStop(id, taskId);
+      if (activeIdRef.current === id) await refreshBackground();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
     }
+  }
+
+  function toggleBackgroundInChat() {
+    const hidden = !backgroundHidden;
+    setBackgroundHidden(hidden);
+    try { localStorage.setItem("chorux:background:hidden", hidden ? "1" : "0"); } catch { /* optional persistence */ }
   }
 
   async function pinMessage(messageId: string, pinned: boolean) {
@@ -1302,7 +1470,11 @@ export default function App() {
   }
 
   async function deleteSession(id: string) {
-    if (!window.confirm("Delete this session and its history? Files on disk are untouched.")) return;
+    setConfirmDeleteId(id);
+  }
+
+  async function confirmDeleteSession(id: string) {
+    setConfirmDeleteId(null);
     try {
       await api.deleteSession(id);
       const remaining = sessions.filter((s) => s.id !== id);
@@ -1338,6 +1510,22 @@ export default function App() {
     }
   }
 
+  async function decideApprovalRich(
+    request: ApprovalRequest,
+    decision: "deny" | "once" | "session" | "always",
+    opts?: { pattern?: string; trustPath?: string },
+  ) {
+    if (!activeId) return;
+    setApproval(null);
+    try {
+      await api.approve(activeId, request.requestId, decision, opts);
+      if (decision === "session") toast(`Allowed for session${opts?.pattern ? `: ${opts.pattern}` : ""}`, "info");
+      else if (decision === "always") toast(opts?.trustPath ? `Trusted folder: ${opts.trustPath}` : `Saved rule: ${opts?.pattern ?? request.title}`, "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+
   async function sendReviewNotes(items: Array<{ file: string; lineLabel: string; quote: string; comment: string }>) {
     if (!items.length) return;
     if (readySession.current !== activeId) throw new Error("Wait for the chat to connect.");
@@ -1352,12 +1540,24 @@ export default function App() {
   }
 
   async function restore(checkpoint: Checkpoint) {
-    if (!window.confirm(`Restore "${checkpoint.label}"? Files changed after this snapshot will be rolled back.`)) return;
+    setRewindTarget(checkpoint);
+    setRewindOpen(true);
+  }
+
+  async function executeRewind(checkpointId: string, scope: "both" | "code" | "chat") {
+    if (!activeId) return;
+    setRewindBusy(true);
     try {
-      await api.restore(checkpoint.id);
+      const res = await api.rewind(activeId, { checkpointId, scope });
+      setRewindOpen(false);
       setDiffToken((n) => n + 1);
+      refreshTranscript.current();
+      void refreshDetail();
+      toast(res.result || "Rewind complete", "success");
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setRewindBusy(false);
     }
   }
 
@@ -1432,14 +1632,35 @@ export default function App() {
     setSettingsOpen(true);
   }
 
+  const recentFiles = useMemo(() => {
+    const seen = new Set<string>();
+    const add = (p?: unknown) => {
+      if (typeof p !== "string") return;
+      const trimmed = p.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+    };
+    for (const f of work?.files ?? []) add(f);
+    for (let i = messages.length - 1; i >= 0 && seen.size < 12; i--) {
+      for (const p of [...messages[i].parts].reverse()) {
+        if (p.type !== "tool_call" || !p.input || typeof p.input !== "object") continue;
+        const input = p.input as { file_path?: unknown; notebook_path?: unknown; path?: unknown };
+        add(input.file_path ?? input.notebook_path ?? input.path);
+      }
+    }
+    return [...seen];
+  }, [work, messages]);
+
   /** Whether a canvas section has anything to show right now. */
   function tabHasContent(tab: RightTab): boolean {
     switch (tab) {
+      case "home": return true;
       case "run": return Boolean(work || summary);
-      case "preview": return Boolean(previewUrl || consoleEntries.length);
+      case "preview": return previews.tabs.length > 0;
+      case "files": return Boolean(activeId);
+      case "terminal": return Boolean(activeId);
       case "swarm": return Boolean(swarm);
       case "agents": return relatedUnique.length > 0;
-      case "file": return Boolean(fileView);
       case "diff":
       case "background":
       case "overview": return true;
@@ -1448,13 +1669,13 @@ export default function App() {
 
   /**
    * A tab with nothing in it must never open: the canvas would be a blank room.
-   * Fall back to the richest section that has content, and to the overview when
-   * nothing else does — an opened canvas always carries information.
+   * Fall back to the launcher/home when nothing else is active.
    */
   function informativeTab(tab: RightTab): RightTab {
+    if (tab === "overview") return "home";
     if (tabHasContent(tab)) return tab;
-    const fallback: RightTab[] = ["run", "file", "diff", "background", "agents", "swarm", "preview"];
-    return fallback.find((candidate) => tabHasContent(candidate)) ?? "overview";
+    const fallback: RightTab[] = ["home", "run", "diff", "background", "agents", "swarm", "preview"];
+    return fallback.find((candidate) => tabHasContent(candidate)) ?? "home";
   }
 
   function selectTab(tab: RightTab) {
@@ -1462,37 +1683,46 @@ export default function App() {
     setRightOpen(true);
   }
 
-  /** Always informational: what the opened canvas falls back to. */
-  function renderOverview(emptyTab: RightTab | null): ReactNode {
-    const session = detail?.session;
+  function renderCanvasHome(): ReactNode {
     return (
-      <div className="canvas-overview">
-        {emptyTab && emptyTab !== "overview" && (
-          <p className="ov-note">Nothing in {TAB_TITLES[emptyTab]} yet — showing the session overview.</p>
-        )}
-        <div className="ov-grid">
-          <span>State</span><b>{running ? "working" : session ? (session.status ?? "idle") : "—"}</b>
-          <span>Model</span><b className="ov-url">{session?.model ?? "—"}</b>
-          <span>Messages</span><b>{messages.length}</b>
-          <span>Checkpoints</span><b>{checkpoints.length}</b>
-          <span>Subagents</span><b>{relatedUnique.length}</b>
-          <span>Background</span><b>{background.length}</b>
-          {goal && (<><span>Goal</span><b>{goal.state}</b></>)}
-          {previewUrl && (<><span>Preview</span><b className="ov-url">{previewUrl}</b></>)}
-          {fileView && (<><span>File</span><b className="ov-url">{fileView.path}</b></>)}
-        </div>
-        <div className="ov-actions">
-          {CANVAS_TABS.filter((tab) => tab !== emptyTab && tabHasContent(tab)).map((tab) => (
-            <button key={tab} className="ghost-mini" onClick={() => selectTab(tab)}>Open {TAB_TITLES[tab]}</button>
-          ))}
-        </div>
-      </div>
+      <CanvasHome
+        sessionId={activeId}
+        cwd={detail?.session.cwd}
+        background={background}
+        recentFiles={recentFiles}
+        skills={activeExtensions?.skills}
+        commands={activeExtensions?.commands}
+        hasRun={Boolean(work || summary)}
+        hasSwarm={Boolean(swarm)}
+        hasAgents={relatedUnique.length > 0}
+        canSplit={splitCandidates.length > 0 && splitTabs.length < 2}
+        onOpenUrl={(url) => openLinkInCanvas(url)}
+        onOpenFile={(path) => openFileInCanvas(path)}
+        onOpenReview={() => selectTab("diff")}
+        onOpenBackground={() => { void refreshBackground(); selectTab("background"); }}
+        onOpenRun={() => inspectRun()}
+        onOpenSwarm={() => selectTab("swarm")}
+        onOpenAgents={() => selectTab("agents")}
+        onStartCommand={restartBackground}
+        onAskSideQuestion={activeId ? async (question) => {
+          await send({ text: `/advisor ${question}`, attachments: [], effort });
+        } : undefined}
+        onOpenPlugins={() => openSettings("plugins")}
+        onOpenSettings={() => openSettings("general")}
+        onAddSplit={() => {
+          const next = splitCandidates[0];
+          if (next) setSplitTabs((prev) => [...prev, next].slice(0, 2));
+        }}
+      />
     );
   }
 
   /** The content of one canvas section, or null when it has nothing. */
   function renderTabBody(tab: RightTab): ReactNode {
     switch (tab) {
+      case "home":
+      case "overview":
+        return renderCanvasHome();
       case "run": {
         if (!work && !summary) return null;
         // The review shows everything at once: result, live work, model routes.
@@ -1512,19 +1742,41 @@ export default function App() {
         );
       }
       case "preview":
+        if (!previews.tabs.length) return null;
+        return <PreviewWorkspace key={activeId} state={previews} hideTabBar onOpen={openLinkInCanvas}
+          onActivate={(id) => setPreviews((previous) => ({ ...previous, activeId: id }))}
+          onClose={closeCanvasPreviewTab}
+          render={(tab, selected) => tab.kind === "file"
+            ? <Suspense fallback={<p className="canvas-empty">Loading preview…</p>}>
+              <CanvasFile tab={tab} sessionId={activeId} onLink={openLinkInCanvas} />
+            </Suspense>
+            : <Preview
+              url={tab.url}
+              active={selected}
+              previewOrigin={config?.previewOrigin}
+              reloadToken={tab.live ? previewNonce : undefined}
+              entries={previewConsoles[tab.url] ?? []}
+              onConsole={(level, text) => addConsole(level, text, selected && tab.live, tab.url)}
+              onClear={() => setPreviewConsoles((previous) => ({ ...previous, [tab.url]: [] }))}
+              onInspect={setInspectContext}
+              onSendErrors={() => void sendPreviewErrors()}
+              onNavigate={(nextUrl) => navigatePreviewTab(tab.id, nextUrl)}
+              onSendToChat={(snap: PreviewSnapPayload) => {
+                if (!activeId) return;
+                void send({ text: snap.summary, attachments: [], effort: composerEffort });
+              }}
+            />} />;
+      case "files":
         return (
-          <Preview
-            url={previewUrl}
-            previewOrigin={config?.previewOrigin}
-            reloadToken={previewNonce}
-            entries={consoleEntries}
-            onConsole={(level, text) => addConsole(level, text, true)}
-            onClear={() => setConsoleEntries([])}
-            onInspect={(ctx) => setInspectContext(ctx)}
-            onSendErrors={() => void sendPreviewErrors()}
-            onClose={() => setRightOpen(false)}
+          <FilesPanel
+            key={activeId}
+            sessionId={activeId}
+            cwd={detail?.session.cwd}
+            onSelectFile={(path) => openFileInCanvas(path)}
           />
         );
+      case "terminal":
+        return <TerminalPanel key={activeId} sessionId={activeId} cwd={detail?.session.cwd} />;
       case "swarm":
         return swarm
           ? <Swarm run={swarm} sessionId={activeId} onChanged={() => void refreshDetail()} onClose={() => setRightOpen(false)} />
@@ -1540,72 +1792,10 @@ export default function App() {
             ))}
           </div>
         ) : null;
-      case "file":
-        return fileView ? (
-          <div className="file-panel">
-            <div className="file-head">
-              <span className="file-path" title={fileView.path}>{fileView.path}</span>
-              <button className="ghost-mini" onClick={() => { void navigator.clipboard.writeText(fileView.path).catch(() => undefined); }}>Copy path</button>
-              <button
-                className="ghost-mini"
-                disabled={Boolean(fileView.tooLarge)}
-                onClick={async () => {
-                  try { await navigator.clipboard.writeText(fileView.content ?? ""); }
-                  catch { toast("Nothing to copy.", "error"); }
-                }}
-              >
-                Copy content
-              </button>
-              <button className="ghost-mini" onClick={() => { void api.reveal(fileView.path).catch((err) => toast(err instanceof Error ? err.message : String(err), "error")); }}>
-                Finder
-              </button>
-              <button className="canvas-close" onClick={() => { setFileView(null); setRightOpen(false); }} title="Close file"><X size={13} /></button>
-            </div>
-            {fileView.tooLarge ? (
-              <p className="canvas-empty">File is too large to preview (over 4 MB). Use Copy path / Finder to open it in an editor.</p>
-            ) : IMAGE_IN_CANVAS.test(fileView.path) ? (
-              <div className="file-image-wrap">
-                <img className="file-image" src={fileRawUrl(fileView.path, activeId)} alt={fileView.path} />
-              </div>
-            ) : MARKDOWN_IN_CANVAS.test(fileView.path) ? (
-              <div className="file-doc">
-                <Markdown text={fileView.content ?? ""} onLink={openLinkInCanvas} />
-                {fileView.truncated && <p className="canvas-empty">[document truncated — open the source for the rest]</p>}
-              </div>
-            ) : (
-              <pre className="file-body">
-                {fileView.isBinary ? "Binary file — nothing to preview as text." : fileView.content}
-                {fileView.truncated ? "\n\n[preview truncated at 200K chars — use Finder to open the full file]" : ""}
-              </pre>
-            )}
-          </div>
-        ) : null;
       case "background":
-        return (
-          <div className="bg-panel">
-            {background.length === 0 ? (
-              <p className="canvas-empty">No background processes in this session.</p>
-            ) : background.map((task) => (
-              <div className="bg-panel-row" key={task.id}>
-                <div className="bg-panel-main">
-                  <span className={classNames("background-dot", task.status)} />
-                  <div>
-                    <b>{task.command}</b>
-                    <span>{task.status}{task.port ? ` · :${task.port}` : ""} · {timeAgo(task.startedAt)}</span>
-                  </div>
-                </div>
-                <div className="bg-panel-actions">
-                  {task.status === "running" && (
-                    <button className="ghost-mini" onClick={() => void stopBackgroundTask(task.id)}>Stop</button>
-                  )}
-                  {task.status !== "running" && (
-                    <button className="ghost-mini" onClick={() => void restartBackground(task.command)}>Restart</button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        );
+        return <BackgroundPanel key={activeId} tasks={background} hiddenInChat={backgroundHidden}
+          onToggleChat={toggleBackgroundInChat} onLog={readBackgroundLog}
+          onStop={stopBackgroundTask} onRestart={restartBackground} />;
       case "diff":
         return (
           <Diffs
@@ -1619,13 +1809,11 @@ export default function App() {
             onToast={toast}
           />
         );
-      case "overview":
-        return renderOverview(rightTab);
     }
   }
 
-  const effectiveTab: RightTab = tabHasContent(rightTab) ? rightTab : "overview";
-  const splitCandidates = CANVAS_TABS.filter((tab) => tabHasContent(tab) && tab !== effectiveTab && !splitTabs.includes(tab));
+  const effectiveTab: RightTab = tabHasContent(rightTab) ? rightTab : "home";
+  const splitCandidates = CANVAS_TABS.filter((tab) => tab !== "home" && tabHasContent(tab) && tab !== effectiveTab && !splitTabs.includes(tab));
 
   function openCanvas(tab: RightTab) {
     setSettingsOpen(false);
@@ -1642,7 +1830,7 @@ export default function App() {
     { id: "new", title: "New chat", description: "Start a new session", kind: "action", run: () => {
       setSettingsOpen(false); void createSession();
     } },
-    { id: "preview", title: "Open Canvas", description: "Live preview", kind: "action", run: () => openCanvas("preview") },
+    { id: "preview", title: "Open Canvas", description: "Launcher & preview", kind: "action", run: () => openCanvas("home") },
     { id: "diff", title: "Open changes", description: "Canvas diff", kind: "action", run: () => openCanvas("diff") },
     ...(running ? [{ id: "stop", title: "Stop agent", description: "Stop the active run", kind: "action" as const, run: stopActiveRun }] : []),
     ...(work && !running && !workCompleted(work.state) ? [{ id: "resume", title: "Resume work", description: "Continue the saved plan",
@@ -1707,7 +1895,8 @@ export default function App() {
             <div>
               <b>{summary.failure ? failureLabel(summary.failure) : "Provider error"}</b>
               <span>
-                {summary.retryCount > 0
+                {summary.failure?.code === "connection_refused" ? "Check the provider endpoint or local proxy."
+                  : summary.retryCount > 0
                   ? `Failed after ${summary.retryCount} ${summary.retryCount === 1 ? "retry" : "retries"}`
                   : "The model request could not complete"}
               </span>
@@ -1950,6 +2139,7 @@ export default function App() {
               {!isSubagent && detail?.context && (
                 <ContextMeter
                   key={activeId}
+                  sessionId={activeId}
                   context={detail.context}
                   running={running}
                   usageWindow={usageWindow}
@@ -1968,9 +2158,24 @@ export default function App() {
                       }
                     })();
                   }}
+                  onPruneOutputs={async () => {
+                    if (!activeId) return;
+                    const res = await api.pruneContext(activeId);
+                    toast(`Pruned ${res.pruned} bulky tool outputs`, "success");
+                    void refreshDetail();
+                  }}
                   onCompact={() => void send({ text: "/compact", attachments: [], effort })}
                 />
               )}
+              <button
+                type="button"
+                className="icon-btn"
+                title="Keyboard shortcuts (⌘/)"
+                aria-label="Keyboard shortcuts"
+                onClick={() => setShortcutsOpen(true)}
+              >
+                <Keyboard size={14} />
+              </button>
               <button className={classNames("canvas-btn", rightOpen && "active")} onClick={() => setRightOpen((v) => !v)}>
                 <PanelRight size={14} /> Canvas
               </button>
@@ -2009,7 +2214,9 @@ export default function App() {
             stats={stats}
             ask={ask}
             approval={approval}
-            background={background}
+            backgroundCount={backgroundHidden ? 0 : runningBackground.length}
+            onOpenBackground={() => { void refreshBackground(); selectTab("background"); }}
+            onHideBackground={toggleBackgroundInChat}
             fleet={swarm}
             work={!loadingSession && !historical ? work : null}
             progress={progress}
@@ -2024,13 +2231,15 @@ export default function App() {
             providerDegraded={providerDegraded}
             stalledIdleMs={stalledIdleMs}
             onOpenSwarm={() => { setRightTab("swarm"); setRightOpen(true); }}
-            onBackgroundLog={(taskId) => api.backgroundLog(activeId ?? "", taskId).then((r) => r.log)}
-            onBackgroundStop={(taskId) => stopBackgroundTask(taskId)}
             onAnswer={(request, answers) => void answer(request, answers)}
             onApproval={(request, approved) => void decideApproval(request, approved)}
+            onApprovalDecision={(request, decision, opts) => void decideApprovalRich(request, decision, opts)}
+            plan={detail?.plan as { title?: string; steps?: Array<{ title?: string; content?: string; status?: "pending" | "in_progress" | "done" | "completed" | "skipped" | "failed" }>; approved?: boolean } | null | undefined}
+            btw={btwState}
+            onDismissBtw={() => setBtwState(null)}
             onSuggestion={(s) => { if (!syncingSession) void onSuggestion(s).catch(() => undefined); }}
             onRestore={(c) => void restore(c)}
-            onOpenFile={(path) => { void openFileInCanvas(path); }}
+            onOpenFile={openFileInCanvas}
             onOpenLink={openLinkInCanvas}
             onEditUserMessage={(messageId, text) => void editUserMessage(messageId, text)}
             onForkAt={(messageId) => void forkAtMessage(messageId)}
@@ -2065,59 +2274,183 @@ export default function App() {
                 try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* noop */ }
               }}
             />
-<div className="canvas-tabs">
-              <nav className="canvas-tab-list" aria-label="Canvas views">
-                {(work || summary) && (
-                  <button className={classNames(effectiveTab === "run" && "active")} aria-pressed={effectiveTab === "run"} onClick={() => inspectRun()}>
-                    <Target size={13} /> Run
-                  </button>
-                )}
-                <button className={classNames(effectiveTab === "preview" && "active")} aria-pressed={effectiveTab === "preview"} onClick={() => selectTab("preview")}>
-                  <Activity size={13} /> Preview
+            <header className="canvas-header">
+              <nav className="canvas-strip" aria-label="Canvas tabs">
+                <button
+                  type="button"
+                  className={classNames("canvas-strip-tab", effectiveTab === "diff" && "active")}
+                  aria-pressed={effectiveTab === "diff"}
+                  onClick={() => selectTab("diff")}
+                >
+                  <FileDiff size={13} />
+                  <span>Review</span>
                 </button>
-                {swarm && (
-                  <button className={classNames(effectiveTab === "swarm" && "active")} aria-pressed={effectiveTab === "swarm"} onClick={() => selectTab("swarm")}>
-                    <Network size={13} /> Swarm <span className="tab-count">{swarm.workers.length}</span>
+
+                <button
+                  type="button"
+                  className={classNames("canvas-strip-tab", effectiveTab === "files" && "active")}
+                  aria-pressed={effectiveTab === "files"}
+                  onClick={() => selectTab("files")}
+                >
+                  <FolderTree size={13} />
+                  <span>Files</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={classNames("canvas-strip-tab", effectiveTab === "terminal" && "active")}
+                  aria-pressed={effectiveTab === "terminal"}
+                  onClick={() => selectTab("terminal")}
+                >
+                  <Terminal size={13} />
+                  <span>Terminal</span>
+                </button>
+
+                {previews.tabs.map((tab) => {
+                  const title = previewTabTitle(tab);
+                  const Icon = previewTabIcon(tab);
+                  const selected = effectiveTab === "preview" && tab.id === previews.activeId;
+                  return (
+                    <div
+                      key={tab.id}
+                      className={classNames("canvas-strip-tab", "closable", selected && "active")}
+                      title={tab.kind === "site" ? tab.url : tab.path}
+                    >
+                      <button
+                        type="button"
+                        className="canvas-strip-tab-main"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setPreviews((prev) => ({ ...prev, activeId: tab.id }));
+                          selectTab("preview");
+                        }}
+                      >
+                        <Icon size={13} />
+                        <span>{title}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="canvas-strip-close"
+                        title={`Close ${title}`}
+                        aria-label={`Close ${title}`}
+                        onClick={() => closeCanvasPreviewTab(tab.id)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {(background.length > 0 || effectiveTab === "background") && (
+                  <button
+                    type="button"
+                    className={classNames("canvas-strip-tab", effectiveTab === "background" && "active")}
+                    aria-pressed={effectiveTab === "background"}
+                    onClick={() => { void refreshBackground(); selectTab("background"); }}
+                  >
+                    <SquareTerminal size={13} />
+                    <span>Background</span>
+                    {runningBackground.length > 0 && <span className="tab-count">{runningBackground.length}</span>}
                   </button>
                 )}
+
+                {(work || summary) && (
+                  <button
+                    type="button"
+                    className={classNames("canvas-strip-tab", effectiveTab === "run" && "active")}
+                    aria-pressed={effectiveTab === "run"}
+                    onClick={() => inspectRun()}
+                  >
+                    <Target size={13} />
+                    <span>Run</span>
+                  </button>
+                )}
+
+                {swarm && (
+                  <button
+                    type="button"
+                    className={classNames("canvas-strip-tab", effectiveTab === "swarm" && "active")}
+                    aria-pressed={effectiveTab === "swarm"}
+                    onClick={() => selectTab("swarm")}
+                  >
+                    <Network size={13} />
+                    <span>Swarm</span>
+                    <span className="tab-count">{swarm.workers.length}</span>
+                  </button>
+                )}
+
                 {relatedUnique.length > 0 && (
-                  <button className={classNames(effectiveTab === "agents" && "active")} aria-pressed={effectiveTab === "agents"} onClick={() => selectTab("agents")}>
-                    <Bot size={13} /> Agents <span className="tab-count">{relatedUnique.length}</span>
+                  <button
+                    type="button"
+                    className={classNames("canvas-strip-tab", effectiveTab === "agents" && "active")}
+                    aria-pressed={effectiveTab === "agents"}
+                    onClick={() => selectTab("agents")}
+                  >
+                    <Bot size={13} />
+                    <span>Agents</span>
+                    <span className="tab-count">{relatedUnique.length}</span>
                     {swarm?.workers.some((worker) => worker.unread) && <span className="agents-unread-dot" title="Worker status needs review" />}
                   </button>
                 )}
-                <button className={classNames(effectiveTab === "diff" && "active")} aria-pressed={effectiveTab === "diff"} onClick={() => selectTab("diff")}>
-                  <Diff size={13} /> Diffs
-                </button>
-                {fileView && (
-                  <button className={classNames(effectiveTab === "file" && "active")} aria-pressed={effectiveTab === "file"} onClick={() => selectTab("file")}>
-                    File
-                  </button>
-                )}
-                <button className={classNames(effectiveTab === "background" && "active")} aria-pressed={effectiveTab === "background"} onClick={() => { void refreshBackground(); selectTab("background"); }}>
-                  Background {background.filter((t) => t.status === "running").length ? <span className="tab-count">{background.filter((t) => t.status === "running").length}</span> : null}
+
+                <button
+                  type="button"
+                  className={classNames("canvas-strip-add", effectiveTab === "home" && "active")}
+                  title="New Canvas tab"
+                  aria-label="New Canvas tab"
+                  onClick={() => selectTab("home")}
+                >
+                  <Plus size={14} />
                 </button>
               </nav>
-              {splitCandidates.length > 0 && splitTabs.length < 2 && (
-                <div className="canvas-split">
-                  <button className="icon-btn" title="Add a section to this window" aria-label="Add section" onClick={() => setSplitMenuOpen((v) => !v)}><Plus size={13} /></button>
-                  {splitMenuOpen && (
-                    <div className="split-menu-pop" role="menu">
-                      {splitCandidates.map((tab) => (
-                        <button key={tab} role="menuitem" onClick={() => { setSplitTabs((prev) => [...prev, tab].slice(0, 2)); setSplitMenuOpen(false); }}>
-                          Add {TAB_TITLES[tab]}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-              <button className="canvas-close" onClick={() => setRightOpen(false)} title="Close canvas"><X size={13} /></button>
-            </div>
+
+              <div className="canvas-header-actions">
+                {splitCandidates.length > 0 && splitTabs.length < 2 && (
+                  <div className="canvas-split">
+                    <button
+                      type="button"
+                      className={classNames("icon-btn", splitMenuOpen && "active")}
+                      title="Split pane"
+                      aria-label="Add split pane"
+                      onClick={() => setSplitMenuOpen((v) => !v)}
+                    >
+                      <Columns2 size={13} />
+                    </button>
+                    {splitMenuOpen && (
+                      <div className="split-menu-pop" role="menu">
+                        {splitCandidates.map((tab) => (
+                          <button key={tab} role="menuitem" onClick={() => { setSplitTabs((prev) => [...prev, tab].slice(0, 2)); setSplitMenuOpen(false); }}>
+                            Split {TAB_TITLES[tab]}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={canvasWidth >= 700 ? "Restore width" : "Expand Canvas"}
+                  aria-label={canvasWidth >= 700 ? "Restore width" : "Expand Canvas"}
+                  onClick={() => setCanvasWidth((w) => (w >= 700 ? 480 : Math.min(860, Math.round(window.innerWidth * 0.54))))}
+                >
+                  {canvasWidth >= 700 ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setRightOpen(false)}
+                  title="Close canvas"
+                  aria-label="Close canvas"
+                >
+                  <PanelRightClose size={14} />
+                </button>
+              </div>
+            </header>
             <div className={classNames("canvas-body", splitTabs.length > 0 && "split")}>
               <section className="canvas-pane" aria-label={TAB_TITLES[effectiveTab]}>
-                {splitTabs.length > 0 && <div className="pane-head"><span>{TAB_TITLES[effectiveTab]}</span></div>}
-                {renderTabBody(effectiveTab) ?? renderOverview(effectiveTab)}
+                {splitTabs.length > 0 && effectiveTab !== "home" && <div className="pane-head"><span>{TAB_TITLES[effectiveTab]}</span></div>}
+                {renderTabBody(effectiveTab) ?? renderCanvasHome()}
               </section>
               {splitTabs.map((tab) => (
                 <section className="canvas-pane" key={tab} aria-label={TAB_TITLES[tab]}>
@@ -2125,7 +2458,7 @@ export default function App() {
                     <span>{TAB_TITLES[tab]}</span>
                     <button className="ghost-mini" title="Remove section" onClick={() => setSplitTabs((prev) => prev.filter((x) => x !== tab))}><X size={11} /></button>
                   </div>
-                  {renderTabBody(tab) ?? renderOverview(tab)}
+                  {renderTabBody(tab) ?? renderCanvasHome()}
                 </section>
               ))}
             </div>
@@ -2136,6 +2469,32 @@ export default function App() {
       )}
 
       {!tabVisible && <div className="hidden-note">Chorux keeps working while this tab is hidden.</div>}
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <RewindModal
+        open={rewindOpen}
+        checkpoints={checkpoints}
+        initialCheckpoint={rewindTarget}
+        busy={rewindBusy}
+        onClose={() => setRewindOpen(false)}
+        onRewind={executeRewind}
+      />
+      {confirmDeleteId && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm session delete" onClick={() => setConfirmDeleteId(null)}>
+          <div className="shortcuts-modal" style={{ maxWidth: 380 }} onClick={(e) => e.stopPropagation()}>
+            <div className="shortcuts-head">
+              <span>Delete session?</span>
+              <button type="button" className="icon-btn" onClick={() => setConfirmDeleteId(null)}><X size={14} /></button>
+            </div>
+            <p style={{ margin: "12px 0", fontSize: 12.5, color: "var(--muted)" }}>
+              Delete this session and its chat history? Your files on disk remain untouched.
+            </p>
+            <div className="rewind-footer">
+              <button type="button" className="ghost" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
+              <button type="button" className="primary" onClick={() => void confirmDeleteSession(confirmDeleteId)}>Delete</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

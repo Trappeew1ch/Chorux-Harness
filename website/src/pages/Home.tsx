@@ -17,7 +17,7 @@ const COPY = {
     title: "От задачи до", titleEnd: "проверенного кода.",
     sub: "Chorux — десктопный харнес со своим движком. Он ведёт план, распределяет работу между моделями и показывает, чем проверена каждая правка.",
     install: "Установить Chorux", source: "Смотреть исходники", benchmarks: "Перейти к замерам",
-    heroAlt: "Рабочее окно Chorux с планом, результатом проверки и маршрутом модели",
+    heroAlt: "Чат Chorux с открытым исходником в Canvas",
     proofLabel: "Интерфейс Chorux · тестовый проект",
     models: "Твои модели. Один рабочий процесс.",
     modelNote: "Подключай привычного провайдера или локальный Ollama. Набор моделей и инструментов зависит от подключения.",
@@ -31,14 +31,14 @@ const COPY = {
     light: "Рантайм", lightTitle: "Лёгкий рантайм на Bun.",
     lightText: "Bun запускает агентный движок отдельным процессом, а Tauri использует системный WebKit. Замерили физическую память окна и рантайма по отдельности на Apple M5.",
     evidence: "Рабочее пространство", evidenceTitle: "План, diff и превью рядом с чатом.",
-    evidenceText: "Открывай вывод проверок и просматривай правки в Canvas. После новой правки прежняя проверка помечается устаревшей. Отслеженные изменения можно восстановить из контрольной точки.",
+    evidenceText: "Открывай файлы, документы, терминал и результаты проверок в Canvas. После правки прежняя проверка помечается устаревшей. Изменения можно вернуть к контрольной точке.",
     evidenceLink: "Проверки и контрольные точки", workspaceTools: ["План задач", "Проверки", "Diff", "Превью"],
   },
   en: {
     title: "From prompt to", titleEnd: "verified code.",
     sub: "Chorux is a desktop coding harness with its own engine. It tracks the plan, routes work across models, and shows the checks behind each change.",
     install: "Install Chorux", source: "View source", benchmarks: "See benchmarks",
-    heroAlt: "Chorux workspace showing a plan, a check result, and the model route",
+    heroAlt: "Chorux chat with a source file open in Canvas",
     proofLabel: "Chorux workspace · test project",
     models: "Your models. One workflow.",
     modelNote: "Connect your preferred provider or run a model locally through Ollama. Available models and tools depend on the connection.",
@@ -52,14 +52,14 @@ const COPY = {
     light: "Runtime", lightTitle: "A lightweight desktop runtime.",
     lightText: "Bun runs the agent engine in its own process and Tauri uses the system WebKit. We measured the window and the runtime separately on an Apple M5.",
     evidence: "Workspace", evidenceTitle: "Plans, diffs, and preview beside the chat.",
-    evidenceText: "Open check output and inspect changes in Canvas. A new edit marks earlier evidence as stale. Use checkpoints to restore tracked changes.",
+    evidenceText: "Open files, documents, the terminal, and check output in Canvas. A new edit marks earlier evidence as stale. Use checkpoints to restore tracked changes.",
     evidenceLink: "Checks and checkpoints", workspaceTools: ["Task plan", "Checks", "Diff", "Preview"],
   },
   zh: {
     title: "从任务描述到", titleEnd: "可验证的代码。",
     sub: "Chorux 是自带执行引擎的桌面编程框架。它追踪计划、按角色分配模型，并展示每项改动的验证结果。",
     install: "安装 Chorux", source: "查看源码", benchmarks: "查看基准测试",
-    heroAlt: "Chorux 界面展示任务计划、检查结果与模型路由",
+    heroAlt: "在 Chorux 聊天旁的 Canvas 中打开源文件",
     proofLabel: "Chorux 工作台 · 测试项目",
     models: "你的模型，同一套工作流程。",
     modelNote: "连接常用的服务商或使用本地 Ollama。可用模型和工具取决于连接。",
@@ -73,7 +73,7 @@ const COPY = {
     light: "运行时", lightTitle: "轻量的桌面运行时。",
     lightText: "Bun 独立运行智能体引擎，Tauri 使用系统 WebKit。我们在 Apple M5 上分别测量了窗口与运行时的物理内存。",
     evidence: "工作台", evidenceTitle: "在聊天旁查看计划、差异和预览。",
-    evidenceText: "在画布中展开检查输出、审查改动。编辑后，先前的验证结果会标记为过期。可以通过检查点恢复已跟踪的变更。",
+    evidenceText: "在 Canvas 中打开文件、文档、终端和检查结果。编辑后，先前的验证结果会标记为过期。可以通过检查点恢复已跟踪的变更。",
     evidenceLink: "检查与检查点", workspaceTools: ["任务计划", "检查", "差异", "预览"],
   },
 };
@@ -102,7 +102,7 @@ export function Home() {
           </div>
         </div>
         <figure className="wrap product-shot hero-shot">
-          <div className="shot-frame"><img src={base + "chorux-workspace.png"} width="1340" height="920" alt={t.heroAlt} fetchPriority="high"/></div>
+          <div className="shot-frame"><img src={base + "chorux-workspace.png"} width="1360" height="890" alt={t.heroAlt} fetchPriority="high"/></div>
           <figcaption>{t.proofLabel}</figcaption>
         </figure>
       </section>

@@ -1,3 +1,6 @@
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import type { ApprovalMetadata, ApprovalRiskLevel, Risk } from "@chorux/core";
+
 export type ShellRiskCategory =
   | "read-only"
   | "write"
@@ -224,4 +227,172 @@ export function classifyShellCommand(command: string): ShellRiskAssessment {
 /** Additive integration helper: a classifier hint can tighten, never relax, policy. */
 export function combineApprovalRequirements(existingRequiresApproval: boolean, assessment: ShellRiskAssessment): boolean {
   return existingRequiresApproval || assessment.requiresApprovalHint;
+}
+
+const SINGLE_VERB_COMMANDS = new Set([
+  ...SAFE_PROGRAMS,
+  ...WRITE_PROGRAMS,
+  ...DESTRUCTIVE_PROGRAMS,
+  ...NETWORK_PROGRAMS,
+  "cd", "find", "rg", "ag", "fd", "sed", "awk", "tar", "zip", "unzip", "gzip",
+  "gunzip", "open", "which", "type", "env", "xargs", "man", "sleep", "pkill", "ps",
+]);
+
+function extractBashPrefix(command: string): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+  const parsed = scan(trimmed);
+  if (parsed.malformed || parsed.hasOperator || parsed.hasExpansion || parsed.tokens.length === 0) {
+    return undefined;
+  }
+  const first = parsed.tokens[0];
+  if (!first || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(first) || /[()]/u.test(first)) {
+    return undefined;
+  }
+  const prog = programName(first);
+  const second = parsed.tokens[1];
+  if (second && !SINGLE_VERB_COMMANDS.has(prog) && /^[A-Za-z][A-Za-z0-9_-]*$/u.test(second)) {
+    return `${first} ${second}`;
+  }
+  return first;
+}
+
+function extractUrlHost(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    return url.hostname ? url.hostname.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveWorkspaceTarget(rawPath: string, cwd: string): { abs: string; outside: boolean } {
+  const base = resolve(cwd);
+  const abs = resolve(base, rawPath);
+  const rel = relative(base, abs);
+  return {
+    abs,
+    outside: rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel),
+  };
+}
+
+/** Suggest a scoped allow-rule pattern for approval cards (e.g., `Bash(git status:*)`, `WebFetch(github.com)`, `Edit(/dir/*)`). */
+export function suggestAllowPattern(toolName: string, input: Record<string, unknown>, cwd: string): string {
+  if (toolName === "Bash") {
+    const command = typeof input.command === "string" ? input.command : "";
+    const prefix = extractBashPrefix(command);
+    return prefix ? `Bash(${prefix}:*)` : "Bash";
+  }
+  if (toolName === "WebFetch" || toolName === "Browser" || toolName === "Screenshot") {
+    const host = extractUrlHost(input.url);
+    if (host) return `${toolName}(${host})`;
+  }
+  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit" || toolName === "Read" || toolName === "FileOps") {
+    const rawPath = input.file_path ?? input.notebook_path ?? input.path;
+    if (typeof rawPath === "string" && rawPath.trim()) {
+      const { abs, outside } = resolveWorkspaceTarget(rawPath.trim(), cwd);
+      if (outside) {
+        const dir = dirname(abs);
+        return `${toolName}(${dir === "/" ? "/*" : `${dir}/*`})`;
+      }
+    }
+  }
+  return toolName;
+}
+
+/** Build structured approval metadata (risk level, reasons, categories, suggested rule) for a tool call. */
+export function riskAssessmentForTool(
+  toolName: string,
+  risk: Risk,
+  input: unknown,
+  cwd: string,
+): ApprovalMetadata {
+  const args = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  const suggestedPattern = suggestAllowPattern(toolName, args, cwd);
+
+  if (toolName === "Bash") {
+    const command = typeof args.command === "string" ? args.command : "";
+    const shell = classifyShellCommand(command);
+    return {
+      toolName,
+      summary: typeof args.description === "string" && args.description.trim()
+        ? args.description.trim()
+        : command.slice(0, 200),
+      command,
+      suggestedPattern,
+      riskLevel: shell.level,
+      riskReasons: [...shell.reasons],
+      categories: [...shell.categories],
+    };
+  }
+
+  const rawPath = args.file_path ?? args.notebook_path ?? args.path;
+  const pathInfo = typeof rawPath === "string" && rawPath.trim()
+    ? resolveWorkspaceTarget(rawPath.trim(), cwd)
+    : undefined;
+
+  const isExternalNetwork =
+    toolName === "WebFetch"
+    || toolName === "WebSearch"
+    || toolName === "Browser"
+    || toolName === "InstallSkill"
+    || toolName === "ConnectIntegration"
+    || (toolName === "Screenshot" && Boolean(args.url));
+
+  if (isExternalNetwork) {
+    const categories = ["network"];
+    if (risk !== "read-only") categories.push(risk === "reversible-write" ? "write" : "destructive");
+    return {
+      toolName,
+      suggestedPattern,
+      riskLevel: "external",
+      riskReasons: ["Tool reaches external network or third-party resources."],
+      categories,
+    };
+  }
+
+  if (toolName === "Screenshot" && args.target === "screen") {
+    return {
+      toolName,
+      suggestedPattern,
+      riskLevel: "external",
+      riskReasons: ["Captures contents of the macOS display."],
+      categories: ["screen-capture"],
+    };
+  }
+
+  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit" || toolName === "Read" || toolName === "FileOps") {
+    const outsideWorkspace = pathInfo?.outside ?? false;
+    const categories = [risk === "read-only" ? "read-only" : "write"];
+    if (outsideWorkspace) categories.push("outside-workspace");
+    const riskReasons = outsideWorkspace
+      ? ["Targets a path outside the workspace root."]
+      : [risk === "read-only" ? "Reads a file inside the workspace." : "Modifies a file inside the workspace."];
+    return {
+      toolName,
+      filePath: pathInfo?.abs,
+      outsideWorkspace,
+      suggestedPattern,
+      riskLevel: risk as ApprovalRiskLevel,
+      riskReasons,
+      categories,
+    };
+  }
+
+  return {
+    toolName,
+    suggestedPattern,
+    riskLevel: risk as ApprovalRiskLevel,
+    riskReasons: [
+      risk === "read-only"
+        ? "Tool performs read-only inspection."
+        : risk === "reversible-write"
+          ? "Tool may modify state."
+          : "Tool may perform destructive or arbitrary operations.",
+    ],
+    categories: [risk],
+  };
 }

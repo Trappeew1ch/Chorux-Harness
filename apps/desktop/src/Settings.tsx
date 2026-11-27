@@ -14,6 +14,7 @@ import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { PixelMark } from "./PixelMark";
 import { IntegrationsPanel } from "./Integrations";
 import { ChatGptConnection } from "./ChatGptConnection";
+import { McpSettingsPanel, HooksSettingsPanel } from "./McpHooksSettings";
 import { baseName, classNames, formatDateTime } from "./util";
 
 interface Props {
@@ -35,13 +36,15 @@ interface Draft extends PublicProvider {
   changedFallbacks?: boolean;
 }
 
-export type SettingsSection = "general" | "providers" | "permissions" | "routing" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "automations" | "archive";
+export type SettingsSection = "general" | "providers" | "permissions" | "routing" | "mcp" | "hooks" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "automations" | "archive";
 
 export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof Settings2 }> = [
   { id: "general", label: "General", Icon: SlidersHorizontal },
   { id: "providers", label: "Providers", Icon: Plug },
   { id: "permissions", label: "Safety", Icon: ShieldCheck },
   { id: "routing", label: "Model roles", Icon: Route },
+  { id: "mcp", label: "MCP servers", Icon: Cpu },
+  { id: "hooks", label: "Hooks", Icon: Zap },
   { id: "persona", label: "Persona", Icon: Bot },
   { id: "skillpacks", label: "Skills", Icon: PackageOpen },
   { id: "integrations", label: "Integrations", Icon: Plug },
@@ -55,7 +58,7 @@ export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof
 const NAV_GROUPS: SettingsSection[][] = [
   ["general", "interface"],
   ["providers", "routing", "permissions"],
-  ["persona", "skillpacks", "plugins", "integrations", "worktrees"],
+  ["mcp", "hooks", "persona", "skillpacks", "plugins", "integrations", "worktrees"],
   ["automations", "archive"],
 ];
 const ACCENTS = [
@@ -135,6 +138,11 @@ export function Settings(props: Props) {
   const [automationBusy, setAutomationBusy] = useState(false);
   const [defaultPermissions, setDefaultPermissions] = useState<PermissionMode>("auto");
   const [macPermissions, setMacPermissions] = useState<Awaited<ReturnType<typeof api.macPermissions>>>();
+  const [allowRules, setAllowRules] = useState<import("./types").PermissionAllowRule[]>([]);
+  const [trustedPaths, setTrustedPaths] = useState<string[]>([]);
+  const [newRulePattern, setNewRulePattern] = useState("");
+  const [newTrustedInput, setNewTrustedInput] = useState("");
+  const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
   const [routes, setRoutes] = useState<Record<string, Partial<RouteSlot>>>({});
   const [recentModels, setRecentModels] = useState<string[]>([]);
   const [routePicker, setRoutePicker] = useState<string | null>(null);
@@ -163,6 +171,12 @@ export function Settings(props: Props) {
     let mounted = true;
     const refresh = () => {
       void api.macPermissions().then((result) => { if (mounted) setMacPermissions(result); }).catch(() => undefined);
+      void api.permissionRules().then((res) => {
+        if (mounted) {
+          setAllowRules(res.rules ?? []);
+          setTrustedPaths(res.trustedPaths ?? []);
+        }
+      }).catch(() => undefined);
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -400,10 +414,10 @@ export function Settings(props: Props) {
   }
 
   async function removeArchived(session: Session) {
-    if (!window.confirm("Delete this archived session permanently? Files on disk are untouched.")) return;
     try {
       await api.deleteSession(session.id);
       setArchived((prev) => prev.filter((s) => s.id !== session.id));
+      setConfirmArchiveId(null);
       props.onSessionsChanged();
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : String(err), "error");
@@ -751,21 +765,156 @@ export function Settings(props: Props) {
                   <h2 className="settings-group-title" style={{ marginTop: 26 }}>macOS system permissions</h2>
                   <div className="settings-group">
                     <div className="settings-row">
-                      <div><b>Browser screenshots</b><span>{macPermissions.browser ? "Browser available" : "Chrome, Chromium or Edge required"}</span></div>
+                      <div><b>Browser runtime</b><span>{macPermissions.browser ? "Chrome, Chromium or Edge available" : "Chrome, Chromium or Edge required"}</span></div>
                     </div>
-                    <div className="settings-row">
-                      <div><b>Screen Recording</b><span>{macPermissions.screenRecording ? "Allowed" : "Grant in macOS to capture the desktop"}</span></div>
-                      <button className="ghost-mini" onClick={() => void api.openMacPermissions("screen").catch((error) => props.onToast(error.message, "error"))}>Open System Settings</button>
-                    </div>
-                    <div className="settings-row">
-                      <div><b>Full Disk Access</b><span>Access to protected files and folders</span></div>
-                      <button className="ghost-mini" onClick={() => void api.openMacPermissions("files").catch((error) => props.onToast(error.message, "error"))}>Open System Settings</button>
-                    </div>
+                    {macPermissions.items?.length ? macPermissions.items.map((item) => (
+                      <div className="settings-row" key={item.id}>
+                        <div>
+                          <b>
+                            {item.label}
+                            {" "}
+                            <span className={classNames("provider-list-status", item.status === "granted" ? "is-default" : item.status === "denied" ? "is-warn" : "")}>
+                              {item.status === "granted" ? "Allowed" : item.status === "denied" ? "Action needed" : "On demand"}
+                            </span>
+                          </b>
+                          <span>{item.detail}</span>
+                        </div>
+                        <button
+                          className="ghost-mini"
+                          onClick={() => void api.openMacPermissions(item.settingsPane).catch((error) => props.onToast(error.message, "error"))}
+                        >
+                          Open System Settings
+                        </button>
+                      </div>
+                    )) : (
+                      <>
+                        <div className="settings-row">
+                          <div><b>Screen Recording</b><span>{macPermissions.screenRecording ? "Allowed" : "Grant in macOS to capture the desktop"}</span></div>
+                          <button className="ghost-mini" onClick={() => void api.openMacPermissions("screen").catch((error) => props.onToast(error.message, "error"))}>Open System Settings</button>
+                        </div>
+                        <div className="settings-row">
+                          <div><b>Full Disk Access</b><span>Access to protected files and folders</span></div>
+                          <button className="ghost-mini" onClick={() => void api.openMacPermissions("files").catch((error) => props.onToast(error.message, "error"))}>Open System Settings</button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </>
               )}
+
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Trusted folders outside workspace</h2>
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div style={{ flex: 1 }}>
+                    <b>Grant extra directory read/write access</b>
+                    <span>Commands and edits inside these folders bypass outside-workspace blockers (still respects Seatbelt).</span>
+                    <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                      <input
+                        value={newTrustedInput}
+                        onChange={(e) => setNewTrustedInput(e.target.value)}
+                        placeholder="~/Projects/shared or /Users/..."
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="ghost-mini"
+                        onClick={async () => {
+                          const picked = await pickExtensionFolder("plugin").catch(() => undefined);
+                          if (!picked) return;
+                          const res = await api.addTrustedPath(picked);
+                          setTrustedPaths(res.trustedPaths ?? []);
+                          props.onToast(`Trusted folder added: ${picked}`, "success");
+                        }}
+                      >
+                        <FolderOpen size={12} /> Browse
+                      </button>
+                      <button
+                        type="button"
+                        className="primary-mini"
+                        disabled={!newTrustedInput.trim()}
+                        onClick={async () => {
+                          try {
+                            const res = await api.addTrustedPath(newTrustedInput.trim());
+                            setTrustedPaths(res.trustedPaths ?? []);
+                            setNewTrustedInput("");
+                          } catch (err) {
+                            props.onToast(err instanceof Error ? err.message : String(err), "error");
+                          }
+                        }}
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {trustedPaths.map((dirPath) => (
+                  <div className="settings-row" key={dirPath}>
+                    <div><code>{dirPath}</code></div>
+                    <button
+                      type="button"
+                      className="ghost-mini danger"
+                      onClick={() => void api.removeTrustedPath(dirPath).then((res) => setTrustedPaths(res.trustedPaths ?? []))}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Always-allow tool rules</h2>
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div style={{ flex: 1 }}>
+                    <b>Saved auto-approval rules</b>
+                    <span>Patterns like <code>Bash(bun test:*)</code>, <code>WebFetch(github.com)</code>, or <code>MacAutomation</code>.</span>
+                    <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                      <input
+                        value={newRulePattern}
+                        onChange={(e) => setNewRulePattern(e.target.value)}
+                        placeholder="Bash(git status:*)"
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="primary-mini"
+                        disabled={!newRulePattern.trim()}
+                        onClick={async () => {
+                          try {
+                            const res = await api.addPermissionRule(newRulePattern.trim(), "global", props.defaultCwd);
+                            setAllowRules(res.rules ?? []);
+                            setNewRulePattern("");
+                          } catch (err) {
+                            props.onToast(err instanceof Error ? err.message : String(err), "error");
+                          }
+                        }}
+                      >
+                        Add rule
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {allowRules.map((rule) => (
+                  <div className="settings-row" key={rule.id}>
+                    <div>
+                      <b><code>{rule.pattern}</code></b>
+                      <span>{rule.scope}{rule.note ? ` · ${rule.note}` : ""}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ghost-mini danger"
+                      onClick={() => void api.removePermissionRule(rule.id).then((res) => setAllowRules(res.rules ?? []))}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
             </section>
           )}
+
+          {section === "mcp" && <McpSettingsPanel cwd={props.defaultCwd ?? "."} onToast={props.onToast} />}
+
+          {section === "hooks" && <HooksSettingsPanel cwd={props.defaultCwd ?? "."} onToast={props.onToast} />}
 
           {section === "routing" && (
             <section className="settings-panel">
@@ -999,7 +1148,14 @@ export function Settings(props: Props) {
                         </span>
                       </div>
                       <button className="ghost-mini" onClick={() => void restore(session)}>Restore</button>
-                      <button className="ghost-mini danger" onClick={() => void removeArchived(session)}>Delete</button>
+                      {confirmArchiveId === session.id ? (
+                        <>
+                          <button className="ghost-mini danger" onClick={() => void removeArchived(session)}>Confirm</button>
+                          <button className="ghost-mini" onClick={() => setConfirmArchiveId(null)}>Cancel</button>
+                        </>
+                      ) : (
+                        <button className="ghost-mini danger" onClick={() => setConfirmArchiveId(session.id)}>Delete</button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1217,6 +1373,7 @@ function PluginsSection(props: { sessionId: string; onToast: (text: string, kind
   const [catalog, setCatalog] = useState<Array<{ id: string; version: string; source: { url: string; commit: string }; contentHash: string }>>([]);
   const [source, setSource] = useState("");
   const [review, setReview] = useState<PluginReview | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [pendingSource, setPendingSource] = useState<unknown>();
   const [pendingCatalog, setPendingCatalog] = useState<unknown>();
   const [pendingUpdateId, setPendingUpdateId] = useState<string>();
@@ -1351,7 +1508,14 @@ function PluginsSection(props: { sessionId: string; onToast: (text: string, kind
               setReview(result.review);
             }
           })}>Update</button>
-          <button className="ghost-mini danger" disabled={busy} onClick={() => { if (window.confirm(`Uninstall ${plugin.id}?`)) void act(() => api.uninstallPlugin(props.sessionId, plugin.id)); }}>Remove</button>
+          {confirmRemoveId === plugin.id ? (
+            <>
+              <button className="ghost-mini danger" disabled={busy} onClick={() => { setConfirmRemoveId(null); void act(() => api.uninstallPlugin(props.sessionId, plugin.id)); }}>Confirm</button>
+              <button className="ghost-mini" onClick={() => setConfirmRemoveId(null)}>Cancel</button>
+            </>
+          ) : (
+            <button className="ghost-mini danger" disabled={busy} onClick={() => setConfirmRemoveId(plugin.id)}>Remove</button>
+          )}
         </div>
       ))}
     </section>
@@ -1590,6 +1754,7 @@ function AutomationsSection(props: {
 }) {
   const [draft, setDraft] = useState<Partial<Automation> | null>(null);
   const [webhookInfo, setWebhookInfo] = useState<{ name: string; secret: string; path: string } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const isNew = Boolean(draft && !draft.id);
   const draftProvider = props.providers.find((p) => p.id === draft?.providerId) ?? props.providers[0];
 
@@ -1753,7 +1918,14 @@ function AutomationsSection(props: {
             <button className="ghost-mini" disabled={props.busy} onClick={() => void act(() => api.patchAutomation(a.id, { enabled: !a.enabled }))}>{a.enabled ? "Pause" : "Resume"}</button>
             <button className="ghost-mini" onClick={() => setDraft(a)}>Edit</button>
             <button className="ghost-mini" disabled={props.busy} onClick={() => void configureWebhook(a, a.webhookConfigured)}>{a.webhookConfigured ? "Rotate webhook" : "Enable webhook"}</button>
-            <button className="ghost-mini danger" disabled={props.busy} onClick={() => { if (window.confirm(`Delete automation "${a.name}"?`)) void act(() => api.deleteAutomation(a.id)); }}>Delete</button>
+            {confirmDeleteId === a.id ? (
+              <>
+                <button className="ghost-mini danger" disabled={props.busy} onClick={() => { setConfirmDeleteId(null); void act(() => api.deleteAutomation(a.id)); }}>Confirm</button>
+                <button className="ghost-mini" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
+              </>
+            ) : (
+              <button className="ghost-mini danger" disabled={props.busy} onClick={() => setConfirmDeleteId(a.id)}>Delete</button>
+            )}
           </div>
         </div>
       ))}

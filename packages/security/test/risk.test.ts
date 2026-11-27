@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { classifyShellCommand, combineApprovalRequirements } from "../src/index";
+import {
+  classifyShellCommand,
+  combineApprovalRequirements,
+  riskAssessmentForTool,
+  suggestAllowPattern,
+} from "../src/index";
 
 describe("shell risk classification", () => {
   test("recognizes a small read-only allow-list", () => {
@@ -51,5 +56,43 @@ describe("shell risk classification", () => {
   test("does not echo command text into reasons", () => {
     const result = classifyShellCommand("sudo TOP-SECRET-ARGUMENT");
     expect(JSON.stringify(result.reasons)).not.toContain("TOP-SECRET-ARGUMENT");
+  });
+});
+
+describe("approval pattern suggestion & tool risk assessment", () => {
+  test("suggests scoped allow patterns for Bash, WebFetch, and outside file edits", () => {
+    expect(suggestAllowPattern("Bash", { command: "git status --short" }, "/work/app")).toBe("Bash(git status:*)");
+    expect(suggestAllowPattern("Bash", { command: "bun test packages/security" }, "/work/app")).toBe("Bash(bun test:*)");
+    expect(suggestAllowPattern("Bash", { command: "ls -la" }, "/work/app")).toBe("Bash(ls:*)");
+    expect(suggestAllowPattern("Bash", { command: "echo hi && rm -rf /" }, "/work/app")).toBe("Bash");
+    expect(suggestAllowPattern("WebFetch", { url: "https://github.com/org/repo" }, "/work/app")).toBe("WebFetch(github.com)");
+    expect(suggestAllowPattern("Edit", { file_path: "/outside/dir/a.ts" }, "/work/app")).toBe("Edit(/outside/dir/*)");
+    expect(suggestAllowPattern("Write", { file_path: "/outside/dir/b.ts" }, "/work/app")).toBe("Write(/outside/dir/*)");
+    expect(suggestAllowPattern("Edit", { file_path: "src/a.ts" }, "/work/app")).toBe("Edit");
+    expect(suggestAllowPattern("AskUserQuestion", {}, "/work/app")).toBe("AskUserQuestion");
+  });
+
+  test("builds structured ApprovalMetadata across tool classes", () => {
+    const bashMeta = riskAssessmentForTool("Bash", "destructive-exec", { command: "git push --force origin main" }, "/work/app");
+    expect(bashMeta.toolName).toBe("Bash");
+    expect(bashMeta.riskLevel).toBe("destructive-exec");
+    expect(bashMeta.suggestedPattern).toBe("Bash(git push:*)");
+    expect(bashMeta.categories).toEqual(expect.arrayContaining(["destructive", "network"]));
+    expect(bashMeta.riskReasons?.length).toBeGreaterThan(0);
+
+    const webMeta = riskAssessmentForTool("WebFetch", "read-only", { url: "https://github.com/foo" }, "/work/app");
+    expect(webMeta.riskLevel).toBe("external");
+    expect(webMeta.suggestedPattern).toBe("WebFetch(github.com)");
+    expect(webMeta.categories).toContain("network");
+
+    const outsideEdit = riskAssessmentForTool("Edit", "reversible-write", { file_path: "/opt/cfg/app.json" }, "/work/app");
+    expect(outsideEdit.riskLevel).toBe("reversible-write");
+    expect(outsideEdit.outsideWorkspace).toBe(true);
+    expect(outsideEdit.suggestedPattern).toBe("Edit(/opt/cfg/*)");
+    expect(outsideEdit.categories).toEqual(expect.arrayContaining(["write", "outside-workspace"]));
+
+    const insideEdit = riskAssessmentForTool("Edit", "reversible-write", { file_path: "src/app.ts" }, "/work/app");
+    expect(insideEdit.outsideWorkspace).toBe(false);
+    expect(insideEdit.suggestedPattern).toBe("Edit");
   });
 });

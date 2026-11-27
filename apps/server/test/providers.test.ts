@@ -248,4 +248,57 @@ describe("provider settings", () => {
     expect(bad.ok).toBe(false);
     expect(bad.error).toContain("401");
   });
+
+  test("visionCandidates prioritizes deepseek-v4.1-flash on the active connection and respects project allowlists", async () => {
+    const storage = new Storage(":memory:");
+    cleanups.push(() => storage.close());
+    const manager = new ProviderManager(storage, {}, { secretStore: keychain() });
+    await manager.save({
+      defaultProviderId: "opencode_go",
+      providers: [
+        {
+          id: "opencode_go",
+          presetId: "opencode",
+          label: "OpenCode",
+          protocol: "openai",
+          baseUrl: "https://opencode.ai/zen/go/v1",
+          apiKey: "oc-key",
+          model: "glm-5.3",
+          models: ["glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash"],
+          enabled: true,
+        },
+        {
+          id: "google_conn",
+          presetId: "google",
+          label: "Google Gemini",
+          protocol: "openai",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+          apiKey: "g-key",
+          model: "gemini-2.5-flash",
+          models: ["gemini-2.5-flash", "gemini-2.5-pro"],
+          enabled: true,
+        },
+      ],
+    });
+
+    const oc = manager.get().providers.find((p) => p.id === "opencode_go")!;
+    const glmScope = manager.profile(oc).scope;
+    const candidates = manager.visionCandidates({
+      sessionSettings: oc,
+      excludeScope: glmScope,
+    });
+
+    expect(candidates.length).toBeGreaterThanOrEqual(2);
+    expect(candidates[0].provider.model).toBe("deepseek-v4.1-flash");
+    expect(candidates[0].settings.id).toBe("opencode_go");
+    expect(candidates.some((c) => c.provider.model === "glm-5.3")).toBe(false);
+
+    const restricted = manager.visionCandidates({
+      sessionSettings: oc,
+      allowedConnections: ["google_conn"],
+      excludeScope: glmScope,
+    });
+    expect(restricted.every((c) => c.settings.id === "google_conn")).toBe(true);
+    expect(restricted[0].provider.model).toBe("gemini-2.5-flash");
+  });
 });

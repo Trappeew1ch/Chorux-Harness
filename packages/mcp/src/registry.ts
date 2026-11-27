@@ -1,4 +1,5 @@
 import { McpClient } from "./client";
+import { collectMcpArtifacts, type McpArtifact } from "./artifacts";
 import { McpError, isAbortError, isJsonObject } from "./errors";
 import { mcpToolToLlmDefinition, mcpToolToStub, namespacedToolName } from "./schema";
 import type { JsonObject, McpCallToolResult, McpRequestOptions, McpTool } from "./types";
@@ -21,6 +22,7 @@ export interface McpRegistryToolResult {
   content: string;
   isError?: boolean;
   metadata?: Record<string, unknown>;
+  attachments?: McpArtifact[];
 }
 
 /** Structurally compatible with packages/tools' McpRegistry contract. */
@@ -28,7 +30,7 @@ export interface McpRegistryAdapter {
   refresh(options?: McpRequestOptions): Promise<void>;
   stubs(): McpRegistryStub[];
   load(name: string): McpRegistryStub | undefined;
-  call(name: string, input: unknown, signal?: AbortSignal): Promise<McpRegistryToolResult>;
+  call(name: string, input: unknown, signal?: AbortSignal, attachmentsDir?: string): Promise<McpRegistryToolResult>;
   close(): Promise<void>;
 }
 
@@ -94,7 +96,7 @@ export class McpRegistry implements McpRegistryAdapter {
     return entry ? mcpToolToLlmDefinition(entry.tool, entry.publicName) : undefined;
   }
 
-  async call(name: string, input: unknown, signal?: AbortSignal): Promise<McpRegistryToolResult> {
+  async call(name: string, input: unknown, signal?: AbortSignal, attachmentsDir?: string): Promise<McpRegistryToolResult> {
     const entry = this.entries.get(name);
     if (!entry) return { content: `Unknown MCP tool: ${name}`, isError: true };
     if (input === null || typeof input !== "object" || Array.isArray(input)) {
@@ -102,7 +104,9 @@ export class McpRegistry implements McpRegistryAdapter {
     }
     try {
       const result = await entry.client.callTool(entry.tool.name, input as JsonObject, { signal });
-      return mcpResultToToolResult(result, entry.server, entry.tool.name);
+      const { attachments, previews } = await collectMcpArtifacts(result, attachmentsDir);
+      const visible = mcpResultToToolResult(result, entry.server, entry.tool.name, previews);
+      return attachments.length ? { ...visible, attachments } : visible;
     } catch (error) {
       if (isAbortError(error)) throw error;
       return {
@@ -133,12 +137,20 @@ export function mcpResultToToolResult(
   result: McpCallToolResult,
   server?: string,
   tool?: string,
+  previews = new Map<number, McpArtifact>(),
 ): McpRegistryToolResult {
-  const content = result.content.map((block) => {
+  const content = result.content.map((block, index) => {
+    const preview = previews.get(index);
+    if (preview) return `[${preview.label ?? preview.kind}](<${preview.path}>)`;
+    if (block.type === "image" || block.type === "audio") {
+      const type = typeof block.mimeType === "string" ? block.mimeType.slice(0, 80) : "";
+      return `[${block.type} content${type ? `: ${type}` : ""}]`;
+    }
     if (block.type === "text" && typeof block.text === "string") return block.text;
     if (block.type === "resource") {
       const resource = "resource" in block && isJsonObject(block.resource) ? block.resource : undefined;
       if (resource && typeof resource.text === "string") return resource.text;
+      if (resource && typeof resource.blob === "string") return "[binary resource]";
     }
     try { return JSON.stringify(block); } catch { return `[${block.type} content]`; }
   }).join("\n\n");

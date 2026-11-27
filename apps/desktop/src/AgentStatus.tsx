@@ -117,7 +117,7 @@ export function RunResult({ result, workState, hasEvidence, openDiff, action, in
 
 const roleLabels: Record<ModelRouteUse["role"], string> = {
   main: "Chat", triage: "Ultracode triage", architect: "Architect", worker: "Worker",
-  verifier: "Verifier", evaluator: "Goal evaluator", advisor: "Advisor", recovery: "Recovery",
+  verifier: "Verifier", evaluator: "Goal evaluator", advisor: "Advisor", recovery: "Recovery", vision: "Vision analysis",
 };
 
 export function ModelRoutes({ routes, expanded }: { routes: ModelRouteUse[]; expanded?: boolean }) {

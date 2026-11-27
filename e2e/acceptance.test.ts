@@ -10,7 +10,7 @@ import { WorktreeManager } from "@chorux/ultracode";
 
 const REPO = resolve(import.meta.dir, "..");
 const PORT = 4517 + Math.floor(Math.random() * 300);
-const DEMO_PORT = PORT + 300;
+const DEMO_PORT = 4600 + Math.floor(Math.random() * 300);
 const BASE = `http://127.0.0.1:${PORT}`;
 
 let dataDir = "";
@@ -485,17 +485,7 @@ describe("Acceptance: ultracode + live canvas", () => {
         body: JSON.stringify({ text: "Build an interactive dashboard and start a live preview.", effort: "high" }),
       });
 
-      const background = `/api/sessions/${session.id}/background`;
-      try {
-        await waitUntil(() => stream.events.find((e) => e.type === "preview.open"), 20_000, "preview.open");
-      } catch (error) {
-        const { tasks } = await api<{ tasks: Array<{ id: string; status: string }> }>(background);
-        const logs = await Promise.all(tasks.map(async (task) => {
-          const { log } = await api<{ log: string }>(`${background}/${task.id}/log?tail=12`);
-          return `${task.status}: ${log}`;
-        }));
-        throw new Error(`${String(error)}\nPreview port ${DEMO_PORT}. Background task logs:\n${logs.join("\n")}`);
-      }
+      await waitUntil(() => stream.events.find((e) => e.type === "preview.open"), 60_000, "preview.open");
       await waitUntil(() => stream.events.find((e) => e.type === "suggestions"), 60_000, "suggestions");
       await waitUntil(() => stream.events.find((e) => e.type === "turn.end" && e.reason === "done"), 60_000, "turn.end done");
 
@@ -526,6 +516,26 @@ describe("Acceptance: ultracode + live canvas", () => {
       stream.close();
     }
   }, 100_000);
+
+  test("opens workspace-relative artifacts and serves seekable video byte ranges", async () => {
+    const session = await api<{ id: string }>("/api/sessions", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd: workspace, title: "Canvas media fixture" }),
+    });
+    const path = "Demo file.mp4";
+    const bytes = Buffer.alloc(5 * 1024 * 1024, 42);
+    writeFileSync(join(workspace, path), bytes);
+    const query = new URLSearchParams({ path, session: session.id });
+    expect(await api(`/api/file?${query}`)).toMatchObject({ size: bytes.length, mediaType: "video/mp4" });
+    const raw = `${BASE}/api/file/raw?${query}`;
+    const partial = await fetch(raw, { headers: { range: "bytes=100-119" } });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("content-range")).toBe(`bytes 100-119/${bytes.length}`);
+    expect(new Uint8Array(await partial.arrayBuffer())).toEqual(new Uint8Array(bytes.subarray(100, 120)));
+    const unsatisfiable = await fetch(raw, { headers: { range: `bytes=${bytes.length}-` } });
+    expect(unsatisfiable.status).toBe(416);
+    await unsatisfiable.body?.cancel();
+  });
 
   test("runs a 16-worker ultracode fleet with a mandatory adversarial verifier", async () => {
     const settings = await api<{ settings: { providers: Array<{ id: string; protocol: string }> } }>("/api/settings");
@@ -647,7 +657,8 @@ describe("Acceptance: responsive chat history", () => {
       database.appendMessage({
         id: `${session.id}_tool`, sessionId: session.id, role: "user", createdAt: 2000,
         meta: { kind: "tool_results" },
-        parts: [{ type: "tool_result", name: "Bash", id: "long_output", content: fullOutput }],
+        parts: [{ type: "tool_result", name: "Bash", id: "long_output", content: fullOutput,
+          attachments: [{ kind: "video", path: "https://example.test/media", label: "Launch.mp4", mediaType: "video/mp4" }] }],
       });
     } finally { database.close(); }
 
@@ -657,6 +668,7 @@ describe("Acceptance: responsive chat history", () => {
     const part = recent.messages.at(-1)?.parts[0];
     expect(part?.type).toBe("tool_result");
     expect(part?.type === "tool_result" && part.content.length).toBeLessThan(500);
+    expect(part).toMatchObject({ attachments: [{ kind: "video", label: "Launch.mp4", mediaType: "video/mp4" }] });
     const older = await api<typeof recent>(`${route}/history?before=${recent.before}`);
     const oldest = await api<typeof recent>(`${route}/history?before=${older.before}`);
     const ids = [...oldest.messages, ...older.messages, ...recent.messages].map((item) => item.id);

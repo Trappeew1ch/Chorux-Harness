@@ -469,6 +469,42 @@ describe("QueryEngine loop", () => {
     await new Promise((r) => setTimeout(r, 150));
   }, 20_000);
 
+  test("signals when a detached group is finally finished after its parent exits", async () => {
+    if (process.platform === "win32") return;
+    const engine = new QueryEngine({ storage, provider: new MockProvider("mock-bg-exit", []) });
+    const updates: string[][] = [];
+    engine.onEvent((event) => {
+      if (event.type === "background.changed") updates.push(engine.backgroundTasks(sessionId).map((task) => task.status));
+    });
+    try {
+      const task = engine.backgroundStart(sessionId, "sleep 0.3 & exit 0");
+      expect(task).toBeTruthy();
+      expect(updates).toEqual([["running"]]);
+      for (let count = 0; count < 80 && updates.length === 1; count++) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(updates.at(-1)).toEqual(["exited"]);
+      expect(engine.backgroundStop(sessionId, task!.id)).toBe(false);
+    } finally { engine.dispose(); }
+  }, 10_000);
+
+  test("ShowInCanvas emits an artifact alongside the agent's reply", async () => {
+    const file = join(dir, "report.csv");
+    writeFileSync(file, "Month,Revenue\nJune,30\n");
+    const engine = new QueryEngine({ storage, provider: new MockProvider("mock-canvas", [
+      { toolCalls: [{ name: "ToolSearch", input: { query: "ShowInCanvas" } }] },
+      { toolCalls: [{ name: "ShowInCanvas", input: { path: "report.csv" } },
+        { name: "ShowInCanvas", input: { url: "https://example.test/report" } }] },
+      { text: "The report is open." },
+    ]) });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((event) => events.push(event));
+    try {
+      await engine.run(sessionId, "Show the report.");
+      expect(events).toContainEqual({ type: "preview.file", sessionId, path: file });
+      expect(events).toContainEqual({ type: "preview.open", sessionId, kind: "url", url: "https://example.test/report", live: false });
+      expect(engine.previewUrl(sessionId)).toBeUndefined();
+    } finally { engine.dispose(); }
+  });
+
   test("preview URL is persisted while its task runs and cleared when it stops", async () => {
     const dbPath = join(dir, "state.db");
     const fileStorage = new Storage(dbPath);

@@ -12,25 +12,101 @@ import { screenshotBrowser } from "./screenshots";
 const smokeSchema = z.object({ url: z.url().max(2048), selector: z.string().trim().min(1).max(400) });
 const inputSchema = z.discriminatedUnion("action", [
   smokeSchema.extend({ action: z.literal("smoke") }),
-  z.object({ action: z.literal("open"), url: z.url().max(4096) }),
+  z.object({
+    action: z.literal("open"),
+    url: z.url().max(4096),
+    headed: z.boolean().optional().describe("Open a visible browser window instead of headless mode"),
+  }),
   z.object({ action: z.literal("inspect") }),
   z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional() }),
   z.object({ action: z.literal("click"), selector: z.string().min(1).max(400) }),
   z.object({ action: z.literal("fill"), selector: z.string().min(1).max(400), text: z.string().max(4000) }),
+  z.object({
+    action: z.literal("scroll"),
+    x: z.number().min(-50_000).max(50_000).optional(),
+    y: z.number().min(-50_000).max(50_000).optional(),
+    selector: z.string().min(1).max(400).optional(),
+  }),
+  z.object({
+    action: z.literal("press_key"),
+    key: z.string().trim().min(1).max(40).describe("Key name such as Enter, Escape, Tab, ArrowDown, Backspace, or a single character"),
+  }),
+  z.object({
+    action: z.literal("wait_for"),
+    selector: z.string().min(1).max(400).optional(),
+    text: z.string().min(1).max(1000).optional(),
+    timeoutMs: z.number().int().min(100).max(20_000).optional(),
+  }),
+  z.object({ action: z.literal("hover"), selector: z.string().min(1).max(400) }),
+  z.object({ action: z.literal("select"), selector: z.string().min(1).max(400), value: z.string().max(1000) }),
+  z.object({
+    action: z.literal("console_logs"),
+    limit: z.number().int().min(1).max(200).optional(),
+    clear: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal("network_requests"),
+    failedOnly: z.boolean().optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+  }),
   z.object({ action: z.literal("screenshot") }),
   z.object({ action: z.literal("close") }),
 ]);
+
+interface ConsoleEntry {
+  type: string;
+  text: string;
+  url?: string;
+  timestamp: number;
+}
+
+interface NetworkEntry {
+  requestId: string;
+  url: string;
+  method: string;
+  resourceType?: string;
+  status?: number;
+  statusText?: string;
+  mimeType?: string;
+  failed?: boolean;
+  errorText?: string;
+  timestamp: number;
+}
 
 interface ProtocolResult {
   id?: number;
   result?: Record<string, unknown>;
   error?: { message: string };
   method?: string;
-  params?: { type?: string; entry?: { level?: string; source?: string }; exceptionDetails?: { exception?: { className?: string } } };
+  params?: {
+    type?: string;
+    args?: Array<{ value?: unknown; description?: string; type?: string }>;
+    entry?: { level?: string; source?: string; text?: string; url?: string };
+    exceptionDetails?: {
+      text?: string;
+      url?: string;
+      exception?: { className?: string; description?: string };
+    };
+    requestId?: string;
+    request?: { url?: string; method?: string };
+    response?: { status?: number; statusText?: string; mimeType?: string };
+    errorText?: string;
+  };
   sessionId?: string;
 }
+
 type Pending = (message: ProtocolResult) => void;
 const browsers = new Map<string, BrowserSession>();
+
+interface LaunchOptions {
+  observe?: (event: ProtocolResult) => void;
+  headed?: boolean;
+  downloadDir?: string;
+  captureTelemetry?: boolean;
+}
+
+const MAX_CONSOLE_LOGS = 200;
+const MAX_NETWORK_REQUESTS = 150;
 
 class BrowserSession {
   private counter = 0;
@@ -41,9 +117,20 @@ class BrowserSession {
   private tab?: string;
   private idle?: ReturnType<typeof setTimeout>;
   private active?: AbortController;
+  private consoleLogs: ConsoleEntry[] = [];
+  private networkOrder: string[] = [];
+  private networkById = new Map<string, NetworkEntry>();
+  readonly headed: boolean;
+  private readonly downloadDir?: string;
+  private readonly captureTelemetry: boolean;
+  private readonly observe?: (event: ProtocolResult) => void;
   closed = false;
 
-  constructor(private readonly child: ChildProcess, profile: string, private readonly observe?: (event: ProtocolResult) => void) {
+  constructor(private readonly child: ChildProcess, profile: string, opts: LaunchOptions = {}) {
+    this.headed = Boolean(opts.headed);
+    this.downloadDir = opts.downloadDir;
+    this.captureTelemetry = Boolean(opts.captureTelemetry);
+    this.observe = opts.observe;
     this.input = child.stdio[3] as Writable;
     this.output = child.stdio[4] as Readable;
     this.output.on("data", (chunk: Buffer) => this.receive(chunk));
@@ -56,6 +143,89 @@ class BrowserSession {
     });
   }
 
+  private recordTelemetry(event: ProtocolResult) {
+    if (!this.captureTelemetry || !event.method) return;
+    const params = event.params;
+    if (event.method === "Runtime.consoleAPICalled" && params) {
+      const text = (params.args ?? [])
+        .map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type || ""))
+        .filter(Boolean)
+        .join(" ")
+        .slice(0, 1000);
+      this.pushConsole({ type: params.type ?? "log", text, timestamp: Date.now() });
+      return;
+    }
+    if (event.method === "Runtime.exceptionThrown" && params?.exceptionDetails) {
+      const ex = params.exceptionDetails;
+      const text = (ex.exception?.description || ex.text || ex.exception?.className || "Uncaught exception").slice(0, 1000);
+      this.pushConsole({ type: "exception", text, url: ex.url, timestamp: Date.now() });
+      return;
+    }
+    if (event.method === "Log.entryAdded" && params?.entry) {
+      const entry = params.entry;
+      this.pushConsole({
+        type: entry.level ?? "log",
+        text: (entry.text ?? "").slice(0, 1000),
+        url: entry.url,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    if (event.method === "Network.requestWillBeSent" && params?.requestId && params.request) {
+      const id = params.requestId;
+      if (!this.networkById.has(id)) {
+        this.networkOrder.push(id);
+        while (this.networkOrder.length > MAX_NETWORK_REQUESTS) {
+          const oldest = this.networkOrder.shift();
+          if (oldest) this.networkById.delete(oldest);
+        }
+      }
+      this.networkById.set(id, {
+        requestId: id,
+        url: (params.request.url ?? "").slice(0, 1000),
+        method: params.request.method ?? "GET",
+        resourceType: params.type,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    if (event.method === "Network.responseReceived" && params?.requestId && params.response) {
+      const entry = this.networkById.get(params.requestId);
+      if (entry) {
+        entry.status = params.response.status;
+        entry.statusText = params.response.statusText;
+        entry.mimeType = params.response.mimeType;
+      }
+      return;
+    }
+    if (event.method === "Network.loadingFailed" && params?.requestId) {
+      const entry = this.networkById.get(params.requestId);
+      if (entry) {
+        entry.failed = true;
+        entry.errorText = params.errorText ?? "Failed";
+      }
+    }
+  }
+
+  private pushConsole(entry: ConsoleEntry) {
+    this.consoleLogs.push(entry);
+    while (this.consoleLogs.length > MAX_CONSOLE_LOGS) this.consoleLogs.shift();
+  }
+
+  getConsoleLogs(limit = 50, clear = false): ConsoleEntry[] {
+    const slice = this.consoleLogs.slice(-Math.min(limit, MAX_CONSOLE_LOGS));
+    if (clear) this.consoleLogs = [];
+    return slice;
+  }
+
+  getNetworkRequests(failedOnly = false, limit = 50): NetworkEntry[] {
+    const entries = this.networkOrder
+      .map((id) => this.networkById.get(id))
+      .filter((e): e is NetworkEntry => Boolean(e))
+      .filter((e) => !failedOnly || Boolean(e.failed) || (typeof e.status === "number" && e.status >= 400));
+    return entries.slice(-Math.min(limit, 50));
+  }
+
   private receive(chunk: Buffer) {
     this.bytes = Buffer.concat([this.bytes, chunk]);
     if (this.bytes.length > 16 * 1024 * 1024) return this.close();
@@ -66,7 +236,10 @@ class BrowserSession {
       try {
         const data = JSON.parse(frame) as ProtocolResult;
         if (typeof data.id === "number") this.pending.get(data.id)?.(data);
-        else this.observe?.(data);
+        else {
+          this.recordTelemetry(data);
+          this.observe?.(data);
+        }
         if (data.method === "Page.javascriptDialogOpening" && this.tab && this.active) {
           void this.send("Page.handleJavaScriptDialog", { accept: false }, this.active.signal, this.tab).catch(() => undefined);
         }
@@ -126,8 +299,19 @@ class BrowserSession {
       const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true }, signal);
       if (typeof sessionId !== "string") throw new Error("Could not open a browser tab.");
       this.tab = sessionId;
-      await this.send("Browser.setDownloadBehavior", { behavior: "deny" }, signal);
+      if (this.downloadDir) {
+        await mkdir(this.downloadDir, { recursive: true, mode: 0o700 });
+        await this.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal, this.tab).catch(() => undefined);
+        await this.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal).catch(() => undefined);
+      } else {
+        await this.send("Browser.setDownloadBehavior", { behavior: "deny" }, signal);
+      }
       await this.send("Page.enable", {}, signal, this.tab);
+      if (this.captureTelemetry) {
+        await this.send("Runtime.enable", {}, signal, this.tab).catch(() => undefined);
+        await this.send("Log.enable", {}, signal, this.tab).catch(() => undefined);
+        await this.send("Network.enable", {}, signal, this.tab).catch(() => undefined);
+      }
     }
     return this.send(method, params, signal, this.tab);
   }
@@ -142,27 +326,37 @@ class BrowserSession {
   }
 }
 
-async function launchBrowser(executable: string, observe?: (event: ProtocolResult) => void): Promise<BrowserSession> {
+async function launchBrowser(executable: string, opts: LaunchOptions = {}): Promise<BrowserSession> {
   const profile = await mkdtemp(join(tmpdir(), "chorux-browser-"));
-  const child = spawn(executable, [
-    "--headless", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
+  const flags = [
+    ...(opts.headed ? [] : ["--headless=new"]),
+    "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-extensions", "--disable-sync",
     "--disable-background-timer-throttling", "--window-size=1440,1000", `--user-data-dir=${profile}`,
-  ], {
+  ];
+  const child = spawn(executable, flags, {
     stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
     env: { HOME: homedir(), PATH: process.env.PATH, TMPDIR: tmpdir(), LANG: process.env.LANG },
   });
-  return new BrowserSession(child, profile, observe);
+  return new BrowserSession(child, profile, opts);
 }
 
-async function browserFor(sessionId: string): Promise<BrowserSession> {
+async function browserFor(sessionId: string, cwd: string, headed?: boolean): Promise<BrowserSession> {
   const existing = browsers.get(sessionId);
-  if (existing && !existing.closed) return existing;
+  if (existing && !existing.closed) {
+    if (headed === undefined || existing.headed === headed) return existing;
+    existing.close();
+    browsers.delete(sessionId);
+  }
   for (const [id, session] of browsers) if (session.closed) browsers.delete(id);
   if (browsers.size >= 5) throw new Error("Five chats have open browsers. Close one before opening a new browser.");
   const executable = await screenshotBrowser();
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to use the browser.");
-  const browser = await launchBrowser(executable);
+  const browser = await launchBrowser(executable, {
+    headed: Boolean(headed),
+    downloadDir: join(cwd, ".chorux", "tmp", "downloads"),
+    captureTelemetry: true,
+  });
   browsers.set(sessionId, browser);
   return browser;
 }
@@ -220,14 +414,16 @@ export async function browserSmoke(
   const executable = await screenshotBrowser();
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to run a browser smoke check.");
   const errors: string[] = [];
-  const browser = await launchBrowser(executable, (event) => {
-    if (errors.length >= 20) return;
-    if (event.method === "Runtime.exceptionThrown") {
-      const name = event.params?.exceptionDetails?.exception?.className;
-      errors.push(typeof name === "string" && /^[A-Za-z0-9]{1,40}$/.test(name) ? name : "Uncaught JavaScript exception");
-    }
-    if (event.method === "Runtime.consoleAPICalled" && event.params?.type === "error") errors.push("console.error");
-    if (event.method === "Log.entryAdded" && event.params?.entry?.level === "error" && event.params.entry.source !== "network") errors.push("Browser error");
+  const browser = await launchBrowser(executable, {
+    observe: (event) => {
+      if (errors.length >= 20) return;
+      if (event.method === "Runtime.exceptionThrown") {
+        const name = event.params?.exceptionDetails?.exception?.className;
+        errors.push(typeof name === "string" && /^[A-Za-z0-9]{1,40}$/.test(name) ? name : "Uncaught JavaScript exception");
+      }
+      if (event.method === "Runtime.consoleAPICalled" && event.params?.type === "error") errors.push("console.error");
+      if (event.method === "Log.entryAdded" && event.params?.entry?.level === "error" && event.params.entry.source !== "network") errors.push("Browser error");
+    },
   });
   try {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(8000)]);
@@ -310,6 +506,41 @@ function selected(selector: string, script: string): string {
   })()`;
 }
 
+const SPECIAL_KEYS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
+  enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  return: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  esc: { key: "Escape", code: "Escape", keyCode: 27 },
+  backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  arrowup: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  up: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  arrowdown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  down: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  left: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  arrowright: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  right: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  home: { key: "Home", code: "Home", keyCode: 36 },
+  end: { key: "End", code: "End", keyCode: 35 },
+  pageup: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  pagedown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  space: { key: " ", code: "Space", keyCode: 32, text: " " },
+};
+
+function resolveCdpKey(rawKey: string): { key: string; code: string; keyCode: number; text?: string } {
+  const mapped = SPECIAL_KEYS[rawKey.toLowerCase()];
+  if (mapped) return mapped;
+  if (rawKey === " ") return SPECIAL_KEYS.space;
+  if (rawKey.length === 1) {
+    const upper = rawKey.toUpperCase();
+    const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(rawKey) ? `Digit${rawKey}` : rawKey;
+    return { key: rawKey, code, keyCode: upper.charCodeAt(0), text: rawKey };
+  }
+  return { key: rawKey, code: rawKey, keyCode: 0 };
+}
+
 export function closeBrowsers(sessionId?: string) {
   if (sessionId) {
     browsers.get(sessionId)?.close();
@@ -320,14 +551,16 @@ export function closeBrowsers(sessionId?: string) {
   browsers.clear();
 }
 
+const INTERACTIVE_ACTIONS = new Set(["click", "fill", "press_key", "select", "hover"]);
+
 export const BrowserTool: ToolDefinition<typeof inputSchema> = {
   name: "Browser",
-  description: "Use a browser in this chat to open HTTP pages, inspect links and controls, click, fill, extract data with CSS selectors, or capture the current page. Use smoke with a local URL and an expected CSS selector to collect a DOM result, console errors, and screenshot in a clean browser.",
+  description: "Use a browser in this chat to open HTTP pages (headless or headed), inspect links and controls, click, fill, scroll, hover, select, press_key, wait_for, read console_logs and network_requests, extract data with CSS selectors, or capture screenshots. Use smoke with a local URL and expected selector for isolated checks.",
   schema: inputSchema,
   risk: "read-only",
   riskFor(input) {
-    const action = (input as { action?: unknown } | null)?.action;
-    return action === "click" || action === "fill" ? "destructive-exec" : "read-only";
+    const action = (input as { action?: string } | null)?.action;
+    return action && INTERACTIVE_ACTIONS.has(action) ? "destructive-exec" : "read-only";
   },
   concurrency: "serial",
   async execute(input, ctx) {
@@ -336,14 +569,28 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
       closeBrowsers(ctx.sessionId);
       return { content: "Browser closed." };
     }
-    if (ctx.planMode.active && (input.action === "click" || input.action === "fill")) throw new Error("Browser interaction is unavailable in read-only plan mode.");
+    if (ctx.planMode.active && INTERACTIVE_ACTIONS.has(input.action)) {
+      throw new Error("Browser interaction is unavailable in read-only plan mode.");
+    }
     const url = input.action === "open" ? httpUrl(input.url) : undefined;
-    const browser = url ? await browserFor(ctx.sessionId) : browsers.get(ctx.sessionId);
+    const browser = url
+      ? await browserFor(ctx.sessionId, ctx.cwd, input.action === "open" ? input.headed : undefined)
+      : browsers.get(ctx.sessionId);
     if (!browser || browser.closed) throw new Error("Open a page with Browser first.");
     return browser.use(ctx.signal, async (signal) => {
       if (url) {
         const { errorText } = await browser.page("Page.navigate", { url: url.href }, signal);
         if (typeof errorText === "string") throw new Error(errorText);
+      }
+      if (input.action === "console_logs") {
+        const logs = browser.getConsoleLogs(input.limit ?? 50, Boolean(input.clear));
+        const currentUrl = await browser.evaluate<string>("location.href", signal).catch(() => undefined);
+        return { content: JSON.stringify({ url: currentUrl, count: logs.length, logs }, null, 2) };
+      }
+      if (input.action === "network_requests") {
+        const requests = browser.getNetworkRequests(Boolean(input.failedOnly), input.limit ?? 50);
+        const currentUrl = await browser.evaluate<string>("location.href", signal).catch(() => undefined);
+        return { content: JSON.stringify({ url: currentUrl, count: requests.length, requests }, null, 2) };
       }
       if (input.action === "extract") {
         const data = await browser.evaluate(`(() => { ${pageGuard}
@@ -356,13 +603,95 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         return { content: JSON.stringify(data, null, 2) };
       }
       if (input.action === "click") {
-        await browser.evaluate(selected(input.selector, 'if (!el.getClientRects().length || el.disabled) throw new Error("Element is unavailable."); el.scrollIntoView({block:"center"}); el.click(); return true;'), signal);
+        await browser.evaluate(selected(input.selector, 'if (!el.getClientRects().length || el.disabled) throw new Error("Element is unavailable."); el.scrollIntoView({block:"center"}); if (typeof el.focus === "function") el.focus(); el.click(); return true;'), signal);
       }
       if (input.action === "fill") {
         await browser.evaluate(selected(input.selector, `const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
           if ((! (el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) || el.disabled || el.readOnly || ["file","password","hidden"].includes(el.type)) throw new Error("Element is not an editable text field.");
           el.focus(); Object.getOwnPropertyDescriptor(prototype, "value").set.call(el, ${JSON.stringify(input.text)});
           el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true;`), signal);
+      }
+      if (input.action === "scroll") {
+        const x = input.x ?? 0;
+        const y = input.y ?? 0;
+        if (input.selector) {
+          await browser.evaluate(selected(input.selector, `
+            if (${x !== 0 || y !== 0}) { el.scrollBy(${x}, ${y}); }
+            else { el.scrollIntoView({ block: "center", inline: "center" }); }
+            return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) };
+          `), signal);
+        } else {
+          await browser.evaluate(`(() => { ${pageGuard} window.scrollBy(${x}, ${y}); return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) }; })()`, signal);
+        }
+      }
+      if (input.action === "hover") {
+        const point = await browser.evaluate<{ x: number; y: number }>(selected(input.selector, `
+          if (!el.getClientRects().length) throw new Error("Element is not visible.");
+          el.scrollIntoView({ block: "center", inline: "center" });
+          const r = el.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        `), signal);
+        await browser.page("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y }, signal);
+        await Bun.sleep(100);
+      }
+      if (input.action === "select") {
+        await browser.evaluate(selected(input.selector, `
+          if (!(el instanceof HTMLSelectElement) || el.disabled) throw new Error("Element is not an enabled select control.");
+          const want = ${JSON.stringify(input.value)};
+          const opt = Array.from(el.options).find(o => o.value === want)
+            || Array.from(el.options).find(o => (o.textContent || "").trim() === want);
+          if (!opt) throw new Error("No option matched value: " + want);
+          el.focus();
+          el.value = opt.value;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        `), signal);
+      }
+      if (input.action === "press_key") {
+        await browser.evaluate(`(() => { ${pageGuard} return true; })()`, signal);
+        const k = resolveCdpKey(input.key);
+        await browser.page("Input.dispatchKeyEvent", {
+          type: k.text ? "keyDown" : "rawKeyDown",
+          key: k.key,
+          code: k.code,
+          windowsVirtualKeyCode: k.keyCode,
+          nativeVirtualKeyCode: k.keyCode,
+          ...(k.text ? { text: k.text, unmodifiedText: k.text } : {}),
+        }, signal);
+        await browser.page("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: k.key,
+          code: k.code,
+          windowsVirtualKeyCode: k.keyCode,
+          nativeVirtualKeyCode: k.keyCode,
+        }, signal);
+      }
+      if (input.action === "wait_for") {
+        if (!input.selector && !input.text) {
+          throw new Error("Provide a selector or text to wait for.");
+        }
+        const timeoutMs = Math.min(input.timeoutMs ?? 5000, 20_000);
+        const deadline = performance.now() + timeoutMs;
+        let matched = false;
+        while (performance.now() < deadline) {
+          signal.throwIfAborted();
+          try {
+            matched = await browser.evaluate<boolean>(`(() => {
+              ${pageGuard}
+              const selOk = ${input.selector ? `Boolean(document.querySelector(${JSON.stringify(input.selector)})?.getClientRects().length)` : "true"};
+              const txtOk = ${input.text ? `(document.body?.innerText || "").includes(${JSON.stringify(input.text)})` : "true"};
+              return selOk && txtOk;
+            })()`, signal);
+            if (matched) break;
+          } catch (error) {
+            if (!/context|navigat/i.test(String(error))) throw error;
+          }
+          await Bun.sleep(80);
+        }
+        if (!matched) {
+          throw new Error(`Timed out waiting for ${input.selector ? `selector "${input.selector}"` : `text "${input.text}"`} after ${timeoutMs}ms.`);
+        }
       }
       if (input.action === "screenshot") {
         await browser.evaluate(`(() => { ${pageGuard} return true; })()`, signal);

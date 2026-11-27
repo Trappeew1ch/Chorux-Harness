@@ -2,7 +2,7 @@ import { toolFailure } from "@chorux/core";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { createSandboxAdapter } from "@chorux/security";
+import { createSandboxAdapter, diagnoseSandboxDenial } from "@chorux/security";
 import { z } from "zod";
 import { existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, closeSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, relative, isAbsolute, sep } from "node:path";
@@ -12,26 +12,62 @@ import type { ToolContext, ToolDefinition } from "./index";
 /* Persistent shell                                                    */
 /* ------------------------------------------------------------------ */
 
-const SHELL_ENV_KEYS = ["PATH", "HOME", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
-  "TZ", "TMPDIR", "XDG_CACHE_HOME", "NPM_CONFIG_CACHE", "BUN_INSTALL", "HOMEBREW_PREFIX", "PS1", "PS2", "CHORUX_SHELL", "CHORUX_BG"];
+const SHELL_ENV_KEYS = [
+  "PATH", "HOME", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TERM_PROGRAM",
+  "TZ", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "NPM_CONFIG_CACHE", "BUN_INSTALL", "HOMEBREW_PREFIX",
+  "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "PYENV_ROOT", "NVM_DIR", "SSH_AUTH_SOCK", "DOCKER_HOST",
+  "GH_TOKEN", "NO_PROXY", "no_proxy", "SUDO_ASKPASS", "GIT_TERMINAL_PROMPT", "PS1", "PS2", "CHORUX_SHELL", "CHORUX_BG",
+];
 
-function prepareShellSpawn(argv: string[], cwd: string, env: Record<string, string | undefined>, sandboxed: boolean) {
-  if (!sandboxed) {
-    const shellEnv = Object.fromEntries(SHELL_ENV_KEYS.map((key) => [key, env[key]]));
+const WINDOWS_SHELL_ENV_KEYS = ["USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "APPDATA",
+  "LOCALAPPDATA", "PATHEXT", "COMSPEC", "PROGRAMFILES", "PROGRAMW6432", "PROGRAMDATA"];
+
+function shellExecutable(env: Record<string, string | undefined>): string {
+  if (env.SHELL) return env.SHELL;
+  if (process.platform !== "win32") return "/bin/bash";
+  const git = Bun.which("git.exe", { PATH: env.PATH });
+  const fromGit = git && join(resolve(git, "..", ".."), "bin", "bash.exe");
+  const fromProgramFiles = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+    .map((name) => env[name] && join(env[name]!, "Git", "bin", "bash.exe"));
+  const bash = [fromGit, ...fromProgramFiles].find((path) => path && existsSync(path));
+  if (!bash) throw new Error("Install Git for Windows to run Bash commands, then restart Chorux.");
+  return bash;
+}
+
+function prepareShellSpawn(
+  argv: string[],
+  cwd: string,
+  env: Record<string, string | undefined>,
+  sandboxed: boolean,
+  trustedPaths: readonly string[] = [],
+  projectRoot = cwd,
+) {
+  const windows = process.platform === "win32";
+  const envKeys = windows ? [...SHELL_ENV_KEYS, ...WINDOWS_SHELL_ENV_KEYS] : SHELL_ENV_KEYS;
+  if (!sandboxed || windows) {
+    const shellEnv = Object.fromEntries(
+      envKeys.filter((key) => env[key] !== undefined).map((key) => [key, env[key]!]),
+    );
     return { executable: argv[0], args: argv.slice(1), env: shellEnv };
   }
   const home = homedir();
   const existing = (...paths: string[]) => paths.filter((path) => existsSync(path));
-  const project = realpathSync(cwd);
-  const tempDirs = existing(tmpdir(), join(cwd, ".chorux", "tmp"), join(home, ".cache"), join(home, ".npm"), join(home, ".bun"), join(home, "Library", "Caches"))
+  const project = realpathSync(projectRoot);
+  const tempDirs = existing(tmpdir(), join(projectRoot, ".chorux", "tmp"), join(home, ".cache"), join(home, ".npm"), join(home, ".bun"), join(home, "Library", "Caches"))
     .filter((path) => {
       const fromTemp = relative(realpathSync(path), project);
       return fromTemp === ".." || fromTemp.startsWith(`..${sep}`) || isAbsolute(fromTemp);
     });
+  const validTrusted = [...new Set(trustedPaths)]
+    .map((path) => resolve(projectRoot, path))
+    .filter((path) => {
+      try { return existsSync(path) && statSync(path).isDirectory(); } catch { return false; }
+    });
   const preparation = createSandboxAdapter().prepare(argv, {
-    projectRoot: cwd,
+    projectRoot,
     tempDirs,
     readOnlyPaths: existing(home, "/opt/homebrew", "/usr/local"),
+    trustedPaths: validTrusted,
     allowNetwork: true,
     env,
     envAllowList: SHELL_ENV_KEYS,
@@ -39,6 +75,17 @@ function prepareShellSpawn(argv: string[], cwd: string, env: Record<string, stri
   return preparation.supported
     ? { executable: preparation.executable, args: [...preparation.argv], env: preparation.env }
     : { executable: argv[0], args: argv.slice(1), env };
+}
+
+function killShellProcess(proc: ChildProcess | null, signal: NodeJS.Signals): void {
+  if (!proc) return;
+  if (process.platform !== "win32" && proc.pid) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch { /* fall back to direct child kill */ }
+  }
+  try { proc.kill(signal); } catch { /* process already exited */ }
 }
 
 export interface ShellResult {
@@ -53,32 +100,46 @@ export class PersistentShell {
   private proc: ChildProcess | null = null;
   private buffer = "";
   private sandboxed = true;
+  private trustedKey = "";
   private pending: { id: string; resolve: (r: ShellResult) => void; reject: (e: Error) => void } | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly rootCwd: string;
   cwd: string;
   private disposed = false;
 
   constructor(cwd: string, private env: Record<string, string | undefined> = process.env) {
+    this.rootCwd = cwd;
     this.cwd = cwd;
   }
 
-  start(sandboxed = true): void {
+  start(sandboxed = true, trustedPaths: readonly string[] = []): void {
+    const nextTrustedKey = [...new Set(trustedPaths)].sort().join("\0");
     if (this.proc && !this.proc.killed) {
-      if (this.sandboxed === sandboxed) return;
-      this.proc.kill();
+      if (this.sandboxed === sandboxed && this.trustedKey === nextTrustedKey) return;
+      killShellProcess(this.proc, "SIGTERM");
       this.buffer = "";
     }
-    const shell = this.env.SHELL || "/bin/bash";
-    const shellEnv = { ...this.env, PS1: "", PS2: "", CHORUX_SHELL: "1", TERM: "dumb" };
-    const prepared = prepareShellSpawn([shell, "-s"], this.cwd, shellEnv, sandboxed);
+    const shell = shellExecutable(this.env);
+    const shellEnv = {
+      ...this.env,
+      SUDO_ASKPASS: this.env.SUDO_ASKPASS || "/usr/bin/false",
+      GIT_TERMINAL_PROMPT: this.env.GIT_TERMINAL_PROMPT ?? "0",
+      PS1: "",
+      PS2: "",
+      CHORUX_SHELL: "1",
+      TERM: "dumb",
+    };
+    const prepared = prepareShellSpawn([shell, "-s"], this.cwd, shellEnv, sandboxed, trustedPaths, this.rootCwd);
     const proc = spawn(prepared.executable, prepared.args, {
       cwd: this.cwd,
       env: prepared.env,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = proc;
     this.sandboxed = sandboxed;
+    this.trustedKey = nextTrustedKey;
     const onData = (d: Buffer) => { if (this.proc === proc) this.onData(d.toString()); };
     proc.stdout?.on("data", onData);
     proc.stderr?.on("data", onData);
@@ -107,7 +168,7 @@ export class PersistentShell {
     const after = this.buffer.slice(idx + prefix.length);
     const nl = after.indexOf("\n");
     if (nl === -1) return;
-    const meta = after.slice(0, nl);
+    const meta = after.slice(0, nl).replace(/\r$/, "");
     const m = meta.match(/^(-?\d+)__(.*)$/);
     const exitCode = m ? Number(m[1]) : 125;
     const cwd = m ? m[2] : this.cwd;
@@ -120,15 +181,20 @@ export class PersistentShell {
     p.resolve({ stdout, exitCode, cwd: this.cwd, interrupted: !m });
   }
 
-  run(command: string, timeoutMs = 120_000, sandboxed = true): Promise<ShellResult> {
-    const task = this.queue.then(() => this.runNow(command, timeoutMs, sandboxed));
+  run(command: string, timeoutMs = 120_000, sandboxed = true, trustedPaths: readonly string[] = []): Promise<ShellResult> {
+    const task = this.queue.then(() => this.runNow(command, timeoutMs, sandboxed, trustedPaths));
     this.queue = task.catch(() => undefined);
     return task;
   }
 
-  private async runNow(command: string, timeoutMs: number, sandboxed: boolean): Promise<ShellResult> {
+  private async runNow(
+    command: string,
+    timeoutMs: number,
+    sandboxed: boolean,
+    trustedPaths: readonly string[] = [],
+  ): Promise<ShellResult> {
     if (this.disposed) throw new Error("Shell has been disposed");
-    this.start(sandboxed);
+    this.start(sandboxed, trustedPaths);
     if (!this.proc) throw new Error("Failed to start shell");
     if (this.pending) await this.waitIdle();
     const id = Math.random().toString(36).slice(2, 10);
@@ -141,12 +207,13 @@ export class PersistentShell {
       this.timer = null;
       if (p) p.resolve({ stdout: this.buffer + `\n[Command timed out after ${timeoutMs}ms; shell restarted]`, exitCode: 124, cwd: this.cwd, timedOut: true });
       this.buffer = "";
-      try { this.proc?.kill("SIGKILL"); } catch { /* noop */ }
+      killShellProcess(this.proc, "SIGKILL");
       this.proc = null;
     }, timeoutMs);
 
     // The marker is printed on its own line after the command finishes.
-    this.proc.stdin!.write(`${command}\nprintf '\\n__CHORUX_END_${id}__%s__%s\\n' "$?" "$PWD"\n`);
+    const workingDirectory = process.platform === "win32" ? '$(pwd -W)' : '$PWD';
+    this.proc.stdin!.write(`${command}\nprintf '\\n__CHORUX_END_${id}__%s__%s\\n' "$?" "${workingDirectory}"\n`);
     return result;
   }
 
@@ -164,7 +231,7 @@ export class PersistentShell {
       if (this.timer) clearTimeout(this.timer);
       this.timer = null;
       pending.resolve({ stdout: this.buffer, exitCode: 130, cwd: this.cwd, interrupted: true });
-      try { this.proc?.kill("SIGKILL"); } catch { /* noop */ }
+      killShellProcess(this.proc, "SIGKILL");
       this.proc = null;
       this.buffer = "";
     }
@@ -172,7 +239,7 @@ export class PersistentShell {
 
   dispose(): void {
     this.disposed = true;
-    try { this.proc?.kill(); } catch { /* noop */ }
+    killShellProcess(this.proc, "SIGTERM");
     this.proc = null;
   }
 }
@@ -184,6 +251,7 @@ export class PersistentShell {
 export interface BgProcess {
   id: string;
   command: string;
+  description?: string;
   cwd: string;
   logPath: string;
   startedAt: number;
@@ -239,22 +307,36 @@ export class BackgroundProcesses {
     private onPort?: (port: number, proc: BgProcess) => void,
     private onOutput?: (proc: BgProcess, chunk: string) => void,
     private onStop?: (proc: BgProcess) => void,
+    private onChange?: () => void,
   ) {}
 
-  start(command: string, cwd: string, env: Record<string, string | undefined> = process.env, sandboxed = true): BgProcess {
+  start(
+    command: string,
+    cwd: string,
+    env: Record<string, string | undefined> = process.env,
+    sandboxed = true,
+    description?: string,
+    trustedPaths: readonly string[] = [],
+  ): BgProcess {
     mkdirSync(join(this.tmpDir, "bg"), { recursive: true });
     const id = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const logPath = join(this.tmpDir, "bg", `${id}.log`);
     writeFileSync(logPath, `# ${new Date().toISOString()}  ${command}\n# cwd: ${cwd}\n\n`);
-    const shell = env.SHELL || "/bin/bash";
-    const shellEnv = { ...env, CHORUX_BG: "1" };
-    const prepared = prepareShellSpawn([shell, "-lc", command], cwd, shellEnv, sandboxed);
+    const shell = shellExecutable(env);
+    const shellEnv = {
+      ...env,
+      SUDO_ASKPASS: env.SUDO_ASKPASS || "/usr/bin/false",
+      GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT ?? "0",
+      CHORUX_BG: "1",
+    };
+    const prepared = prepareShellSpawn([shell, "-lc", command], cwd, shellEnv, sandboxed, trustedPaths);
     const proc = spawn(prepared.executable, prepared.args, {
       cwd,
       env: prepared.env,
       detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    const rec: BgProcess = { id, command, cwd, logPath, startedAt: Date.now(), status: "running", proc };
+    const rec: BgProcess = { id, command, cwd, description, logPath, startedAt: Date.now(), status: "running", proc };
     let reported = false;
     const verifying = new Set<number>();
     const reportPort = (port: number) => {
@@ -262,6 +344,7 @@ export class BackgroundProcesses {
       reported = true;
       rec.port = port;
       this.onPort?.(port, rec);
+      this.onChange?.();
     };
     const verifyPort = (port: number) => {
       if (reported || verifying.has(port)) return;
@@ -287,20 +370,30 @@ export class BackgroundProcesses {
     };
     proc.stdout?.on("data", append);
     proc.stderr?.on("data", append);
+    const finish = () => {
+      if (rec.status !== "running") return;
+      rec.status = "exited";
+      this.onStop?.(rec);
+      this.onChange?.();
+    };
     proc.on("exit", (code) => {
-      const groupAlive = process.platform !== "win32" && proc.pid ? processGroupAlive(proc.pid) : false;
-      if (rec.status !== "killed") rec.status = groupAlive ? "running" : "exited";
       rec.exitCode = code ?? undefined;
       writeFileSync(logPath, `\n# process exited with code ${code}\n`, { flag: "a" });
-      if (rec.status === "exited") this.onStop?.(rec);
+      const checkGroup = () => {
+        if (rec.status !== "running") return;
+        if (process.platform !== "win32" && proc.pid && processGroupAlive(proc.pid)) {
+          setTimeout(checkGroup, 750).unref();
+        } else finish();
+      };
+      checkGroup();
     });
     proc.on("error", (err) => {
-      rec.status = "exited";
       rec.exitCode = 1;
       writeFileSync(logPath, `\n# process failed to start: ${err.message}\n`, { flag: "a" });
-      this.onStop?.(rec);
+      finish();
     });
     this.procs.set(id, rec);
+    this.onChange?.();
     return rec;
   }
 
@@ -310,16 +403,14 @@ export class BackgroundProcesses {
   stop(id: string, signal: NodeJS.Signals = "SIGTERM"): boolean {
     const p = this.procs.get(id);
     const pid = p?.proc?.pid;
-    if (!p || !pid || p.status === "killed") return false;
+    if (!p || !pid || p.status !== "running") return false;
     if (process.platform !== "win32") {
       if (!processGroupAlive(pid)) return false;
-      try { process.kill(-pid, signal); p.status = "killed"; this.onStop?.(p); return true; } catch { return false; }
-    }
-    if (p.status !== "running") return false;
-    const killed = spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" }).status === 0;
-    if (!killed) return false;
+      try { process.kill(-pid, signal); } catch { return false; }
+    } else if (spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" }).status !== 0) return false;
     p.status = "killed";
     this.onStop?.(p);
+    this.onChange?.();
     return true;
   }
 
@@ -373,15 +464,19 @@ export const BashTool: ToolDefinition<typeof BashInput> = {
   core: true,
   async execute(input, ctx) {
     const sandboxed = ctx.permissions.mode !== "yolo";
+    const trustedPaths = [
+      ...(ctx.permissions.trustedPaths ?? []),
+      ...(ctx.trustedPaths ?? []),
+    ];
     if (input.run_in_background) {
       const declaredPort = detectPort(input.command);
-      const proc = ctx.background.start(input.command, ctx.shell.cwd, process.env, sandboxed);
+      const proc = ctx.background.start(input.command, ctx.shell.cwd, process.env, sandboxed, input.description, trustedPaths);
       return {
         content: `Background task started: ${proc.id}\nCommand: ${input.command}\nLog: ${proc.logPath}\nUse TaskOutput(task_id="${proc.id}") to read output${declaredPort ? `\nDeclared port: ${declaredPort}` : ""}.\nThis task stays alive after the turn; keep it running for Live Preview.`,
         metadata: { taskId: proc.id, logPath: proc.logPath, port: declaredPort ?? proc.port },
       };
     }
-    const res = await ctx.shell.run(input.command, input.timeout ?? 120_000, sandboxed);
+    const res = await ctx.shell.run(input.command, input.timeout ?? 120_000, sandboxed, trustedPaths);
     const detectedPort = detectPort(res.stdout) ?? detectPort(input.command);
     const port = detectedPort && await canConnect(detectedPort) ? String(detectedPort) : undefined;
     if (port) {
@@ -389,11 +484,21 @@ export const BashTool: ToolDefinition<typeof BashInput> = {
       if (ctx.openPreview) ctx.openPreview(url, "url");
       else ctx.emit({ type: "preview.open", sessionId: ctx.sessionId, url, kind: "url" });
     }
+    const denialHint = sandboxed && res.exitCode !== 0
+      ? diagnoseSandboxDenial(res.stdout, res.exitCode)
+      : undefined;
     return {
-      content: `exit ${res.exitCode} · cwd ${res.cwd}\n${res.stdout || "(no output)"}${res.timedOut ? "\n[Timed out — shell was restarted]" : ""}${port ? `\n[Detected dev server on port ${port}; Live Preview opened]` : ""}`,
+      content: `exit ${res.exitCode} · cwd ${res.cwd}\n${res.stdout || "(no output)"}${res.timedOut ? "\n[Timed out — shell was restarted]" : ""}${denialHint ? `\n\n${denialHint}` : ""}${port ? `\n[Detected dev server on port ${port}; Live Preview opened]` : ""}`,
       isError: res.exitCode !== 0 || Boolean(res.timedOut),
       failure: res.timedOut ? toolFailure("timeout") : res.interrupted ? toolFailure("cancelled") : undefined,
-      metadata: { exitCode: res.exitCode, cwd: res.cwd, timedOut: res.timedOut, interrupted: res.interrupted, port: port ? Number(port) : undefined },
+      metadata: {
+        exitCode: res.exitCode,
+        cwd: res.cwd,
+        timedOut: res.timedOut,
+        interrupted: res.interrupted,
+        port: port ? Number(port) : undefined,
+        ...(denialHint ? { sandboxDenied: true } : {}),
+      },
     };
   },
 };

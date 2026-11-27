@@ -12,6 +12,14 @@ import { InspectVideoFramesTool } from "./frames";
 import { BrowserTool } from "./browser";
 import { ConnectIntegrationTool } from "./integrations";
 import { ScreenshotTool } from "./screenshots";
+import { ShowInCanvasTool } from "./canvas";
+import { MacAutomationTool } from "./mac-automation";
+import { DesktopControlTool } from "./desktop-control";
+import { ClipboardTool } from "./clipboard";
+import { NotifyTool } from "./notify";
+import { FileOpsTool, SpotlightTool } from "./file-ops";
+import { LspTool } from "./lsp-tool";
+import { TaskInputTool } from "./pty-tool";
 
 /**
  * Core tools and capabilities available through ToolSearch.
@@ -26,11 +34,13 @@ export function createToolRegistry(): ToolRegistry {
     TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool, TaskStopTool,
     EnterPlanModeTool, ExitPlanModeTool, UpdatePlanTool,
     // Collaboration & interaction
-    TaskOutputTool, TeamCreateTool, TeamDeleteTool, SendMessageTool, AskUserQuestionTool,
+    TaskOutputTool, TaskInputTool, TeamCreateTool, TeamDeleteTool, SendMessageTool, AskUserQuestionTool,
     WebSearchTool, WebFetchTool, RepoMapTool, NotebookEditTool, SkillTool, InstallSkillTool, ToolSearchTool,
     AdvisorTool, WorkflowTool,
+    // OS, desktop, productivity & LSP
+    MacAutomationTool, DesktopControlTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
     // Multimodal
-    InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectIntegrationTool,
+    InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectIntegrationTool, ShowInCanvasTool,
   ]);
 }
 

@@ -1,21 +1,26 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bookmark, Check, ChevronDown, ChevronRight, Copy, FileAudio, FileText, Film, FlaskConical, FolderTree,
-  AlertTriangle,
+  Activity, AlertTriangle, EyeOff,
   GitBranch, Image as ImageIcon, MessageCircleQuestion, PencilLine, Rocket, RotateCcw,
   ShieldCheck, Smartphone, Terminal, X,
 } from "lucide-react";
 import type {
-  ApprovalRequest, AskRequest, BackgroundTask, ChatMessage, Checkpoint, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
+  ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
 } from "./types";
 import type { WorkEvidence } from "../../../packages/core/src/work";
 import type { ToolResultLike } from "./tool-types";
+import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { IntegrationsPanel } from "./Integrations";
 import { Markdown } from "./Markdown";
+import { ArtifactLink } from "./ArtifactLink";
 import { api } from "./api";
 import { ToolCard } from "./ToolCard";
 import { PixelMark } from "./PixelMark";
 import { WorkProgress } from "./WorkProgress";
+import { ApprovalCard as RichApprovalCard } from "./ApprovalCard";
+import { PlanProgressBar, type PlanStepItem } from "./PlanProgressBar";
+import { BtwPopover, type BtwState } from "./BtwPopover";
 import { classNames, fmtDuration, fmtTokens, timeAgo } from "./util";
 import type { ChatViews, ChatScrollPosition } from "./chat-view";
 
@@ -37,7 +42,9 @@ interface Props {
   stats: Stats | null;
   ask: AskRequest | null;
   approval: ApprovalRequest | null;
-  background: BackgroundTask[];
+  backgroundCount: number;
+  onOpenBackground: () => void;
+  onHideBackground: () => void;
   fleet?: import("./types").SwarmRun | null;
   work?: WorkRun | null;
   progress?: RunProgress | null;
@@ -54,11 +61,18 @@ interface Props {
   onOpenSwarm: () => void;
   onAnswer: (ask: AskRequest, answers: string[]) => void;
   onApproval: (approval: ApprovalRequest, approved: boolean) => void;
+  onApprovalDecision?: (
+    approval: ApprovalRequest,
+    decision: "deny" | "once" | "session" | "always",
+    opts?: { pattern?: string; trustPath?: string },
+  ) => void;
+  plan?: { title?: string; steps?: PlanStepItem[]; approved?: boolean } | null;
+  onApprovePlan?: () => void;
+  btw?: BtwState | null;
+  onDismissBtw?: () => void;
   onSuggestion: (s: Suggestion) => void;
   onRestore: (c: Checkpoint) => void;
-  onBackgroundLog: (taskId: string) => Promise<string>;
-  onBackgroundStop: (taskId: string) => Promise<void>;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, mediaType?: string) => void;
   onOpenLink: (href: string) => void;
   onEditUserMessage: (messageId: string, text: string) => void;
   onForkAt: (messageId: string) => void;
@@ -172,12 +186,14 @@ function CasualActivityGroup(props: {
   live?: boolean;
   progress?: RunProgress | null;
   loadOutput: (r: ToolResultPart) => ((signal: AbortSignal) => Promise<ToolResultLike>) | undefined;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, mediaType?: string) => void;
+  sessionId?: string;
   onRestore: (c: Checkpoint) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [expandedStep, setExpandedStep] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [shots, setShots] = useState<{ images: LightboxImage[]; index: number } | null>(null);
 
   useEffect(() => {
     if (!props.live) return;
@@ -192,6 +208,9 @@ function CasualActivityGroup(props: {
   const elapsedLabel = elapsedMs >= 1000 ? fmtDuration(elapsedMs) : props.live ? "0s" : "";
   const title = summarizeSteps(props.steps, Boolean(props.live), props.progress);
   const checkpoint = [...props.checkpoints].sort((a, b) => b.createdAt - a.createdAt)[0];
+  const viewShots = (images: LightboxImage[], index: number) => {
+    if (images.length) setShots({ images, index: Math.min(Math.max(index, 0), images.length - 1) });
+  };
 
   return (
     <div className={classNames("casual-activity", open && "open", props.live && "live")}>
@@ -237,6 +256,8 @@ function CasualActivityGroup(props: {
                     defaultOpen
                     loadOutput={props.loadOutput(step.toolResult)}
                     onOpenFile={props.onOpenFile}
+                    sessionId={props.sessionId}
+                    onViewShots={viewShots}
                   />
                 )}
                 {stepOpen && step.liveTool && (
@@ -250,6 +271,8 @@ function CasualActivityGroup(props: {
                     startedAt={step.liveTool.startedAt}
                     defaultOpen
                     onOpenFile={props.onOpenFile}
+                    sessionId={props.sessionId}
+                    onViewShots={viewShots}
                   />
                 )}
               </div>
@@ -261,6 +284,9 @@ function CasualActivityGroup(props: {
             </button>
           )}
         </div>
+      )}
+      {shots && (
+        <ImageLightbox images={shots.images} index={shots.index} onClose={() => setShots(null)} onOpenFile={props.onOpenFile} />
       )}
     </div>
   );
@@ -279,9 +305,12 @@ function Thinking({ text }: { text: string }) {
   );
 }
 
-function AttachmentChip({ name, kind }: { name: string; kind: string }) {
+function AttachmentChip({ name, kind, onOpen }: { name: string; kind: string; onOpen?: () => void }) {
   const Icon = kind === "video" ? Film : kind === "folder" ? FolderTree : kind === "image" ? ImageIcon : kind === "audio" ? FileAudio : FileText;
-  return <span className={classNames("msg-attachment", `kind-${kind}`)}><Icon size={11} /> {name}</span>;
+  const className = classNames("msg-attachment", `kind-${kind}`);
+  return onOpen
+    ? <button type="button" className={className} title="Open in Canvas" onClick={onOpen}><Icon size={11} /> {name}</button>
+    : <span className={className}><Icon size={11} /> {name}</span>;
 }
 
 function suggestionIcon(kind?: string) {
@@ -413,55 +442,6 @@ function FleetSection({ fleet, onOpen }: { fleet: import("./types").SwarmRun; on
 }
 
 /* ------------------------------------------------------------------ */
-/* Background processes at the bottom of the session                   */
-/* ------------------------------------------------------------------ */
-
-function BackgroundSection(props: { tasks: BackgroundTask[]; onLog: (id: string) => Promise<string>; onStop: (id: string) => Promise<void> }) {
-  const [openId, setOpenId] = useState<string | null>(null);
-  const [logs, setLogs] = useState<Record<string, string>>({});
-
-  async function toggle(task: BackgroundTask) {
-    const next = openId === task.id ? null : task.id;
-    setOpenId(next);
-    if (next && logs[task.id] === undefined) {
-      setLogs((prev) => ({ ...prev, [task.id]: "" }));
-      try {
-        const log = await props.onLog(task.id);
-        setLogs((prev) => ({ ...prev, [task.id]: log }));
-      } catch {
-        setLogs((prev) => ({ ...prev, [task.id]: "(log unavailable)" }));
-      }
-    }
-  }
-
-  return (
-    <div className="background-section">
-      <div className="background-head">
-        Background <span>{props.tasks.length}</span>
-      </div>
-      {props.tasks.map((task) => (
-        <div className="background-row" key={task.id}>
-          <div className="background-line">
-            <button className="background-main" onClick={() => void toggle(task)}>
-              <span className={classNames("background-dot", task.status)} />
-              <span className="background-command" title={`${task.command} · ${task.cwd}`}>{task.command}</span>
-              <ChevronDown size={12} className={classNames("chev", openId === task.id && "chev-open")} />
-            </button>
-            {task.port && <em className="background-port">:{task.port}</em>}
-            {task.status === "running" && (
-              <button className="background-stop" title="Stop process" onClick={() => void props.onStop(task.id)}>
-                <X size={11} />
-              </button>
-            )}
-          </div>
-          {openId === task.id && <pre className="background-log">{logs[task.id] || "loading…"}</pre>}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ */
 /* Ask / approval cards                                                */
 /* ------------------------------------------------------------------ */
 
@@ -506,17 +486,36 @@ export function AskCard({ ask, onSubmit, agentName }: { ask: AskRequest; onSubmi
   );
 }
 
-export function ApprovalCard({ approval, onDecide }: { approval: ApprovalRequest; onDecide: (approved: boolean) => void }) {
+export function ApprovalCard({
+  approval,
+  onDecide,
+}: {
+  approval: ApprovalRequest;
+  onDecide: (
+    decision: boolean | "deny" | "once" | "session" | "always",
+    opts?: { pattern?: string; trustPath?: string },
+  ) => void;
+}) {
   return (
-    <div className="ask-card approval-card">
-      <div className="ask-head"><Terminal size={14} /> Permission required</div>
-      <div className="ask-question">{approval.title}</div>
-      <pre className="approval-detail">{approval.detail}</pre>
-      <div className="modal-actions">
-        <button className="ghost" onClick={() => onDecide(false)}>Deny</button>
-        <button className="primary" onClick={() => onDecide(true)}>Approve once</button>
-      </div>
-    </div>
+    <RichApprovalCard
+      approval={{
+        requestId: approval.requestId,
+        title: approval.title,
+        detail: approval.detail,
+        integration: approval.integration,
+        meta: {
+          toolName: approval.toolName,
+          pattern: approval.pattern,
+          suggestedPattern: approval.suggestedPattern,
+          diffPreview: approval.diffPreview,
+          riskLevel: approval.riskLevel,
+          riskReasons: approval.riskReasons,
+          categories: approval.categories,
+          outsideWorkspace: approval.outsideWorkspace,
+        },
+      }}
+      onDecide={(_reqId, decision, opts) => onDecide(decision, opts)}
+    />
   );
 }
 
@@ -542,6 +541,37 @@ export function Chat(props: Props) {
   const casual = props.transcript === "casual";
 
   const restored = useRef(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+      const root = scrollRef.current;
+      const transcript = transcriptRef.current;
+      if (!root || !transcript) return;
+      const turns = Array.from(transcript.querySelectorAll<HTMLElement>(".message.user"));
+      if (!turns.length) return;
+      // Do not hijack Cmd+Up/Down if focus is inside an editor textarea with multiline content
+      const active = document.activeElement;
+      if (active?.tagName === "TEXTAREA" || active?.tagName === "INPUT") {
+        if ((active as HTMLTextAreaElement).value.trim()) return;
+      }
+      e.preventDefault();
+      const rootRect = root.getBoundingClientRect();
+      if (e.key === "ArrowUp") {
+        const prev = [...turns].reverse().find((el) => el.getBoundingClientRect().top < rootRect.top + 40);
+        (prev ?? turns[0]).scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        const next = turns.find((el) => el.getBoundingClientRect().top > rootRect.top + 60);
+        if (next) next.scrollIntoView({ behavior: "smooth", block: "start" });
+        else {
+          stick.current = true;
+          root.scrollTo({ top: root.scrollHeight, behavior: "smooth" });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const previousScrollTop = useRef<number | undefined>(undefined);
   const prepend = useRef<{ height: number; top: number } | undefined>(undefined);
   const historyRequested = useRef<string | undefined>(undefined);
@@ -604,7 +634,7 @@ export function Chat(props: Props) {
       restored.current = true;
     } else if (stick.current) el.scrollTop = el.scrollHeight;
   }, [props.sessionId, props.chatViews, props.loading, props.messages, props.olderCursor,
-      props.liveTools, props.running, props.suggestions, props.ask, props.background]);
+      props.liveTools, props.running, props.suggestions, props.ask, props.backgroundCount]);
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
@@ -612,14 +642,25 @@ export function Chat(props: Props) {
     const composer = composerRef.current;
     if (!scroll || !transcript) return;
 
+    let frame: number | undefined;
     const fit = () => {
-      if (restored.current && stick.current && !prepend.current) scroll.scrollTop = scroll.scrollHeight;
+      if (!restored.current || !stick.current || prepend.current) return;
+      // Defer the scroll write: assigning scrollTop inside a ResizeObserver
+      // callback schedules another layout pass and Chrome reports a resize loop.
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (restored.current && stick.current && !prepend.current) scroll.scrollTop = scroll.scrollHeight;
+      });
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(transcript);
     if (composer) observer.observe(composer);
-    return () => observer.disconnect();
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [hasComposer]);
 
   function renderChat(content: ReactNode, placeholder = false) {
@@ -641,11 +682,30 @@ export function Chat(props: Props) {
         }}
       >
         <div className="chat-column">
+          {props.plan?.steps && props.plan.steps.length > 0 && (
+            <PlanProgressBar
+              title={props.plan.title}
+              steps={props.plan.steps}
+              approved={props.plan.approved}
+              onApprovePlan={props.onApprovePlan}
+            />
+          )}
           <div className={classNames("chat-inner", placeholder && "chat-placeholder")} ref={transcriptRef}>
             {content}
             <div className="chat-tail">{props.transcriptEnd}</div>
           </div>
-          {hasComposer && <div className="chat-composer" ref={composerRef}>{props.composer}</div>}
+          {(hasComposer || props.backgroundCount > 0 || props.btw) && <div className="chat-composer" ref={composerRef}>
+            {props.btw && props.onDismissBtw && (
+              <BtwPopover btw={props.btw} onClose={props.onDismissBtw} onOpenFile={props.onOpenFile} />
+            )}
+            {props.backgroundCount > 0 && <div className="process-indicator">
+              <button className="process-indicator-open" onClick={props.onOpenBackground}>
+                <Activity size={13} /> <strong>Background</strong> <span>{props.backgroundCount} running</span>
+              </button>
+              <button className="icon-btn" title="Hide background from chat" aria-label="Hide background from chat" onClick={props.onHideBackground}><EyeOff size={13} /></button>
+            </div>}
+            {props.composer}
+          </div>}
         </div>
       </div>
     );
@@ -853,6 +913,31 @@ export function Chat(props: Props) {
     return out;
   }, [casual, props.messages, props.checkpoints, props.liveTools, props.running, props.progress]);
 
+  const artifactsByReply = useMemo(() => {
+    const byReply = new Map<string, AttachmentRef[]>();
+    let lastReply: string | undefined;
+    let files = new Map<string, AttachmentRef>();
+    const settle = () => {
+      if (lastReply && files.size) byReply.set(lastReply, [...files.values()].slice(0, 24));
+      lastReply = undefined;
+      files = new Map();
+    };
+    for (const message of props.messages) {
+      if (message.role === "user" && message.meta?.kind !== "tool_results" && !message.meta?.hidden) settle();
+      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary"
+        && message.parts.some((part) => part.type === "text" && part.text.trim() || part.type === "attachment" && part.attachment.path)) {
+        lastReply = message.id;
+      }
+      for (const part of message.parts) {
+        if (part.type === "tool_result" && part.name !== "Read" && !part.isError) {
+          for (const file of part.attachments ?? []) if (!files.has(file.path)) files.set(file.path, file);
+        }
+      }
+    }
+    settle();
+    return byReply;
+  }, [props.messages]);
+
   if (props.loading) {
     return renderChat(
       <div className="chat-loading"><PixelMark size={30} /><span>Loading session…</span></div>,
@@ -961,7 +1046,8 @@ export function Chat(props: Props) {
                 {text && <div className="user-text">{text}</div>}
                 {attachments.length > 0 && (
                   <div className="msg-attachments">
-                    {attachments.map((a) => <AttachmentChip key={a.attachment.id} name={a.attachment.name} kind={a.attachment.kind} />)}
+                    {attachments.map(({ attachment }) => <AttachmentChip key={attachment.id} name={attachment.name} kind={attachment.kind}
+                      onOpen={attachment.path && attachment.kind !== "folder" ? () => props.onOpenFile(attachment.path!) : undefined} />)}
                   </div>
                 )}
               </>
@@ -984,6 +1070,20 @@ export function Chat(props: Props) {
     const text = messageText(message);
     const thinking = message.parts.filter((p) => p.type === "thinking").map((p) => (p as { text: string }).text).join("\n");
 
+    const files = new Map((artifactsByReply.get(message.id) ?? []).map((file) => [file.path, file]));
+    for (const part of message.parts) {
+      if (part.type === "attachment" && part.attachment.path && part.attachment.kind !== "folder") {
+        const { path, kind, name } = part.attachment;
+        files.set(path, { path, kind, label: name });
+      }
+    }
+    const openReplyLink = (path: string) => {
+      const basename = path.toLowerCase();
+      const known = [...files.values()].filter((file) => file.path === path || file.label?.toLowerCase() === basename
+        || file.path.split(/[?#]/, 1)[0].split("/").at(-1)?.toLowerCase() === basename);
+      if (known.length === 1) props.onOpenFile(known[0].path, known[0].mediaType);
+      else props.onOpenLink(path);
+    };
     const pinned = Boolean(message.meta?.pinned);
     return (
       <div className={classNames("message assistant", pinned && "pinned")} key={message.id} id={`msg-${message.id}`} data-chat-message={message.id}>
@@ -991,7 +1091,10 @@ export function Chat(props: Props) {
           <span className={classNames("chapter-rail", pinned && "on")} title={pinned ? "Chapter — open Chapters to jump here" : undefined} />
           <div className="bubble assistant-bubble">
           {!casual && thinking && <Thinking text={thinking} />}
-          {text && <Markdown text={text} onLink={props.onOpenLink} />}
+          {text && <Markdown text={text} linkFiles onLink={files.size ? openReplyLink : props.onOpenLink} />}
+          {files.size > 0 && <div className="msg-attachments" aria-label="Agent files">
+            {[...files.values()].map((file) => <ArtifactLink key={file.path} {...file} onOpen={props.onOpenFile} />)}
+          </div>}
           {props.sessionId && ["all", "fal", "supabase", "cli-hub"].includes(String(message.meta?.integrationPanel)) &&
             <IntegrationsPanel compact sessionId={props.sessionId} only={message.meta?.integrationPanel === "all" ? undefined : message.meta?.integrationPanel as import("@chorux/core").IntegrationId} />}
           {index === lastAssistantIndex && props.suggestions.length > 0 && !props.running && (
@@ -1044,6 +1147,7 @@ export function Chat(props: Props) {
                   progress={item.live ? props.progress : undefined}
                   loadOutput={loadOutput}
                   onOpenFile={props.onOpenFile}
+                  sessionId={props.sessionId}
                   onRestore={props.onRestore}
                 />
               );
@@ -1086,6 +1190,7 @@ export function Chat(props: Props) {
                       defaultOpen={Boolean(r.isError)}
                       loadOutput={loadOutput(r)}
                       onOpenFile={props.onOpenFile}
+                      sessionId={props.sessionId}
                     />
                   ))}
                   {checkpoint && (
@@ -1110,6 +1215,7 @@ export function Chat(props: Props) {
                 live={!tool.result}
                 startedAt={tool.startedAt}
                 onOpenFile={props.onOpenFile}
+                sessionId={props.sessionId}
               />
             </div>
           ))}
@@ -1141,23 +1247,22 @@ export function Chat(props: Props) {
         <FleetSection fleet={props.fleet} onOpen={props.onOpenSwarm} />
       )}
 
-      {props.background.length > 0 && (
-        <BackgroundSection
-          tasks={props.background}
-          onLog={props.onBackgroundLog}
-          onStop={(taskId) => apiBackgroundStop(props, taskId)}
-        />
-      )}
-
       {props.approval && (props.approval.integration && props.sessionId
         ? <div className="ask-card approval-card"><IntegrationsPanel compact sessionId={props.sessionId} only={props.approval.integration}
             key={props.approval.requestId} onReady={() => props.onApproval(props.approval!, true)} onSkip={() => props.onApproval(props.approval!, false)} /></div>
-        : <ApprovalCard approval={props.approval} onDecide={(approved) => props.onApproval(props.approval!, approved)} />)}
+        : (
+          <ApprovalCard
+            approval={props.approval}
+            onDecide={(decision, opts) => {
+              if (typeof decision !== "boolean" && props.onApprovalDecision) {
+                props.onApprovalDecision(props.approval!, decision, opts);
+              } else {
+                props.onApproval(props.approval!, typeof decision === "boolean" ? decision : decision !== "deny");
+              }
+            }}
+          />
+        ))}
       {props.ask && <AskCard ask={props.ask} agentName={props.agentName} onSubmit={(answers) => props.onAnswer(props.ask!, answers)} />}
     </>,
   );
-}
-
-function apiBackgroundStop(props: Props, taskId: string): Promise<void> {
-  return props.onBackgroundStop(taskId);
 }

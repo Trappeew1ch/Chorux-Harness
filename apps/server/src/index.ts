@@ -9,23 +9,28 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
-import { extname, join, relative, resolve } from "node:path";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  type AgentRunResult, type AgentSpec, type AutomationInput, type AutomationRow,
+  type AgentRunResult, type AgentSpec, type ApprovalDecision, type ApprovalResponsePayload, type AutomationInput, type AutomationRow,
   type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
-  type Effort, type RouteSlot, type RouteSlotName, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type ToolResult,
+  type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AUTOMATION_SCHEDULE_KINDS, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
   consolidateMemory, estimateTokens, id, now, parseCron, sha256, readMemoryList, readPersonaFiles, resolveEffort, writePersonaFile, PERSONA_TEMPLATES,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
-import { autoCompactAt, captureEvidenceBasis, currentCheckEvidence, evidenceNeedsRefresh, QueryEngine, ShadowGit, verificationTargets } from "@chorux/engine";
+import { autoCompactAt, captureEvidenceBasis, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets } from "@chorux/engine";
 import { PROVIDER_PRESETS, contextWindowFor, isReasoningLevel, ProviderFailure, REASONING_LEVELS, type LlmProvider } from "@chorux/llm";
 import { completeText } from "./llm-once";
 import { reviewHash, type RuntimeContributions } from "@chorux/plugins";
 import { builtinGuides, skillPackCatalogStatus, skillPackServiceFor } from "./skillpacks";
 import { catalogPluginFor, pluginCatalogFor, pluginContributionsFor, pluginManagerFor, preparePluginFor } from "./plugins";
 import { importSkill, installRequestedSkill, listSkills, publicSkill } from "./skills";
-import { loadMcpRegistry } from "./mcp";
+import { importExternalMcpServers, McpManager, removeMcpServerConfig, saveMcpServerConfig } from "./mcp";
+import { PtyManager } from "./pty";
+import { buildInsightsReport } from "./insights";
+import { inspectMacOsPermissions, openMacOsSettingsPane } from "./macos-permissions";
+import { commitGitChanges, getGitStatusSummary, getWorkingTreeDiff, listWorkspaceTree, revertGitChange, stageGitFiles, writeWorkspaceFile } from "./git-ops";
+import { computeContextBreakdown } from "./context-xray";
 import { Integrations, isIntegrationId } from "./integrations";
 import {
   analyzeVideo, folderAttachment, localTranscriber, mapFolder, prepareImage, textAttachment, videoAttachment,
@@ -112,6 +117,60 @@ function sessionProvider(session: Session) {
 
 const registry: ToolRegistry = createToolRegistry();
 const integrations = new Integrations(storage, extensionsChanged);
+const mcpManager = new McpManager();
+const ptyManager = new PtyManager();
+const lspManagers = new Map<string, LspManager>();
+
+function getLspManager(cwd: string): LspManager {
+  const key = resolve(cwd);
+  let mgr = lspManagers.get(key);
+  if (!mgr) {
+    mgr = new LspManager({ workspaceRoot: key });
+    lspManagers.set(key, mgr);
+  }
+  return mgr;
+}
+
+const KV_PERMISSION_RULES = "chorux:permission-rules:v1";
+const KV_TRUSTED_PATHS = "chorux:trusted-paths:v1";
+
+function readPermissionRules(): PermissionAllowRule[] {
+  return storage.getKV<PermissionAllowRule[]>(KV_PERMISSION_RULES, []);
+}
+
+function readTrustedPaths(): string[] {
+  return storage.getKV<string[]>(KV_TRUSTED_PATHS, []);
+}
+
+function addPermissionRuleEntry(pattern: string, scope: "global" | "workspace" = "global", cwd?: string, note?: string): PermissionAllowRule[] {
+  const cleaned = pattern.trim();
+  if (!cleaned) return readPermissionRules();
+  const existing = readPermissionRules();
+  const dup = existing.find((r) => r.pattern === cleaned && r.scope === scope && (!cwd || r.cwd === cwd));
+  if (dup) return existing;
+  const next: PermissionAllowRule[] = [
+    ...existing,
+    { id: id("rule"), pattern: cleaned, scope, ...(cwd ? { cwd: resolve(cwd) } : {}), ...(note ? { note } : {}), createdAt: now() },
+  ];
+  storage.setKV(KV_PERMISSION_RULES, next);
+  return next;
+}
+
+function addTrustedPathEntry(rawPath: string): string[] {
+  const abs = resolve(rawPath.trim().replace(/^~(?=\/|$)/, homedir()));
+  const existing = readTrustedPaths();
+  if (existing.includes(abs)) return existing;
+  const next = [...existing, abs];
+  storage.setKV(KV_TRUSTED_PATHS, next);
+  return next;
+}
+
+if (!ephemeralRunner) {
+  void mcpManager.ensureLoaded(defaultCwd()).catch((err) => {
+    console.error("[chorux] MCP configuration failed:", err instanceof Error ? err.message : String(err));
+  });
+}
+
 const engine = new QueryEngine({
   storage, provider: providerManager.current(), registry, attachmentsDir: attachmentsDir(),
   contextWindow: contextWindowFor(providerManager.currentProviderSettings()?.model),
@@ -130,6 +189,30 @@ const engine = new QueryEngine({
       return tokens < Math.min(window, provider.profile?.maxInput ?? Infinity) * 0.72 ? { provider, connection } : undefined;
     } catch { return undefined; }
   },
+  visionProvidersForSession: (session, opts) => {
+    const routes = getRoutes();
+    const preferredRoutes = [routes.worker, routes.advisor].filter((route): route is RouteSlot => Boolean(route?.model));
+    const allowed = readProjectPolicy(storage, session).modelConnections;
+    return providerManager.visionCandidates({
+      sessionSettings: sessionProviderSettings(session),
+      preferredRoutes,
+      allowedConnections: allowed ?? undefined,
+      excludeScope: opts?.excludeScope,
+    }).map(({ provider, settings, connection }) => ({
+      provider: projectProvider(session, settings.id, provider),
+      connection,
+    }));
+  },
+  onVisionAnalysis: (session, provider, connection, analyzedCount) => {
+    const chatModel = session.model ?? sessionProviderSettings(session)?.model ?? providerManager.currentProviderSettings()?.model;
+    recordModelRoute(session.id, {
+      role: "vision",
+      model: provider.model,
+      connection,
+      effort: "standard",
+      reason: `Visual analysis (${analyzedCount} image${analyzedCount === 1 ? "" : "s"}) for ${chatModel ?? "chat"}`,
+    });
+  },
   reviewChanges: reviewCurrentChanges,
   scheduleLoop: ephemeralRunner ? undefined : (session, task, intervalMs, runs) => startLoop(session.id, { task, intervalMs, runs }),
   listSkills: (session) => skillsFor(session.cwd),
@@ -138,14 +221,21 @@ const engine = new QueryEngine({
     if (typeof result.metadata?.skill === "string") extensionsChanged(session.cwd);
     return result;
   },
-  mcpForSession: ephemeralRunner ? undefined : (session) => integrations.registry(session.cwd, mcpRegistry),
+  mcpForSession: ephemeralRunner ? undefined : (session) => integrations.registry(session.cwd, mcpManager.registryFor(session.cwd)),
   prepareIntegrations: ephemeralRunner ? undefined : (session) => integrations.prepare(session.cwd),
   integrationReady: ephemeralRunner ? undefined : (session, id) => integrations.ready(session.cwd, id),
-});
-
-const mcpRegistry = ephemeralRunner ? undefined : await loadMcpRegistry(defaultCwd()).catch((err) => {
-  console.error("[chorux] MCP configuration failed:", err instanceof Error ? err.message : String(err));
-  return undefined;
+  lspForWorkspace: (cwd) => getLspManager(cwd),
+  ptyInput: {
+    write: (taskId, data) => ptyManager.write(taskId, data),
+    resize: (taskId, cols, rows) => ptyManager.resize(taskId, cols, rows),
+    signal: (taskId, signal) => ptyManager.signal(taskId, signal),
+  },
+  allowRulesForSession: (session) => readPermissionRules()
+    .filter((r) => r.scope === "global" || !r.cwd || resolve(r.cwd) === resolve(session.cwd))
+    .map((r) => r.pattern),
+  trustedPathsForSession: () => readTrustedPaths(),
+  onPersistAllowRule: (session, pattern) => { addPermissionRuleEntry(pattern, "global", session.cwd); },
+  onPersistTrustedPath: (_session, dirPath) => { addTrustedPathEntry(dirPath); },
 });
 
 const execAsync = promisify(execFile);
@@ -1062,6 +1152,198 @@ async function handleCommand(
     return { status: 202, body: { handled: true, started: true } };
   }
 
+  if (command.name === "btw") {
+    const question = command.args.trim();
+    if (!question) return reply("Usage: `/btw <question>` — ask a quick side question without altering chat history.");
+    try {
+      const res = await engine.btw(session.id, question);
+      return reply(`**/btw** · _${question}_\n\n${res.answer}\n\n_(${res.model} · ${(res.durationMs / 1000).toFixed(1)}s · ephemeral)_`);
+    } catch (err) {
+      return reply(`Could not answer \`/btw\`: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (command.name === "rewind" || command.name === "undo") {
+    appendCommandUser(session, command.raw, attachments);
+    const scopeArg = command.name === "undo" ? "both"
+      : /^(code|chat|both)\b/i.exec(command.args.trim())?.[1]?.toLowerCase() as RewindScope | undefined ?? "both";
+    const cps = storage.listCheckpoints(session.id);
+    const target = cps[cps.length - 1];
+    if (!target) return reply("No checkpoints recorded in this session yet.");
+    try {
+      const out = await performSessionRewind(session, { checkpointId: target.id, scope: scopeArg });
+      return reply(out.result);
+    } catch (err) {
+      return reply(`Rewind failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (command.name === "redo") {
+    appendCommandUser(session, command.raw, attachments);
+    try {
+      const out = await performSessionRedo(session);
+      return reply(out.result);
+    } catch (err) {
+      return reply(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  if (command.name === "context") {
+    appendCommandUser(session, command.raw, attachments);
+    if (command.args.trim().toLowerCase() === "prune") {
+      const res = storage.pruneToolOutputs(session.id);
+      return reply(`Pruned **${res.pruned}** bulky tool output(s), freeing ~${Math.round(res.savedChars / 4).toLocaleString()} tokens.`);
+    }
+    const breakdown = sessionContextBreakdown(session);
+    const lines = [
+      `### Context X-Ray (${breakdown.tokens.toLocaleString()} / ${breakdown.window.toLocaleString()} tokens · ${breakdown.percent}%)`,
+      `- **System prompt:** ${breakdown.sections.systemPrompt.toLocaleString()}`,
+      `- **Memory & rules:** ${breakdown.sections.memoryAndRules.toLocaleString()}`,
+      `- **Tools & MCP schemas:** ${breakdown.sections.toolsAndMcp.toLocaleString()}`,
+      `- **User messages:** ${breakdown.sections.userMessages.toLocaleString()}`,
+      `- **Assistant & thinking:** ${breakdown.sections.assistantAndThinking.toLocaleString()}`,
+      `- **Tool outputs:** ${breakdown.sections.toolOutputs.toLocaleString()}`,
+      `- **Attachments:** ${breakdown.sections.attachments.toLocaleString()}`,
+      "",
+      "Tip: run `/context prune` to slim bulky past tool outputs or `/compact` to summarize history.",
+    ];
+    return reply(lines.join("\n"));
+  }
+
+  if (command.name === "insights") {
+    appendCommandUser(session, command.raw, attachments);
+    const days = Math.max(1, Number(command.args.trim()) || 30);
+    const report = buildInsightsReport(storage, { days, saveHtmlDir: join(session.cwd, ".chorux", "tmp") });
+    const lines = [
+      `### Harness Insights (last ${days} days)`,
+      `- **Sessions:** ${report.sessionCount} · **Messages:** ${report.messageCount}`,
+      `- **Tokens:** ${(report.tokensIn / 1000).toFixed(1)}k in / ${(report.tokensOut / 1000).toFixed(1)}k out · **Cache hit:** ${report.cacheHitRate}%`,
+      `- **Estimated cost:** $${report.costUsd.toFixed(2)}`,
+      ...(report.frictionPoints.length ? ["", "**Friction hotspots:**", ...report.frictionPoints.map((f) => `- ${f.detail}`)] : []),
+      ...(report.recommendations.length ? ["", "**Recommendations:**", ...report.recommendations.map((r) => `- ${r}`)] : []),
+      ...(report.htmlReportPath ? ["", `[Open Interactive HTML Report](<${report.htmlReportPath}>)`] : []),
+    ];
+    return reply(lines.join("\n"));
+  }
+
+  if (command.name === "simplify") {
+    appendCommandUser(session, command.raw, attachments);
+    if (running) return reply("Wait for the current run to finish before simplifying.");
+    const focus = command.args.trim();
+    void engine.run(session.id, [
+      "Review our recent code changes in this workspace for unnecessary duplication, overly deep nesting, dead helpers, or missed efficiency improvements.",
+      "Apply surgical cleanups without breaking behavior, then run relevant tests/typechecks to confirm everything passes.",
+      ...(focus ? [`Focus: ${focus}`] : []),
+    ].join("\n"), { hiddenPrompt: true, effort: session.effort }).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: `Simplify run failed: ${err instanceof Error ? err.message : String(err)}` });
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "init") {
+    appendCommandUser(session, command.raw, attachments);
+    if (running) return reply("Wait for the current run to finish before initializing AGENT.md.");
+    void engine.run(session.id, [
+      "Explore this repository structure, tech stack, build/test commands, and key entrypoints.",
+      "Create or update `.chorux/AGENT.md` (and starter project notes in `MEMORY.md` if empty) with crisp, practical instructions and verified commands for future sessions.",
+    ].join("\n"), { hiddenPrompt: true, effort: "high" }).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: `Init failed: ${err instanceof Error ? err.message : String(err)}` });
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "batch") {
+    appendCommandUser(session, command.raw, attachments);
+    if (!command.args.trim()) return reply("Usage: `/batch <large repetitive migration or multi-module task>`");
+    if (running) return reply("Wait for the current run to finish before launching `/batch`.");
+    writeModelRoutes(session.id, []);
+    startSwarm(session, `Decompose and execute this batch task across isolated parallel workers (2-8 slices depending on independent targets), verifying each slice cleanly before integrating:\n\n${command.args.trim()}`, {
+      script: 'return { summary: "Completed batch task across parallel workers." };',
+      name: "batch",
+      requireVerification: true,
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "model") {
+    appendCommandUser(session, command.raw, attachments);
+    const arg = command.args.trim();
+    if (!arg) {
+      return reply(`Active model: \`${session.model ?? engine.provider.model}\``);
+    }
+    storage.updateSession(session.id, { model: arg });
+    return reply(`Switched session model to \`${arg}\`.`);
+  }
+
+  if (command.name === "mode") {
+    appendCommandUser(session, command.raw, attachments);
+    const raw = command.args.trim().toLowerCase();
+    const mapped = raw === "plan" ? "readonly" : raw;
+    if (!["readonly", "ask", "auto", "yolo"].includes(mapped)) {
+      return reply(`Current permission mode: \`${String(session.meta?.permissions ?? "auto")}\`. Usage: \`/mode plan|ask|auto|yolo\``);
+    }
+    storage.updateSession(session.id, { meta: { ...session.meta, permissions: mapped } });
+    return reply(`Permission mode set to \`${mapped === "readonly" ? "plan (readonly)" : mapped}\`.`);
+  }
+
+  if (command.name === "mcp") {
+    appendCommandUser(session, command.raw, attachments);
+    const sub = command.args.trim().toLowerCase();
+    if (sub === "reload") {
+      await mcpManager.reload(session.cwd);
+    } else if (sub === "import") {
+      const imp = importExternalMcpServers(session.cwd, "global");
+      await mcpManager.reload(session.cwd);
+      return reply(imp.imported.length ? `Imported MCP servers: ${imp.imported.map((s) => `\`${s}\``).join(", ")}` : "No new MCP servers found in Claude Code / OpenCode configs.");
+    }
+    const statuses = await mcpManager.status(session.cwd);
+    if (!statuses.length) return reply("No MCP servers configured. Add them in **Settings → MCP servers** or `~/.chorux/mcp.json`.");
+    return reply(statuses.map((s) => `- **${s.name}** (${s.scope}, ${s.transport}) · ${s.connected ? `${s.toolCount} tools` : s.error ?? "disconnected"}`).join("\n"));
+  }
+
+  if (command.name === "hooks") {
+    appendCommandUser(session, command.raw, attachments);
+    const loaded = loadLifecycleHooks(session.cwd);
+    const summary = Object.entries(loaded)
+      .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+      .map(([ev, arr]) => `- **${ev}**: ${arr!.map((h) => `\`${h.matcher ?? "*"}\` → \`${h.command}\``).join("; ")}`);
+    return reply(summary.length ? summary.join("\n") : "No lifecycle hooks configured. Configure them in **Settings → Hooks** or `.chorux/hooks.json`.");
+  }
+
+  if (command.name === "lsp") {
+    appendCommandUser(session, command.raw, attachments);
+    const statuses = getLspManager(session.cwd).status();
+    return reply(statuses.map((s) => `- **${s.language}** (\`${s.command}\`): ${s.running ? "running" : s.available ? "available (lazy start)" : "not installed"}`).join("\n"));
+  }
+
+  if (command.name === "fork") {
+    const forked = storage.forkSession(session.id, command.args.trim() || undefined);
+    return reply(forked ? `Forked conversation → **${forked.title}** (\`${forked.id}\`). Select it in the sidebar.` : "Could not fork session.");
+  }
+
+  if (command.name === "export") {
+    appendCommandUser(session, command.raw, attachments);
+    const msgs = storage.listMessages(session.id).filter((m) => !m.meta?.hidden);
+    const md = [
+      `# ${session.title}`,
+      `Workspace: \`${session.cwd}\``,
+      `Model: \`${session.model ?? engine.provider.model}\``,
+      "",
+      ...msgs.map((m) => {
+        const body = m.parts
+          .map((p) => p.type === "text" ? p.text : p.type === "tool_result" ? `> Tool \`${p.name}\`${p.isError ? " (error)" : ""}\n` : "")
+          .filter(Boolean)
+          .join("\n");
+        return `## ${m.role === "user" ? "User" : "Chorux"}\n\n${body}`;
+      }),
+    ].join("\n\n");
+    const tmpDir = join(session.cwd, ".chorux", "tmp");
+    mkdirSync(tmpDir, { recursive: true });
+    const outPath = join(tmpDir, `transcript-${session.id}.md`);
+    writeFileSync(outPath, md, "utf8");
+    return reply(`Exported transcript (${msgs.length} messages) → [${outPath}](<${outPath}>)`);
+  }
+
   appendCommandUser(session, command.raw, attachments);
   return reply(`Unknown command \`/${command.name}\`. Type \`/help\` for the list.`);
 }
@@ -1372,7 +1654,8 @@ function hexShortError(err: unknown): string {
 
 app.get("/api/voice/status", async (c) => {
   const bin = hexBinary();
-  if (!bin) return c.json({ installed: false });
+  const whisperAvailable = Boolean(Bun.which("whisper-cli") || Bun.which("whisper"));
+  if (!bin) return c.json({ installed: false, fallbackAvailable: whisperAvailable });
   const status = await hexJson(["status", "--json"]);
   const models = await hexJson(["model", "list", "--json"]);
   const installedModels = Array.isArray(models?.models)
@@ -1452,7 +1735,10 @@ app.post("/api/voice/start", async (c) => {
 
 app.post("/api/voice/transcribe", async (c) => {
   const bin = hexBinary();
-  if (!bin) return c.json({ error: "Hex is not installed. Install it with: brew install --cask anomalyco/tap/hex" }, 400);
+  const whisperCli = Bun.which("whisper-cli") ?? Bun.which("whisper");
+  if (!bin && !whisperCli) {
+    return c.json({ error: "No local speech engine found. Install Hex (brew install --cask anomalyco/tap/hex) or whisper." }, 400);
+  }
   const body = await c.req.parseBody();
   const file = body.audio as File | undefined;
   const language = String(body.language ?? "").trim() || undefined;
@@ -1465,30 +1751,40 @@ app.post("/api/voice/transcribe", async (c) => {
   const wavPath = join(dir, `${voiceId}.wav`);
   writeFileSync(rawPath, Buffer.from(await file.arrayBuffer()));
   try {
-    // Hex needs WAV; the webview records webm/mp4.
+    // Hex & whisper-cli need 16kHz PCM WAV; the webview records webm/mp4.
     await execAsync("ffmpeg", [
       "-hide_banner", "-loglevel", "error", "-y",
       "-i", rawPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath,
     ], { timeout: 60_000 });
-    const args = ["transcribe", wavPath, "--json"];
-    if (language) args.push("--language", language);
-    let stdout: string;
-    try {
-      ({ stdout } = await execAsync(bin, args, { timeout: 120_000 }));
-    } catch (first) {
-      const detail = `${(first as { stderr?: string }).stderr ?? ""} ${(first as { message?: string }).message ?? ""}`;
-      // First use: Hex ships with the file-transcription lab off. Flip it on and retry once.
-      if (/transcribe-files is off/i.test(detail)) {
-        await execAsync(bin, ["labs", "on", "transcribe-files"], { timeout: 15_000 }).catch(() => undefined);
+    if (bin) {
+      const args = ["transcribe", wavPath, "--json"];
+      if (language) args.push("--language", language);
+      let stdout: string;
+      try {
         ({ stdout } = await execAsync(bin, args, { timeout: 120_000 }));
-      } else {
-        throw first;
+      } catch (first) {
+        const detail = `${(first as { stderr?: string }).stderr ?? ""} ${(first as { message?: string }).message ?? ""}`;
+        // First use: Hex ships with the file-transcription lab off. Flip it on and retry once.
+        if (/transcribe-files is off/i.test(detail)) {
+          await execAsync(bin, ["labs", "on", "transcribe-files"], { timeout: 15_000 }).catch(() => undefined);
+          ({ stdout } = await execAsync(bin, args, { timeout: 120_000 }));
+        } else {
+          throw first;
+        }
       }
+      const start = stdout.indexOf("{");
+      const parsed = start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : {};
+      const text = String(parsed.text ?? parsed.transcript ?? "").trim();
+      return c.json({ text, raw: parsed });
     }
-    const start = stdout.indexOf("{");
-    const parsed = start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : {};
-    const text = String(parsed.text ?? parsed.transcript ?? "").trim();
-    return c.json({ text, raw: parsed });
+    const whisperArgs = whisperCli!.endsWith("whisper-cli")
+      ? ["--file", wavPath, "--no-timestamps", ...(language ? ["--language", language] : [])]
+      : [wavPath, "--output_format", "txt", "--output_dir", dir, ...(language ? ["--language", language] : [])];
+    const { stdout } = await execAsync(whisperCli!, whisperArgs, { timeout: 120_000 });
+    const txtOut = join(dir, `${voiceId}.txt`);
+    const transcript = existsSync(txtOut) ? readFileSync(txtOut, "utf8").trim() : stdout.trim();
+    try { if (existsSync(txtOut)) unlinkSync(txtOut); } catch { /* noop */ }
+    return c.json({ text: transcript });
   } catch (err) {
     return c.json({ error: `Transcription failed: ${err instanceof Error ? err.message : String(err)}` }, 500);
   } finally {
@@ -1761,67 +2057,79 @@ app.get("/api/sessions/:sessionId/workspace-files", async (c) => {
   return c.json(result.metadata?.paths ?? []);
 });
 
-app.get("/api/file", (c) => {
-  const raw = c.req.query("path") ?? "";
-  let abs: string;
-  try { abs = realpathSync(resolve(raw.replace(/^~/, homedir()))); }
-  catch { return c.json({ error: "File not found" }, 404); }
-  const sessionId = c.req.query("session");
+function canvasFile(raw: string, sessionId?: string) {
   const workspace = sessionId ? storage.getSession(sessionId)?.cwd : undefined;
   const roots = [defaultCwd(), join(homedir(), "Documents"), attachmentsDir(), tmpdir(), join(homedir(), "Downloads"), workspace];
-  const allowed = roots.some((root) => {
-    if (!root) return false;
-    try { return abs.startsWith(realpathSync(root) + "/"); } catch { return false; }
-  });
-  if (!allowed || !statSync(abs).isFile()) {
-    return c.json({ error: "File not found or outside the allowed roots" }, 404);
-  }
-  const size = statSync(abs).size;
-  if (size > 4 * 1024 * 1024) {
-    return c.json({ path: abs, size, tooLarge: true });
-  }
-  const buf = readFileSync(abs);
+  try {
+    const path = realpathSync(resolve(workspace ?? defaultCwd(), raw.replace(/^~(?=\/|$)/, homedir())));
+    const allowed = roots.some((root) => {
+      if (!root) return false;
+      try {
+        const child = relative(realpathSync(root), path);
+        return child && child !== ".." && !child.startsWith(".." + sep) && !isAbsolute(child);
+      } catch { return false; }
+    });
+    if (!allowed) return undefined;
+    const stat = statSync(path);
+    return stat.isFile() ? { path, size: stat.size } : undefined;
+  } catch { return undefined; }
+}
+
+const CANVAS_MEDIA_TYPES: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+  ".gif": "image/gif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".avif": "image/avif", ".svg": "image/svg+xml",
+  ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac",
+  ".pdf": "application/pdf",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+app.get("/api/file", (c) => {
+  const file = canvasFile(c.req.query("path") ?? "", c.req.query("session"));
+  if (!file) return c.json({ error: "File not found or outside the allowed roots" }, 404);
+  const mediaType = CANVAS_MEDIA_TYPES[extname(file.path).toLowerCase()];
+  if (mediaType) return c.json({ ...file, mediaType, isBinary: true });
+  if (file.size > 4 * 1024 * 1024) return c.json({ ...file, tooLarge: true });
+  const buf = readFileSync(file.path);
   const isBinary = buf.slice(0, 8000).includes(0);
   return c.json({
-    path: abs, size,
-    content: isBinary ? "(binary file)" : buf.toString("utf8").slice(0, 200_000),
-    truncated: !isBinary && buf.length > 200_000,
-    isBinary,
+    ...file, content: isBinary ? "" : buf.toString("utf8").slice(0, 200_000),
+    truncated: !isBinary && buf.length > 200_000, isBinary,
   });
 });
 
-const IMAGE_TYPES: Record<string, string> = {
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-  ".gif": "image/gif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".avif": "image/avif",
-  ".svg": "image/svg+xml",
-};
-
-/** The file panel shows pictures, not "binary file — nothing to preview as text". */
 app.get("/api/file/raw", (c) => {
-  const raw = c.req.query("path") ?? "";
-  let abs: string;
-  try { abs = realpathSync(resolve(raw.replace(/^~/, homedir()))); }
-  catch { return c.json({ error: "File not found" }, 404); }
-  const sessionId = c.req.query("session");
-  const workspace = sessionId ? storage.getSession(sessionId)?.cwd : undefined;
-  const roots = [defaultCwd(), join(homedir(), "Documents"), attachmentsDir(), tmpdir(), join(homedir(), "Downloads"), workspace];
-  const allowed = roots.some((root) => {
-    if (!root) return false;
-    try { return abs.startsWith(realpathSync(root) + "/"); } catch { return false; }
-  });
-  if (!allowed || !statSync(abs).isFile()) {
-    return c.json({ error: "File not found or outside the allowed roots" }, 404);
+  const file = canvasFile(c.req.query("path") ?? "", c.req.query("session"));
+  if (!file) return c.json({ error: "File not found or outside the allowed roots" }, 404);
+  const type = CANVAS_MEDIA_TYPES[extname(file.path).toLowerCase()];
+  if (!type) return c.json({ error: "Unsupported preview format" }, 415);
+  if ((type.startsWith("image/") || /\.(xlsx|docx)$/i.test(file.path)) && file.size > 24 * 1024 * 1024) {
+    return c.json({ error: "File exceeds the 24 MB preview limit" }, 413);
   }
-  const type = IMAGE_TYPES[extname(abs).toLowerCase()];
-  if (!type) return c.json({ error: "Not an image" }, 415);
-  const size = statSync(abs).size;
-  if (size > 24 * 1024 * 1024) return c.json({ error: "Image too large" }, 413);
-  return c.body(readFileSync(abs), 200, {
+  const body = Bun.file(file.path, { type });
+  const headers = new Headers({
     "content-type": type,
-    "cache-control": "private, max-age=60",
-    "content-security-policy": "default-src 'none'; img-src 'self'",
+    "accept-ranges": "bytes",
+    "cache-control": "private, no-cache",
+    "content-security-policy": "sandbox; default-src 'none'",
     "x-content-type-options": "nosniff",
   });
+  const range = c.req.header("Range");
+  if (!range) {
+    headers.set("content-length", String(file.size));
+    return new Response(body, { headers });
+  }
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  const start = match?.[1] ? Number(match[1]) : Math.max(0, file.size - Number(match?.[2]));
+  const end = match?.[1] && match[2] ? Math.min(Number(match[2]), file.size - 1) : file.size - 1;
+  if (!match || (!match[1] && !match[2]) || !Number.isSafeInteger(start) || start > end || start >= file.size) {
+    headers.set("content-range", `bytes */${file.size}`);
+    return new Response(null, { status: 416, headers });
+  }
+  headers.set("content-range", `bytes ${start}-${end}/${file.size}`);
+  headers.set("content-length", String(end - start + 1));
+  return new Response(body.slice(start, end + 1), { status: 206, headers });
 });
 
 /**
@@ -1914,11 +2222,7 @@ app.put("/api/sessions/:sessionId/project-policy", async (c) => {
 
 app.get("/api/permissions/macos", async (c) => {
   c.header("cache-control", "no-store");
-  return c.json({
-    macOS: process.platform === "darwin",
-    screenRecording: await screenCaptureAllowed().catch(() => false),
-    browser: Boolean(await screenshotBrowser()),
-  });
+  return c.json(await inspectMacOsPermissions());
 });
 
 app.post("/api/permissions/macos", async (c) => {
@@ -1927,14 +2231,48 @@ app.post("/api/permissions/macos", async (c) => {
   if ((origin && !/^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin))
       || c.req.header("x-chorux-macos") !== "1") return c.json({ error: "Local request required." }, 403);
   const body = await c.req.json<{ pane?: string }>().catch(() => null);
-  const pane = body?.pane === "screen" ? "Privacy_ScreenCapture" : body?.pane === "files" ? "Privacy_AllFiles" : null;
-  if (!pane) return c.json({ error: "Choose Screen Recording or Full Disk Access." }, 400);
+  if (!body?.pane) return c.json({ error: "Permission pane required." }, 400);
   try {
-    await execAsync("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`], { timeout: 5_000 });
+    await openMacOsSettingsPane(body.pane);
     return c.json({ ok: true });
-  } catch {
-    return c.json({ error: "Open System Settings → Privacy & Security on this Mac." }, 500);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Open System Settings → Privacy & Security on this Mac." }, 400);
   }
+});
+
+app.get("/api/permissions/rules", (c) => {
+  return c.json({ rules: readPermissionRules(), trustedPaths: readTrustedPaths() });
+});
+
+app.post("/api/permissions/rules", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { pattern?: string; scope?: "global" | "workspace"; cwd?: string; note?: string };
+  if (!body.pattern?.trim()) return c.json({ error: "pattern required" }, 400);
+  const rules = addPermissionRuleEntry(body.pattern, body.scope === "workspace" ? "workspace" : "global", body.cwd, body.note);
+  return c.json({ rules, trustedPaths: readTrustedPaths() });
+});
+
+app.delete("/api/permissions/rules/:id", (c) => {
+  const targetId = c.req.param("id");
+  const rules = readPermissionRules().filter((r) => r.id !== targetId);
+  storage.setKV(KV_PERMISSION_RULES, rules);
+  return c.json({ rules, trustedPaths: readTrustedPaths() });
+});
+
+app.post("/api/permissions/trusted-paths", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { path?: string };
+  if (!body.path?.trim()) return c.json({ error: "path required" }, 400);
+  const abs = resolve(body.path.trim().replace(/^~(?=\/|$)/, homedir()));
+  if (!existsSync(abs)) return c.json({ error: `Folder does not exist: ${abs}` }, 400);
+  const trustedPaths = addTrustedPathEntry(abs);
+  return c.json({ rules: readPermissionRules(), trustedPaths });
+});
+
+app.delete("/api/permissions/trusted-paths", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { path?: string };
+  const target = body.path ? resolve(body.path.trim().replace(/^~(?=\/|$)/, homedir())) : "";
+  const trustedPaths = readTrustedPaths().filter((p) => p !== target);
+  storage.setKV(KV_TRUSTED_PATHS, trustedPaths);
+  return c.json({ rules: readPermissionRules(), trustedPaths });
 });
 
 app.get("/api/sessions", (c) => c.json(visibleSessions()));
@@ -2037,6 +2375,7 @@ function transcriptPage(sessionId: string, before?: string, through?: string, ar
         return {
           type: part.type, id: part.id, name: part.name, isError: part.isError,
           content: part.content.slice(0, part.isError ? 450 : 200),
+          attachments: part.attachments,
           metadata: {
             ...(typeof metadata.path === "string" ? { path: metadata.path } : {}),
             toolInput: subject,
@@ -2643,9 +2982,31 @@ app.post("/api/sessions/:sessionId/answer", async (c) => {
 });
 
 app.post("/api/sessions/:sessionId/approval", async (c) => {
-  const { requestId, approved } = await c.req.json().catch(() => ({})) as { requestId?: string; approved?: boolean };
-  if (!requestId || typeof approved !== "boolean") return c.json({ error: "requestId and approved required" }, 400);
-  const ok = engine.answerApproval(requestId, approved);
+  const session = sessionOr404(c);
+  const body = await c.req.json().catch(() => ({})) as {
+    requestId?: string;
+    approved?: boolean;
+    decision?: ApprovalDecision;
+    pattern?: string;
+    trustPath?: string;
+  };
+  if (!body.requestId || (typeof body.approved !== "boolean" && !body.decision)) {
+    return c.json({ error: "requestId and approved/decision required" }, 400);
+  }
+  const decision: ApprovalDecision = body.decision ?? (body.approved ? "once" : "deny");
+  const approved = decision !== "deny" && body.approved !== false;
+  if (approved && decision === "always") {
+    if (body.pattern?.trim()) addPermissionRuleEntry(body.pattern, "global", session?.cwd);
+    if (body.trustPath?.trim()) addTrustedPathEntry(body.trustPath);
+  }
+  const payload: ApprovalResponsePayload = {
+    requestId: body.requestId,
+    approved,
+    decision,
+    ...(body.pattern ? { pattern: body.pattern } : {}),
+    ...(body.trustPath ? { trustPath: body.trustPath } : {}),
+  };
+  const ok = engine.answerApproval(body.requestId, payload);
   return c.json({ ok });
 });
 
@@ -2795,14 +3156,45 @@ app.get("/api/sessions/:sessionId/checkpoints", (c) => {
   return c.json(storage.listCheckpoints(session.id));
 });
 
-app.post("/api/checkpoints/:checkpointId/restore", async (c) => {
-  const checkpoint = storage.getCheckpoint(c.req.param("checkpointId"));
-  if (!checkpoint) return c.json({ error: "Checkpoint not found" }, 404);
-  const session = storage.getSession(checkpoint.sessionId);
-  if (!session) return c.json({ error: "Session not found" }, 404);
-  try {
-    const result = await new ShadowGit(session.cwd).restore(checkpoint.commit);
+async function performSessionRewind(
+  session: Session,
+  opts: { checkpointId?: string; messageId?: string; scope: RewindScope },
+): Promise<{ ok: boolean; result: string; messagesTruncated: number }> {
+  const checkpoint = opts.checkpointId
+    ? storage.getCheckpoint(opts.checkpointId)
+    : [...storage.listCheckpoints(session.id)].pop() ?? null;
+  if (!checkpoint && !opts.messageId) throw new Error("No checkpoint or message found to rewind to.");
+
+  let codeMsg = "";
+  if (opts.scope !== "chat" && checkpoint) {
+    const shadow = new ShadowGit(session.cwd);
+    const redoStack = storage.getKV<RewindStackEntry[]>(`rewind-redo:${session.id}`, []);
+    try {
+      const preSnap = await shadow.commit(`pre-rewind ${checkpoint.label}`, { scan: true });
+      if (preSnap.commit) {
+        redoStack.push({
+          id: id("redo"),
+          createdAt: now(),
+          label: `Before rewind to ${checkpoint.label}`,
+          gitRef: preSnap.commit,
+          scope: opts.scope,
+        });
+        storage.setKV(`rewind-redo:${session.id}`, redoStack.slice(-10));
+      }
+    } catch { /* non-fatal redo capture */ }
+    codeMsg = await shadow.restore(checkpoint.commit);
     storage.setKV(`compact:${session.id}`, null);
+  }
+
+  let messagesTruncated = 0;
+  if (opts.scope !== "code") {
+    messagesTruncated = storage.truncateMessagesAfter(
+      session.id,
+      opts.messageId
+        ? { messageId: opts.messageId }
+        : { afterCreatedAt: checkpoint!.createdAt },
+    );
+  } else if (checkpoint) {
     const notice: ChatMessage = {
       id: id("msg"),
       sessionId: session.id,
@@ -2817,10 +3209,369 @@ app.post("/api/checkpoints/:checkpointId/restore", async (c) => {
     storage.appendMessage(notice);
     broadcast({ type: "message.start", sessionId: session.id, message: notice });
     broadcast({ type: "message.end", sessionId: session.id, message: notice });
-    return c.json({ ok: true, result });
+  }
+
+  const label = checkpoint ? checkpoint.label : opts.messageId ?? "target";
+  const result = [
+    codeMsg || (opts.scope !== "chat" ? `Workspace restored to "${label}".` : ""),
+    messagesTruncated > 0 ? `Removed ${messagesTruncated} later message(s).` : "",
+  ].filter(Boolean).join(" ") || `Rewound to "${label}".`;
+  return { ok: true, result, messagesTruncated };
+}
+
+async function performSessionRedo(session: Session): Promise<{ ok: boolean; result: string }> {
+  const stack = storage.getKV<RewindStackEntry[]>(`rewind-redo:${session.id}`, []);
+  const entry = stack.pop();
+  if (!entry?.gitRef) throw new Error("Nothing to redo in this session.");
+  storage.setKV(`rewind-redo:${session.id}`, stack);
+  const result = await new ShadowGit(session.cwd).restore(entry.gitRef);
+  storage.setKV(`compact:${session.id}`, null);
+  return { ok: true, result: result || `Restored snapshot "${entry.label}".` };
+}
+
+app.post("/api/checkpoints/:checkpointId/restore", async (c) => {
+  const checkpoint = storage.getCheckpoint(c.req.param("checkpointId"));
+  if (!checkpoint) return c.json({ error: "Checkpoint not found" }, 404);
+  const session = storage.getSession(checkpoint.sessionId);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    return c.json(await performSessionRewind(session, { checkpointId: checkpoint.id, scope: "code" }));
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
   }
+});
+
+app.post("/api/sessions/:sessionId/rewind", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { checkpointId?: string; messageId?: string; scope?: RewindScope };
+  const scope: RewindScope = body.scope === "code" || body.scope === "chat" ? body.scope : "both";
+  try {
+    return c.json(await performSessionRewind(session, { checkpointId: body.checkpointId, messageId: body.messageId, scope }));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/redo", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    return c.json(await performSessionRedo(session));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/btw", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { question?: string };
+  if (!body.question?.trim()) return c.json({ error: "question required" }, 400);
+  try {
+    return c.json(await engine.btw(session.id, body.question.trim()));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+function sessionContextBreakdown(session: Session, overrideTokens?: number) {
+  const report = engine.contextReport(session.id);
+  const provider = sessionProviderSettings(session);
+  const modelWindow = provider
+    ? providerManager.profile({ ...provider, model: session.model ?? provider.model }).contextWindow
+    : contextWindowFor(session.model, Number(process.env.CHORUX_CONTEXT_WINDOW ?? 32_000));
+  const window = report?.window ?? modelWindow;
+  const usage = storage.sessionUsage(session.id);
+  return computeContextBreakdown({
+    storage,
+    sessionId: session.id,
+    cwd: session.cwd,
+    model: report?.model ?? session.model ?? engine.provider.model,
+    contextTokens: overrideTokens ?? report?.tokens ?? 0,
+    contextWindow: window,
+    autoCompactAt: report?.autoAt ?? autoCompactAt(window),
+    compacted: Boolean(report?.compactedAt),
+    cachedTokens: usage.cachedTokens,
+    tokensIn: usage.tokensIn,
+    staticPromptChars: STATIC_SYSTEM_PROMPT.length,
+    toolSchemaCount: registry.list().length,
+    mcpToolCount: mcpManager.registryFor(session.cwd).stubs().length,
+  });
+}
+
+app.get("/api/sessions/:sessionId/context", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(sessionContextBreakdown(session));
+});
+
+app.post("/api/sessions/:sessionId/prune", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const before = engine.contextReport(session.id);
+  const res = storage.pruneToolOutputs(session.id);
+  const reducedTokens = Math.max(0, (before?.tokens ?? 0) - Math.round(res.savedChars / 4));
+  if (before && res.pruned > 0) {
+    storage.setKV(`compact:${session.id}`, { ...before, tokens: reducedTokens });
+  }
+  const breakdown = sessionContextBreakdown(session, before ? reducedTokens : 0);
+  return c.json({ ...res, breakdown });
+});
+
+app.post("/api/sessions/:sessionId/bash", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { command?: string };
+  const command = body.command?.trim();
+  if (!command) return c.json({ error: "command required" }, 400);
+  const started = Date.now();
+  const proc = Bun.spawn(["/bin/zsh", "-lc", command], {
+    cwd: session.cwd,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", SUDO_ASKPASS: "/usr/bin/false" },
+  });
+  const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* noop */ } }, 30_000);
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]).finally(() => clearTimeout(timer));
+  return c.json({
+    stdout: stdout.slice(0, 100_000),
+    stderr: stderr.slice(0, 50_000),
+    exitCode,
+    cwd: session.cwd,
+    durationMs: Date.now() - started,
+  });
+});
+
+app.post("/api/sessions/:sessionId/memory", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { fact?: string };
+  if (!body.fact?.trim()) return c.json({ error: "fact required" }, 400);
+  appendMemory(session.cwd, body.fact.trim());
+  return c.json({ ok: true, path: join(session.cwd, "MEMORY.md") });
+});
+
+app.get("/api/sessions/:sessionId/files/tree", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    return c.json(await listWorkspaceTree(session.cwd));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/files/write", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { path?: string; content?: unknown };
+  if (!body.path || typeof body.content !== "string") return c.json({ error: "path and content required" }, 400);
+  try {
+    return c.json(writeWorkspaceFile(session.cwd, body.path, body.content));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/sessions/:sessionId/git/status", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(await getGitStatusSummary(session.cwd));
+});
+
+app.post("/api/sessions/:sessionId/git/stage", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { files?: string[] };
+  try {
+    return c.json(await stageGitFiles(session.cwd, body.files));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/git/commit", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { message?: string; stageAll?: boolean };
+  if (!body.message?.trim()) return c.json({ error: "Commit message required" }, 400);
+  try {
+    return c.json(await commitGitChanges(session.cwd, body.message, body.stageAll !== false));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/git/revert", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { file?: string; patch?: string };
+  if (!body.file?.trim()) return c.json({ error: "file required" }, 400);
+  try {
+    return c.json(await revertGitChange(session.cwd, { file: body.file, patch: body.patch }));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/mcp", async (c) => {
+  const cwd = resolve(c.req.query("cwd") || defaultCwd());
+  return c.json({ servers: await mcpManager.status(cwd) });
+});
+
+app.post("/api/mcp", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string; server?: McpServerConfigEntry };
+  const cwd = resolve(body.cwd || defaultCwd());
+  if (!body.server?.name) return c.json({ error: "server configuration required" }, 400);
+  try {
+    saveMcpServerConfig(cwd, body.server);
+    await mcpManager.reload(cwd);
+    extensionsChanged(cwd);
+    return c.json({ servers: await mcpManager.status(cwd) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.delete("/api/mcp/:name", async (c) => {
+  const cwd = resolve(c.req.query("cwd") || defaultCwd());
+  const scope = c.req.query("scope") === "project" ? "project" : "global";
+  removeMcpServerConfig(cwd, c.req.param("name"), scope);
+  await mcpManager.reload(cwd);
+  extensionsChanged(cwd);
+  return c.json({ servers: await mcpManager.status(cwd) });
+});
+
+app.post("/api/mcp/reload", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string };
+  const cwd = resolve(body.cwd || defaultCwd());
+  await mcpManager.reload(cwd);
+  extensionsChanged(cwd);
+  return c.json({ servers: await mcpManager.status(cwd) });
+});
+
+app.post("/api/mcp/import", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string; scope?: "global" | "project" };
+  const cwd = resolve(body.cwd || defaultCwd());
+  const res = importExternalMcpServers(cwd, body.scope === "project" ? "project" : "global");
+  await mcpManager.reload(cwd);
+  extensionsChanged(cwd);
+  return c.json({ imported: res.imported, skipped: res.skipped, servers: await mcpManager.status(cwd) });
+});
+
+app.get("/api/hooks", (c) => {
+  const cwd = resolve(c.req.query("cwd") || defaultCwd());
+  const merged = loadLifecycleHooks(cwd);
+  const projectFile = join(cwd, ".chorux", "hooks.json");
+  const globalFile = join(homedir(), ".chorux", "hooks.json");
+  const readRawHooks = (p: string): LifecycleHooksConfig => {
+    if (!existsSync(p)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
+      const src = (parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks))
+        ? parsed.hooks as Record<string, unknown>
+        : parsed;
+      const out: LifecycleHooksConfig = {};
+      for (const ev of ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "Notification"] as const) {
+        if (Array.isArray(src[ev])) out[ev] = src[ev] as LifecycleHooksConfig[typeof ev];
+      }
+      return out;
+    } catch { return {}; }
+  };
+  return c.json({ project: readRawHooks(projectFile), global: readRawHooks(globalFile), merged });
+});
+
+app.put("/api/hooks", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string; scope?: "project" | "global"; hooks?: LifecycleHooksConfig };
+  const cwd = resolve(body.cwd || defaultCwd());
+  saveLifecycleHooks(cwd, body.hooks ?? {}, body.scope === "global" ? "global" : "project");
+  return c.json({ ok: true });
+});
+
+app.get("/api/lsp/status", (c) => {
+  const cwd = resolve(c.req.query("cwd") || defaultCwd());
+  return c.json({ servers: getLspManager(cwd).status() });
+});
+
+app.get("/api/insights", (c) => {
+  const days = Math.max(1, Number(c.req.query("days") ?? 30) || 30);
+  return c.json(buildInsightsReport(storage, { days, saveHtmlDir: join(defaultCwd(), ".chorux", "tmp") }));
+});
+
+app.post("/api/pty/start", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { sessionId?: string; cwd?: string; command?: string; cols?: number; rows?: number };
+  const session = body.sessionId ? storage.getSession(body.sessionId) : null;
+  const cwd = body.cwd ? resolve(body.cwd) : (session?.cwd ?? defaultCwd());
+  try {
+    const info = ptyManager.start({ sessionId: session?.id, cwd, command: body.command, cols: body.cols, rows: body.rows });
+    return c.json(info, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/pty/:id/stream", (c) => {
+  const ptyId = c.req.param("id");
+  const after = Math.max(0, Number(c.req.query("after") ?? 0) || 0);
+  const snap = ptyManager.snapshot(ptyId, after);
+  if (!snap) return c.json({ error: "Terminal session not found" }, 404);
+  return streamSSE(c, async (stream) => {
+    for (const chunk of snap.chunks) {
+      await stream.writeSSE({ event: "data", data: JSON.stringify(chunk) });
+    }
+    if (!snap.info.alive) {
+      await stream.writeSSE({ event: "exit", data: JSON.stringify({ code: snap.info.exitCode ?? 0 }) });
+      return;
+    }
+    const unsub = ptyManager.subscribe(ptyId, (item) => {
+      if ("exit" in item) {
+        void stream.writeSSE({ event: "exit", data: JSON.stringify({ code: item.exit }) });
+      } else {
+        void stream.writeSSE({ event: "data", data: JSON.stringify(item) });
+      }
+    });
+    const ping = setInterval(() => {
+      void stream.writeSSE({ event: "ping", data: "" });
+    }, 15_000);
+    await new Promise<void>((resolveDone) => {
+      const done = () => {
+        clearInterval(ping);
+        unsub?.();
+        resolveDone();
+      };
+      stream.onAbort(done);
+      // Also finish stream if PTY exits cleanly while SSE is open
+      const unsubExit = ptyManager.subscribe(ptyId, (item) => {
+        if ("exit" in item) { unsubExit?.(); done(); }
+      });
+    });
+  });
+});
+
+app.post("/api/pty/:id/input", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { data?: string };
+  if (typeof body.data !== "string") return c.json({ error: "data required" }, 400);
+  return c.json({ ok: ptyManager.write(c.req.param("id"), body.data) });
+});
+
+app.post("/api/pty/:id/resize", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cols?: number; rows?: number };
+  return c.json({ ok: ptyManager.resize(c.req.param("id"), body.cols ?? 100, body.rows ?? 28) });
+});
+
+app.post("/api/pty/:id/signal", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { signal?: "SIGINT" | "SIGTERM" | "SIGKILL" };
+  return c.json({ ok: ptyManager.signal(c.req.param("id"), body.signal ?? "SIGINT") });
+});
+
+app.delete("/api/pty/:id", (c) => {
+  return c.json({ ok: ptyManager.close(c.req.param("id")) });
 });
 
 app.get("/api/sessions/:sessionId/diff", async (c) => {
@@ -2828,7 +3579,16 @@ app.get("/api/sessions/:sessionId/diff", async (c) => {
   if (!session) return c.json({ error: "Session not found" }, 404);
   const shadow = new ShadowGit(session.cwd);
   const base = storage.getKV<string | null>(`shadow-base:${session.id}`, null);
-  return c.json({ diff: await shadow.diff(base ?? "HEAD"), files: base ? await shadow.changedFilesSince(base) : await shadow.changedFiles() });
+  const [shadowDiff, shadowFiles] = await Promise.all([
+    shadow.diff(base ?? "HEAD"),
+    base ? shadow.changedFilesSince(base) : shadow.changedFiles(),
+  ]);
+  const emptyShadow = !shadowFiles.length || !shadowDiff.trim() || shadowDiff === "(no changes)";
+  if (emptyShadow) {
+    const working = await getWorkingTreeDiff(session.cwd);
+    if (working.diff) return c.json(working);
+  }
+  return c.json({ diff: shadowDiff, files: shadowFiles });
 });
 
 /* -------------------------------- goals ------------------------------ */
@@ -3765,9 +4525,11 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     providerManager.chatGpt.dispose();
     integrations.close();
     closeBrowsers();
+    ptyManager.disposeAll();
+    for (const lsp of lspManagers.values()) lsp.dispose();
     try { engine.dispose(); } catch { /* noop */ }
     try { previewServer?.stop(true); } catch { /* noop */ }
-    try { void mcpRegistry?.close(); } catch { /* noop */ }
+    try { void mcpManager.closeAll(); } catch { /* noop */ }
     try { storage.close(); } catch { /* noop */ }
     process.exit(0);
   });

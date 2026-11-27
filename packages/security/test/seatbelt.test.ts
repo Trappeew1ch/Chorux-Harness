@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  canonicalizeSandboxPolicy,
   createSandboxAdapter,
+  DEFAULT_SANDBOX_ENV_ALLOWLIST,
+  diagnoseSandboxDenial,
   generateSeatbeltProfile,
   isPathWithin,
   normalizeSandboxPolicy,
@@ -119,5 +125,87 @@ describe("Seatbelt command wrapper", () => {
     const adapter = createSandboxAdapter({ platform: "darwin", ...identityPaths });
     expect(adapter.backend).toBe("seatbelt");
     expect(adapter.prepare("true", { projectRoot: "/work/project" }).supported).toBe(true);
+  });
+
+  test("grants read/write for trustedPaths, exposes macOS app read roots, and gates IPC", () => {
+    const profileDefault = generateSeatbeltProfile({
+      projectRoot: "/work/project",
+      trustedPaths: ["/Users/alice/shared"],
+    });
+    expect(profileDefault).toContain('(subpath "/Applications")');
+    expect(profileDefault).toContain('(subpath "/System/Applications")');
+    expect(profileDefault).toContain('(subpath "/Library/Apple")');
+    expect(profileDefault).toContain('(subpath "/Users/alice/shared")');
+    expect(profileDefault).not.toContain("com.apple.pasteboard.1");
+    expect(profileDefault).not.toContain("(allow appleevent-send)");
+
+    const writes = profileDefault.slice(profileDefault.indexOf("; Writes"));
+    expect(writes).toContain('(subpath "/Users/alice/shared")');
+    expect(writes).not.toContain('(subpath "/Applications")');
+
+    const profileIpc = generateSeatbeltProfile({
+      projectRoot: "/work/project",
+      allowPasteboard: true,
+      allowAppleEvents: true,
+    });
+    expect(profileIpc).toContain('(allow mach-lookup (global-name "com.apple.pasteboard.1"))');
+    expect(profileIpc).toContain("(allow appleevent-send)");
+  });
+
+  test("canonicalizeSandboxPolicy keeps valid trustedPaths and skips missing optional paths", () => {
+    const root = mkdtempSync(join(tmpdir(), "chorux-sb-root-"));
+    const trusted = mkdtempSync(join(tmpdir(), "chorux-sb-trusted-"));
+    const filePath = join(root, "not-a-dir.txt");
+    writeFileSync(filePath, "hi");
+    try {
+      const normalized = canonicalizeSandboxPolicy({
+        projectRoot: root,
+        trustedPaths: [trusted, join(root, "does-not-exist-optional")],
+      });
+      expect(normalized.trustedPaths).toHaveLength(1);
+      expect(() => canonicalizeSandboxPolicy({
+        projectRoot: root,
+        trustedPaths: [filePath],
+      })).toThrow("must be a directory");
+      expect(() => canonicalizeSandboxPolicy({
+        projectRoot: root,
+        trustedPaths: ["relative/path"],
+      })).toThrow("absolute path");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(trusted, { recursive: true, force: true });
+    }
+  });
+
+  test("DEFAULT_SANDBOX_ENV_ALLOWLIST copies toolchain vars without copying secrets", () => {
+    expect(DEFAULT_SANDBOX_ENV_ALLOWLIST).toEqual(expect.arrayContaining([
+      "PATH", "HOME", "SHELL", "TMPDIR", "BUN_INSTALL", "HOMEBREW_PREFIX",
+      "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "SSH_AUTH_SOCK", "GH_TOKEN", "SUDO_ASKPASS",
+    ]));
+    const adapter = new SeatbeltAdapter(identityPaths);
+    const prepared = adapter.prepare("true", {
+      projectRoot: "/work/project",
+      env: {
+        PATH: "/usr/bin",
+        BUN_INSTALL: "/Users/alice/.bun",
+        SUDO_ASKPASS: "/usr/bin/false",
+        AWS_SECRET_ACCESS_KEY: "super-secret",
+      },
+    }) as PreparedSandboxCommand;
+    expect(prepared.env).toEqual({
+      PATH: "/usr/bin",
+      BUN_INSTALL: "/Users/alice/.bun",
+      SUDO_ASKPASS: "/usr/bin/false",
+    });
+  });
+
+  test("diagnoseSandboxDenial detects seatbelt errors and ignores exit 0", () => {
+    expect(diagnoseSandboxDenial("touch: /etc/foo: Operation not permitted", 1)).toContain("Trusted Path");
+    expect(diagnoseSandboxDenial("zsh: operation not permitted: sudo", 126)).toContain("Full Access");
+    expect(diagnoseSandboxDenial("sandbox-exec: profile error", 71)).toContain("Seatbelt");
+    expect(diagnoseSandboxDenial("deny(1) file-write-create /tmp/x")).toContain("Trusted Path");
+    expect(diagnoseSandboxDenial("EPERM: operation not permitted, open '/var/root'", 1)).toContain("Safety Settings");
+    expect(diagnoseSandboxDenial("Operation not permitted", 0)).toBeUndefined();
+    expect(diagnoseSandboxDenial("normal compiler error", 1)).toBeUndefined();
   });
 });

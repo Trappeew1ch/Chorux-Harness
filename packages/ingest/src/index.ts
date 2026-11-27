@@ -169,16 +169,25 @@ export async function prepareImage(imagePath: string, outDir: string, maxDim = 1
     width = w; height = h;
   } catch { /* best-effort */ }
 
-  if (!width || !height || (width <= maxDim && height <= maxDim)) {
-    return { path: imagePath, mediaType: mediaTypeFor(imagePath), width, height };
+  const rawType = mediaTypeFor(imagePath);
+  const needsTranscode = rawType === "application/octet-stream" || (width !== undefined && height !== undefined && (width > maxDim || height > maxDim));
+  if (!needsTranscode) {
+    return { path: imagePath, mediaType: rawType, width, height };
   }
   const out = join(outDir, `${createHash("sha1").update(imagePath + maxDim).digest("hex").slice(0, 12)}.jpg`);
-  await exec("ffmpeg", [
-    "-hide_banner", "-loglevel", "error", "-y", "-i", imagePath,
-    "-vf", `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`,
-    "-q:v", "3", out,
-  ]);
-  return { path: out, mediaType: "image/jpeg", width, height };
+  try {
+    await exec("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-y", "-i", imagePath,
+      "-vf", `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`,
+      "-q:v", "3", out,
+    ]);
+    return { path: out, mediaType: "image/jpeg", width, height };
+  } catch (err) {
+    if (width && height && width <= maxDim && height <= maxDim) {
+      return { path: imagePath, mediaType: rawType, width, height };
+    }
+    throw err;
+  }
 }
 
 function mediaTypeFor(path: string): string {
@@ -243,18 +252,15 @@ async function extractAt(video: string, outDir: string, t: number, index: number
   mkdirSync(outDir, { recursive: true });
   const font = FONTS.find((f) => existsSync(f));
   const out = join(outDir, `frame_${String(index).padStart(3, "0")}.jpg`);
-  const timecode = fmtTime(t).replace(":", "\\:");
   const draw = font
-    ? `drawtext=fontfile=${font.replace(/\\/g, "/")}:text='${timecode}':x=12:y=12:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5`
+    ? `drawtext=fontfile=${font.replace(/\\/g, "/")}:text='${fmtTime(t)}':x=12:y=12:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5`
     : "";
-  const writeFrame = (filter: string) => exec("ffmpeg", [
-    "-hide_banner", "-loglevel", "error", "-y",
-    "-ss", String(Math.max(0, t)), "-i", video, "-frames:v", "1",
-    "-vf", filter, "-threads", "1", "-q:v", "3", out,
-  ], { timeout: 60_000 });
   try {
-    if (draw) await writeFrame(draw).catch(() => writeFrame("null"));
-    else await writeFrame("null");
+    await exec("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-ss", String(Math.max(0, t)), "-i", video, "-frames:v", "1",
+      "-vf", `${draw || "null"}`, "-q:v", "3", out,
+    ], { timeout: 60_000 });
     if (!existsSync(out)) return null;
     return { path: out, time: t };
   } catch { return null; }
@@ -322,7 +328,7 @@ export async function analyzeVideo(videoPath: string, opts: VideoOptions): Promi
     `Frames extracted: ${frames.length} (uniform ${fps} fps + ${sceneTimes.length} scene changes)`,
     contactSheet ? `Contact sheet: ${contactSheet}` : "",
     ``,
-    `## Frames by timecode`,
+    `## Frames (timecode burned into each image)`,
     frameList,
     transcript ? `\n## Audio transcript\n${transcript.slice(0, 20_000)}` : "\n(no transcript available)",
     `\nUse InspectVideoFrames(video_path="${videoPath}", start_sec, end_sec, fps) to zoom into any moment.`,

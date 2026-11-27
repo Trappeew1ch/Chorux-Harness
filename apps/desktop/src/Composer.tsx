@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import {
   BookOpen, Brain, Check, ChevronDown, CircleHelp, Command, FileAudio, FileText, Film,
-  FolderOpen, FolderTree, Image, Loader2, Map, Mic, Paperclip, Scissors, ArrowUp, ArrowUpDown,
-  Square, Target, X,
+  FolderOpen, FolderTree, GitBranch, Hash, Image, Loader2, Map, Maximize2, Mic, Paperclip, Scissors, ArrowUp, ArrowUpDown,
+  Square, Target, Terminal, X,
 } from "lucide-react";
-import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, ProjectStat, VoiceStatus } from "./types";
+import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
 import { baseName, classNames } from "./util";
 import { api, attachmentUrl } from "./api";
 import { ReasoningControl } from "./ReasoningControl";
@@ -65,6 +65,39 @@ const COMMAND_ICONS: Record<string, ComponentType<{ size?: number }>> = {
   help: CircleHelp,
 };
 
+const PERMISSION_CYCLE: PermissionMode[] = ["readonly", "ask", "auto", "yolo"];
+const PERMISSION_LABELS: Record<PermissionMode, string> = {
+  readonly: "Plan (read-only)",
+  ask: "Ask",
+  auto: "Balanced (Auto)",
+  yolo: "Full access",
+};
+
+interface MentionItem {
+  key: string;
+  label: string;
+  description: string;
+  insert: string;
+  kind: "file" | "context" | "skill";
+}
+
+function loadPromptHistory(): string[] {
+  try {
+    const raw = localStorage.getItem("chorux:prompt-history:v1");
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string").slice(-50) : [];
+  } catch { return []; }
+}
+
+function savePromptHistoryEntry(entry: string): string[] {
+  const trimmed = entry.trim();
+  const prev = loadPromptHistory();
+  if (!trimmed || prev[prev.length - 1] === trimmed) return prev;
+  const next = [...prev, trimmed].slice(-50);
+  try { localStorage.setItem("chorux:prompt-history:v1", JSON.stringify(next)); } catch { /* noop */ }
+  return next;
+}
+
 interface PaletteItem {
   key: string;
   label: string;
@@ -123,6 +156,21 @@ export function Composer(props: Props) {
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [voiceLang, setVoiceLang] = useState(() => localStorage.getItem("chorux:voice-lang") ?? "");
+  const [expandedOpen, setExpandedOpen] = useState(false);
+  const [inlineBash, setInlineBash] = useState<{
+    running?: boolean;
+    command: string;
+    stdout?: string;
+    stderr?: string;
+    exitCode?: number;
+    durationMs?: number;
+  } | null>(null);
+  const [mentionPaths, setMentionPaths] = useState<string[]>([]);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [historyItems, setHistoryItems] = useState<string[]>(() => loadPromptHistory());
+  const [historyCursor, setHistoryCursor] = useState<number>(-1);
+  const historyDraftRef = useRef<string>("");
   const [recording, setRecording] = useState(false);
 
   function fitTextarea(textarea: HTMLTextAreaElement) {
@@ -141,25 +189,41 @@ export function Composer(props: Props) {
     const textarea = taRef.current;
     if (!textarea || !textarea.parentElement) return;
     let lastWidth = textarea.getBoundingClientRect().width;
+    let frame: number | undefined;
     const observer = new ResizeObserver(() => {
       const width = textarea.getBoundingClientRect().width;
-      if (width !== lastWidth) {
-        lastWidth = width;
+      if (width === lastWidth) return;
+      lastWidth = width;
+      // Resize the textarea outside the observer callback; mutating layout
+      // here triggers another resize and Chrome flags an observer loop.
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
         fitTextarea(textarea);
-      }
+      });
     });
     observer.observe(textarea.parentElement);
-    return () => observer.disconnect();
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, []);
 
-  async function ensureVoiceSetup(): Promise<boolean> {
+  const recorderRef = useRef<{ recorder: MediaRecorder; chunks: Blob[]; stream: MediaStream } | null>(null);
+  const usingWebAudioRef = useRef(false);
+
+  async function ensureVoiceSetup(): Promise<"hex" | "webaudio" | false> {
     try {
       const status = await api.voiceStatus();
       setVoiceStatus(status);
-      if (!status.installed) { setVoiceOpen(true); return false; }
-      if (!localStorage.getItem("chorux:voice-setup")) { setVoiceOpen(true); return false; }
-      if (!status.running) await api.voiceStart().catch(() => undefined);
-      return true;
+      if (status.installed) {
+        if (!localStorage.getItem("chorux:voice-setup")) { setVoiceOpen(true); return false; }
+        if (!status.running) await api.voiceStart().catch(() => undefined);
+        return "hex";
+      }
+      if (status.fallbackAvailable && typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getUserMedia === "function") return "webaudio";
+      setVoiceOpen(true);
+      return false;
     } catch {
       props.onToast("Voice input is unavailable.", "error");
       return false;
@@ -168,9 +232,25 @@ export function Composer(props: Props) {
 
   async function toggleVoice() {
     if (recording) { void stopRecording(); return; }
-    const ready = await ensureVoiceSetup();
-    if (!ready) return;
+    const mode = await ensureVoiceSetup();
+    if (!mode) return;
+    if (mode === "webaudio") {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const recorder = new MediaRecorder(stream);
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+        recorder.start();
+        recorderRef.current = { recorder, chunks, stream };
+        usingWebAudioRef.current = true;
+        setRecording(true);
+      } catch (err) {
+        props.onToast(err instanceof Error ? err.message : String(err), "error");
+      }
+      return;
+    }
     try {
+      usingWebAudioRef.current = false;
       await api.voiceDictationStart();
       setRecording(true);
     } catch (err) {
@@ -181,6 +261,26 @@ export function Composer(props: Props) {
   async function stopRecording() {
     setRecording(false);
     setUploading(true);
+    if (usingWebAudioRef.current && recorderRef.current) {
+      const { recorder, chunks, stream } = recorderRef.current;
+      recorderRef.current = null;
+      usingWebAudioRef.current = false;
+      try {
+        const blob = await new Promise<Blob>((resolveDone) => {
+          recorder.onstop = () => resolveDone(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
+          recorder.stop();
+        });
+        stream.getTracks().forEach((t) => t.stop());
+        const res = await api.voiceTranscribe(blob, voiceLang || undefined);
+        const transcript = (res.text ?? "").trim();
+        if (transcript) setText((t) => (t ? t + " " : "") + transcript);
+      } catch (err) {
+        props.onToast(err instanceof Error ? err.message : String(err), "error");
+      } finally {
+        setUploading(false);
+      }
+      return;
+    }
     try {
       const res = await api.voiceDictationStop(voiceLang || undefined);
       const text = (res.text ?? "").trim();
@@ -239,6 +339,77 @@ export function Composer(props: Props) {
     && (!query.includes(" ") || /^skill(\s|$)/i.test(query))
     && paletteItems.length > 0,
   );
+
+  // @ mention trigger at end of input or before cursor
+  const mentionMatch = useMemo(() => {
+    if (paletteOpen) return null;
+    const m = /(?:^|\s)@([^\s@]*)$/.exec(text);
+    return m ? { query: m[1], fullLen: m[1].length + 1 } : null;
+  }, [text, paletteOpen]);
+
+  useEffect(() => {
+    const q = mentionMatch?.query.trim();
+    if (!props.sessionId || mentionMatch === null || !q || q.length < 2) {
+      setMentionPaths([]);
+      return;
+    }
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => {
+      api.workspaceFiles(props.sessionId!, q, ac.signal)
+        .then((entries) => {
+          if (ac.signal.aborted || !Array.isArray(entries)) return;
+          const mapped = entries
+            .map((entry) => (typeof entry === "string" ? entry : entry?.path))
+            .filter((p): p is string => typeof p === "string" && p.length > 0)
+            .slice(0, 10);
+          setMentionPaths(mapped);
+        })
+        .catch(() => {});
+    }, 90);
+    return () => { ac.abort(); window.clearTimeout(timer); };
+  }, [mentionMatch?.query, props.sessionId]);
+
+  const mentionItems = useMemo<MentionItem[]>(() => {
+    if (!mentionMatch) return [];
+    const q = mentionMatch.query.toLowerCase();
+    const out: MentionItem[] = [
+      { key: "ctx:diff", label: "@diff", description: "Include current git diff & changed files", insert: "@diff ", kind: "context" },
+      { key: "ctx:console", label: "@console", description: "Include recent Preview console/network errors", insert: "@console ", kind: "context" },
+      { key: "ctx:folder", label: "@folder", description: "Pick and attach a folder map", insert: "__PICK_FOLDER__", kind: "context" },
+    ];
+    for (const sk of props.skills.slice(0, 5)) {
+      out.push({ key: `skill:${sk.name}`, label: `@skill:${sk.name}`, description: sk.description || "Invoke skill", insert: `/skill ${sk.name} `, kind: "skill" });
+    }
+    for (const p of mentionPaths) {
+      out.push({ key: `file:${p}`, label: `@${p}`, description: "Workspace file", insert: `@${p} `, kind: "file" });
+    }
+    return out.filter((item) => !q || item.label.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
+  }, [mentionMatch, mentionPaths, props.skills]);
+
+  const mentionOpen = Boolean(focused && mentionMatch !== null && !mentionDismissed && mentionItems.length > 0);
+  useEffect(() => { setMentionIndex(0); }, [mentionMatch?.query]);
+
+  function applyMention(item: MentionItem) {
+    if (!mentionMatch) return;
+    if (item.insert === "__PICK_FOLDER__") {
+      setMentionDismissed(true);
+      void finderFolder("Attach folder").then((folder) => {
+        if (!folder || !props.sessionId) return;
+        void api.folderAttachment(props.sessionId, folder)
+          .then((att) => setAttachments((prev) => [...prev, att]))
+          .catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
+      });
+      return;
+    }
+    const base = text.slice(0, text.length - mentionMatch.fullLen);
+    const next = item.insert.startsWith("/skill ") ? item.insert : `${base}${item.insert}`;
+    setText(next);
+    setMentionDismissed(true);
+    requestAnimationFrame(() => {
+      const ta = taRef.current;
+      if (ta) { ta.focus(); ta.setSelectionRange(next.length, next.length); }
+    });
+  }
 
   useEffect(() => { setPaletteIndex(0); }, [text]);
 
@@ -313,12 +484,62 @@ export function Composer(props: Props) {
 
   async function submit() {
     if (props.disabled) return;
+    const raw = text.trim();
+
+    // `! <cmd>` runs directly inside the workspace shell without invoking the LLM
+    if (raw.startsWith("!") && raw.slice(1).trim() && props.sessionId) {
+      const command = raw.slice(1).trim();
+      setHistoryItems(savePromptHistoryEntry(raw));
+      setHistoryCursor(-1);
+      setText("");
+      setInlineBash({ running: true, command });
+      try {
+        const res = await api.runInlineBash(props.sessionId, command);
+        setInlineBash({
+          running: false,
+          command,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          exitCode: res.exitCode,
+          durationMs: res.durationMs,
+        });
+      } catch (err) {
+        setInlineBash({
+          running: false,
+          command,
+          stderr: err instanceof Error ? err.message : String(err),
+          exitCode: 1,
+        });
+      }
+      return;
+    }
+
+    // `# <fact>` saves straight to project MEMORY.md without an LLM turn
+    if (raw.startsWith("#") && raw.slice(1).trim() && props.sessionId) {
+      const fact = raw.slice(1).trim();
+      setHistoryItems(savePromptHistoryEntry(raw));
+      setHistoryCursor(-1);
+      setText("");
+      try {
+        await api.saveMemoryFact(props.sessionId, fact);
+        props.onToast(`Saved to MEMORY.md: "${fact.slice(0, 60)}"`, "success");
+      } catch (err) {
+        props.onToast(err instanceof Error ? err.message : String(err), "error");
+        setText(raw);
+      }
+      return;
+    }
+
     const contextPrefix = props.pendingContext
       ? `[Selected element in Live Preview: \`${props.pendingContext.selector}\`${props.pendingContext.text ? ` — "${props.pendingContext.text}"` : ""}]\n`
       : "";
-    const loopControl = /^\/loop\s+(stop|status)$/i.test(text.trim());
-    const payloadText = loopControl ? text.trim() : `${contextPrefix}${text}`.trim();
+    const loopControl = /^\/loop\s+(stop|status)$/i.test(raw);
+    const payloadText = loopControl ? raw : `${contextPrefix}${text}`.trim();
     if (!payloadText && !attachments.length) return;
+    if (raw) {
+      setHistoryItems(savePromptHistoryEntry(raw));
+      setHistoryCursor(-1);
+    }
     const payload = { text: payloadText, attachments, effort: props.effort };
     const previousText = text;
     const previousAttachments = attachments;
@@ -341,13 +562,68 @@ export function Composer(props: Props) {
 
   return (
     <div
-      className={classNames("composer", dragging && "composer-drag")}
+      className={classNames("composer", dragging && "composer-drag", props.permissions === "readonly" && "composer-plan-mode")}
       onDragEnter={(e) => { e.preventDefault(); dragDepth.current++; setDragging(true); }}
       onDragOver={(e) => e.preventDefault()}
       onDragLeave={(e) => { e.preventDefault(); dragDepth.current--; if (dragDepth.current <= 0) setDragging(false); }}
       onDrop={onDrop}
     >
       {dragging && <div className="drop-overlay">Drop to attach</div>}
+      {props.permissions === "readonly" && (
+        <div className="composer-plan-banner">
+          <Map size={12} />
+          <span>Plan Mode · read-only exploration before edits</span>
+          <button
+            type="button"
+            className="ghost-mini"
+            onClick={() => props.onPermissions("auto")}
+          >
+            Shift+Tab to switch
+          </button>
+        </div>
+      )}
+      {inlineBash && (
+        <div className="inline-bash-card">
+          <div className="inline-bash-head">
+            <Terminal size={12} />
+            <code>$ {inlineBash.command}</code>
+            {inlineBash.running ? (
+              <span className="inline-bash-status">Running…</span>
+            ) : (
+              <span className={classNames("inline-bash-status", inlineBash.exitCode === 0 ? "ok" : "err")}>
+                exit {inlineBash.exitCode ?? 0}{inlineBash.durationMs !== undefined ? ` · ${inlineBash.durationMs}ms` : ""}
+              </span>
+            )}
+            {!inlineBash.running && (
+              <button
+                type="button"
+                className="ghost-mini"
+                onClick={() => {
+                  const snippet = [
+                    `Command: \`${inlineBash.command}\` (exit ${inlineBash.exitCode ?? 0})`,
+                    inlineBash.stdout ? `\`\`\`\n${inlineBash.stdout.slice(0, 3000)}\n\`\`\`` : "",
+                    inlineBash.stderr ? `stderr:\n\`\`\`\n${inlineBash.stderr.slice(0, 1500)}\n\`\`\`` : "",
+                  ].filter(Boolean).join("\n");
+                  setText((prev) => prev ? `${prev}\n${snippet}` : snippet);
+                  setInlineBash(null);
+                  taRef.current?.focus();
+                }}
+              >
+                Send to chat
+              </button>
+            )}
+            <button type="button" className="icon-btn" onClick={() => setInlineBash(null)} aria-label="Close bash output">
+              <X size={12} />
+            </button>
+          </div>
+          {(inlineBash.stdout || inlineBash.stderr) && (
+            <pre className="inline-bash-pre">
+              {inlineBash.stdout}
+              {inlineBash.stderr ? `${inlineBash.stdout ? "\n" : ""}${inlineBash.stderr}` : ""}
+            </pre>
+          )}
+        </div>
+      )}
 
       {attachments.length > 0 && (
         <div className="attach-chips">
@@ -404,15 +680,61 @@ export function Composer(props: Props) {
         </div>
       )}
 
+      {mentionOpen && (
+        <div className="palette" role="listbox" aria-label="Mentions & context">
+          <div className="palette-head">
+            <Hash size={11} /> Context &amp; files <span><ArrowUpDown size={9} /> Tab · Esc</span>
+          </div>
+          {mentionItems.map((item, i) => (
+            <button
+              key={item.key}
+              className={classNames("palette-item", i === mentionIndex && "active")}
+              onMouseDown={(e) => { e.preventDefault(); applyMention(item); }}
+              onMouseEnter={() => setMentionIndex(i)}
+            >
+              {item.kind === "skill" ? <BookOpen size={13} /> : item.kind === "context" ? <GitBranch size={13} /> : <FileText size={13} />}
+              <span className="palette-label">{item.label}</span>
+              <span className="palette-desc">{item.description}</span>
+              <span className="palette-kind">{item.kind}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       <textarea
         ref={taRef}
         aria-label={`Message ${props.agentName ?? "Chorux"}`}
         value={text}
-        onChange={(e) => { setText(e.target.value); setPaletteDismissed(false); }}
+        onChange={(e) => { setText(e.target.value); setPaletteDismissed(false); setMentionDismissed(false); setHistoryCursor(-1); }}
         onPaste={onPaste}
         onFocus={() => setFocused(true)}
         onBlur={() => setTimeout(() => setFocused(false), 120)}
         onKeyDown={(e) => {
+          // Shift+Tab cycles permission modes (Plan / Ask / Balanced / Full)
+          if (e.key === "Tab" && e.shiftKey) {
+            e.preventDefault();
+            const curIdx = PERMISSION_CYCLE.indexOf(props.permissions);
+            const nextMode = PERMISSION_CYCLE[(curIdx + 1) % PERMISSION_CYCLE.length];
+            props.onPermissions(nextMode);
+            props.onToast(`Permission mode: ${PERMISSION_LABELS[nextMode]}`, "info");
+            return;
+          }
+          // Cmd+Shift+E expands multiline editor
+          if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "e") {
+            e.preventDefault();
+            setExpandedOpen((v) => !v);
+            return;
+          }
+          if (mentionOpen) {
+            if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex((i) => (i + 1) % mentionItems.length); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex((i) => (i - 1 + mentionItems.length) % mentionItems.length); return; }
+            if (e.key === "Escape") { e.preventDefault(); setMentionDismissed(true); return; }
+            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+              e.preventDefault();
+              applyMention(mentionItems[mentionIndex] ?? mentionItems[0]);
+              return;
+            }
+          }
           if (paletteOpen) {
             const commandText = query?.trim().toLowerCase();
             const exactSkill = /^skill\s+(\S+)/.exec(commandText ?? "")?.[1];
@@ -426,6 +748,29 @@ export function Composer(props: Props) {
               applyPalette(paletteItems[paletteIndex] ?? paletteItems[0]);
               return;
             }
+          }
+          // Up/Down prompt history recall when caret is at start or end of single-line text
+          const ta = e.currentTarget;
+          if (e.key === "ArrowUp" && !e.metaKey && !e.ctrlKey && !e.altKey
+            && (text === "" || (ta.selectionStart === 0 && ta.selectionEnd === 0)) && historyItems.length > 0) {
+            e.preventDefault();
+            if (historyCursor === -1) historyDraftRef.current = text;
+            const nextCur = historyCursor === -1 ? historyItems.length - 1 : Math.max(0, historyCursor - 1);
+            setHistoryCursor(nextCur);
+            setText(historyItems[nextCur] ?? "");
+            return;
+          }
+          if (e.key === "ArrowDown" && !e.metaKey && !e.ctrlKey && !e.altKey && historyCursor !== -1) {
+            e.preventDefault();
+            if (historyCursor >= historyItems.length - 1) {
+              setHistoryCursor(-1);
+              setText(historyDraftRef.current);
+            } else {
+              const nextCur = historyCursor + 1;
+              setHistoryCursor(nextCur);
+              setText(historyItems[nextCur] ?? "");
+            }
+            return;
           }
           if (e.key === "Escape" && recording) { e.preventDefault(); stopRecording(); }
           if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); }
@@ -505,6 +850,15 @@ export function Composer(props: Props) {
 
         <div className="composer-right">
           {uploading && <span className="uploading"><Loader2 size={13} className="spin" /> ingesting…</span>}
+          <button
+            type="button"
+            className="voice-btn"
+            onClick={() => setExpandedOpen(true)}
+            title="Expand editor (⌘⇧E)"
+            aria-label="Expand multiline editor"
+          >
+            <Maximize2 size={13} />
+          </button>
           <button
             className={classNames("voice-btn", recording && "active")}
             onClick={() => void toggleVoice()}
@@ -591,6 +945,47 @@ export function Composer(props: Props) {
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {expandedOpen && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Expanded prompt editor" onClick={() => setExpandedOpen(false)}>
+          <div className="expanded-composer-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="shortcuts-head">
+              <span><Maximize2 size={12} style={{ marginRight: 6, verticalAlign: -2 }} />Expanded Prompt Editor</span>
+              <span className="expanded-hint">⌘ Enter to send · Esc to close</span>
+              <button type="button" className="icon-btn" onClick={() => setExpandedOpen(false)} aria-label="Close">
+                <X size={14} />
+              </button>
+            </div>
+            <textarea
+              autoFocus
+              className="expanded-composer-ta"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder="Write detailed instructions, specs, or multi-file prompts…"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") { e.preventDefault(); setExpandedOpen(false); return; }
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  setExpandedOpen(false);
+                  void submit();
+                }
+              }}
+            />
+            <div className="rewind-footer">
+              <span className="expanded-count">{text.length.toLocaleString()} chars</span>
+              <button type="button" className="ghost" onClick={() => setExpandedOpen(false)}>Collapse</button>
+              <button
+                type="button"
+                className="primary"
+                disabled={props.disabled || (!text.trim() && !attachments.length)}
+                onClick={() => { setExpandedOpen(false); void submit(); }}
+              >
+                {props.running ? "Queue" : "Send"}
+              </button>
+            </div>
           </div>
         </div>
       )}

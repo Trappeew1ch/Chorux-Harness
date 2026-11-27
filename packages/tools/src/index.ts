@@ -1,13 +1,15 @@
-import type { WorkStep } from "@chorux/core";
+import type { ApprovalMetadata, ApprovalResponsePayload, LspServerStatus, WorkStep } from "@chorux/core";
 import { z } from "zod";
 import {
   type ChoruxEvent, type IntegrationId, type AgentRunResult, type AgentSpec, type Risk, type Suggestion, type ToolResult,
-  type AttachmentRef, type ProjectPolicy, type ToolFailureCode, matchGlob, toolFailure,
+  type AttachmentRef, type ProjectPolicy, type ToolFailureCode, toolFailure,
 } from "@chorux/core";
+import { riskAssessmentForTool } from "@chorux/security";
 import type { Storage } from "@chorux/storage";
 import { createHash } from "node:crypto";
-import { mkdirSync, existsSync, readFileSync, statSync, writeFileSync, appendFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { mkdirSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { PersistentShell } from "./shell";
 import type { BackgroundProcesses } from "./shell";
 import { projectToolDenial } from "./project-policy";
@@ -33,7 +35,7 @@ export interface McpStub {
 export interface McpRegistry {
   stubs(): McpStub[];
   load(name: string): McpStub | undefined;
-  call?(name: string, input: unknown, signal?: AbortSignal): Promise<ToolResult>;
+  call?(name: string, input: unknown, signal?: AbortSignal, attachmentsDir?: string): Promise<ToolResult>;
 }
 
 export interface AskUserPayload {
@@ -61,6 +63,7 @@ export interface ToolContext {
   shell: PersistentShell;
   background: BackgroundProcesses;
   tmpDir: string;
+  trustedPaths?: string[];
   attachmentsDir?: string;
   skillsDir?: string;
   listSkills?: () => Promise<import("./skills").SkillInfo[]>;
@@ -70,7 +73,12 @@ export interface ToolContext {
   updatePlan?: (steps: WorkStep[]) => ToolResult;
   reviewChanges?: (focus: string) => Promise<ToolResult>;
   scheduleLoop?: (task: string, intervalMs: number, runs: number) => ToolResult;
-  requestApproval?: (title: string, detail: string, integration?: IntegrationId) => Promise<boolean>;
+  requestApproval?: (
+    title: string,
+    detail: string,
+    integration?: IntegrationId,
+    meta?: ApprovalMetadata,
+  ) => Promise<boolean | ApprovalResponsePayload>;
   integrationReady?: (id: IntegrationId) => Promise<boolean>;
   /** Ask a stronger advisor model for help without leaving the run. */
   askAdvisor?: (payload: AdvisorPayload) => Promise<string>;
@@ -79,6 +87,23 @@ export interface ToolContext {
   mcp?: McpRegistry;
   /** Optional LSP bridge; returns diagnostics for a file after a write. */
   diagnostics?: (path: string, content: string) => Promise<string | null>;
+  /** Rich LSP bridge for diagnostics, go-to-definition, references, hover, and symbols. */
+  lsp?: {
+    status(): LspServerStatus[];
+    diagnostics(filePath: string, content?: string): Promise<Array<{ line: number; col: number; severity: string; message: string }>>;
+    definition(filePath: string, line: number, character: number): Promise<unknown>;
+    references(filePath: string, line: number, character: number): Promise<unknown>;
+    hover(filePath: string, line: number, character: number): Promise<unknown>;
+    symbols(query: string, filePath?: string): Promise<unknown>;
+  };
+  /** Optional interactive PTY input/resize/signal bridge. */
+  ptyInput?: {
+    write(taskId: string, data: string): boolean;
+    resize?(taskId: string, cols: number, rows: number): boolean;
+    signal?(taskId: string, signal: "SIGINT" | "SIGTERM" | "SIGKILL"): boolean;
+  };
+  /** Optional lifecycle hook telemetry callback. */
+  onHookEvent?: (event: string, data?: unknown) => void;
   /** Open a URL or HTML document in the Live Preview pane. */
   openPreview?: (url: string, kind?: "url" | "html") => void;
   /** Registry used by Task/ToolSearch (set by the harness). */
@@ -182,6 +207,13 @@ export class FileStateTracker {
 
 export type PermissionMode = "readonly" | "ask" | "auto" | "yolo";
 
+export interface PermissionDecision {
+  allowed: boolean;
+  reason?: string;
+  code?: "policy_blocked" | "declined";
+  meta?: ApprovalMetadata;
+}
+
 const DANGEROUS = [
   /\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+\/(?:\s|$)/i,
   /\bmkfs\./i, /\bdd\s+.*of=\/dev\//i, /\b(shutdown|reboot|halt)\b/i,
@@ -189,20 +221,284 @@ const DANGEROUS = [
   /\bsudo\b/i, /\bcurl\b[^|]*\|\s*(?:ba)?sh/i, /\bchmod\s+-R\s+777\s+\//i,
 ];
 
+function compileAnchoredGlob(pattern: string, singleStarMatchesSlash = false): RegExp {
+  let p = pattern.replace(/\\/g, "/").trim();
+  if (p.startsWith("./")) p = p.slice(2);
+  let out = "^";
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === "*") {
+      if (p[i + 1] === "*") {
+        i++;
+        if (p[i + 1] === "/") { i++; out += "(?:.*/)?"; }
+        else out += ".*";
+      } else {
+        out += singleStarMatchesSlash ? ".*" : "[^/]*";
+      }
+    } else if (c === "?") {
+      out += singleStarMatchesSlash ? "." : "[^/]";
+    } else if ("+^${}()|[]\\.".includes(c)) {
+      out += "\\" + c;
+    } else {
+      out += c;
+    }
+  }
+  out += "$";
+  return new RegExp(out);
+}
+
+function resolveExistingAncestor(target: string): string {
+  const abs = resolve(target);
+  let cursor = abs;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      return join(realpathSync(cursor), ...tail);
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      tail.unshift(cursor.slice(parent === "/" ? 1 : parent.length + 1));
+      cursor = parent;
+    }
+  }
+}
+
+function resolvePatternAncestor(pattern: string): string {
+  const normalized = pattern.replace(/\\/g, "/");
+  const globIndex = normalized.search(/[*?]/);
+  if (globIndex === -1) return resolveExistingAncestor(normalized);
+  const slashBeforeGlob = normalized.lastIndexOf("/", globIndex);
+  const prefix = slashBeforeGlob > 0 ? normalized.slice(0, slashBeforeGlob) : "/";
+  const suffix = normalized.slice(slashBeforeGlob);
+  const realPrefix = prefix === "/" ? "/" : resolveExistingAncestor(prefix).replace(/\\/g, "/");
+  return (realPrefix === "/" ? "" : realPrefix) + suffix;
+}
+
+function isWithinDirectory(rootDir: string, candidatePath: string): boolean {
+  const rawRoot = resolve(rootDir);
+  const rawCand = resolve(rawRoot, candidatePath);
+  const rawRel = relative(rawRoot, rawCand);
+  if (rawRel === "" || (rawRel !== ".." && !rawRel.startsWith(`..${sep}`) && !isAbsolute(rawRel))) {
+    return true;
+  }
+  const realRoot = resolveExistingAncestor(rawRoot);
+  const realCand = resolveExistingAncestor(rawCand);
+  const realRel = relative(realRoot, realCand);
+  return realRel === "" || (realRel !== ".." && !realRel.startsWith(`..${sep}`) && !isAbsolute(realRel));
+}
+
+function hasUnquotedShellControl(text: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") { i++; continue; }
+      if (ch === '"') { quote = null; continue; }
+      if (ch === "`" || (ch === "$" && text[i + 1] === "(")) return true;
+      continue;
+    }
+    if (ch === "\\") { i++; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (";&|\n\r`".includes(ch) || (ch === "$" && text[i + 1] === "(")) return true;
+  }
+  return false;
+}
+
+function matchBashArg(argPattern: string, command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (argPattern.endsWith(":*")) {
+    const prefix = argPattern.slice(0, -2).trim();
+    if (!prefix) return false;
+    if (prefix.includes("*") || prefix.includes("?")) {
+      if (!compileAnchoredGlob(prefix, true).test(trimmed) && !compileAnchoredGlob(`${prefix}*`, true).test(trimmed)) {
+        return false;
+      }
+      return hasUnquotedShellControl(prefix) || !hasUnquotedShellControl(trimmed);
+    }
+    if (trimmed === prefix) return true;
+    if (!trimmed.startsWith(prefix)) return false;
+    const nextChar = trimmed[prefix.length];
+    const validBoundary = prefix.endsWith("/") || prefix.endsWith("=") || /[\s]/u.test(nextChar);
+    if (!validBoundary) return false;
+    const remainder = trimmed.slice(prefix.length);
+    return hasUnquotedShellControl(prefix) || !hasUnquotedShellControl(remainder);
+  }
+  if (argPattern.includes("*") || argPattern.includes("?")) {
+    if (!compileAnchoredGlob(argPattern, true).test(trimmed)) return false;
+    return hasUnquotedShellControl(argPattern) || !hasUnquotedShellControl(trimmed);
+  }
+  return trimmed === argPattern;
+}
+
+function matchWebArg(argPattern: string, rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  const pat = argPattern.replace(/^domain:/i, "").trim().toLowerCase();
+  if (!pat) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+  } catch {
+    return compileAnchoredGlob(pat, true).test(rawUrl.toLowerCase());
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) return false;
+  if (pat.includes("/")) {
+    const patNoScheme = pat.replace(/^https?:\/\//i, "");
+    const target = `${hostname}${parsed.pathname}${parsed.search}`.toLowerCase();
+    return compileAnchoredGlob(patNoScheme, false).test(target);
+  }
+  if (pat.includes("*") || pat.includes("?")) {
+    return compileAnchoredGlob(pat, false).test(hostname);
+  }
+  return hostname === pat || hostname.endsWith(`.${pat}`);
+}
+
+function matchPathArg(argPattern: string, rawPath: string, cwd: string): boolean {
+  let pat = argPattern.replace(/\\/g, "/").trim();
+  if (!pat) return false;
+  if (pat === "~" || pat.startsWith("~/")) {
+    pat = homedir().replace(/\\/g, "/") + pat.slice(1);
+  }
+  const base = resolve(cwd);
+  const absPath = resolve(base, rawPath.trim()).replace(/\\/g, "/");
+  if (pat.startsWith("/")) {
+    const resolvedPat = posix.resolve(pat);
+    if (compileAnchoredGlob(resolvedPat, false).test(absPath)) return true;
+    const realAbs = resolveExistingAncestor(absPath).replace(/\\/g, "/");
+    const realPat = resolvePatternAncestor(resolvedPat).replace(/\\/g, "/");
+    return compileAnchoredGlob(realPat, false).test(realAbs);
+  }
+  const rel = relative(base, absPath).replace(/\\/g, "/");
+  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return false;
+  const cleanRel = rel.replace(/^\.\//, "");
+  if (!pat.includes("/")) {
+    const name = cleanRel.split("/").pop() ?? cleanRel;
+    const re = compileAnchoredGlob(pat, false);
+    return re.test(cleanRel) || re.test(name);
+  }
+  if (compileAnchoredGlob(pat, false).test(cleanRel)) return true;
+  if (pat.startsWith("**/")) {
+    return compileAnchoredGlob(pat.slice(3), false).test(cleanRel);
+  }
+  return false;
+}
+
+const FILE_PATH_TOOLS = new Set(["Edit", "Write", "NotebookEdit", "Read", "Glob", "Grep", "FileOps"]);
+
+/**
+ * Evaluate a permission allow/deny rule such as `"Bash"`, `"Bash(git status:*)"`,
+ * `"WebFetch(github.com)"`, `"Edit(/dir/*)"`, or `"mcp__*"` against a tool invocation.
+ */
+export function matchPermissionRule(
+  rule: string,
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd: string,
+): boolean {
+  const trimmed = rule.trim();
+  if (!trimmed) return false;
+  const openIdx = trimmed.indexOf("(");
+  const hasArgs = openIdx > 0 && trimmed.endsWith(")");
+  const toolPattern = hasArgs ? trimmed.slice(0, openIdx).trim() : trimmed;
+  const argPattern = hasArgs ? trimmed.slice(openIdx + 1, -1).trim() : undefined;
+
+  if (!compileAnchoredGlob(toolPattern, false).test(toolName)) return false;
+  if (argPattern === undefined) return true;
+  if (!argPattern) return false;
+  if (argPattern === "*" || argPattern === "**") return true;
+
+  if (toolName === "Bash") {
+    const command = typeof input.command === "string" ? input.command : "";
+    return matchBashArg(argPattern, command);
+  }
+
+  if (toolName === "WebFetch" || ((toolName === "Browser" || toolName === "Screenshot") && typeof input.url === "string")) {
+    const rawUrl = typeof input.url === "string" ? input.url.trim() : "";
+    return matchWebArg(argPattern, rawUrl);
+  }
+
+  if (FILE_PATH_TOOLS.has(toolName)) {
+    const rawPath = input.file_path ?? input.notebook_path ?? input.path;
+    if (typeof rawPath !== "string" || !rawPath.trim()) return false;
+    return matchPathArg(argPattern, rawPath, cwd);
+  }
+
+  const candidate = input.query ?? input.name ?? input.source ?? input.command ?? input.url ?? input.file_path ?? input.path;
+  if (typeof candidate !== "string") return false;
+  if (argPattern.endsWith(":*")) {
+    const prefix = argPattern.slice(0, -2).trim();
+    return Boolean(prefix) && (candidate === prefix || candidate.startsWith(`${prefix} `));
+  }
+  if (argPattern.includes("*") || argPattern.includes("?")) {
+    return compileAnchoredGlob(argPattern, true).test(candidate);
+  }
+  return candidate === argPattern;
+}
+
+function buildApprovalMeta(tool: string, risk: Risk, argsObj: Record<string, unknown>, cwd: string): ApprovalMetadata {
+  const meta = riskAssessmentForTool(tool, risk, argsObj, cwd);
+  if (tool === "Edit" && typeof argsObj.old_string === "string" && typeof argsObj.new_string === "string") {
+    const minus = argsObj.old_string.split("\n").slice(0, 30).map((line) => `- ${line}`);
+    const plus = argsObj.new_string.split("\n").slice(0, 30).map((line) => `+ ${line}`);
+    meta.diffPreview = [...minus, ...plus].join("\n").slice(0, 2_000);
+  } else if (tool === "Write" && typeof argsObj.content === "string") {
+    const plus = argsObj.content.split("\n").slice(0, 40).map((line) => `+ ${line}`);
+    meta.diffPreview = plus.join("\n").slice(0, 2_000);
+  }
+  return meta;
+}
+
 export class PermissionGate {
+  public sessionAllow: string[] = [];
+  public trustedPaths: string[] = [];
+  public onPersistAllowRule?: (rule: string) => void;
+  public onPersistTrustedPath?: (dirPath: string) => void;
+
   constructor(
     public mode: PermissionMode = "auto",
     public allow: string[] = [],
     public deny: string[] = [],
-  ) {}
+    options?: {
+      sessionAllow?: string[];
+      trustedPaths?: string[];
+      onPersistAllowRule?: (rule: string) => void;
+      onPersistTrustedPath?: (dirPath: string) => void;
+    },
+  ) {
+    if (options?.sessionAllow) this.sessionAllow = [...options.sessionAllow];
+    if (options?.trustedPaths) this.trustedPaths = [...options.trustedPaths];
+    this.onPersistAllowRule = options?.onPersistAllowRule;
+    this.onPersistTrustedPath = options?.onPersistTrustedPath;
+  }
 
-  async check(tool: string, risk: Risk, input: unknown, ctx?: ToolContext, mcp = false): Promise<{ allowed: boolean; reason?: string; code?: "policy_blocked" | "declined" }> {
+  isPathTrusted(filePath: string, cwd: string, extraTrustedPaths: readonly string[] = [], extraTmpDir?: string): boolean {
+    if (isWithinDirectory(cwd, filePath)) return true;
+    for (const trusted of [...this.trustedPaths, ...extraTrustedPaths]) {
+      if (trusted && isWithinDirectory(trusted, filePath)) return true;
+    }
+    if (extraTmpDir && isWithinDirectory(extraTmpDir, filePath)) return true;
+    if (isWithinDirectory("/tmp", filePath) || isWithinDirectory("/private/tmp", filePath)) return true;
+    return false;
+  }
+
+  async check(tool: string, risk: Risk, input: unknown, ctx?: ToolContext, mcp = false): Promise<PermissionDecision> {
+    const argsObj = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+    const cwd = ctx?.cwd ?? process.cwd();
+    const meta = buildApprovalMeta(tool, risk, argsObj, cwd);
+
     const project = ctx?.projectPolicy?.();
     if (project && ctx) {
       const reason = await projectToolDenial(project, ctx.cwd, tool, risk, input, mcp);
-      if (reason) return { allowed: false, code: "policy_blocked", reason };
+      if (reason) return { allowed: false, code: "policy_blocked", reason, meta };
     }
-    if (this.deny.some((p) => matchGlob(tool, p))) return { allowed: false, code: "policy_blocked", reason: `Tool "${tool}" is denied by policy.` };
+    if (this.deny.some((p) => matchPermissionRule(p, tool, argsObj, cwd))) {
+      return { allowed: false, code: "policy_blocked", reason: `Tool "${tool}" is denied by policy.`, meta };
+    }
 
     const args = input as { action?: string; url?: string; target?: string } | undefined;
     const internet = tool === "Browser" || tool === "WebSearch" || tool === "WebFetch" || (tool === "Screenshot" && Boolean(args?.url));
@@ -211,73 +507,115 @@ export class PermissionGate {
 
     if (this.mode === "readonly") {
       if (risk !== "read-only" || internet || screenCapture) {
-        return { allowed: false, code: "policy_blocked", reason: "Read-only mode is active. The agent can inspect files but cannot write, run commands, or use the internet." };
+        return {
+          allowed: false,
+          code: "policy_blocked",
+          reason: "Read-only mode is active. The agent can inspect files but cannot write, run commands, or use the internet.",
+          meta,
+        };
       }
-      return { allowed: true };
+      return { allowed: true, meta };
     }
 
     // Full access: nothing is ever confirmed.
-    if (this.mode === "yolo") return { allowed: true };
+    if (this.mode === "yolo") return { allowed: true, meta };
+
+    const allowMatched =
+      this.allow.some((p) => matchPermissionRule(p, tool, argsObj, cwd))
+      || this.sessionAllow.some((p) => matchPermissionRule(p, tool, argsObj, cwd));
+
+    if (allowMatched) return { allowed: true, meta };
+
+    const dangerousCommand = tool === "Bash"
+      ? DANGEROUS.find((re) => re.test(String((input as { command?: string })?.command ?? "")))
+      : undefined;
 
     // Confirm edits: every write, command and web request needs approval.
     if (this.mode === "ask") {
       if (tool === "Bash") {
         const command = String((input as { command?: string })?.command ?? "");
-        const ok = await this.approve(ctx, "Run command", command);
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the command." };
+        const title = dangerousCommand ? "Dangerous command" : "Run command";
+        const ok = await this.approve(ctx, title, command, meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied the command.", meta };
       }
       if (tool === "InstallSkill") {
         const source = String((input as { source?: string })?.source ?? "");
-        const ok = await this.approve(ctx, "Install skill", source);
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied skill installation." };
+        const ok = await this.approve(ctx, "Install skill", source, meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied skill installation.", meta };
       }
       if (fileTool) {
         const file = String((input as { file_path?: string; notebook_path?: string })?.file_path
           ?? (input as { notebook_path?: string })?.notebook_path ?? "");
-        const ok = await this.approve(ctx, "Edit file", file);
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the file change." };
+        const ok = await this.approve(ctx, "Edit file", file, meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied the file change.", meta };
       }
       if (screenCapture) {
-        const ok = await this.approve(ctx, "Capture the screen", "Capture the main display as an image.");
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied screen capture." };
+        const ok = await this.approve(ctx, "Capture the screen", "Capture the main display as an image.", meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied screen capture.", meta };
       }
       if (internet) {
         const query = String((input as { query?: string; url?: string })?.query
           ?? (input as { url?: string })?.url ?? args?.action ?? "");
-        const ok = await this.approve(ctx, "Web access", query);
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied web access." };
+        const ok = await this.approve(ctx, "Web access", query, meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied web access.", meta };
       }
-      return { allowed: true };
+      return { allowed: true, meta };
     }
 
     // Confirm risky (default): dangerous commands and writes outside the workspace.
     if (tool === "Bash") {
       const command = String((input as { command?: string })?.command ?? "");
-      const bad = DANGEROUS.find((re) => re.test(command));
-      if (bad) {
+      if (dangerousCommand) {
         if (!ctx?.requestApproval) {
-          return { allowed: false, code: "policy_blocked", reason: `Command blocked by safety policy: ${command.slice(0, 200)}` };
+          return { allowed: false, code: "policy_blocked", reason: `Command blocked by safety policy: ${command.slice(0, 200)}`, meta };
         }
-        const ok = await this.approve(ctx, "Dangerous command", command);
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the dangerous command." };
+        const ok = await this.approve(ctx, "Dangerous command", command, meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied the dangerous command.", meta };
       }
-      return { allowed: true };
+      return { allowed: true, meta };
     }
     if (fileTool && ctx?.cwd) {
       const raw = String((input as { file_path?: string })?.file_path
         ?? (input as { notebook_path?: string })?.notebook_path ?? "");
       const file = resolve(ctx.cwd, raw);
-      if (!file.startsWith(resolve(ctx.cwd) + "/") && file !== resolve(ctx.cwd)) {
-        const ok = await this.approve(ctx, "Write outside workspace", file);
-        return ok ? { allowed: true } : { allowed: false, code: "declined", reason: "User denied the write outside the workspace." };
+      if (!this.isPathTrusted(file, ctx.cwd, ctx.trustedPaths, ctx.tmpDir)) {
+        const ok = await this.approve(ctx, "Write outside workspace", file, meta, tool);
+        return ok ? { allowed: true, meta } : { allowed: false, code: "declined", reason: "User denied the write outside the workspace.", meta };
       }
     }
-    return { allowed: true };
+    return { allowed: true, meta };
   }
 
-  private async approve(ctx: ToolContext | undefined, title: string, detail: string): Promise<boolean> {
+  private async approve(
+    ctx: ToolContext | undefined,
+    title: string,
+    detail: string,
+    meta?: ApprovalMetadata,
+    toolName?: string,
+  ): Promise<boolean> {
     if (!ctx?.requestApproval) return false;
-    return ctx.requestApproval(title, detail.slice(0, 400));
+    const response = await ctx.requestApproval(title, detail.slice(0, 400), undefined, meta);
+    if (typeof response === "boolean") return response;
+    if (!response || !response.approved || response.decision === "deny") return false;
+
+    const explicitPattern = response.pattern?.trim();
+    const rule = explicitPattern || meta?.suggestedPattern || toolName;
+    const trustPath = response.trustPath?.trim();
+
+    if (response.decision === "session" && rule) {
+      if (!this.sessionAllow.includes(rule)) this.sessionAllow.push(rule);
+    } else if (response.decision === "always" && rule && (!trustPath || explicitPattern)) {
+      if (!this.allow.includes(rule)) this.allow.push(rule);
+      this.onPersistAllowRule?.(rule);
+    }
+
+    if (trustPath) {
+      const resolvedDir = resolve(ctx.cwd, trustPath);
+      if (!this.trustedPaths.includes(resolvedDir)) this.trustedPaths.push(resolvedDir);
+      if (ctx.trustedPaths && !ctx.trustedPaths.includes(resolvedDir)) ctx.trustedPaths.push(resolvedDir);
+      this.onPersistTrustedPath?.(resolvedDir);
+    }
+    return true;
   }
 }
 

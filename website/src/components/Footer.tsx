@@ -28,7 +28,7 @@ export function Footer() {
             <Link to={href("/providers")}>{t.footer.providers}</Link>
             <Link to={href("/ultracode")}>{t.footer.ultracode}</Link>
             <Link to={href("/changelog")}>{t.footer.changelog}</Link>
-            <Link to={href("/#install")}>{t.footer.download}</Link>
+            <Link to={href("/docs/install")}>{t.footer.download}</Link>
           </div>
 
           <div className="footer-col">

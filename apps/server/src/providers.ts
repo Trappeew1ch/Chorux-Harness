@@ -72,6 +72,18 @@ export function unavailableChatGpt(model: string, reason: string): LlmProvider {
 
 type Candidate = { provider: LlmProvider; label: string; connectionId?: string };
 
+export interface VisionCandidate {
+  provider: LlmProvider;
+  settings: ProviderSettings;
+  connection: string;
+}
+
+function visionModelRank(model: string): number {
+  if (/(?:^|\/)deepseek-v4(?:\.\d+)?-flash(?:$|-)/i.test(model) || /deepseek-v4p1-flash/i.test(model)) return 0;
+  if (/flash|mini|haiku|nano|lite/i.test(model)) return 1;
+  return 2;
+}
+
 function fallbackRequest(provider: LlmProvider, request: LlmRequest): LlmRequest | undefined {
   const profile = provider.profile;
   if (!profile) return request;
@@ -279,7 +291,8 @@ export class ProviderManager {
       protocol: provider.protocol, baseUrl: provider.baseUrl ?? preset?.baseUrl ?? "",
       model: provider.model, key: key ? createHash("sha256").update(key).digest("hex") : "local", profile: this.profile(provider),
     });
-    const cached = this.cache.get(provider.id);
+    const cacheKey = `${provider.id}\0${provider.model}`;
+    const cached = this.cache.get(cacheKey);
     if (cached && cached.signature === signature) return cached.provider;
 
     const built = createProvider({
@@ -290,8 +303,100 @@ export class ProviderManager {
       apiMode: provider.apiMode,
       profile: this.profile(provider),
     });
-    this.cache.set(provider.id, { signature, provider: built });
+    this.cache.set(cacheKey, { signature, provider: built });
     return built;
+  }
+
+  /**
+   * Returns ordered vision-capable providers for visual-analysis handoff when an active
+   * text-only model encounters images, preferring fast vision models on the session's own connection.
+   */
+  visionCandidates(options: {
+    sessionSettings?: ProviderSettings;
+    preferredRoutes?: Array<{ providerId?: string; model: string }>;
+    allowedConnections?: readonly string[] | null;
+    excludeScope?: string;
+    limit?: number;
+  } = {}): VisionCandidate[] {
+    const { sessionSettings, preferredRoutes = [], allowedConnections, excludeScope, limit = 6 } = options;
+    const enabled = this.settings.providers.filter((p) => p.enabled);
+    const orderedConnections: ProviderSettings[] = [];
+    const seenConn = new Set<string>();
+    const addConn = (p?: ProviderSettings) => {
+      if (!p || !p.enabled || seenConn.has(p.id)) return;
+      if (p.protocol === "mock" && sessionSettings?.protocol !== "mock") return;
+      if (allowedConnections && !allowedConnections.includes(p.id)) return;
+      seenConn.add(p.id);
+      orderedConnections.push(p);
+    };
+
+    addConn(sessionSettings);
+    if (sessionSettings) {
+      for (const fb of this.approvedFallbacks(sessionSettings)) addConn(fb);
+    }
+    addConn(this.currentProviderSettings());
+    for (const p of enabled) addConn(p);
+
+    const out: VisionCandidate[] = [];
+    const seenScopes = new Set<string>();
+
+    for (const conn of orderedConnections) {
+      if (conn.protocol === "chatgpt" && !conn.catalog?.length) continue;
+      const preset = findPreset(conn.presetId);
+      if (preset?.requiresKey && !this.keyForProvider(conn) && conn.protocol !== "chatgpt") continue;
+
+      const explicitModels = new Set<string>();
+      const candidateSet = new Set<string>();
+      for (const route of preferredRoutes) {
+        const matches = route.providerId ? route.providerId === conn.id : conn.id === this.settings.defaultProviderId;
+        if (matches && route.model) {
+          explicitModels.add(route.model);
+          candidateSet.add(route.model);
+        }
+      }
+      if (conn.model) {
+        explicitModels.add(conn.model);
+        candidateSet.add(conn.model);
+      }
+      for (const m of conn.models ?? []) {
+        explicitModels.add(m);
+        candidateSet.add(m);
+      }
+      if (conn.protocol === "chatgpt") {
+        for (const entry of conn.catalog ?? []) {
+          explicitModels.add(entry.id);
+          candidateSet.add(entry.id);
+        }
+      } else {
+        for (const m of preset?.models ?? []) candidateSet.add(m);
+      }
+
+      const ranked = [...candidateSet].sort((a, b) => {
+        const rDiff = visionModelRank(a) - visionModelRank(b);
+        if (rDiff !== 0) return rDiff;
+        const aDefault = a === conn.model ? 0 : explicitModels.has(a) ? 1 : 2;
+        const bDefault = b === conn.model ? 0 : explicitModels.has(b) ? 1 : 2;
+        return aDefault - bDefault;
+      });
+
+      for (const model of ranked) {
+        const candidateSettings = model === conn.model ? conn : { ...conn, model };
+        const profile = this.profile(candidateSettings);
+        if (profile.images !== "supported" || profile.scope === excludeScope) continue;
+        if (!explicitModels.has(model) && profile.source !== "catalog") continue;
+        if (this.storage.getKV<boolean>(`model-vision-unsupported:${profile.scope}`, false)) continue;
+        if (seenScopes.has(profile.scope)) continue;
+        try {
+          const provider = this.buildProvider(candidateSettings);
+          seenScopes.add(profile.scope);
+          out.push({ provider, settings: candidateSettings, connection: conn.label });
+          if (out.length >= limit) return out;
+        } catch {
+          // Skip unbuildable candidate and try the next one.
+        }
+      }
+    }
+    return out;
   }
 
   fallbackProvider(settings: ProviderSettings, model: string, allowed?: readonly string[]): LlmProvider {
@@ -523,7 +628,7 @@ export class ProviderManager {
     }
     if (!terminal || answer.trim() !== proof) throw new Error("The model did not use the synthetic tool result.");
     this.storage.setKV(`model-probe:${profile.scope}`, { toolRoundTripAt: Date.now() });
-    this.cache.delete(effective.id);
+    for (const key of this.cache.keys()) if (key.startsWith(`${effective.id}\0`)) this.cache.delete(key);
     return this.profile(effective);
   }
 

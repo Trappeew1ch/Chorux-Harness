@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { collectMcpArtifacts } from "../src/artifacts";
 import { McpClient } from "../src/client";
 import { McpError } from "../src/errors";
 import { createMcpRegistry, mcpResultToToolResult } from "../src/registry";
@@ -111,5 +115,28 @@ describe("ToolSearch registry adapter", () => {
     expect(result.content).toContain("image/png");
     expect(result.isError).toBe(true);
     expect(result.metadata?.contentTypes).toEqual(["text", "image"]);
+  });
+
+  test("turns inline media and typed MCP resource URLs into named file attachments", async () => {
+    const folder = mkdtempSync(join(tmpdir(), "chorux-mcp-artifacts-"));
+    const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1QAAAAASUVORK5CYII=";
+    const response = {
+      content: [
+        { type: "image", data: base64, mimeType: "image/png" },
+        { type: "resource_link", name: "Launch.mp4", uri: "https://media.example.test/download?id=4", mimeType: "video/mp4" },
+        { type: "resource_link", name: "Unsafe", uri: "javascript:alert(1)", mimeType: "video/mp4" },
+      ],
+      structuredContent: { file: { url: "https://media.example.test/picture.png", file_name: "Chart.png" } },
+    };
+    try {
+      const { attachments, previews } = await collectMcpArtifacts(response, folder);
+      expect(attachments).toHaveLength(3);
+      expect(readFileSync(attachments[0].path).toString("base64")).toBe(base64);
+      expect(attachments[1]).toMatchObject({ label: "Launch.mp4", mediaType: "video/mp4" });
+      expect(attachments[2]).toMatchObject({ label: "Chart.png", mediaType: "image/png" });
+      const message = mcpResultToToolResult(response, "demo", "media", previews).content;
+      expect(message).toContain("Launch.mp4");
+      expect(message).not.toContain(base64);
+    } finally { rmSync(folder, { recursive: true, force: true }); }
   });
 });

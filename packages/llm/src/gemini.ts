@@ -3,7 +3,7 @@ import type { ProviderPartState } from "@chorux/core";
 import { fetchWithRetry, sseEvents } from "./index";
 import type { LlmProvider, LlmRequest, LlmStreamEvent, NativeModelPart } from "./index";
 import { reasoningLevel, type ModelProfile } from "./model-profile";
-import { httpFailure, ProviderFailure } from "./provider-error";
+import { extractProviderErrorMessage, httpFailure, ProviderFailure, readHttpFailure } from "./provider-error";
 
 export const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -35,7 +35,7 @@ type GeminiContent = { role: "user" | "model"; parts: GeminiPart[] };
 interface GeminiChunk {
   candidates?: Array<{ index?: number; finishReason?: string; content?: { parts?: GeminiPart[] } }>;
   promptFeedback?: { blockReason?: string };
-  error?: { code?: number };
+  error?: { code?: number; message?: string; status?: string };
   usageMetadata?: {
     promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number; thoughtsTokenCount?: number;
   };
@@ -47,7 +47,7 @@ function functionName(name: string): string {
     : "chorux_fn_" + createHash("sha256").update(name).digest("hex").slice(0, 40);
 }
 
-function geminiContents(req: LlmRequest, scope: string, multimodalResults: boolean): GeminiContent[] {
+function geminiContents(req: LlmRequest, scope: string, multimodalResults: boolean, supportsImages = true): GeminiContent[] {
   const contents: GeminiContent[] = [];
   const pairedCalls = new Map<string, GeminiCall>();
   const push = (role: GeminiContent["role"], part: GeminiPart) => {
@@ -74,7 +74,8 @@ function geminiContents(req: LlmRequest, scope: string, multimodalResults: boole
           if (state && (part.text || state.signature)) push("model", { text: part.text, thought: true, ...signature });
           break;
         case "image":
-          push(role, { inlineData: { mimeType: part.mediaType, data: part.data } });
+          if (supportsImages) push(role, { inlineData: { mimeType: part.mediaType, data: part.data } });
+          else push(role, { text: "[Image omitted: current model does not support image input.]" });
           break;
         case "tool_call": {
           if (!nativeBatch || !state) {
@@ -91,16 +92,22 @@ function geminiContents(req: LlmRequest, scope: string, multimodalResults: boole
         }
         case "tool_result": {
           const call = pairedCalls.get(part.id);
-          const images = part.images?.map(({ mediaType, data }) => ({ inlineData: { mimeType: mediaType, data } })) ?? [];
+          const images = supportsImages
+            ? (part.images?.map(({ mediaType, data }) => ({ inlineData: { mimeType: mediaType, data } })) ?? [])
+            : [];
+          const omittedNote = !supportsImages && part.images?.length
+            ? "\n[Image output omitted: current model does not support image input.]"
+            : "";
+          const content = part.content + omittedNote;
           if (call) {
             pairedCalls.delete(part.id);
             push("user", { functionResponse: {
               ...(call.id ? { id: call.id } : {}), name: call.name,
-              response: { [part.isError ? "error" : "output"]: part.content },
+              response: { [part.isError ? "error" : "output"]: content },
               ...(multimodalResults && images.length ? { parts: images } : {}),
             } });
           } else {
-            push("user", { text: `[Previous tool result ${part.name}]\n${part.content}` });
+            push("user", { text: `[Previous tool result ${part.name}]\n${content}` });
             for (const image of images) push("user", image);
           }
           break;
@@ -189,7 +196,7 @@ export class GeminiProvider implements LlmProvider {
       method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": this.config.apiKey },
       redirect: "error",
       body: JSON.stringify({
-        contents: geminiContents(req, this.profile.scope, /^gemini-[34](?:\.|-)/.test(model)),
+        contents: geminiContents(req, this.profile.scope, /^gemini-[34](?:\.|-)/.test(model), this.profile.images !== "unsupported"),
         ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
         ...(req.tools.length ? { tools: [{ functionDeclarations: req.tools.map((tool) => ({
           name: functionName(tool.name), description: tool.description, parametersJsonSchema: tool.inputSchema,
@@ -198,10 +205,7 @@ export class GeminiProvider implements LlmProvider {
       }),
       signal: req.signal,
     }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
-    if (!res.ok) {
-      void res.body?.cancel().catch(() => {});
-      throw httpFailure("Gemini", res.status);
-    }
+    if (!res.ok) throw await readHttpFailure("Gemini", res);
 
     let finish: string | undefined;
     let started = false;
@@ -215,7 +219,11 @@ export class GeminiProvider implements LlmProvider {
       try { chunk = JSON.parse(event.data); }
       catch { throw new ProviderFailure("invalid_response", "Gemini returned invalid streaming data."); }
       if (!chunk || typeof chunk !== "object") throw new ProviderFailure("invalid_response", "Gemini returned invalid streaming data.");
-      if (chunk.error) throw httpFailure("Gemini", tokens(chunk.error.code) || 500);
+      if (chunk.error) {
+        const status = tokens(chunk.error.code) || 500;
+        const detail = extractProviderErrorMessage(chunk.error);
+        throw httpFailure("Gemini", status, detail ? `Gemini returned HTTP ${status}: ${detail}` : undefined);
+      }
       if (chunk.promptFeedback?.blockReason) finish = chunk.promptFeedback.blockReason;
       use = chunk.usageMetadata ?? use;
       const candidate = chunk.candidates?.find((entry) => (entry.index ?? 0) === 0);

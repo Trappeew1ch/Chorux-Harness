@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import {
-  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ApprovalMetadata, type ApprovalResponsePayload, type BtwResponse, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
   type Effort, type EvidenceBasis, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
   EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, now, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
 } from "@chorux/core";
@@ -19,10 +19,12 @@ import { ShadowGit } from "./checkpoints";
 import { COMPACT_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT, buildDynamicPrompt } from "./prompt";
 import { generateSuggestions } from "./suggestions";
 import { RunAccounting } from "./run-accounting";
-import { evaluateRunHooks, loadRunHooks, RunHookBlocked } from "./run-hooks";
+import { evaluateRunHooks, loadRunHooks, RunHookBlocked, runLifecycleHooks } from "./run-hooks";
 import { affectedProjectChecks, learnProjectProfile, projectProfile } from "./project-profile";
 import { captureEvidenceBasis, currentCheckEvidence, directCheck, evidenceFolder, evidenceNeedsRefresh, needsPassingProjectCheck } from "./evidence";
-import { checkFileDiagnostics } from "./diagnostics";
+import { checkFileDiagnostics, DiagnosticBaselineTracker } from "./diagnostics";
+import { LspManager } from "./lsp";
+import { analyzeHistoryImages, readImageBase64, recentToolImageKeys, type VisionAnalysisEntry, type VisionProviderCandidate } from "./vision-bridge";
 
 export type AgentSpawner = (
   spec: AgentSpec,
@@ -53,10 +55,26 @@ export interface EngineDeps {
   scheduleLoop?: (session: Session, task: string, intervalMs: number, runs: number) => ToolResult;
   onModel?: (session: Session, provider: LlmProvider, effort: Effort, connection?: string, reason?: string, reasoning?: string) => void;
   recoveryProvider?: (session: Session, contextTokens: number) => { provider: LlmProvider; connection: string } | undefined;
+  /** Ordered vision-capable models used to analyze images when the active model is text-only. */
+  visionProvidersForSession?: (
+    session: Session,
+    opts?: { excludeScope?: string },
+  ) => VisionProviderCandidate[];
+  onVisionAnalysis?: (session: Session, provider: LlmProvider, connection: string, analyzedCount: number) => void;
   /** Override base retry delay in ms (defaults to CHORUX_RETRY_BASE_MS or 15s). */
   retryBaseMs?: number;
   /** One-shot consultation of the advisor model; returns its answer. */
   requestAdvisor?: (payload: { sessionId: string; question: string; context?: string[]; signal?: AbortSignal }) => Promise<string>;
+  lspForWorkspace?: (cwd: string) => LspManager;
+  ptyInput?: {
+    write(taskId: string, data: string): boolean;
+    resize?(taskId: string, cols: number, rows: number): boolean;
+    signal?(taskId: string, signal: "SIGINT" | "SIGTERM" | "SIGKILL"): boolean;
+  };
+  allowRulesForSession?: (session: Session) => string[];
+  trustedPathsForSession?: (session: Session) => string[];
+  onPersistAllowRule?: (session: Session, pattern: string) => void;
+  onPersistTrustedPath?: (session: Session, dirPath: string) => void;
 }
 
 export interface EngineRunOptions {
@@ -161,15 +179,12 @@ interface PendingApproval {
   title: string;
   detail: string;
   integration?: IntegrationId;
-  resolve: (approved: boolean) => void;
+  meta?: ApprovalMetadata;
+  resolve: (decision: boolean | ApprovalResponsePayload) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
 const CORE_NAMES = ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "Task"];
-const IMAGE_TYPES: Record<string, string> = {
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-  ".gif": "image/gif", ".bmp": "image/bmp",
-};
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -178,14 +193,8 @@ function stableStringify(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
 }
 
-function readImageBase64(path: string): { mediaType: string; data: string } | null {
-  try {
-    if (!existsSync(path)) return null;
-    const buf = readFileSync(path);
-    if (buf.length > 8 * 1024 * 1024) return null;
-    const mediaType = IMAGE_TYPES[extname(path).toLowerCase()] ?? "image/png";
-    return { mediaType, data: buf.toString("base64") };
-  } catch { return null; }
+function hasLlmImages(messages: LlmMessage[]): boolean {
+  return messages.some((m) => m.content.some((b) => b.type === "image" || (b.type === "tool_result" && Boolean(b.images?.length))));
 }
 
 export class QueryEngine {
@@ -199,6 +208,29 @@ export class QueryEngine {
   private activeAsk = new Map<string, string>();
   private pendingApprovals = new Map<string, PendingApproval>();
   private spawner?: AgentSpawner;
+  private ownedLsps = new Map<string, LspManager>();
+  private baselines = new Map<string, DiagnosticBaselineTracker>();
+
+  private getLsp(cwd: string): LspManager {
+    const key = resolve(cwd);
+    if (this.deps.lspForWorkspace) return this.deps.lspForWorkspace(key);
+    let mgr = this.ownedLsps.get(key);
+    if (!mgr) {
+      mgr = new LspManager({ workspaceRoot: key });
+      this.ownedLsps.set(key, mgr);
+    }
+    return mgr;
+  }
+
+  private getBaseline(cwd: string): DiagnosticBaselineTracker {
+    const key = resolve(cwd);
+    let tracker = this.baselines.get(key);
+    if (!tracker) {
+      tracker = new DiagnosticBaselineTracker(key);
+      this.baselines.set(key, tracker);
+    }
+    return tracker;
+  }
 
   constructor(deps: EngineDeps) {
     this.deps = { ...deps };
@@ -299,18 +331,18 @@ export class QueryEngine {
       rt.previewTaskId = undefined;
     }
     this.storage.setKV(`preview:${sessionId}`, null);
-    this.emit({ type: "preview.close", sessionId });
+    this.emit({ type: "preview.close", sessionId, url: current });
   }
 
   /** Detached processes (dev servers, watchers) owned by this session. */
   backgroundTasks(sessionId: string): Array<{
-    id: string; command: string; cwd: string; status: "running" | "exited" | "killed";
+    id: string; command: string; description?: string; cwd: string; status: "running" | "exited" | "killed";
     startedAt: number; exitCode?: number; port?: number; logPath?: string;
   }> {
     const rt = this.runtimes.get(sessionId);
     if (!rt) return [];
     return rt.background.list().map((p) => ({
-      id: p.id, command: p.command, cwd: p.cwd, status: p.status,
+      id: p.id, command: p.command, description: p.description, cwd: p.cwd, status: p.status,
       startedAt: p.startedAt, exitCode: p.exitCode, port: p.port, logPath: p.logPath,
     }));
   }
@@ -366,15 +398,28 @@ export class QueryEngine {
     return this.finishAsk(requestId, answers);
   }
 
-  pendingApproval(sessionId: string): { requestId: string; title: string; detail: string; integration?: IntegrationId } | null {
+  pendingApproval(sessionId: string): {
+    requestId: string;
+    title: string;
+    detail: string;
+    integration?: IntegrationId;
+  } & ApprovalMetadata | null {
     for (const record of this.pendingApprovals.values()) {
-      if (record.displaySessionId === sessionId) return { requestId: record.requestId, title: record.title, detail: record.detail, integration: record.integration };
+      if (record.displaySessionId === sessionId) {
+        return {
+          requestId: record.requestId,
+          title: record.title,
+          detail: record.detail,
+          integration: record.integration,
+          ...(record.meta ?? {}),
+        };
+      }
     }
     return null;
   }
 
-  answerApproval(requestId: string, approved: boolean): boolean {
-    return this.finishApproval(requestId, approved);
+  answerApproval(requestId: string, decisionOrApproved: boolean | ApprovalResponsePayload): boolean {
+    return this.finishApproval(requestId, decisionOrApproved);
   }
 
   disposeSession(sessionId: string): void {
@@ -392,6 +437,8 @@ export class QueryEngine {
 
   dispose(): void {
     for (const sessionId of [...this.runtimes.keys()]) this.disposeSession(sessionId);
+    for (const mgr of this.ownedLsps.values()) mgr.dispose();
+    this.ownedLsps.clear();
   }
 
   /* ----------------------------- runtime ----------------------------- */
@@ -408,14 +455,28 @@ export class QueryEngine {
         (port, proc) => this.openPreview(session.id, `http://localhost:${port}`, "url", proc.id),
         (proc, chunk) => {
           if (/(error|uncaught|failed)/i.test(chunk) && /(console|error|exception)/i.test(chunk)) {
-            this.emit({ type: "preview.console", sessionId: session.id, level: "error", text: chunk.slice(0, 2000) });
+            this.emit({ type: "preview.console", sessionId: session.id, level: "error", text: chunk.slice(0, 2000),
+              url: proc.port ? `http://localhost:${proc.port}` : undefined });
           }
-          void proc;
         },
-        (proc) => this.clearPreview(session.id, proc.id),
+        (proc) => {
+          if (rtNew.previewTaskId === proc.id) this.clearPreview(session.id, proc.id);
+          else if (proc.port) this.emit({ type: "preview.close", sessionId: session.id, url: `http://localhost:${proc.port}` });
+        },
+        () => this.emit({ type: "background.changed", sessionId: session.id }),
       ),
       fileState: new FileStateTracker(this.storage, session.id),
-      permissions: new PermissionGate((session.meta.permissions as "auto" | "ask" | "yolo" | "readonly") ?? "auto"),
+      permissions: (() => {
+        const gate = new PermissionGate(
+          (session.meta.permissions as "auto" | "ask" | "yolo" | "readonly") ?? "auto",
+          this.deps.allowRulesForSession?.(session) ?? [],
+          [],
+        );
+        gate.trustedPaths = [...(this.deps.trustedPathsForSession?.(session) ?? [])];
+        gate.onPersistAllowRule = (pattern) => this.deps.onPersistAllowRule?.(session, pattern);
+        gate.onPersistTrustedPath = (dirPath) => this.deps.onPersistTrustedPath?.(session, dirPath);
+        return gate;
+      })(),
       planMode: { active: false },
       steering: new SteeringQueue(),
       abort: null,
@@ -555,7 +616,25 @@ export class QueryEngine {
     this.emit({ type: "run.progress", sessionId, progress: rt.progress });
     this.storage.setKV(`suggestions:${sessionId}`, []);
     this.emit({ type: "suggestions", sessionId, suggestions: [] });
+    if (!rt.abort) return { reason: "aborted" };
+    // Sync latest saved rules & trusted paths onto the runtime gate cleanly
+    if (this.deps.allowRulesForSession) rt.permissions.allow = this.deps.allowRulesForSession(session);
+    if (this.deps.trustedPathsForSession) rt.permissions.trustedPaths = this.deps.trustedPathsForSession(session);
     try {
+      if (!session.meta?.hidden && !opts.resume) {
+        const promptHook = await runLifecycleHooks({
+          cwd: session.cwd,
+          event: "UserPromptSubmit",
+          prompt: text,
+          sessionId,
+          signal: abort.signal,
+        });
+        for (const rec of promptHook.records) this.emit({ type: "hook.fired", sessionId, record: rec });
+        if (promptHook.blocked) throw new RunHookBlocked(promptHook.reason || "Blocked by UserPromptSubmit hook.");
+        if (promptHook.additionalContext?.length) {
+          rt.steering.enqueue(`[UserPromptSubmit hook context]\n${promptHook.additionalContext.join("\n")}`);
+        }
+      }
       if (work?.recipe && !recipe) throw new RunHookBlocked("The pinned recipe version is unavailable. Start the current recipe as a new run.");
       if (!session.meta?.hidden) {
         try { workflow = await loadRunHooks(session.cwd, abort.signal); }
@@ -667,7 +746,16 @@ export class QueryEngine {
         rt.contextAt = now();
         this.saveContext(sessionId, { tokens: compacted.after, at: rt.contextAt, window, autoAt, through });
         if (compacted.layer === "auto" && through) this.saveCompaction(sessionId, rt, compacted, "auto", through);
-        const preparedMessages = this.toLlmMessages(compacted.messages);
+        const supportsImages = this.providerSupportsImages(activeProvider);
+        const visionAnalyses = !supportsImages
+          ? await this.analyzeImagesForSession(session, compacted.messages, activeProvider, abort.signal)
+          : undefined;
+        if (abort.signal.aborted) { reason = "aborted"; break; }
+        let preparedMessages = this.toLlmMessages(compacted.messages, {
+          supportsImages,
+          model: activeProvider.model,
+          visionAnalyses,
+        });
         const catalogOutput = activeProvider.profile?.maxOutput;
         const outputCap = catalogOutput && activeProvider.profile?.toolProfile !== "compact"
           ? Math.max(1, Math.min(catalogOutput, window - compacted.after))
@@ -683,6 +771,8 @@ export class QueryEngine {
         const maxTurnRetries = 5;
         let turnRetries = 0;
         let repairHint = "";
+        let retriedWithoutImages = false;
+        let strippedImagesForProvider: LlmProvider | undefined;
 
         while (true) {
           const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 300_000))]);
@@ -808,6 +898,7 @@ export class QueryEngine {
             if (!recoveryProvider && !fallback && usedProvider !== activeProvider && usedProvider.profile?.scope !== activeProvider.profile?.scope) {
               fallback = { provider: usedProvider, connection: usedConnection, connectionId: usedConnectionId };
             }
+            if (strippedImagesForProvider) this.markVisionUnsupported(strippedImagesForProvider);
             break;
           } catch (err) {
             if (sawAnything && !hasUsage && !usageChecked) accounting.missing(compacted.after, modelOutputLimit);
@@ -821,6 +912,32 @@ export class QueryEngine {
               continue;
             }
             const failure = normalizeProviderFailure(err, signal);
+            if (!abort.signal.aborted && !sawAnything && !retriedWithoutImages && hasLlmImages(preparedMessages)
+                && err instanceof ProviderFailure && err.status === 400) {
+              retriedWithoutImages = true;
+              strippedImagesForProvider = usedProvider;
+              const fallbackAnalyses = await this.analyzeImagesForSession(session, compacted.messages, usedProvider, abort.signal);
+              abort.signal.throwIfAborted();
+              preparedMessages = this.toLlmMessages(compacted.messages, {
+                supportsImages: false,
+                model: usedProvider.model,
+                visionAnalyses: fallbackAnalyses,
+              });
+              metrics.retryCount++;
+              this.phase(sessionId, rt, "retrying");
+              this.emit({
+                type: "provider.retry",
+                sessionId,
+                attempt: turnRetries + 1,
+                attempts: maxTurnRetries,
+                waitMs: 0,
+                status: failure.status,
+                reason: `${usedProvider.model} rejected image input; retrying${fallbackAnalyses.size ? " with vision model analysis" : " without images"}.`,
+              });
+              assistantMessage.parts = [];
+              this.emit({ type: "message.start", sessionId, message: assistantMessage });
+              continue;
+            }
             const canRetryStream = !abort.signal.aborted
               && turnRetries < maxTurnRetries
               && err instanceof ProviderFailure
@@ -1077,6 +1194,10 @@ export class QueryEngine {
         ...(hooks.length ? { hooks } : {}), ...(recipeRef ? { recipe: recipeRef } : {}),
       };
       this.storage.setKV(`run-summary:${sessionId}`, summary);
+      if (!session.meta?.hidden) {
+        const stopHooks = await runLifecycleHooks({ cwd: session.cwd, event: "Stop", sessionId }).catch(() => ({ records: [] }));
+        for (const rec of stopHooks.records) this.emit({ type: "hook.fired", sessionId, record: rec });
+      }
       this.emit({ type: "run.summary", sessionId, summary });
       this.emit({ type: "turn.end", sessionId, turn, reason });
       this.storage.touchSession(sessionId);
@@ -1284,12 +1405,49 @@ export class QueryEngine {
         });
         return Promise.resolve("Advisor request started. Continue working while it runs.");
       } : undefined,
-      requestApproval: (title, detail, integration) => {
+      requestApproval: (title, detail, integration, meta) => {
         const parentId = session.meta?.parentSessionId;
         const displaySessionId = session.meta?.hidden && typeof parentId === "string" ? parentId : session.id;
-        return this.requestApproval(session.id, displaySessionId, title, detail, signal, integration);
+        return this.requestApproval(session.id, displaySessionId, title, detail, signal, integration, meta);
       },
-      diagnostics: (filePath, content) => checkFileDiagnostics(session.cwd, filePath, content),
+      trustedPaths: rt.permissions.trustedPaths,
+      lsp: (() => {
+        const lsp = this.getLsp(session.cwd);
+        return {
+          status: () => lsp.status(),
+          diagnostics: async (filePath: string, content?: string) => {
+            const list = await lsp.diagnostics(filePath, content);
+            return list.map((d) => ({
+              line: d.range.start.line + 1,
+              col: d.range.start.character + 1,
+              severity: d.severity === 2 ? "warning" : d.severity === 3 ? "info" : "error",
+              message: d.message,
+            }));
+          },
+          definition: (filePath: string, line: number, character: number) => lsp.definition(filePath, line, character),
+          references: (filePath: string, line: number, character: number) => lsp.references(filePath, line, character),
+          hover: (filePath: string, line: number, character: number) => lsp.hover(filePath, line, character),
+          symbols: (query: string, filePath?: string) => lsp.symbols(query, filePath),
+        };
+      })(),
+      ptyInput: this.deps.ptyInput,
+      onHookEvent: (event, data) => {
+        void runLifecycleHooks({
+          cwd: session.cwd,
+          event: event as LifecycleHookEvent,
+          prompt: typeof data === "string" ? data : JSON.stringify(data),
+          sessionId: session.id,
+        }).then((out) => {
+          for (const rec of out.records) this.emit({ type: "hook.fired", sessionId: session.id, record: rec });
+        }).catch(() => {});
+      },
+      diagnostics: (filePath, content) => {
+        const baseline = this.getBaseline(session.cwd);
+        return checkFileDiagnostics(session.cwd, filePath, content, {
+          lsp: this.getLsp(session.cwd),
+          baselineKeys: baseline.get(filePath, session.cwd),
+        });
+      },
       openPreview: (url, kind = "url") => this.openPreview(session.id, url, kind),
     };
   }
@@ -1468,6 +1626,31 @@ export class QueryEngine {
       dispatched = true;
     };
 
+    if (["Edit", "Write", "NotebookEdit"].includes(call.name)) {
+      const target = call.input as { file_path?: string; notebook_path?: string } | null;
+      const targetPath = target?.file_path ?? target?.notebook_path;
+      if (typeof targetPath === "string" && existsSync(resolve(session.cwd, targetPath))) {
+        try {
+          const abs = resolve(session.cwd, targetPath);
+          const beforeText = readFileSync(abs, "utf8");
+          await this.getBaseline(session.cwd).capture(session.cwd, targetPath, beforeText, { lsp: this.getLsp(session.cwd) });
+        } catch { /* non-fatal */ }
+      }
+    }
+
+    const preHook = await runLifecycleHooks({
+      cwd: session.cwd,
+      event: "PreToolUse",
+      toolName: call.name,
+      toolInput: call.input,
+      sessionId: session.id,
+      signal: ctx.signal,
+    }).catch(() => ({ blocked: false as const, records: [], reason: undefined, additionalContext: undefined }));
+    for (const rec of preHook.records) this.emit({ type: "hook.fired", sessionId: session.id, record: rec });
+    if (preHook.blocked) {
+      return deny(preHook.reason || `Blocked by PreToolUse hook for ${call.name}.`, "policy_blocked");
+    }
+
     if (tool) {
       const exec = await this.registry.execute(call.name, call.input, ctx, call.id, dispatch);
       result = exec.result;
@@ -1488,7 +1671,7 @@ export class QueryEngine {
           if (reason) return deny(reason, "policy_blocked");
         }
         dispatch();
-        result = await ctx.mcp.call(call.name, call.input, ctx.signal);
+        result = await ctx.mcp.call(call.name, call.input, ctx.signal, ctx.attachmentsDir);
         status = result.isError ? "error" : "ok";
       } catch (err) {
         result = { content: `MCP tool ${call.name} failed: ${err instanceof Error ? err.message : String(err)}`, isError: true,
@@ -1506,6 +1689,22 @@ export class QueryEngine {
     if (uncertain) {
       result = { ...result, failure: toolFailure("unknown_outcome"),
         content: result.content + "\nInspect the target before retrying. The outcome is unknown." };
+    }
+    const postHook = await runLifecycleHooks({
+      cwd: session.cwd,
+      event: "PostToolUse",
+      toolName: call.name,
+      toolInput: call.input,
+      toolResult: { content: result.content, isError: result.isError },
+      sessionId: session.id,
+      signal: ctx.signal,
+    }).catch(() => ({ records: [], additionalContext: undefined as string[] | undefined }));
+    for (const rec of postHook.records) this.emit({ type: "hook.fired", sessionId: session.id, record: rec });
+    if (postHook.additionalContext?.length) {
+      result = {
+        ...result,
+        content: `${result.content}\n\n[Hook context]\n${postHook.additionalContext.join("\n")}`,
+      };
     }
     this.operations.record(session.id, assistantId, makePart(result), { confirmedRetry: retryingUnknown, uncertain });
     if (result.failure?.code === "policy_blocked" || result.failure?.code === "declined") status = "denied";
@@ -1651,7 +1850,51 @@ export class QueryEngine {
     return defs;
   }
 
-  private toLlmMessages(history: ChatMessage[]): LlmMessage[] {
+  private visionUnsupportedKey(provider: LlmProvider): string {
+    return `model-vision-unsupported:${provider.profile?.scope ?? `${provider.id}:${provider.model}`}`;
+  }
+
+  private providerSupportsImages(provider: LlmProvider): boolean {
+    if (provider.profile?.images === "unsupported") return false;
+    if (provider.profile?.images === "supported") return true;
+    return !this.storage.getKV<boolean>(this.visionUnsupportedKey(provider), false);
+  }
+
+  private markVisionUnsupported(provider: LlmProvider): void {
+    if (provider.profile?.images === "supported") return;
+    this.storage.setKV(this.visionUnsupportedKey(provider), true);
+  }
+
+  private async analyzeImagesForSession(
+    session: Session,
+    history: ChatMessage[],
+    primaryProvider: LlmProvider,
+    signal: AbortSignal,
+  ): Promise<Map<string, VisionAnalysisEntry>> {
+    const candidates = this.deps.visionProvidersForSession?.(session, {
+      excludeScope: primaryProvider.profile?.scope,
+    }) ?? [];
+    return analyzeHistoryImages({
+      history,
+      primaryModel: primaryProvider.model,
+      storage: this.storage,
+      candidates,
+      signal,
+      onActivity: () => this.emit({ type: "provider.activity", sessionId: session.id }),
+      onUnsupportedCandidate: (provider) => this.markVisionUnsupported(provider),
+      onAnalyzed: (winner, freshCount) => {
+        this.deps.onVisionAnalysis?.(session, winner.provider, winner.connection, freshCount);
+      },
+    });
+  }
+
+  private toLlmMessages(
+    history: ChatMessage[],
+    options: { supportsImages?: boolean; model?: string; visionAnalyses?: Map<string, VisionAnalysisEntry> } = {},
+  ): LlmMessage[] {
+    const supportsImages = options.supportsImages ?? true;
+    const modelLabel = options.model ?? "the active model";
+    const visionAnalyses = options.visionAnalyses;
     const out: LlmMessage[] = [];
     const push = (role: "user" | "assistant", blocks: LlmBlock[]) => {
       if (!blocks.length) return;
@@ -1660,15 +1903,7 @@ export class QueryEngine {
       else out.push({ role, content: blocks });
     };
 
-    const recentToolImages = new Set<string>();
-    for (let index = history.length - 1; index >= 0 && recentToolImages.size < 4; index--) {
-      for (const part of [...history[index].parts].reverse()) {
-        if (part.type !== "tool_result") continue;
-        for (const attachment of [...(part.attachments ?? [])].reverse()) {
-          if (attachment.kind === "image" && recentToolImages.size < 4) recentToolImages.add(part.id + ":" + attachment.path);
-        }
-      }
-    }
+    const recentToolImages = recentToolImageKeys(history);
     for (const m of history) {
       if (m.role === "system" || m.meta?.kind === "compact-control") continue;
       const blocks: LlmBlock[] = [];
@@ -1680,24 +1915,64 @@ export class QueryEngine {
         } else if (p.type === "tool_call") {
           blocks.push(p);
         } else if (p.type === "tool_result") {
-          const images = (p.attachments ?? [])
-            .filter((a) => a.kind === "image" && recentToolImages.has(p.id + ":" + a.path))
-            .map((a) => readImageBase64(a.path))
-            .filter(Boolean) as Array<{ mediaType: string; data: string }>;
-          const imageCount = p.attachments?.filter((item) => item.kind === "image").length ?? 0;
-          const content = p.content + (imageCount > images.length ? "\nEarlier images remain available in this chat." : "");
+          const imageAttachments = p.attachments?.filter((item) => item.kind === "image") ?? [];
+          const images = supportsImages
+            ? imageAttachments
+                .filter((a) => recentToolImages.has(p.id + ":" + a.path))
+                .map((a) => readImageBase64(a.path))
+                .filter((img): img is NonNullable<ReturnType<typeof readImageBase64>> => Boolean(img))
+                .map(({ mediaType, data }) => ({ mediaType, data }))
+            : [];
+          const notes: string[] = [];
+          if (!supportsImages && imageAttachments.length > 0) {
+            let analyzedCount = 0;
+            let olderCount = 0;
+            for (const a of imageAttachments) {
+              if (!recentToolImages.has(p.id + ":" + a.path)) {
+                olderCount++;
+                continue;
+              }
+              const hit = visionAnalyses?.get(a.path);
+              if (hit) {
+                analyzedCount++;
+                notes.push(`[Full visual analysis of ${a.label ?? a.path} (via ${hit.model}):\n${hit.analysis}]`);
+              }
+            }
+            const unanalyzed = imageAttachments.length - analyzedCount - olderCount;
+            if (unanalyzed > 0) {
+              notes.push(`[${unanalyzed} image attachment(s) omitted: ${modelLabel} does not support image input.]`);
+            }
+            if (olderCount > 0) notes.push("Earlier images remain available in this chat.");
+          } else if (imageAttachments.length > images.length) {
+            notes.push("Earlier images remain available in this chat.");
+          }
+          const content = notes.length ? `${p.content}\n${notes.join("\n")}` : p.content;
           blocks.push({ type: "tool_result", id: p.id, name: p.name, content, isError: p.isError, images });
         } else if (p.type === "attachment") {
           const a = p.attachment;
           const parts: string[] = [`[Attached ${a.kind}: ${a.name}${a.path ? ` — ${a.path}` : ""}]`];
           if (a.text) parts.push(a.text);
           if (a.kind === "image" && a.path) {
-            const img = readImageBase64(a.path);
-            if (img) blocks.push({ type: "image", ...img });
+            if (!supportsImages) {
+              const hit = visionAnalyses?.get(a.path);
+              if (hit) parts.push(`[Full visual analysis (via ${hit.model}):\n${hit.analysis}]`);
+              else parts.push(`[Image omitted: ${modelLabel} does not support image input.]`);
+            } else {
+              const img = readImageBase64(a.path);
+              if (img) blocks.push({ type: "image", mediaType: img.mediaType, data: img.data });
+              else parts.push("[Image attachment omitted: unsupported or unavailable image file.]");
+            }
           }
           if (a.kind === "video" && typeof a.meta?.contactSheet === "string") {
-            const img = readImageBase64(a.meta.contactSheet as string);
-            if (img) blocks.push({ type: "image", ...img });
+            const sheetPath = a.meta.contactSheet as string;
+            if (!supportsImages) {
+              const hit = visionAnalyses?.get(sheetPath);
+              if (hit) parts.push(`[Full visual analysis of video contact sheet (via ${hit.model}):\n${hit.analysis}]`);
+              else parts.push(`[Video contact sheet omitted: ${modelLabel} does not support image input.]`);
+            } else {
+              const img = readImageBase64(sheetPath);
+              if (img) blocks.push({ type: "image", mediaType: img.mediaType, data: img.data });
+            }
           }
           blocks.push({ type: "text", text: parts.join("\n") });
         }
@@ -1820,34 +2095,101 @@ ${request.transcript}`;
     }
   }
 
-  private requestApproval(sessionId: string, displaySessionId: string, title: string, detail: string, signal: AbortSignal, integration?: IntegrationId): Promise<boolean> {
+  async btw(sessionId: string, question: string): Promise<BtwResponse> {
+    const session = this.storage.getSession(sessionId);
+    if (!session) throw new Error(`No session ${sessionId}`);
+    const started = Date.now();
+    const provider = this.deps.providerForSession?.(session) ?? this.deps.provider;
+    const recent = this.storage.listMessages(sessionId)
+      .filter((m) => !m.meta?.hidden)
+      .slice(-8)
+      .map((m) => ({
+        role: m.role,
+        content: m.parts
+          .filter((p): p is Extract<ChatMessage["parts"][number], { type: "text" }> => p.type === "text")
+          .map((p) => p.text)
+          .join("\n")
+          .slice(0, 2000),
+      }))
+      .filter((m) => m.content);
+    const transcript = recent.map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n\n");
+    const promptText = transcript
+      ? `Recent context (read-only reference):\n${transcript}\n\nSide question (answer concisely and directly without editing anything): ${question}`
+      : question;
+    let answer = "";
+    let tokensIn = 0;
+    let tokensOut = 0;
+    for await (const ev of provider.stream({
+      systemStatic: "You are Chorux answering an ephemeral /btw side question. Keep your answer concise, direct, and accurate. You do NOT have tools and cannot modify files.",
+      systemDynamic: `Workspace: ${session.cwd}`,
+      messages: [{ role: "user", content: [{ type: "text", text: promptText }] }],
+      tools: [],
+      effort: "standard",
+      thinkingBudget: 0,
+    })) {
+      if (ev.type === "text_delta") answer += ev.text;
+      else if (ev.type === "usage") {
+        tokensIn += ev.inputTokens;
+        tokensOut += ev.outputTokens;
+      }
+    }
+    const costUsd = costForModel(provider.model, tokensIn, tokensOut, 0);
+    this.storage.addUsage(sessionId, tokensIn, tokensOut, costUsd, 0, provider.id);
+    return {
+      question,
+      answer: answer.trim() || "(No response returned.)",
+      model: provider.model,
+      tokensIn,
+      tokensOut,
+      costUsd,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  private requestApproval(
+    sessionId: string,
+    displaySessionId: string,
+    title: string,
+    detail: string,
+    signal: AbortSignal,
+    integration?: IntegrationId,
+    meta?: ApprovalMetadata,
+  ): Promise<boolean | ApprovalResponsePayload> {
     if (signal.aborted) return Promise.resolve(false);
     const requestId = id("approval");
-    let settle!: (approved: boolean) => void;
-    const result = new Promise<boolean>((resolve) => { settle = resolve; });
+    let settle!: (decision: boolean | ApprovalResponsePayload) => void;
+    const result = new Promise<boolean | ApprovalResponsePayload>((resolve) => { settle = resolve; });
     const timer = setTimeout(() => { this.finishApproval(requestId, false); }, 5 * 60_000);
     const onAbort = () => this.finishApproval(requestId, false);
     const record: PendingApproval = {
-      requestId, sessionId, displaySessionId, title, detail, integration,
-      resolve: (approved) => {
+      requestId, sessionId, displaySessionId, title, detail, integration, meta,
+      resolve: (decision) => {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
-        settle(approved);
+        settle(decision);
       },
       timer,
     };
     this.pendingApprovals.set(requestId, record);
     signal.addEventListener("abort", onAbort, { once: true });
-    this.emit({ type: "approval.request", sessionId: displaySessionId, requestId, title, detail, integration });
+    this.emit({
+      type: "approval.request",
+      sessionId: displaySessionId,
+      requestId,
+      title,
+      detail,
+      integration,
+      ...(meta ?? {}),
+    });
     return result;
   }
 
-  private finishApproval(requestId: string, approved: boolean): boolean {
+  private finishApproval(requestId: string, decision: boolean | ApprovalResponsePayload): boolean {
     const record = this.pendingApprovals.get(requestId);
     if (!record) return false;
     clearTimeout(record.timer);
     this.pendingApprovals.delete(requestId);
-    record.resolve(approved);
+    record.resolve(decision);
     return true;
   }
 

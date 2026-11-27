@@ -38,7 +38,7 @@ CHORUX_PROVIDER=mock bun run dev
 
 Open [http://127.0.0.1:4317](http://127.0.0.1:4317). The offline demo needs no credentials. For real tasks, set the workspace to a project you trust and connect a model under **Settings → Providers**.
 
-The [installation guide](docs/INSTALL.md) covers the macOS app, isolated demo, updates, and troubleshooting. The desktop debug build has been verified on macOS arm64. Release binaries are published through [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases) when available.
+Get the desktop installer and verify its checksum in [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases). If you build from source, see the [installation guide](docs/INSTALL.md). Version history lives in the [changelog](CHANGELOG.md).
 
 ## Repository layout
 

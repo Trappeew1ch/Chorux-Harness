@@ -4,7 +4,7 @@ import { geminiAccountScope } from "./model-profile";
 import type { ChatGptModel, ChatGptReasoning } from "./chatgpt-models";
 import { createHash, randomUUID } from "node:crypto";
 import { modelProfile, reasoningLevel, type ModelProfile, type WireOverride } from "./model-profile";
-import { httpFailure, MalformedToolArguments, ProviderFailure, streamingFailure } from "./provider-error";
+import { httpFailure, MalformedToolArguments, normalizeProviderFailure, ProviderFailure, readHttpFailure, streamingFailure } from "./provider-error";
 
 /* ------------------------------------------------------------------ */
 /* Shared wire types                                                   */
@@ -305,6 +305,8 @@ export async function fetchWithRetry(
       res = await fetch(input, requestInit);
     } catch (err) {
       if (isAbortError(err, signal)) throw err;
+      const failure = normalizeProviderFailure(err, signal);
+      if (failure.code === "connection_refused") throw failure;
       if (!isRetryableError(err)) throw err;
       if (attempt === attempts - 1) throw new ProviderFailure("unavailable", "Could not reach the model endpoint.");
       console.warn(`[llm] transient request failure, retrying (${attempt + 1}/${attempts}): ${err instanceof Error ? err.message : String(err)}`);
@@ -353,23 +355,25 @@ export class AnthropicProvider implements LlmProvider {
   get model(): string { return this.cfg.model; }
 
   async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+    const maxTokens = Math.min(req.maxTokens ?? Math.max(8192, req.thinkingBudget + 8192), this.profile.maxOutput ?? Infinity);
+    const thinkingBudget = req.thinkingBudget >= 1024 && maxTokens > 1024 ? Math.min(req.thinkingBudget, maxTokens - 1) : 0;
+    const system = [req.systemStatic, req.systemDynamic]
+      .filter((text) => text.trim().length > 0)
+      .map((text) => ({ type: "text", text, cache_control: { type: "ephemeral" } }));
     const body: Record<string, unknown> = {
       model: this.cfg.model,
-      max_tokens: req.maxTokens ?? Math.max(8192, req.thinkingBudget + 8192),
+      max_tokens: maxTokens,
       stream: true,
-      temperature: req.temperature ?? 1,
-      system: [
-        { type: "text", text: req.systemStatic, cache_control: { type: "ephemeral" } },
-        { type: "text", text: req.systemDynamic, cache_control: { type: "ephemeral" } },
-      ],
-      messages: toAnthropicMessages(req.messages, this.profile.scope),
+      temperature: thinkingBudget > 0 ? 1 : (req.temperature ?? 1),
+      ...(system.length ? { system } : {}),
+      messages: toAnthropicMessages(req.messages, this.profile.scope, this.profile.images !== "unsupported"),
       tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })),
     };
-    if (req.thinkingBudget > 0) {
-      body.thinking = { type: "enabled", budget_tokens: req.thinkingBudget };
+    if (thinkingBudget > 0) {
+      body.thinking = { type: "enabled", budget_tokens: thinkingBudget };
       // Extended thinking requires temperature 1 and a larger max_tokens.
     }
-    req.onReasoning?.(req.thinkingBudget > 0 ? `${req.thinkingBudget.toLocaleString("en-US")} thinking tokens` : "off");
+    req.onReasoning?.(thinkingBudget > 0 ? `${thinkingBudget.toLocaleString("en-US")} thinking tokens` : "off");
     const res = await fetchWithRetry(`${this.cfg.baseUrl ?? "https://api.anthropic.com"}/v1/messages`, {
       method: "POST",
       headers: {
@@ -381,7 +385,7 @@ export class AnthropicProvider implements LlmProvider {
       body: JSON.stringify(body),
       signal: req.signal,
     }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
-    if (!res.ok) { void res.body?.cancel().catch(() => undefined); throw httpFailure("Anthropic", res.status); }
+    if (!res.ok) throw await readHttpFailure("Anthropic", res);
 
     const toolBuffers = new Map<number, { id: string; name: string; json: string }>();
     const signatures = new Map<number, string>();
@@ -457,13 +461,113 @@ export class AnthropicProvider implements LlmProvider {
   }
 }
 
-function toAnthropicMessages(messages: LlmMessage[], scope: string): unknown[] {
-  const out: unknown[] = [];
+const IMAGE_OMITTED_TEXT = "[Image omitted: current model does not support image input.]";
+const TOOL_IMAGE_OMITTED_TEXT = "[Image output omitted: current model does not support image input.]";
+
+function formatToolCallFallback(block: Extract<LlmBlock, { type: "tool_call" }>): string {
+  const args = typeof block.input === "string" ? block.input : JSON.stringify(block.input ?? {});
+  return `[Previous tool call ${block.name}: ${args.slice(0, 2000)}]`;
+}
+
+function formatToolResultFallback(block: Extract<LlmBlock, { type: "tool_result" }>): string {
+  return `[Previous tool result ${block.name}]\n${(block.content || "(no output)").slice(0, 60_000)}`;
+}
+
+/** Filters incompatible thinking/image blocks, coalesces same-role turns, and degrades unpaired tool blocks to text. */
+function sanitizeLlmMessages(
+  messages: LlmMessage[],
+  opts: { supportsImages: boolean; keepThinking: (block: ThinkingPart) => boolean },
+): LlmMessage[] {
+  const merged: LlmMessage[] = [];
   for (const m of messages) {
-    const content = m.content.flatMap((b): unknown[] => {
+    const blocks: LlmBlock[] = [];
+    for (const b of m.content) {
+      if (b.type === "text") {
+        if (b.text.trim().length > 0 || b.providerState) blocks.push(b);
+      } else if (b.type === "thinking") {
+        if (opts.keepThinking(b)) blocks.push(b);
+      } else if (b.type === "image") {
+        blocks.push(opts.supportsImages ? b : { type: "text", text: IMAGE_OMITTED_TEXT });
+      } else if (b.type === "tool_call") {
+        blocks.push(b);
+      } else if (b.type === "tool_result") {
+        if (opts.supportsImages) {
+          blocks.push(b);
+        } else {
+          const content = b.images?.length ? `${b.content}\n${TOOL_IMAGE_OMITTED_TEXT}`.trimStart() : b.content;
+          blocks.push({ ...b, images: undefined, content });
+        }
+      }
+    }
+    if (!blocks.length) continue;
+    const last = merged.at(-1);
+    if (last && last.role === m.role) last.content.push(...blocks);
+    else merged.push({ role: m.role, content: blocks });
+  }
+
+  const pairedCallIds = new Map<number, Set<string>>();
+  const pairedResultIds = new Map<number, Set<string>>();
+  for (let i = 0; i < merged.length - 1; i++) {
+    const cur = merged[i];
+    const next = merged[i + 1];
+    if (cur.role !== "assistant" || next.role !== "user") continue;
+    const callIds = new Set(cur.content.flatMap((b) => (b.type === "tool_call" ? [b.id] : [])));
+    if (!callIds.size) continue;
+    const matched = new Set<string>();
+    for (const b of next.content) {
+      if (b.type === "tool_result" && callIds.has(b.id)) matched.add(b.id);
+    }
+    if (matched.size) {
+      pairedCallIds.set(i, matched);
+      pairedResultIds.set(i + 1, matched);
+    }
+  }
+
+  return merged.map((m, i) => {
+    const seenCalls = new Set<string>();
+    const seenResults = new Set<string>();
+    const content: LlmBlock[] = [];
+    for (const b of m.content) {
+      if (b.type === "tool_call") {
+        if (pairedCallIds.get(i)?.has(b.id) && !seenCalls.has(b.id)) {
+          seenCalls.add(b.id);
+          content.push(b);
+        } else {
+          content.push({ type: "text", text: formatToolCallFallback(b) });
+        }
+      } else if (b.type === "tool_result") {
+        if (pairedResultIds.get(i)?.has(b.id) && !seenResults.has(b.id)) {
+          seenResults.add(b.id);
+          content.push(b);
+        } else {
+          content.push({ type: "text", text: formatToolResultFallback(b) });
+          for (const img of b.images ?? []) content.push({ type: "image", ...img });
+        }
+      } else {
+        content.push(b);
+      }
+    }
+    return { role: m.role, content };
+  });
+}
+
+function toAnthropicMessages(messages: LlmMessage[], scope: string, supportsImages = true): unknown[] {
+  const cleaned = sanitizeLlmMessages(messages, {
+    supportsImages,
+    keepThinking: (b) => Boolean(b.signature && b.providerScope === scope),
+  });
+  if (cleaned[0]?.role === "assistant") {
+    cleaned.unshift({ role: "user", content: [{ type: "text", text: "(session resumed)" }] });
+  }
+  const out: unknown[] = [];
+  for (const m of cleaned) {
+    const ordered = m.role === "user"
+      ? [...m.content.filter((b) => b.type === "tool_result"), ...m.content.filter((b) => b.type !== "tool_result")]
+      : m.content;
+    const content = ordered.flatMap((b): unknown[] => {
       if (b.type === "text") return [{ type: "text", text: b.text }];
       if (b.type === "image") return [{ type: "image", source: { type: "base64", media_type: b.mediaType, data: b.data } }];
-      if (b.type === "thinking") return b.signature && b.providerScope === scope ? [{ type: "thinking", thinking: b.text, signature: b.signature }] : [];
+      if (b.type === "thinking") return [{ type: "thinking", thinking: b.text, signature: b.signature }];
       if (b.type === "tool_call") return [{ type: "tool_use", id: b.id, name: b.name, input: b.input ?? {} }];
       const blocks: unknown[] = [];
       if (b.content) blocks.push({ type: "text", text: b.content });
@@ -471,7 +575,7 @@ function toAnthropicMessages(messages: LlmMessage[], scope: string): unknown[] {
       if (!blocks.length) blocks.push({ type: "text", text: "(no output)" });
       return [{ type: "tool_result", tool_use_id: b.id, content: blocks, is_error: b.isError }];
     });
-    out.push({ role: m.role, content });
+    if (content.length) out.push({ role: m.role, content });
   }
   return out;
 }
@@ -526,7 +630,7 @@ export class OpenAICompatProvider implements LlmProvider {
     if (apiMode === "responses") {
       const cacheStableInstructions = this.profile.wire === "openai" && /^gpt-6\.2-(?:astra|sol)(?:-|$)/.test(this.model);
       const instructions = (cacheStableInstructions ? [req.systemDynamic] : [req.systemStatic, req.systemDynamic]).filter(Boolean).join("\n\n");
-      const input = toResponsesInput(req.messages, { scope: this.profile.scope });
+      const input = toResponsesInput(req.messages, { scope: this.profile.scope, supportsImages: this.profile.images !== "unsupported" });
       if (cacheStableInstructions && req.systemStatic) input.unshift({
         role: "developer", content: [responseInputText(req.systemStatic)],
       });
@@ -551,12 +655,14 @@ export class OpenAICompatProvider implements LlmProvider {
       }
     } else {
       const scope = this.profile.wire === "deepseek" && level !== "none" && req.tools.length ? this.profile.scope : undefined;
+      const systemMessages = [req.systemStatic, req.systemDynamic]
+        .filter((s) => s.trim().length > 0)
+        .map((content) => ({ role: "system", content }));
       body = {
         model: this.cfg.model,
         messages: [
-          { role: "system", content: req.systemStatic },
-          { role: "system", content: req.systemDynamic },
-          ...toOpenAIMessages(req.messages, scope),
+          ...systemMessages,
+          ...toOpenAIMessages(req.messages, { reasoningScope: scope, supportsImages: this.profile.images !== "unsupported" }),
         ],
         stream: true,
         stream_options: { include_usage: true },
@@ -569,12 +675,13 @@ export class OpenAICompatProvider implements LlmProvider {
         } : {}),
       };
       if (Number.isFinite(maxOutput)) {
-        body[this.profile.wire === "openai" && level ? "max_completion_tokens" : "max_tokens"] = maxOutput;
+        body[this.profile.wire === "openai" ? "max_completion_tokens" : "max_tokens"] = maxOutput;
       }
       if (this.profile.wire === "deepseek") body.thinking = { type: level === "none" ? "disabled" : "enabled" };
       if (level && (this.profile.wire !== "deepseek" || level !== "none")) body.reasoning_effort = level;
     }
-    if (!level && req.temperature !== undefined) body.temperature = req.temperature;
+    const fixedTemperature = this.profile.wire === "openai" && /^(?:o[134]|gpt-[56])/.test(this.model);
+    if (!level && !fixedTemperature && req.temperature !== undefined) body.temperature = req.temperature;
     if (cacheKey) body.prompt_cache_key = cacheKey;
 
     const res = await fetchWithRetry(`${baseUrl}/${apiMode === "responses" ? "responses" : "chat/completions"}`, {
@@ -583,7 +690,7 @@ export class OpenAICompatProvider implements LlmProvider {
       body: JSON.stringify(body),
       signal: req.signal,
     }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
-    if (!res.ok) { void res.body?.cancel().catch(() => undefined); throw httpFailure("Model endpoint", res.status); }
+    if (!res.ok) throw await readHttpFailure("Model endpoint", res);
     if (apiMode === "responses") {
       yield* streamOpenAIResponses(res);
       return;
@@ -707,7 +814,7 @@ export class ChatGptPlanProvider implements LlmProvider {
     const instructions = [req.systemStatic, req.systemDynamic].filter(Boolean).join("\n\n");
     const body = JSON.stringify({
       model: this.model,
-      input: toResponsesInput(req.messages, { chatGptSignaturePrefix: signaturePrefix, scope: this.profile.scope }),
+      input: toResponsesInput(req.messages, { chatGptSignaturePrefix: signaturePrefix, scope: this.profile.scope, supportsImages: this.profile.images !== "unsupported" }),
       instructions,
       stream: true,
       store: false,
@@ -922,10 +1029,19 @@ async function* streamOpenAIResponses(res: Response, strictCompletion = false): 
   yield { type: "done", stopReason };
 }
 
-function toResponsesInput(messages: LlmMessage[], options: { scope: string; chatGptSignaturePrefix?: string }): unknown[] {
-  const { scope, chatGptSignaturePrefix } = options;
+function toResponsesInput(
+  messages: LlmMessage[],
+  options: { scope: string; chatGptSignaturePrefix?: string; supportsImages?: boolean },
+): unknown[] {
+  const { scope, chatGptSignaturePrefix, supportsImages = true } = options;
+  const cleaned = sanitizeLlmMessages(messages, {
+    supportsImages,
+    keepThinking: (block) => (chatGptSignaturePrefix
+      ? Boolean(block.signature?.startsWith(chatGptSignaturePrefix) && (!block.providerScope || block.providerScope === scope))
+      : Boolean(block.providerScope === scope && block.signature)),
+  });
   const out: unknown[] = [];
-  for (const message of messages) {
+  for (const message of cleaned) {
     let content: unknown[] = [];
     const flushContent = () => {
       if (content.length) out.push({ role: message.role, content });
@@ -937,9 +1053,6 @@ function toResponsesInput(messages: LlmMessage[], options: { scope: string; chat
       } else if (block.type === "image") {
         content.push(responseInputImage(block));
       } else if (block.type === "thinking") {
-        if (chatGptSignaturePrefix
-          ? !block.signature?.startsWith(chatGptSignaturePrefix) || Boolean(block.providerScope && block.providerScope !== scope)
-          : block.providerScope !== scope || !block.signature) continue;
         const signature = chatGptSignaturePrefix ? block.signature?.slice(chatGptSignaturePrefix.length) : block.signature;
         flushContent();
         out.push({
@@ -969,9 +1082,17 @@ function toResponsesInput(messages: LlmMessage[], options: { scope: string; chat
   return out;
 }
 
-function toOpenAIMessages(messages: LlmMessage[], reasoningScope?: string): unknown[] {
+function toOpenAIMessages(
+  messages: LlmMessage[],
+  options: { reasoningScope?: string; supportsImages?: boolean } = {},
+): unknown[] {
+  const { reasoningScope, supportsImages = true } = options;
+  const cleaned = sanitizeLlmMessages(messages, {
+    supportsImages,
+    keepThinking: (b) => Boolean(reasoningScope && b.providerScope === reasoningScope),
+  });
   const out: unknown[] = [];
-  for (const m of messages) {
+  for (const m of cleaned) {
     const textParts: string[] = [];
     const images: Array<{ type: "image_url"; image_url: { url: string } }> = [];
     const toolCalls: unknown[] = [];
@@ -979,7 +1100,7 @@ function toOpenAIMessages(messages: LlmMessage[], reasoningScope?: string): unkn
     const toolImages: Array<{ name: string; image: LlmImage }> = [];
     for (const b of m.content) {
       if (b.type === "text") textParts.push(b.text);
-      else if (b.type === "thinking" && reasoningScope && b.providerScope === reasoningScope) reasoning += b.text;
+      else if (b.type === "thinking") reasoning += b.text;
       else if (b.type === "image") images.push({ type: "image_url", image_url: { url: `data:${b.mediaType};base64,${b.data}` } });
       else if (b.type === "tool_call") {
         toolCalls.push({
@@ -992,27 +1113,23 @@ function toOpenAIMessages(messages: LlmMessage[], reasoningScope?: string): unkn
         for (const image of b.images ?? []) toolImages.push({ name: b.name, image });
       }
     }
-    if (toolImages.length) {
-      out.push({
-        role: "user",
-        content: toolImages.flatMap(({ name, image }) => [
-          { type: "text", text: `Image output from ${name}:` },
-          { type: "image_url", image_url: { url: `data:${image.mediaType};base64,${image.data}` } },
-        ]),
-      });
-    }
     if (m.role === "assistant") {
+      if (!textParts.length && !toolCalls.length && !reasoning) continue;
       out.push({
         role: "assistant",
         content: textParts.join("\n") || (toolCalls.length ? null : ""),
         ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
         ...(reasoningScope ? { reasoning_content: reasoning } : {}),
       });
-    } else if (textParts.length || images.length) {
-      if (images.length) {
+    } else if (toolImages.length || textParts.length || images.length) {
+      if (toolImages.length || images.length) {
         out.push({
           role: "user",
           content: [
+            ...toolImages.flatMap(({ name, image }) => [
+              { type: "text", text: `Image output from ${name}:` },
+              { type: "image_url", image_url: { url: `data:${image.mediaType};base64,${image.data}` } },
+            ]),
             ...(textParts.length ? [{ type: "text", text: textParts.join("\n") }] : []),
             ...images,
           ],
@@ -1136,7 +1253,7 @@ function demoTurn(req: LlmRequest, call: number): MockTurn {
   if (toolResults.length && !toolResults.some((t) => t.name === "Bash")) {
     return {
       text: "Files are written. Starting a local server so you can see it live.",
-      toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --bind 127.0.0.1 --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
+      toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
     };
   }
 

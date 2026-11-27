@@ -2,7 +2,8 @@ import type { ProviderFailureCode, RuntimeFailure, ToolFailureCode } from "@chor
 
 const providerLabels: Record<ProviderFailureCode, string> = {
   timeout: "Model request timed out", rate_limit: "Provider rate limit", authorization: "Connection needs attention",
-  authorization_expired: "Sign-in expired", unavailable: "Provider unavailable", invalid_request: "Provider rejected the request",
+  authorization_expired: "Sign-in expired", unavailable: "Provider unavailable", connection_refused: "Could not connect to provider",
+  invalid_request: "Provider rejected the request",
   invalid_response: "Invalid model response", partial_response: "Incomplete model response", unconfigured: "Connection unavailable",
   rejected: "Response declined by provider", policy_blocked: "Blocked by project rules", budget_exhausted: "Token limit reached", cancelled: "Stopped", unknown: "Provider error",
 };
