@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { createPluginManager, parseCatalog, validateCatalogEntry, type CatalogEntry, type PluginManager, type PluginReview, type RuntimeContributions } from "@chorux/plugins";
 import { readCatalog, readCatalogFile } from "./catalog-signatures";
 
-const CHORUX_VERSION = "0.1.0";
+const CHORUX_VERSION = "0.1.1";
 const managers = new Map<string, Promise<PluginManager>>();
 
 export function pluginManagerFor(cwd: string): Promise<PluginManager> {

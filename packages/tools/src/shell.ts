@@ -22,7 +22,7 @@ const SHELL_ENV_KEYS = [
 const WINDOWS_SHELL_ENV_KEYS = ["USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "APPDATA",
   "LOCALAPPDATA", "PATHEXT", "COMSPEC", "PROGRAMFILES", "PROGRAMW6432", "PROGRAMDATA"];
 
-function shellExecutable(env: Record<string, string | undefined>): string {
+export function shellExecutable(env: Record<string, string | undefined>): string {
   if (env.SHELL) return env.SHELL;
   if (process.platform !== "win32") return "/bin/bash";
   const git = Bun.which("git.exe", { PATH: env.PATH });

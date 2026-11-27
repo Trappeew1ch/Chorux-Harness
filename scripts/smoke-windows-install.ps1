@@ -33,7 +33,15 @@ try {
     if (-not $ready) { throw 'The installed Chorux server did not become ready' }
     $page = Invoke-WebRequest -Uri 'http://127.0.0.1:4317/' -TimeoutSec 5
     if ($page.Content -notmatch 'id="root"') { throw 'The installed application did not serve its bundled UI' }
-    Write-Host 'Chorux installed, started, and served its bundled UI.'
+    $workspace = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Chorux inline shell') -Force
+    Set-Content -LiteralPath (Join-Path $workspace.FullName 'fixture.txt') -Value 'Chorux'
+    $sessionBody = @{ title = 'Installer smoke test'; cwd = $workspace.FullName } | ConvertTo-Json
+    $session = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:4317/api/sessions' -ContentType 'application/json' -Body $sessionBody -TimeoutSec 5
+    $result = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:4317/api/sessions/$($session.id)/bash" -ContentType 'application/json' -Body '{"command":"test -f fixture.txt && echo chorux-inline-ok"}' -TimeoutSec 15
+    if ($result.exitCode -ne 0 -or $result.stdout.Trim() -ne 'chorux-inline-ok') {
+        throw 'The installed application did not run the inline shell command'
+    }
+    Write-Host 'Chorux installed, started, served its UI, and ran an inline shell command.'
 } finally {
     if ($application -and -not $application.HasExited) {
         & taskkill.exe /PID $application.Id /T /F

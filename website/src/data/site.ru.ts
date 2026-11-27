@@ -266,6 +266,15 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU = [
   {
+    version: "0.1.1",
+    date: "2026-11-28",
+    tag: "beta",
+    items: [
+      "Исправлен запуск команд из чата на Windows и Linux.",
+      "Проверка установщика Windows теперь запускает команду из чата.",
+    ],
+  },
+  {
     version: "0.1.0",
     date: "2026-11-26",
     tag: "beta",

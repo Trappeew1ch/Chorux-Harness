@@ -251,6 +251,15 @@ export const HONEST = [
 
 export const CHANGELOG = [
   {
+    version: "0.1.1",
+    date: "2026-11-28",
+    tag: "beta",
+    items: [
+      "Fixed inline shell commands on Windows and Linux.",
+      "The Windows installer smoke test now checks an inline shell command.",
+    ],
+  },
+  {
     version: "0.1.0",
     date: "2026-11-26",
     tag: "beta",

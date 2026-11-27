@@ -66,9 +66,9 @@ jobs:
         run: |
           bash -n scripts/*.sh
           bun run typecheck
+          bun run build:ui
           bun run test:all
           bun test apps/server/test
-          bun run build:ui
 
       - name: Import signing identity
         run: |

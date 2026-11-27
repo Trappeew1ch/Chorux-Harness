@@ -58,11 +58,11 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Build UI
+        run: bun run build:ui
+
       - name: Run package and end-to-end tests
         run: bun run test:all
 
       - name: Run server tests
         run: bun test apps/server/test
-
-      - name: Build UI
-        run: bun run build:ui

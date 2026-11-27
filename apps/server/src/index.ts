@@ -37,7 +37,7 @@ import {
 } from "@chorux/ingest";
 import { UltracodeRuntime, WorktreeManager, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
-import { browserSmoke, closeBrowsers, createToolRegistry, findSkill, probeBrowser, projectToolDenial, readBrowserSmoke, readSkill, SHIP_WORKFLOW, VERIFY_WORKFLOW, DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, type ToolRegistry } from "@chorux/tools";
+import { browserSmoke, closeBrowsers, createToolRegistry, findSkill, probeBrowser, projectToolDenial, readBrowserSmoke, readSkill, SHIP_WORKFLOW, VERIFY_WORKFLOW, DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, shellExecutable, type ToolRegistry } from "@chorux/tools";
 import { defaultCwd, ensureDirs, dataDir, attachmentsDir } from "./paths";
 import { ProviderManager, unavailableChatGpt, unavailableProvider } from "./providers";
 import { isChatGptConnection } from "./chatgpt-auth";
@@ -3326,13 +3326,25 @@ app.post("/api/sessions/:sessionId/bash", async (c) => {
   const command = body.command?.trim();
   if (!command) return c.json({ error: "command required" }, 400);
   const started = Date.now();
-  const proc = Bun.spawn(["/bin/zsh", "-lc", command], {
+  const options = {
     cwd: session.cwd,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", SUDO_ASKPASS: "/usr/bin/false" },
-  });
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      SUDO_ASKPASS: "/usr/bin/false",
+      ...(process.platform === "win32" ? { CHERE_INVOKING: "1" } : {}),
+    },
+  } as const;
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    const shell = process.platform === "darwin" ? "/bin/zsh" : shellExecutable(process.env);
+    proc = Bun.spawn([shell, "-lc", command], options);
+  } catch (error) {
+    return c.json({ error: error instanceof Error ? error.message : "The command shell could not start." }, 503);
+  }
   const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* noop */ } }, 30_000);
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
