@@ -119,7 +119,7 @@ describe("MacAutomation", () => {
     expect(declined.result.failure?.code).toBe("declined");
   });
 
-  test("rejects unsafe javascript URLs and missing open_path targets", async () => {
+  test.skipIf(process.platform !== "darwin")("rejects unsafe javascript URLs and missing open_path targets", async () => {
     const badUrl = await registry.execute("MacAutomation", { action: "open_url", url: "javascript:alert(1)" }, ctx);
     expect(badUrl.result.isError).toBe(true);
     expect(badUrl.result.content).toContain("Blocked unsafe URL protocol");

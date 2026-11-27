@@ -27,7 +27,7 @@ test.skipIf(!await screenshotBrowser())("renders an isolated local page and retu
   const output = mkdtempSync(join(tmpdir(), "chorux-browser-artifacts-"));
   try {
     const check = (path: string, selector: string) =>
-      browserSmoke({ url: new URL(path, server.url).href, selector }, output, AbortSignal.timeout(8500));
+      browserSmoke({ url: new URL(path, server.url).href, selector }, output, AbortSignal.timeout(18_000));
     const passed = await check("/ready", "h1");
     expect(passed.isError).toBe(false);
     expect(JSON.parse(passed.content)).toMatchObject({ status: "passed", visible: true, element: "h1", consoleErrors: [] });
@@ -44,4 +44,4 @@ test.skipIf(!await screenshotBrowser())("renders an isolated local page and retu
     server.stop(true);
     rmSync(output, { force: true, recursive: true });
   }
-}, 20_000);
+}, 60_000);

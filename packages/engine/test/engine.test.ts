@@ -401,11 +401,12 @@ describe("QueryEngine loop", () => {
     denyEngine.dispose();
 
     const autoId = storage.createSession({ cwd: dir, title: "auto mode", meta: { permissions: "auto" } }).id;
+    const outsideFile = join(homedir(), `.chorux-outside-${crypto.randomUUID()}.txt`);
     const autoEngine = new QueryEngine({ storage, provider: new MockProvider("mock-auto-mode", [
       {
         toolCalls: [
           { name: "Write", input: { file_path: "inside.txt", content: "in\n" } },
-          { name: "Write", input: { file_path: join(tmpdir(), `chorux-outside-${Date.now()}.txt`), content: "out\n" } },
+          { name: "Write", input: { file_path: outsideFile, content: "out\n" } },
         ],
       },
       { text: "Done." },
@@ -415,10 +416,15 @@ describe("QueryEngine loop", () => {
       autoEvents.push(e);
       if (e.type === "approval.request") autoEngine.answerApproval(e.requestId, false);
     });
-    await autoEngine.run(autoId, "Write inside and outside");
-    expect(existsSync(join(dir, "inside.txt"))).toBe(true);
-    expect(autoEvents.some((e) => e.type === "approval.request" && e.title === "Write outside workspace")).toBe(true);
-    autoEngine.dispose();
+    try {
+      await autoEngine.run(autoId, "Write inside and outside");
+      expect(existsSync(join(dir, "inside.txt"))).toBe(true);
+      expect(existsSync(outsideFile)).toBe(false);
+      expect(autoEvents.some((e) => e.type === "approval.request" && e.title === "Write outside workspace")).toBe(true);
+    } finally {
+      autoEngine.dispose();
+      rmSync(outsideFile, { force: true });
+    }
 
     const yoloId = storage.createSession({ cwd: dir, title: "yolo", meta: { permissions: "yolo" } }).id;
     const yoloEngine = new QueryEngine({ storage, provider: new MockProvider("mock-yolo-mode", [

@@ -252,15 +252,18 @@ async function extractAt(video: string, outDir: string, t: number, index: number
   mkdirSync(outDir, { recursive: true });
   const font = FONTS.find((f) => existsSync(f));
   const out = join(outDir, `frame_${String(index).padStart(3, "0")}.jpg`);
+  const timecode = fmtTime(t).replace(":", "\\:");
   const draw = font
-    ? `drawtext=fontfile=${font.replace(/\\/g, "/")}:text='${fmtTime(t)}':x=12:y=12:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5`
+    ? `drawtext=fontfile=${font.replace(/\\/g, "/")}:text='${timecode}':x=12:y=12:fontsize=22:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=5`
     : "";
+  const writeFrame = (filter: string) => exec("ffmpeg", [
+    "-hide_banner", "-loglevel", "error", "-y",
+    "-ss", String(Math.max(0, t)), "-i", video, "-frames:v", "1",
+    "-vf", filter, "-threads", "1", "-q:v", "3", out,
+  ], { timeout: 60_000 });
   try {
-    await exec("ffmpeg", [
-      "-hide_banner", "-loglevel", "error", "-y",
-      "-ss", String(Math.max(0, t)), "-i", video, "-frames:v", "1",
-      "-vf", `${draw || "null"}`, "-q:v", "3", out,
-    ], { timeout: 60_000 });
+    if (draw) await writeFrame(draw).catch(() => writeFrame("null"));
+    else await writeFrame("null");
     if (!existsSync(out)) return null;
     return { path: out, time: t };
   } catch { return null; }
@@ -328,7 +331,7 @@ export async function analyzeVideo(videoPath: string, opts: VideoOptions): Promi
     `Frames extracted: ${frames.length} (uniform ${fps} fps + ${sceneTimes.length} scene changes)`,
     contactSheet ? `Contact sheet: ${contactSheet}` : "",
     ``,
-    `## Frames (timecode burned into each image)`,
+    `## Frames by timecode`,
     frameList,
     transcript ? `\n## Audio transcript\n${transcript.slice(0, 20_000)}` : "\n(no transcript available)",
     `\nUse InspectVideoFrames(video_path="${videoPath}", start_sec, end_sec, fps) to zoom into any moment.`,

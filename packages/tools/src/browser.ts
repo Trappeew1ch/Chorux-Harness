@@ -426,7 +426,7 @@ export async function browserSmoke(
     },
   });
   try {
-    const signal = AbortSignal.any([parent, AbortSignal.timeout(8000)]);
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(15_000)]);
     return await browser.use(signal, async (cancel) => {
       await browser.page("Runtime.enable", {}, cancel);
       await browser.page("Log.enable", {}, cancel);
