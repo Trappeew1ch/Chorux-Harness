@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { PersistentShell } from "../packages/tools/src/shell";
 
 const directory = await mkdtemp(join(tmpdir(), "chorux windows shell "));
@@ -10,7 +10,9 @@ try {
   const first = await shell.run('mkdir child && cd child && printf "chorux-shell-ready"');
   assert.equal(first.exitCode, 0, first.stdout);
   assert.match(first.stdout, /chorux-shell-ready/);
-  assert.equal(relative(join(directory, "child"), first.cwd), "");
+  assert.ok(isAbsolute(first.cwd), `Git Bash returned a non-native working directory: ${first.cwd}`);
+  const expected = await realpath(join(directory, "child"));
+  assert.equal(relative(expected, await realpath(first.cwd)), "");
   const second = await shell.run("(test -d ../child || exit 1; exit 7)");
   assert.equal(second.exitCode, 7, second.stdout);
 } finally {
