@@ -43,7 +43,7 @@ export const DOCS: DocPage[] = [
           "packages/",
           "  core/          domain types, events, effort ladder, glob helpers",
           "  storage/       bun:sqlite schema and repositories",
-          "  tools/         25 tools, file-state tracker, permission gate, spill, registry",
+          "  tools/         tool registry, file-state tracker, permission gate and output files",
           "  llm/           Anthropic and OpenAI streaming adapters, presets, mock",
           "  engine/        QueryEngine, prompt blocks, compaction, steering, shadow git",
           "  ultracode/     VM orchestrator, pool, scope locks, worktrees, verifier",
@@ -94,7 +94,7 @@ export const DOCS: DocPage[] = [
     blocks: [
       {
         t: "p",
-        text: "Almost all work is done with seven tools: Read, Edit, Write, Glob, Grep, Bash and Task. Everything else is discovered through `ToolSearch` by capability. This keeps the schema payload small, and it keeps the model's attention on the tools that solve 95% of problems.",
+        text: "Read, Edit, Write, Glob, Grep, Bash and Task form the core registry. ToolSearch can bring in additional tools by capability, keeping their full schemas outside the initial context.",
       },
       { t: "h2", id: "laws", text: "The laws the engine enforces" },
       {
@@ -161,11 +161,11 @@ export const DOCS: DocPage[] = [
     slug: "tools",
     group: "Reference",
     title: "Tools",
-    description: "All 25 tools, what each one refuses to do, and why the list is lazy.",
+    description: "Core tools, browser checks, repository navigation, and on-demand extensions.",
     blocks: [
       {
         t: "p",
-        text: "Seven tools are always resident. The other eighteen are described in one line each and loaded in full only when the model asks for them.",
+        text: "Seven tools form the core registry. ToolSearch can load full definitions for additional built-in tools and connected MCP servers on demand.",
       },
       { t: "h2", id: "core", text: "Always loaded" },
       {
@@ -197,6 +197,17 @@ export const DOCS: DocPage[] = [
           "`SendMessage` — direct or broadcast messages between agents.",
           "`AskUserQuestion` — a native question card instead of a vague prompt.",
           "`Advisor` — ask a stronger model mid-task without dumping the whole transcript.",
+        ],
+      },
+      { t: "h2", id: "project-tools", text: "Working in a real project" },
+      {
+        t: "ul",
+        items: [
+          "`RepoMap` connects entry points, symbols, and local imports. A configured `Lsp` server provides definitions, references, and diagnostics.",
+          "`Browser` opens and exercises a page, reads console and network events, and captures screenshots. Use `/doctor browser` to check the browser runtime.",
+          "`TaskInput` sends input to an interactive terminal. `ShowInCanvas` opens a preview alongside the conversation.",
+          "`InstallSkill` can install a user-requested Git repository or local skill folder, including examples and other supporting files. The skill is available in the current session.",
+          "Use `/connect` to connect fal or Supabase or install the optional CLI-Anything Hub skill from chat. Manage plugins and MCP connections in Settings.",
         ],
       },
       { t: "h2", id: "io", text: "I/O and discovery" },
@@ -380,11 +391,15 @@ export const DOCS: DocPage[] = [
         t: "ul",
         items: [
           "**Deterministic first.** The verify command runs before any model is asked for an opinion.",
-          "**Independent evaluator.** A separate model reads the state and accepts or rejects with a reason.",
-          "**Hard bounds.** Turn count and cost are enforced, not advisory.",
+          "**Independent evaluator.** A separate model call evaluates the state and returns a verdict with a reason.",
+          "**Hard bounds.** Set a maximum number of turns. A dollar budget also applies when prices are known.",
           "**Visible reasons.** Rejections are rendered in chat; hidden prompts never are.",
         ],
       },
+      { t: "h2", id: "periodic", text: "Recurring work in a chat" },
+      { t: "p", text: "Use /loop to check the same thing periodically while the local engine is running. Choose an interval from 15 seconds to an hour and 1 to 10 runs. A busy chat postpones the next check." },
+      { t: "code", lang: "text", lines: ["/loop 5m --runs 3 Check whether the local build finished", "/loop status", "/loop stop"] },
+      { t: "p", text: "/ship reviews local Git changes, attempts to fix blocking findings, and rechecks the result. /verify checks project behavior. /recipe lists evidence-based workflows for QA, migration, review, and release preparation." },
       { t: "h2", id: "state", text: "State on disk" },
       {
         t: "p",
@@ -393,7 +408,7 @@ export const DOCS: DocPage[] = [
       {
         t: "note",
         label: "Gap",
-        text: "Priced cost accounting per provider is not wired yet. Token usage is recorded; dollars are not.",
+        text: "The dollar budget depends on usage with known pricing. Set a turn limit to bound work regardless of provider.",
       },
     ],
   },

@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowDown, ArrowRight, ArrowUpRight, Check, ClipboardList, Download, GitBranch, ShieldCheck } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUpRight, Check, ClipboardList, Cpu, Download, GitBranch, ShieldCheck } from "lucide-react";
 import { BenchmarkSection, MemoryChart } from "../components/BenchmarkSection";
 import { ContributeSection } from "../components/ContributeSection";
+import { AgentToolbox, WorkflowCommands } from "../components/HarnessSections";
 import { useInstallerRelease } from "../components/ReleaseDownloads";
 import { ProviderLogo } from "../components/ProviderLogo";
 import { REPOSITORY_URL } from "../data/github";
@@ -20,7 +21,7 @@ const providers = [
 ];
 const roleModels = [["claude", "Claude"], ["deepseek", "DeepSeek V4.1 Flash"], ["openai", "OpenAI"]];
 const roleNotes = ["Anthropic", "OpenCode Go", "OpenAI"];
-const comparisonLogos = ["claude", "openai", "opencode"];
+const comparisonLogos = [undefined, "claude", "openai", "opencode"];
 const phaseIcons = [ClipboardList, GitBranch, ShieldCheck];
 const shots = [
   { file: "chorux-ultracode.png", width: 1400, height: 900 },
@@ -55,7 +56,7 @@ export function Home() {
             <p className="hero-intro">{t.intro}</p>
             <div className="hero-actions">
               <a className="btn product-install" href={windowsUrl}><Download size={16} aria-hidden="true"/>{t.download}</a>
-              <a className="btn product-source" href="#workflow">{t.showWorkflow}<ArrowDown size={15} aria-hidden="true"/></a>
+              <a className="btn product-source" href="#commands">{t.capabilities}<ArrowDown size={15} aria-hidden="true"/></a>
             </div>
             <div className="hero-platforms">
               <Link to={href("/docs/install#desktop")}>{t.mac}<ArrowUpRight size={13} aria-hidden="true"/></Link>
@@ -108,8 +109,15 @@ export function Home() {
             );
           })}
         </ol>
-        <Link className="product-feature-link section-link" to={href("/ultracode")}>{t.ultracode}<ArrowRight size={15} aria-hidden="true"/></Link>
+        <div className="section-link tool-reference-links">
+          <Link className="product-feature-link" to={href("/ultracode")}>{t.ultracode}<ArrowRight size={15} aria-hidden="true"/></Link>
+          <a className="product-feature-link" href="#commands">{t.jumpCommands}<ArrowDown size={14} aria-hidden="true"/></a>
+          <a className="product-feature-link" href="#tools">{t.jumpTools}<ArrowDown size={14} aria-hidden="true"/></a>
+        </div>
       </section>
+
+      <WorkflowCommands />
+      <AgentToolbox />
 
       <section className="routing-background">
         <div className="wrap feature-split routing-feature">
@@ -148,14 +156,14 @@ export function Home() {
         </div>
       </section>
 
-      <section className="comparison-section">
+      <section className="comparison-section" id="lineage">
         <div className="wrap landing-section">
-          <header className="landing-heading"><h2>{t.compare}</h2></header>
+          <header className="landing-heading"><h2>{t.compare}</h2><p>{t.compareIntro}</p></header>
           <div className="comparison-grid">
             {t.comparison.map(([name, familiar, chorux], index) => (
               <article key={name}>
                 <div className="comparison-peer">
-                  <h3><ProviderLogo id={comparisonLogos[index]} size={21}/>{name}</h3>
+                  <h3>{comparisonLogos[index] ? <ProviderLogo id={comparisonLogos[index]} size={21}/> : <Cpu size={21} aria-hidden="true"/>}{name}</h3>
                   <p>{familiar}</p>
                   <a href={comparisonDocs[index]} className="comparison-doc">{t.docs}<ArrowUpRight size={13} aria-hidden="true"/></a>
                 </div>

@@ -49,6 +49,8 @@ export const DOCS_ZH: DocPage[] = [
     blocks: [
       { t: "h2", id: "registry", text: "工具调用" },
       { t: "p", text: "代理可以读取与修改允许范围内的文件、搜索项目、运行命令和记录检查结果。工具调用受当前会话的权限设置约束。" },
+      { t: "h2", id: "project-tools", text: "项目工具" },
+      { t: "p", text: "RepoMap 查找入口和文件关系，已连接的语言服务器提供定义和诊断。Browser 可检查页面并截图，可用 /doctor browser 检查浏览器是否可用。ToolSearch 按需加载内置工具和 MCP 工具的定义。" },
       { t: "h2", id: "skills", text: "技能与插件" },
       { t: "p", text: "可通过聊天命令或设置管理技能和插件。技能可以包含 `SKILL.md`、示例和辅助文件。安装后可在应用中调用技能，无需重启整个应用。" },
     ],
@@ -78,7 +80,11 @@ export const DOCS_ZH: DocPage[] = [
     slug: "goals", group: "Workflows", title: "目标与任务计划", description: "保存完成条件并查看每个步骤的进度。",
     blocks: [
       { t: "h2", id: "goal", text: "定义完成条件" },
-      { t: "p", text: "说明任务成果和验收条件。复杂任务可用计划记录步骤、检查与阻塞。画布和聊天会展示可用的完成证据。" },
+      { t: "p", text: "用 /goal 指定任务成果、验证命令和最大轮数。命令通过后由独立评估者判断是否达成。使用 /goal pause、/goal resume 或 /goal stop 管理目标。" },
+      { t: "h2", id: "periodic", text: "在对话中重复检查" },
+      { t: "p", text: "本地引擎运行时，/loop 可按 15 秒到 1 小时的间隔运行同一任务 1 到 10 次。如果对话正忙，检查会推迟。" },
+      { t: "code", lang: "text", lines: ["/loop 5m --runs 3 检查本地构建是否结束", "/loop status", "/loop stop"] },
+      { t: "p", text: "/ship 审查本地 Git 改动、尝试修复阻塞问题并重新检查。/verify 验证项目行为。/recipe 列出 QA、迁移、审查和发布准备流程。" },
     ],
   },
   {

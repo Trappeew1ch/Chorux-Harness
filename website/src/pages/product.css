@@ -248,6 +248,80 @@
 .comparison-grid .comparison-result { display: flex; align-items: flex-start; gap: 11px; margin-top: 0; color: var(--product-white); }
 .comparison-result svg { margin-top: 4px; color: var(--product-signal); flex: none; }
 
+.commands-section {
+  padding-block: clamp(42px, 6vw, 84px);
+  background: radial-gradient(ellipse 90% 80% at 28% 36%, #1a271d, #111713 68%, var(--product-bg) 100%);
+}
+.commands-section h2 { max-width: 19ch; }
+.command-examples {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(16px, 2.6vw, 33px);
+  margin-top: var(--product-gap);
+}
+.command-examples article {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 14px;
+  padding: clamp(20px, 3.2vw, 40px);
+  border: 1px solid #415243;
+  border-radius: 14px;
+  background: linear-gradient(144deg, #253327, #171e19 68%);
+}
+.command-examples h3 { font-size: clamp(1.35rem, 2.4vw, 1.8rem); line-height: 1.21; font-weight: 620; }
+.command-examples article > p { flex: 1; }
+.command-examples .code { margin: 5px 0 0; border-color: #405241; background: #111813; }
+.command-examples .code-head { color: var(--product-signal); background: #18241a; border-color: #344536; }
+.command-examples .code-copy { color: var(--product-text); font-size: 12px; }
+.command-examples .code pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; color: var(--product-white); }
+.workflow-directory, .tool-directory { padding: 0; list-style: none; }
+.workflow-directory {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(18px, 3vw, 38px);
+  margin: var(--product-gap) 0 0;
+}
+.workflow-directory > li { padding-block: 16px 0; border-top: 1px solid var(--product-edge); }
+.workflow-directory > li > code { color: var(--product-signal); font-size: 13px; font-weight: 600; }
+.workflow-directory h3, .tool-directory h3 { margin: 6px 0 7px; font-size: 1.16rem; font-weight: 620; line-height: 1.28; }
+.workflow-directory p, .tool-directory p { font-size: 14px; line-height: 1.6; }
+
+.tool-search {
+  display: flex;
+  align-items: center;
+  gap: clamp(10px, 2vw, 24px);
+  margin: var(--product-gap) 0 12px;
+  color: var(--product-signal);
+}
+.tool-search > span:not(.tool-search-line) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--product-edge);
+  background: var(--product-surface);
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 570;
+}
+.tool-search-line { flex: 1; height: 1px; background: linear-gradient(90deg, #4b674d, #86a275, #4b674d); }
+.tool-directory { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--product-gap); margin: 0; }
+.tool-directory > li {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  align-content: start;
+  gap: clamp(10px, 1.8vw, 20px);
+  padding: clamp(20px, 3vw, 36px) 0;
+  border-bottom: 1px solid var(--product-edge);
+}
+.tool-icon { margin-top: 4px; color: var(--product-signal); }
+.tool-directory h3 { margin-top: 0; }
+.tool-names { display: flex; flex-wrap: wrap; gap: 5px 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+.tool-names li { padding: 2px 7px; font-size: 11px; line-height: 1.55; border: 1px solid var(--product-edge); border-radius: 5px; color: var(--product-text); }
+.tool-reference-links { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+.tools-section > .tool-reference-links { margin-top: 23px; }
+
 /* Benchmark panels use spacing from the same grid, including the method link. */
 .product-home .memory-feature { margin-bottom: calc(-.35 * var(--product-space)); }
 .product-benchmarks {
@@ -337,6 +411,11 @@
   .hero-proof span, .hero-proof small { font-size: 11px; line-height: 1.38; }
   .hero-proof strong { letter-spacing: -.035em; }
 
+  .command-examples, .tool-directory { grid-template-columns: 1fr; }
+  .workflow-directory { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tool-search > span:not(.tool-search-line) { font-size: 11px; padding-inline: 8px; }
+  .tool-search svg { width: 14px; height: 14px; }
+
   .landing-phases { grid-template-columns: 1fr; --phase-gap: 24px; }
   .landing-phases li { display: grid; grid-template-columns: var(--phase-size) 1fr; gap: 5px 15px; }
   .phase-marker { grid-row: span 2; margin: 0; }
@@ -356,6 +435,9 @@
   .chart-grid { inset-inline-start: 42px; }
   .chart-columns { gap: 4px; padding-inline: 1px; }
   .chart-column strong { font-size: 11px; }
+}
+@media (max-width: 360px) {
+  .workflow-directory { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
   .product-home .demo-switch button, .product-home .btn { transition: none; }
