@@ -1,174 +1,180 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowDown, ArrowRight, ArrowUpRight, Check, ClipboardList, Columns2, GitBranch, Layers, PanelTop, Route, ShieldCheck } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUpRight, Check, ClipboardList, Code2, Download, GitBranch, ShieldCheck } from "lucide-react";
 import { BenchmarkSection, MemoryChart } from "../components/BenchmarkSection";
 import { ContributeSection } from "../components/ContributeSection";
+import { useInstallerRelease } from "../components/ReleaseDownloads";
 import { ProviderLogo } from "../components/ProviderLogo";
 import { REPOSITORY_URL } from "../data/github";
+import { comparisonDocs, landing } from "../data/landing";
 import { useI18n } from "../i18n/I18n";
+import { HTML_LANGUAGE } from "../i18n/locale";
+import memory from "../data/measurements/desktop-memory.json";
+import chat from "../data/measurements/chat-switch.json";
+import invoice from "../data/measurements/chorux-go-invoice.json";
 import "./product.css";
 
 const providers = [
   ["claude", "Claude"], ["openai", "OpenAI"], ["gemini", "Gemini"],
   ["deepseek", "DeepSeek"], ["opencode", "OpenCode Go"], ["ollama", "Ollama"],
 ];
+const roleModels = [["claude", "Claude"], ["deepseek", "DeepSeek V4.1 Flash"], ["openai", "OpenAI"]];
+const roleNotes = ["Anthropic", "OpenCode Go", "OpenAI"];
+const phaseIcons = [ClipboardList, GitBranch, ShieldCheck];
+const shots = [
+  { file: "chorux-ultracode.png", width: 1400, height: 900 },
+  { file: "chorux-workspace.png", width: 1360, height: 890 },
+];
 
-const COPY = {
-  ru: {
-    title: "От задачи до", titleEnd: "проверенного кода.",
-    sub: "Chorux — десктопный харнес со своим движком. Он ведёт план, распределяет работу между моделями и показывает, чем проверена каждая правка.",
-    install: "Установить Chorux", source: "Смотреть исходники", benchmarks: "Перейти к замерам",
-    heroAlt: "Чат Chorux с открытым исходником в Canvas",
-    proofLabel: "Интерфейс Chorux · тестовый проект",
-    models: "Твои модели. Один рабочий процесс.",
-    modelNote: "Подключай привычного провайдера или локальный Ollama. Набор моделей и инструментов зависит от подключения.",
-    swarm: "Ultracode", swarmTitle: "Большая задача. Независимая проверка.",
-    swarmText: "Ultracode разбивает задачу на части, запускает агентов параллельно и передаёт результат отдельному проверяющему. Изменения в рабочих ветках можно посмотреть до объединения.",
-    swarmAlt: "Экран Ultracode с несколькими агентами и отдельным проверяющим",
-    swarmLink: "Как работает Ultracode", standalone: "Изоляция в worktrees", checks: "Отдельный проверяющий",
-    routing: "Маршрутизация", routingTitle: "Модель под каждую роль.",
-    routingText: "Укажи модели для планирования, реализации и проверки. В чате видно, какая модель взяла конкретный этап и с каким уровнем рассуждений.",
-    roles: ["Архитектор", "Исполнитель", "Проверяющий"], roleNotes: ["Составляет план", "Пишет и проверяет код", "Проверяет итоговый diff"],
-    light: "Рантайм", lightTitle: "Лёгкий рантайм на Bun.",
-    lightText: "Bun запускает агентный движок отдельным процессом, а Tauri использует системный WebKit. Замерили физическую память окна и рантайма по отдельности на Apple M5.",
-    evidence: "Рабочее пространство", evidenceTitle: "План, diff и превью рядом с чатом.",
-    evidenceText: "Открывай файлы, документы, терминал и результаты проверок в Canvas. После правки прежняя проверка помечается устаревшей. Изменения можно вернуть к контрольной точке.",
-    evidenceLink: "Проверки и контрольные точки", workspaceTools: ["План задач", "Проверки", "Diff", "Превью"],
-  },
-  en: {
-    title: "From prompt to", titleEnd: "verified code.",
-    sub: "Chorux is a desktop coding harness with its own engine. It tracks the plan, routes work across models, and shows the checks behind each change.",
-    install: "Install Chorux", source: "View source", benchmarks: "See benchmarks",
-    heroAlt: "Chorux chat with a source file open in Canvas",
-    proofLabel: "Chorux workspace · test project",
-    models: "Your models. One workflow.",
-    modelNote: "Connect your preferred provider or run a model locally through Ollama. Available models and tools depend on the connection.",
-    swarm: "Ultracode", swarmTitle: "Parallel work. Independent review.",
-    swarmText: "Ultracode splits a task, runs agents in parallel, and hands the result to a separate verifier. Review worktree changes before integration.",
-    swarmAlt: "Ultracode panel showing multiple workers and their verifier",
-    swarmLink: "How Ultracode works", standalone: "Isolated worktrees", checks: "Separate verifier",
-    routing: "Model routing", routingTitle: "Choose a model for each role.",
-    routingText: "Set the models for planning, implementation, and review. The chat shows which model handled each stage and which reasoning level it used.",
-    roles: ["Architect", "Worker", "Verifier"], roleNotes: ["Plans the change", "Implements and tests", "Reviews the final diff"],
-    light: "Runtime", lightTitle: "A lightweight desktop runtime.",
-    lightText: "Bun runs the agent engine in its own process and Tauri uses the system WebKit. We measured the window and the runtime separately on an Apple M5.",
-    evidence: "Workspace", evidenceTitle: "Plans, diffs, and preview beside the chat.",
-    evidenceText: "Open files, documents, the terminal, and check output in Canvas. A new edit marks earlier evidence as stale. Use checkpoints to restore tracked changes.",
-    evidenceLink: "Checks and checkpoints", workspaceTools: ["Task plan", "Checks", "Diff", "Preview"],
-  },
-  zh: {
-    title: "从任务描述到", titleEnd: "可验证的代码。",
-    sub: "Chorux 是自带执行引擎的桌面编程框架。它追踪计划、按角色分配模型，并展示每项改动的验证结果。",
-    install: "安装 Chorux", source: "查看源码", benchmarks: "查看基准测试",
-    heroAlt: "在 Chorux 聊天旁的 Canvas 中打开源文件",
-    proofLabel: "Chorux 工作台 · 测试项目",
-    models: "你的模型，同一套工作流程。",
-    modelNote: "连接常用的服务商或使用本地 Ollama。可用模型和工具取决于连接。",
-    swarm: "Ultracode", swarmTitle: "并行执行，独立验证。",
-    swarmText: "Ultracode 拆分任务，并行运行智能体，并交由独立验证者审查结果。合并前可以查看各工作树的变更。",
-    swarmAlt: "Ultracode 面板展示多个工作智能体及独立验证者",
-    swarmLink: "了解 Ultracode", standalone: "独立工作树", checks: "独立验证者",
-    routing: "模型路由", routingTitle: "为每个角色选择模型。",
-    routingText: "为规划、实现和审查指定模型。聊天中可查看各阶段实际使用的模型及推理级别。",
-    roles: ["规划", "实现", "验证"], roleNotes: ["制定变更计划", "编写并测试代码", "审查最终差异"],
-    light: "运行时", lightTitle: "轻量的桌面运行时。",
-    lightText: "Bun 独立运行智能体引擎，Tauri 使用系统 WebKit。我们在 Apple M5 上分别测量了窗口与运行时的物理内存。",
-    evidence: "工作台", evidenceTitle: "在聊天旁查看计划、差异和预览。",
-    evidenceText: "在 Canvas 中打开文件、文档、终端和检查结果。编辑后，先前的验证结果会标记为过期。可以通过检查点恢复已跟踪的变更。",
-    evidenceLink: "检查与检查点", workspaceTools: ["任务计划", "检查", "差异", "预览"],
-  },
-};
-
-const roleIcons = [Layers, GitBranch, ShieldCheck];
-const workspaceIcons = [ClipboardList, ShieldCheck, Columns2, PanelTop];
+const initialWindowsUrl = `${REPOSITORY_URL}/releases/download/windows-preview-0.1.1/Chorux_0.1.1_x64-setup.exe`;
 
 export function Home() {
   const { lang, href } = useI18n();
-  const t = COPY[lang];
-  const base = import.meta.env.BASE_URL;
+  const t = landing[lang];
+  const release = useInstallerRelease("windows");
+  const windowsUrl = release?.assets.find(({ id }) => id === "windows")?.url ?? initialWindowsUrl;
+  const [active, setActive] = useState(0);
+  const shot = shots[active];
+  const shotUrl = import.meta.env.BASE_URL + shot.file;
+  const number = new Intl.NumberFormat(HTML_LANGUAGE[lang], { maximumFractionDigits: 1 });
+  const metricValues = [
+    `${number.format(memory.samples.find(({ id }) => id === "desktop")!.mib)} MiB`,
+    `${number.format(chat.metrics.find(({ metric }) => metric === "chat_first_content_cached")!.p50Ms)} ${t.milliseconds}`,
+    `${invoice.results.filter(({ outcome }) => outcome === "pass").length}/${invoice.results.length}`,
+  ];
+  const metricLinks = ["#runtime", "#benchmarks", "#benchmarks"];
+
   return (
     <div className="product-home">
       <section className="product-hero">
-        <div className="wrap product-hero-content">
-          <div className="product-intro">
-            <h1>{t.title}<br/>{t.titleEnd}</h1>
-            <div className="product-actions">
-              <p>{t.sub}</p>
-              <div>
-                <Link className="btn product-install" to={href("/docs/install")}>{t.install}<ArrowRight size={16}/></Link>
-                <a className="btn product-source" href={REPOSITORY_URL}>{t.source}<ArrowUpRight size={15}/></a>
-              </div>
-              <Link className="product-metrics-link" to={href("/#benchmarks")}>{t.benchmarks}<ArrowDown size={14}/></Link>
+        <div className="wrap hero-layout">
+          <div className="hero-copy">
+            <p className="hero-category"><Code2 size={16} aria-hidden="true"/>{t.category}</p>
+            <h1>{t.title[0]}<span>{t.title[1]}</span></h1>
+            <p className="hero-intro">{t.intro}</p>
+            <div className="hero-actions">
+              <a className="btn product-install" href={windowsUrl}><Download size={16} aria-hidden="true"/>{t.download}</a>
+              <a className="btn product-source" href="#workflow">{t.showWorkflow}<ArrowDown size={15} aria-hidden="true"/></a>
+            </div>
+            <div className="hero-platforms">
+              <Link to={href("/docs/install#desktop")}>{t.mac}<ArrowUpRight size={13} aria-hidden="true"/></Link>
+              <a href={REPOSITORY_URL}>{t.source}<ArrowUpRight size={13} aria-hidden="true"/></a>
             </div>
           </div>
+
+          <figure className="hero-demo">
+            <div className="demo-chrome">
+              <div role="group" aria-label={t.walkthroughLabel} className="demo-switch">
+                {t.tabs.map((label, index) => (
+                  <button type="button" aria-pressed={active === index} key={label} onClick={() => setActive(index)}>{label}</button>
+                ))}
+              </div>
+              <a href={shotUrl} target="_blank" rel="noreferrer" title={t.screenshotOpen} aria-label={t.screenshotOpen}>
+                <ArrowUpRight size={17} aria-hidden="true"/>
+              </a>
+            </div>
+            <img src={shotUrl} width={shot.width} height={shot.height} fetchPriority="high" alt={t.screenshotAlt[active]}/>
+            <figcaption>{t.screenshotLabel}</figcaption>
+          </figure>
         </div>
-        <figure className="wrap product-shot hero-shot">
-          <div className="shot-frame"><img src={base + "chorux-workspace.png"} width="1360" height="890" alt={t.heroAlt} fetchPriority="high"/></div>
-          <figcaption>{t.proofLabel}</figcaption>
-        </figure>
+
+        <div className="wrap hero-proof" aria-label={t.proofTitle}>
+          {metricValues.map((value, index) => (
+            <a key={t.proof[index]} href={metricLinks[index]}>
+              <strong>{value}</strong>
+              <span>{t.proof[index]}</span>
+              <small>{t.proofDetails[index]}</small>
+              <ArrowUpRight size={14} aria-hidden="true"/>
+            </a>
+          ))}
+        </div>
       </section>
 
-      <section className="product-compatibility">
-        <div className="wrap">
-          <div><h2>{t.models}</h2><p>{t.modelNote}</p></div>
-          <ul>{providers.map(([id, name]) => <li key={id}><ProviderLogo id={id} size={23}/><span>{name}</span></li>)}</ul>
-        </div>
-      </section>
-
-      <section className="wrap feature-split swarm-feature" aria-labelledby="swarm-heading">
-        <div className="feature-copy">
-          <div className="feature-name"><Layers size={18}/>{t.swarm}</div>
-          <h2 id="swarm-heading">{t.swarmTitle}</h2>
-          <p>{t.swarmText}</p>
-          <div className="feature-points"><span><Check size={14}/>{t.standalone}</span><span><Check size={14}/>{t.checks}</span></div>
-          <Link className="product-feature-link" to={href("/ultracode")}>{t.swarmLink}<ArrowUpRight size={15}/></Link>
-        </div>
-        <figure className="product-shot feature-shot">
-          <div className="shot-frame"><img src={base + "chorux-ultracode.png"} width="1400" height="900" alt={t.swarmAlt} loading="lazy"/></div>
-          <figcaption>{t.proofLabel}</figcaption>
-        </figure>
+      <section id="workflow" className="wrap landing-section">
+        <header className="landing-heading">
+          <h2>{t.workflow}</h2>
+          <p>{t.workflowIntro}</p>
+        </header>
+        <ol className="landing-phases">
+          {t.phases.map(([title, text], index) => {
+            const Icon = phaseIcons[index];
+            return <li key={title}><Icon size={21} aria-hidden="true"/><h3>{title}</h3><p>{text}</p></li>;
+          })}
+        </ol>
+        <Link className="product-feature-link section-link" to={href("/ultracode")}>{t.ultracode}<ArrowRight size={15} aria-hidden="true"/></Link>
       </section>
 
       <section className="routing-background">
-        <div className="wrap feature-split">
+        <div className="wrap feature-split routing-feature">
           <div className="feature-copy">
-            <div className="feature-name"><Route size={18}/>{t.routing}</div>
-            <h2>{t.routingTitle}</h2>
-            <p>{t.routingText}</p>
-            <Link className="product-feature-link" to={href("/providers")}>{t.models}<ArrowUpRight size={15}/></Link>
+            <h2>{t.routing}</h2>
+            <p>{t.routingIntro}</p>
+            <Link className="product-feature-link" to={href("/providers")}>{t.providerLink}<ArrowRight size={15} aria-hidden="true"/></Link>
           </div>
-          <ol className="routing-roles">
-            {t.roles.map((role, i) => {
-              const Icon = roleIcons[i];
-              return <li key={role}><div className="role-icon"><Icon size={21}/></div><div><strong>{role}</strong><span>{t.roleNotes[i]}</span></div></li>;
-            })}
-          </ol>
+          <div className="routing-example">
+            <p>{t.example}</p>
+            <ol>{roleModels.map(([id, model], index) => (
+              <li key={id}>
+                <span className="route-role">{t.roles[index]}</span>
+                <ProviderLogo id={id} size={21}/>
+                <span><strong>{model}</strong><small>{roleNotes[index]}</small></span>
+              </li>
+            ))}</ol>
+          </div>
+          <ul className="provider-strip" aria-label={t.providers}>
+            {providers.map(([id, name]) => <li key={id}><ProviderLogo id={id} size={20}/>{name}</li>)}
+          </ul>
         </div>
       </section>
 
-      <section className="wrap feature-split memory-feature">
+      <section className="wrap feature-split canvas-feature">
+        <figure className="product-shot">
+          <div className="shot-frame">
+            <img src={import.meta.env.BASE_URL + shots[1].file} width={shots[1].width} height={shots[1].height} loading="lazy" alt={t.screenshotAlt[1]}/>
+          </div>
+          <figcaption>{t.screenshotLabel}</figcaption>
+        </figure>
         <div className="feature-copy">
-          <div className="feature-name">{t.light}</div>
-          <h2>{t.lightTitle}</h2>
-          <p>{t.lightText}</p>
+          <h2>{t.canvas}</h2>
+          <p>{t.canvasIntro}</p>
+          <Link className="product-feature-link" to={href("/docs/checkpoints")}>{t.canvasLink}<ArrowRight size={15} aria-hidden="true"/></Link>
         </div>
+      </section>
+
+      <section className="comparison-section">
+        <div className="wrap landing-section">
+          <header className="landing-heading"><h2>{t.compare}</h2></header>
+          <div className="comparison-grid">
+            {t.comparison.map(([name, familiar, chorux], index) => (
+              <article key={name}>
+                <h3>{name}</h3>
+                <p>{familiar}</p>
+                <a href={comparisonDocs[index]} className="comparison-doc">{t.docs}<ArrowUpRight size={13} aria-hidden="true"/></a>
+                <p className="comparison-result"><Check size={17} aria-hidden="true"/><span>{chorux}</span></p>
+              </article>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section id="runtime" className="wrap feature-split memory-feature">
+        <div className="feature-copy"><h2>{t.runtime}</h2><p>{t.runtimeIntro}</p></div>
         <MemoryChart/>
       </section>
-
       <BenchmarkSection />
 
-      <section className="wrap feature-split evidence-feature">
-        <div className="feature-copy">
-          <div className="feature-name">{t.evidence}</div>
-          <h2>{t.evidenceTitle}</h2>
-          <p>{t.evidenceText}</p>
-          <Link className="product-feature-link" to={href("/docs/checkpoints")}>{t.evidenceLink}<ArrowUpRight size={15}/></Link>
+      <section className="wrap landing-section install-section">
+        <div className="install-card">
+          <div><h2>{t.installTitle}</h2><p>{t.installIntro}</p></div>
+          <div className="install-options">
+            <div><a className="btn product-install" href={windowsUrl}><Download size={16} aria-hidden="true"/>{t.download}</a><small>{t.windowsNote}</small></div>
+            <div><Link className="btn product-source" to={href("/docs/install#desktop")}>{t.mac}<ArrowUpRight size={15} aria-hidden="true"/></Link><small>{t.macNote}</small></div>
+          </div>
         </div>
-        <ul className="workspace-tools">
-          {t.workspaceTools.map((tool, index) => {
-            const Icon = workspaceIcons[index];
-            return <li key={tool}><Icon size={22}/>{tool}</li>;
-          })}
-        </ul>
+        <div className="landing-faq">
+          <h2>{t.faq}</h2>
+          <div>{t.questions.map(([question, answer]) => <details key={question}><summary>{question}</summary><p>{answer}</p></details>)}</div>
+        </div>
       </section>
       <ContributeSection />
     </div>

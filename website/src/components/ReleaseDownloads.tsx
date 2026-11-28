@@ -19,7 +19,7 @@ type Installer = typeof installers[number] & { url: string };
 type Release = { tag: string; preview: boolean; assets: Installer[] };
 type GitHubRelease = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: { name?: string; state?: string }[] };
 
-function findRelease(releases: GitHubRelease[]): Release | undefined {
+function findRelease(releases: GitHubRelease[], installerId?: string): Release | undefined {
   for (const item of releases) {
     const tag = item.tag_name;
     if (item.draft || !tag || !/^[A-Za-z0-9.-]+$/.test(tag) || !Array.isArray(item.assets)) continue;
@@ -29,13 +29,13 @@ function findRelease(releases: GitHubRelease[]): Release | undefined {
       if (!file?.name) return [];
       return [{ ...installer, url: `${releasesUrl}/download/${tag}/${encodeURIComponent(file.name)}` }];
     });
-    if (assets.length) return { tag, preview: Boolean(item.prerelease), assets };
+    if (assets.length && (!installerId || assets.some(({ id }) => id === installerId))) {
+      return { tag, preview: Boolean(item.prerelease), assets };
+    }
   }
 }
 
-export function ReleaseDownloads() {
-  const { lang } = useI18n();
-  const text = copy[lang];
+export function useInstallerRelease(installerId?: string) {
   const [release, setRelease] = useState<Release>();
   useEffect(() => {
     const controller = new AbortController();
@@ -46,7 +46,7 @@ export function ReleaseDownloads() {
     }).then(async (response) => {
       if (!response.ok) return;
       const data: unknown = await response.json();
-      if (Array.isArray(data) && !controller.signal.aborted) setRelease(findRelease(data));
+      if (Array.isArray(data) && !controller.signal.aborted) setRelease(findRelease(data, installerId));
     }).catch(() => {
       // The Releases link is available independently of the API.
     }).finally(() => clearTimeout(timeout));
@@ -54,8 +54,14 @@ export function ReleaseDownloads() {
       clearTimeout(timeout);
       controller.abort();
     };
-  }, []);
+  }, [installerId]);
+  return release;
+}
 
+export function ReleaseDownloads() {
+  const { lang } = useI18n();
+  const text = copy[lang];
+  const release = useInstallerRelease();
   return (
     <section className="release-downloads" aria-labelledby="download">
       <h2 id="download">{text.heading}</h2>
