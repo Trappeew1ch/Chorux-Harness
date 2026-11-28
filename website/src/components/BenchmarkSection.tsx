@@ -120,7 +120,7 @@ export function BenchmarkSection() {
   });
   return (
     <section className="product-benchmarks" id="benchmarks">
-      <div className="wrap">
+      <div className="wrap benchmark-layout">
         <header className="benchmark-heading"><h2>{t.title}</h2><p>{t.intro}</p></header>
         <article className="chart-panel task-benchmark">
           <div className="task-benchmark-head">

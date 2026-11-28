@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowDown, ArrowRight, ArrowUpRight, Check, ClipboardList, Code2, Download, GitBranch, ShieldCheck } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUpRight, Check, ClipboardList, Download, GitBranch, ShieldCheck } from "lucide-react";
 import { BenchmarkSection, MemoryChart } from "../components/BenchmarkSection";
 import { ContributeSection } from "../components/ContributeSection";
 import { useInstallerRelease } from "../components/ReleaseDownloads";
@@ -20,6 +20,7 @@ const providers = [
 ];
 const roleModels = [["claude", "Claude"], ["deepseek", "DeepSeek V4.1 Flash"], ["openai", "OpenAI"]];
 const roleNotes = ["Anthropic", "OpenCode Go", "OpenAI"];
+const comparisonLogos = ["claude", "openai", "opencode"];
 const phaseIcons = [ClipboardList, GitBranch, ShieldCheck];
 const shots = [
   { file: "chorux-ultracode.png", width: 1400, height: 900 },
@@ -49,8 +50,8 @@ export function Home() {
       <section className="product-hero">
         <div className="wrap hero-layout">
           <div className="hero-copy">
-            <p className="hero-category"><Code2 size={16} aria-hidden="true"/>{t.category}</p>
-            <h1>{t.title[0]}<span>{t.title[1]}</span></h1>
+            <p className="hero-category">{t.category}</p>
+            <h1>{t.title[0]}{" "}<span>{t.title[1]}</span></h1>
             <p className="hero-intro">{t.intro}</p>
             <div className="hero-actions">
               <a className="btn product-install" href={windowsUrl}><Download size={16} aria-hidden="true"/>{t.download}</a>
@@ -78,7 +79,7 @@ export function Home() {
           </figure>
         </div>
 
-        <div className="wrap hero-proof" aria-label={t.proofTitle}>
+        <div className="wrap hero-proof" role="group" aria-label={t.proofTitle}>
           {metricValues.map((value, index) => (
             <a key={t.proof[index]} href={metricLinks[index]}>
               <strong>{value}</strong>
@@ -98,7 +99,13 @@ export function Home() {
         <ol className="landing-phases">
           {t.phases.map(([title, text], index) => {
             const Icon = phaseIcons[index];
-            return <li key={title}><Icon size={21} aria-hidden="true"/><h3>{title}</h3><p>{text}</p></li>;
+            return (
+              <li key={title}>
+                <div className="phase-marker"><Icon size={21} aria-hidden="true"/></div>
+                <h3>{title}</h3>
+                <p>{text}</p>
+              </li>
+            );
           })}
         </ol>
         <Link className="product-feature-link section-link" to={href("/ultracode")}>{t.ultracode}<ArrowRight size={15} aria-hidden="true"/></Link>
@@ -147,9 +154,11 @@ export function Home() {
           <div className="comparison-grid">
             {t.comparison.map(([name, familiar, chorux], index) => (
               <article key={name}>
-                <h3>{name}</h3>
-                <p>{familiar}</p>
-                <a href={comparisonDocs[index]} className="comparison-doc">{t.docs}<ArrowUpRight size={13} aria-hidden="true"/></a>
+                <div className="comparison-peer">
+                  <h3><ProviderLogo id={comparisonLogos[index]} size={21}/>{name}</h3>
+                  <p>{familiar}</p>
+                  <a href={comparisonDocs[index]} className="comparison-doc">{t.docs}<ArrowUpRight size={13} aria-hidden="true"/></a>
+                </div>
                 <p className="comparison-result"><Check size={17} aria-hidden="true"/><span>{chorux}</span></p>
               </article>
             ))}
