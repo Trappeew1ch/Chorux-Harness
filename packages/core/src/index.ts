@@ -271,6 +271,7 @@ export type SwarmWorkerState = "queued" | "running" | "done" | "failed" | "cance
 export interface SwarmWorkerInfo {
   id: string;
   runId: string;
+  sessionId?: string;
   role: string;
   label: string;
   state: SwarmWorkerState;

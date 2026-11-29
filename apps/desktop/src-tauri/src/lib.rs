@@ -9,6 +9,34 @@ mod local_runtime;
 
 struct ServerProcess(Mutex<Option<Child>>);
 
+#[tauri::command]
+async fn open_github_link(href: String) -> Result<(), String> {
+    let url = tauri::Url::parse(&href).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.host_str(), Some("github.com" | "www.github.com" | "gist.github.com"))
+    {
+        return Err("Expected a GitHub URL".into());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let mut command = Command::new("/usr/bin/open");
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut command = Command::new("rundll32.exe");
+            command.arg("url.dll,FileProtocolHandler");
+            command
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut command = Command::new("xdg-open");
+
+        let status = command.arg(url.as_str()).status().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err(format!("Could not open GitHub: {status}")) }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn server_up() -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], 4317).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
@@ -93,6 +121,7 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![open_github_link])
         .manage(ServerProcess(Mutex::new(None)))
         .setup(|app| {
             let handle = app.handle().clone();

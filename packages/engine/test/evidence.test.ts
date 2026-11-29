@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { captureEvidenceBasis, directCheck } from "../src/evidence";
+import { captureEvidenceBasis, directCheck, filteredCheck } from "../src/evidence";
 
 let dir = "";
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "chorux-evidence-")); });
@@ -46,9 +46,20 @@ test("distinguishes a Git tree and ignores private runtime files", async () => {
 test("accepts direct foreground checks and rejects shell lists and dry runs", () => {
   expect(directCheck({ command: "bun run typecheck" })?.label).toBe("typecheck");
   expect(directCheck({ command: "go test ./..." })?.label).toBe("test");
+  expect(directCheck({ command: "node --test example.test.js" })?.label).toBe("test");
+  expect(directCheck({ command: "node --test example.test.js || true" })).toBeUndefined();
   expect(directCheck({ command: "bun test || true" })).toBeUndefined();
   expect(directCheck({ command: "bun\ntest x" })).toBeUndefined();
   expect(directCheck({ command: "make test -kn" })).toBeUndefined();
   expect(directCheck({ command: "cargo test --no-run" })).toBeUndefined();
   expect(directCheck({ command: "bun test", run_in_background: true })).toBeUndefined();
+});
+
+test("recognizes a check with only a tail output filter", () => {
+  const check = directCheck({ command: "node --test example.test.js" });
+  expect(filteredCheck({ command: "node --test example.test.js 2>&1 | tail -20" })).toEqual(check);
+  expect(filteredCheck({ command: "node --test example.test.js | tail -n 20" })).toEqual(check);
+  expect(filteredCheck({ command: "node --test example.test.js | tail -20; echo done" })).toBeUndefined();
+  expect(filteredCheck({ command: "node --test example.test.js | tail -20 > result.log" })).toBeUndefined();
+  expect(filteredCheck({ command: "node --test example.test.js | tail -20", run_in_background: true })).toBeUndefined();
 });

@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Check, Copy, Hash } from "lucide-react";
 import { ArtifactLink, isArtifactPath, splitNamedFiles } from "./ArtifactLink";
 import { normalizeSyntaxLanguage, renderHighlightedLine } from "./syntax";
@@ -24,6 +25,16 @@ function linkProps(href: string, onLink?: (href: string) => void) {
   };
 }
 
+function isGitHubLink(href: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(href);
+    return (protocol === "https:" || protocol === "http:")
+      && (hostname === "github.com" || hostname === "www.github.com" || hostname === "gist.github.com");
+  } catch {
+    return false;
+  }
+}
+
 function inline(
   text: string,
   keyPrefix: string,
@@ -35,12 +46,32 @@ function inline(
   const fileLink = (path: string, key: string, label?: string) => (
     <ArtifactLink key={key} path={path} label={label ?? path} onOpen={openFile!} />
   );
+  const renderLink = (href: string, key: string, label?: ReactNode) => {
+    if (isGitHubLink(href)) {
+      return (
+        <a key={key} className="md-github-link" href={href} target="_blank" rel="noreferrer" title={href}
+          onClick={(event) => {
+            if (!isTauri()) return;
+            event.preventDefault();
+            void invoke("open_github_link", { href }).catch(console.error);
+          }}
+        >
+          <span className="md-github-icon" aria-hidden="true" />
+          {label ?? href}
+        </a>
+      );
+    }
+    if (linkFiles && openFile && isArtifactPath(href)) {
+      return fileLink(href, key, typeof label === "string" ? label : undefined);
+    }
+    return <a key={key} {...linkProps(href, onLink)}>{label ?? href}</a>;
+  };
   const linkedText = (value: string, key: string) =>
     linkFiles && openFile
       ? splitNamedFiles(value).map((part, index) => (part.path ? fileLink(part.path, `${key}-${index}`) : part.text))
       : value;
   const out: ReactNode[] = [];
-  const re = /(\*\*\s*(?:https?:\/\/)[^*\s]+\s*\*\*|(?:https?:\/\/)[^\s<>\)\]\"]+|\*\*[^*]+\*\*|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|[^)\s]+)\))/g;
+  const re = /(\*\*[^*]+\*\*|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>)\]"]+|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|[^)\s]+)\))/gi;
   let last = 0;
   let match: RegExpExecArray | null;
   let i = 0;
@@ -51,32 +82,22 @@ function inline(
     if (token.startsWith("**")) {
       const inner = token.slice(2, -2).trim();
       out.push(
-        linkFiles && openFile && /^https?:\/\//.test(inner) && isArtifactPath(inner)
-          ? fileLink(inner, key)
-          : /^https?:\/\//.test(inner)
-            ? <a key={key} {...linkProps(inner, onLink)}><strong>{inner}</strong></a>
-            : <strong key={key}>{inline(token.slice(2, -2), key, onLink, linkFiles, onOpenFile)}</strong>,
+        /^https?:\/\/[^\s<>]+$/i.test(inner)
+          ? renderLink(inner, key, <strong>{inner}</strong>)
+          : <strong key={key}>{inline(token.slice(2, -2), key, onLink, linkFiles, onOpenFile)}</strong>,
       );
-    } else if (token.startsWith("http://") || token.startsWith("https://")) {
-      const clean = token.replace(/[.,;:!]+$/, "");
-      out.push(
-        linkFiles && openFile && isArtifactPath(clean)
-          ? fileLink(clean, key)
-          : <a key={key} {...linkProps(clean, onLink)}>{clean}</a>,
-      );
+    } else if (/^<?https?:\/\//i.test(token)) {
+      const wrapped = token.startsWith("<");
+      const href = wrapped ? token.slice(1, -1) : token.replace(/[.,;:!?]+$/, "");
+      out.push(renderLink(href, key));
+      if (!wrapped && href.length < token.length) out.push(token.slice(href.length));
     } else if (token.startsWith("`")) {
       const literal = token.slice(1, -1);
       out.push(linkFiles && openFile && isArtifactPath(literal) ? fileLink(literal, key) : <code key={key}>{literal}</code>);
     } else {
       const link = token.match(/^\[([^\]]+)\]\((?:<([^>]+)>|([^)]+))\)$/);
       const path = link && (link[2] ?? link[3]);
-      out.push(
-        path && link
-          ? linkFiles && openFile && isArtifactPath(path)
-            ? fileLink(path, key, link[1])
-            : <a key={key} {...linkProps(path, onLink)}>{link[1]}</a>
-          : token,
-      );
+      out.push(path && link ? renderLink(path, key, link[1]) : token);
     }
     last = match.index + token.length;
   }

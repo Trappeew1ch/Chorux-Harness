@@ -17,6 +17,7 @@ export interface UltracodeAgentOptions {
   allowedTools?: string[];
   maxTurns?: number;
   signal?: AbortSignal;
+  onSessionCreated?: (childSessionId: string) => void;
 }
 
 export interface UltracodeDeps {
@@ -296,6 +297,11 @@ export class UltracodeRuntime {
         const result = await this.deps.runAgent(spec, {
           sessionId, cwd, allowedTools: spec.tools, maxTurns: spec.maxTurns,
           signal: runAbort.signal,
+          onSessionCreated: (childSessionId) => {
+            worker.sessionId = childSessionId;
+            worker.progress = undefined;
+            this.emit({ type: "swarm.worker", runId: run.id, worker });
+          },
         });
         worker.tokensIn += result.tokensIn;
         worker.tokensOut += result.tokensOut;

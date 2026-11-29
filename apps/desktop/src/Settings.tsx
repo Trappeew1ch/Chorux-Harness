@@ -61,6 +61,10 @@ const NAV_GROUPS: SettingsSection[][] = [
   ["mcp", "hooks", "persona", "skillpacks", "plugins", "integrations", "worktrees"],
   ["automations", "archive"],
 ];
+const THEMES: Array<{ id: UiPrefs["theme"]; label: string }> = [
+  { id: "graphite", label: "Graphite" },
+  { id: "midnight", label: "Midnight Blue" },
+];
 const ACCENTS = [
   { color: "#b9bec8", label: "Silver" },
   { color: "#7da9dc", label: "Blue" },
@@ -1043,6 +1047,23 @@ export function Settings(props: Props) {
 
           {section === "interface" && (
             <section className="settings-panel">
+              <h2 className="settings-group-title" id="color-theme-heading">Color theme</h2>
+              <div className="theme-options" role="radiogroup" aria-labelledby="color-theme-heading">
+                {THEMES.map(({ id, label }) => (
+                  <label className="theme-option" key={id}>
+                    <input className="theme-input" type="radio" name="color-theme" value={id}
+                      checked={props.prefs.theme === id} onChange={() => props.onPrefs({ theme: id })} />
+                    <span className="theme-preview" data-theme={id} aria-hidden="true">
+                      <span className="theme-preview-sidebar"><i /><i /><i /></span>
+                      <span className="theme-preview-chat">
+                        <span className="theme-preview-message"><i /><i /></span>
+                        <span className="theme-preview-composer"><i /></span>
+                      </span>
+                    </span>
+                    <span className="theme-option-label">{label}{props.prefs.theme === id && <Check size={14} aria-hidden="true" />}</span>
+                  </label>
+                ))}
+              </div>
               <div className="appearance-preview" aria-label="Appearance preview">
                 <div className={classNames("appearance-avatar", props.prefs.agentAvatar)}>
                   {props.prefs.agentAvatar === "pixel" ? <PixelMark size={26} />

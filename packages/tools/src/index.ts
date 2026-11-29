@@ -61,6 +61,7 @@ export interface ToolContext {
   projectPolicy?: () => ProjectPolicy | undefined;
   planMode: PlanModeState;
   shell: PersistentShell;
+  preserveCheckPipelineFailure?: boolean;
   background: BackgroundProcesses;
   tmpDir: string;
   trustedPaths?: string[];

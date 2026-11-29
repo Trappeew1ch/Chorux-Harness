@@ -50,15 +50,17 @@ node bench/live-chorux.mjs --repeat 3 --output /tmp/chorux-go-invoice.json
 
 ### Matched Chorux and OpenCode trials
 
-This runner alternates which harness goes first and includes startup in both timings. Both send to the documented Go Chat Completions endpoint with the same model ID, provider-default sampling, an eight-request cap, an 8,000-token output cap per request, and a 120-second timeout. It records input and output usage reported by the provider. Failed and timed-out runs retain their outcome in the report.
+This runner alternates which harness goes first and includes startup in both timings. Both send to the documented Go Chat Completions endpoint with the same model ID, explicit DeepSeek effort, provider-default sampling, a 24-request cap, an 8,000-token output cap per request, and a 120-second timeout. Use `--effort low`, `high` (default), or `max` and `--max-requests` to vary the request cap.
+
+Each request records time to headers, first streamed output, first reasoning, first text or tool-call output, and the end of the response. The report includes provider usage when available and counts exact repeat requests without recording payloads. It also measures time covered by requests and tools and the time outside both. Request and tool execution can overlap. Failed and timed-out runs retain their outcome in the report.
 
 With a Go account that has access to the model, set `OPENCODE_GO_API_KEY` in your shell and run:
 
 ```sh
-bun bench/compare.mjs --repeat 3 --output /tmp/invoice-comparison.json
+bun bench/compare.mjs --repeat 3 --effort high --output /tmp/invoice-comparison.json
 ```
 
-The runner forwards the key only to OpenCode Go. HTTP 401, 403, and 429 stop the run. The [earlier Zen pilot](../website/src/data/measurements/invoice-comparison.json) is retained as a historical record. It did not produce comparable task times. Matched Go trials are pending. [OpenCode Go model and endpoint reference](https://opencode.ai/docs/console/go)
+The runner forwards the key only to OpenCode Go and uses a fresh routing session ID for each trial. HTTP 401, 403, and 429 stop the run. The [earlier Zen pilot](../website/src/data/measurements/invoice-comparison.json) is retained as a historical record. It did not produce comparable task times. [OpenCode Go model and endpoint reference](https://opencode.ai/docs/console/go)
 
 ## Physical memory on macOS
 

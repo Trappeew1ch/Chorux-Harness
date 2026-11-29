@@ -35,7 +35,7 @@ import { Integrations, isIntegrationId } from "./integrations";
 import {
   analyzeVideo, folderAttachment, localTranscriber, mapFolder, prepareImage, textAttachment, videoAttachment,
 } from "@chorux/ingest";
-import { UltracodeRuntime, WorktreeManager, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
+import { UltracodeRuntime, WorktreeManager, type UltracodeAgentOptions, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
 import { browserSmoke, closeBrowsers, createToolRegistry, findSkill, probeBrowser, projectToolDenial, readBrowserSmoke, readSkill, SHIP_WORKFLOW, VERIFY_WORKFLOW, DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, shellExecutable, type ToolRegistry } from "@chorux/tools";
 import { defaultCwd, ensureDirs, dataDir, attachmentsDir } from "./paths";
@@ -405,7 +405,7 @@ function filesTouched(sessionId: string): string[] {
 
 async function runWorkerAgent(
   spec: AgentSpec,
-  opts: { sessionId: string; cwd: string; allowedTools?: string[]; maxTurns?: number; signal?: AbortSignal },
+  opts: UltracodeAgentOptions,
 ): Promise<AgentRunResult> {
   const label = spec.label ?? spec.role;
   const slot = /^verifier$/i.test(spec.role) ? "verifier" : /^(planner|architect)$/i.test(spec.role) ? "architect" : "worker";
@@ -423,6 +423,7 @@ async function runWorkerAgent(
     },
   });
   try {
+    opts.onSessionCreated?.(sub.id);
     const agentFile = join(opts.cwd, ".chorux", "agents", `${spec.role}.md`);
     const custom = existsSync(agentFile) ? readFileSync(agentFile, "utf8").slice(0, 12_000) : "";
     const prompt = custom ? `Custom agent instructions (${spec.role}):\n${custom}\n\n---\n${spec.prompt}` : spec.prompt;
@@ -3661,6 +3662,7 @@ async function decideSwarm(session: Session, task: string, signal: AbortSignal):
     const answer = await completeText(provider, [
       { role: "user", content: [{ type: "text", text: [
         "You route a coding request. Decide whether it needs a parallel team of subagents or a single agent.",
+        "If the user explicitly requests multiple subagents or independent parallel assignments, choose Swarm.",
         "Solo is right for: a question, an idea, an explanation, a focused edit, a small fix touching one or two files, quick verification, or anything conversational.",
         "Swarm is right for: large multi-file work, broad repository recon, parallel independent modules, migrations, or a task that clearly spans many areas and many steps.",
         "Return ONLY JSON: {\"swarm\": true|false, \"reason\": \"...\"}.",

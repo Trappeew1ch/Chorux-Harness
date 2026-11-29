@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ApprovalMetadata } from "@chorux/core";
@@ -181,6 +181,24 @@ describe("Bash persistent session", () => {
       probe.stop(true);
     }
   }, 15_000);
+
+  test("foreground programs cannot consume the shell command stream", async () => {
+    mkdirSync(join(dir, "nested"));
+    const result = await ctx.shell.run(`cd nested
+export CHORUX_TEST_VALUE="it's persistent"
+cat >/dev/null
+cat <<'INPUT'
+explicit stdin
+INPUT
+(exit 7)`, 1_000, false);
+    expect(result.stdout.trimEnd()).toBe("explicit stdin");
+    expect(realpathSync(result.cwd)).toBe(realpathSync(join(dir, "nested")));
+    expect(result.exitCode).toBe(7);
+
+    const next = await ctx.shell.run(`printf '%s' "$CHORUX_TEST_VALUE"`, 1_000, false);
+    expect(next.stdout).toBe("it's persistent");
+    expect(next.exitCode).toBe(0);
+  });
 
   test.skipIf(process.platform !== "darwin")("Seatbelt confines shell writes to the project", async () => {
     const outside = mkdtempSync(join(tmpdir(), "chorux-sandbox-outside-"));

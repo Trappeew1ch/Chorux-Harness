@@ -109,6 +109,7 @@ export async function captureEvidenceBasis(cwd: string, cancel?: AbortSignal): P
 }
 
 const PYTHON_CHECK = /^(?:python(?:3(?:\.\d+)?)?[ \t]+-m|uv[ \t]+run(?:[ \t]+--locked)?|poetry[ \t]+run)[ \t]+(pytest|ruff)(?:[ \t]+[\w./@=:+,-]+)*$/;
+const NODE_TEST = /^node[ \t]+--test(?:[ \t]+[\w./@=:+,-]+)*$/;
 const SIMPLE_CHECK = /^(?:(?:bun|npm|pnpm|yarn|uv|cargo|make)[ \t]+(?:run[ \t]+)?(test[\w:-]*|typecheck|lint|check|build|verify|bench(?:mark)?|e2e|smoke)|go[ \t]+(test|vet|build)|(pytest|vitest|jest|tsc|eslint|ruff))(?:[ \t]+[\w./@=:+,-]+)*$/i;
 
 export function directCheck(input: unknown): { label: string; command: string; key: string } | undefined {
@@ -118,8 +119,18 @@ export function directCheck(input: unknown): { label: string; command: string; k
   if (/^make[ \t]/.test(command) && /[ \t](?:--(?:just-print|recon|touch|question)|-[^- \t]*[ntq][^ \t]*)(?:[ \t]|$)/.test(command)) return undefined;
   if (/(?:^|[ \t])(?:--help|--version|--dry-run|--list(?:Tests|-tests)?|--collect-only|--no-run|--no-execute|-[nqVh])(?:[ \t]|$)/.test(command)) return undefined;
   const match = SIMPLE_CHECK.exec(command);
-  const label = match?.[1] ?? match?.[2] ?? match?.[3] ?? PYTHON_CHECK.exec(command)?.[1];
+  const label = match?.[1] ?? match?.[2] ?? match?.[3] ?? PYTHON_CHECK.exec(command)?.[1]
+    ?? (NODE_TEST.test(command) ? "test" : undefined);
   return label ? { label, command, key: sha256(command) } : undefined;
+}
+
+export function filteredCheck(input: unknown): ReturnType<typeof directCheck> {
+  const args = input as { command?: unknown; run_in_background?: unknown } | null;
+  if (typeof args?.command !== "string" || args.run_in_background) return undefined;
+  // Support the common display-only tail filter. The caller must preserve the
+  // check's failure through the pipeline before using its result as evidence.
+  const check = /^([^\r\n]+?)(?:[ \t]+2>&1)?[ \t]*\|[ \t]*tail[ \t]+-(?:n[ \t]*)?\d+$/.exec(args.command.trim())?.[1];
+  return check ? directCheck({ command: check }) : undefined;
 }
 
 export function currentCheckEvidence(work: WorkRun) {

@@ -40,6 +40,7 @@ interface Props {
   sessionId?: string;
   integrationData?: IntegrationCandidateData | null;
   onChanged?: () => void;
+  onOpenWorker?: (sessionId: string) => void;
   onClose: () => void;
 }
 
@@ -113,9 +114,15 @@ function HighlightedVersionCode({ content, path }: { content: string | null | un
   );
 }
 
-function WorkerCard({ worker, sessionId, onChanged }: { worker: SwarmWorker; sessionId?: string; onChanged?: () => void }) {
+function WorkerCard({ worker, sessionId, onChanged, onOpenWorker }: {
+  worker: SwarmWorker;
+  sessionId?: string;
+  onChanged?: () => void;
+  onOpenWorker?: (sessionId: string) => void;
+}) {
   const [note, setNote] = useState(worker.statusNote ?? "");
   const [saving, setSaving] = useState(false);
+  const workerSessionId = worker.sessionId;
 
   useEffect(() => {
     setNote(worker.statusNote ?? "");
@@ -140,6 +147,14 @@ function WorkerCard({ worker, sessionId, onChanged }: { worker: SwarmWorker; ses
           {worker.progress && <span>{worker.progress}</span>}
           {worker.worktreePath && <span>{worker.worktreePath}</span>}
         </div>
+        {(worker.error || worker.resultPreview) && (
+          <div className="worker-card-result">{worker.error || worker.resultPreview}</div>
+        )}
+        {workerSessionId && onOpenWorker && (
+          <button type="button" className="ghost-mini worker-session-link" onClick={() => onOpenWorker(workerSessionId)}>
+            Open session
+          </button>
+        )}
         <div className="worker-status-row">
           <select value={worker.status ?? "todo"} disabled={saving || !sessionId} onChange={(e) => void save(e.target.value as "todo" | "in-review" | "done")}>
             <option value="todo">Todo</option><option value="in-review">In review</option><option value="done">Done</option>
@@ -152,7 +167,7 @@ function WorkerCard({ worker, sessionId, onChanged }: { worker: SwarmWorker; ses
   );
 }
 
-export function Swarm({ run, sessionId, integrationData, onChanged }: Props) {
+export function Swarm({ run, sessionId, integrationData, onChanged, onOpenWorker }: Props) {
   const [workerFilter, setWorkerFilter] = useState<WorkerFilter>("all");
 
   if (!run) {
@@ -222,7 +237,7 @@ export function Swarm({ run, sessionId, integrationData, onChanged }: Props) {
       ) : (
         <div className="subagents-list">
           {shown.map((w) => (
-            <WorkerCard key={w.id} worker={w} sessionId={sessionId} onChanged={onChanged} />
+            <WorkerCard key={w.id} worker={w} sessionId={sessionId} onChanged={onChanged} onOpenWorker={onOpenWorker} />
           ))}
           {filteredWorkers.length > shown.length && (
             <div className="subagent-more">+{filteredWorkers.length - shown.length} more</div>

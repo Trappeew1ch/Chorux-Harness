@@ -1,6 +1,6 @@
 import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
-import type { RuntimeFailure, SwarmRunInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
+import type { RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
 export type { ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
 
 export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";
@@ -96,28 +96,7 @@ export interface Suggestion {
   kind?: string;
 }
 
-export interface SwarmWorker {
-  id: string;
-  runId: string;
-  role: string;
-  label: string;
-  state: "queued" | "running" | "done" | "failed" | "cancelled";
-  model?: string;
-  currentFile?: string;
-  tokensIn: number;
-  tokensOut: number;
-  startedAt?: number;
-  endedAt?: number;
-  error?: string;
-  resultPreview?: string;
-  progress?: string;
-  status?: "todo" | "in-review" | "done";
-  statusNote?: string;
-  unread?: boolean;
-  worktreeId?: string;
-  worktreePath?: string;
-  planStepId?: string;
-}
+export type SwarmWorker = SwarmWorkerInfo;
 
 export interface SwarmRun {
   plan?: SwarmRunInfo["plan"];
@@ -251,6 +230,7 @@ export interface PermissionsInfo {
 }
 
 export interface UiPrefs {
+  theme: "graphite" | "midnight";
   density: "comfortable" | "compact";
   motion: "full" | "reduced";
   sidebar: "open" | "closed";

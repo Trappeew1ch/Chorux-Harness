@@ -1,6 +1,7 @@
 import { CHATGPT_USAGE_URL, REASONING_LABELS } from "./ChatGptConnection";
 import type { ChatGptReasoning, ModelConnection } from "./types";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronRight, RotateCcw, Search } from "lucide-react";
 import type { Effort } from "./types";
 import { classNames, fmtTokens } from "./util";
@@ -278,7 +279,7 @@ export function ReasoningControl(props: Props) {
         </div>
       )}
 
-      {confirmUltra && (
+      {confirmUltra && createPortal(
         <div className="ultra-modal-backdrop" onMouseDown={() => setConfirmUltra(false)}>
           <div className="ultra-modal" role="dialog" aria-modal="true" aria-labelledby="ultracode-confirm-title"
             onMouseDown={(event) => event.stopPropagation()}
@@ -307,7 +308,8 @@ export function ReasoningControl(props: Props) {
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

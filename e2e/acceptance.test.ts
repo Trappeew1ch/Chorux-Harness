@@ -553,7 +553,7 @@ describe("Acceptance: ultracode + live canvas", () => {
     const script = `
       const fleet = Array.from({ length: 16 }, (_, i) => spawnAgent({
         role: "Explore",
-        label: "probe-" + i,
+        label: i < 2 ? "matching label" : "probe-" + i,
         prompt: "Read-only reconnaissance. Probe module " + i + " and report its shape.",
         writeScope: [],
       }));
@@ -584,6 +584,23 @@ describe("Acceptance: ultracode + live canvas", () => {
 
       const workerEvents = stream.events.filter((e) => e.type === "swarm.worker");
       expect(workerEvents.length).toBeGreaterThanOrEqual(48);
+      const workerSessions = finished.run.workers.map((worker) => worker.sessionId);
+      expect(workerSessions.every(Boolean)).toBe(true);
+      expect(new Set(workerSessions).size).toBe(finished.run.workers.length);
+      for (const worker of finished.run.workers) {
+        expect(workerEvents.some((event) => event.type === "swarm.worker"
+          && event.worker.id === worker.id && event.worker.state === "running" && event.worker.sessionId === worker.sessionId)).toBe(true);
+      }
+      const twins = finished.run.workers.filter((worker) => worker.label === "matching label");
+      expect(twins).toHaveLength(2);
+      for (const [index, worker] of twins.entries()) {
+        const child = await api<{ session: { meta: { parentSessionId: string } }; messages: ChatMessage[] }>(
+          `/api/sessions/${worker.sessionId}`,
+        );
+        expect(child.session.meta.parentSessionId).toBe(session.id);
+        expect(child.messages.some((message) => message.role === "user"
+          && message.parts.some((part) => part.type === "text" && part.text.includes(`Probe module ${index} `)))).toBe(true);
+      }
 
       const finalMessage = await waitUntil(
         () => stream.events.find((e) => e.type === "message.end" && e.message.meta?.kind === "ultracode"),
@@ -596,6 +613,8 @@ describe("Acceptance: ultracode + live canvas", () => {
       expect(text).toContain("Workers: 17");
 
       await waitUntil(() => stream.events.find((e) => e.type === "suggestions"), 30_000, "post-swarm suggestions");
+      const saved = await api<{ workers: Array<{ sessionId?: string }> }>(`/api/ultracode/${finished.run.id}`);
+      expect(saved.workers.map((worker) => worker.sessionId)).toEqual(workerSessions);
     } finally {
       await api("/api/routes", {
         method: "POST", headers: { "content-type": "application/json" },

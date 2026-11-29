@@ -114,6 +114,7 @@ function loadUiPrefs(): UiPrefs {
       transcript = "casual";
     }
     return {
+      theme: next.theme === "midnight" ? "midnight" : "graphite",
       density: next.density === "compact" ? "compact" : "comfortable",
       motion: next.motion === "reduced" ? "reduced" : "full",
       sidebar: next.sidebar === "open" || next.sidebar === "closed"
@@ -126,6 +127,7 @@ function loadUiPrefs(): UiPrefs {
     };
   } catch {
     return {
+      theme: "graphite",
       density: "comfortable", motion: "full",
       sidebar: window.innerWidth > 1080 ? "open" : "closed",
       transcript: "casual",
@@ -546,6 +548,10 @@ export default function App() {
       chatViews.flush();
     };
   }, [chatViews]);
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = prefs.theme;
+  }, [prefs.theme]);
 
   useEffect(() => {
     try { localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs)); } catch { /* private mode */ }
@@ -1583,9 +1589,17 @@ export default function App() {
   const projectName = selectedSession?.cwd ? baseName(selectedSession.cwd) : "Chorux";
   const sessionTitle = untitledSession ? "New session" : selectedSession.title;
   const isSubagent = Boolean(detail?.session.meta?.hidden);
-  // Child sessions accumulate across runs. Show the latest transcript per
-  // subagent label instead of stacking dozens of identical worker sessions.
-  const relatedUnique = related.filter((child, i, all) => all.findIndex((x) => x.title === child.title) === i);
+  const relatedAgents = new Map(related.map((child) => [child.id, child]));
+  if (swarm) {
+    for (const worker of swarm.workers) {
+      if (worker.sessionId && !relatedAgents.has(worker.sessionId)) {
+        relatedAgents.set(worker.sessionId, {
+          id: worker.sessionId, title: worker.label, role: worker.role, hidden: true,
+          updatedAt: worker.endedAt ?? worker.startedAt ?? swarm.startedAt,
+        });
+      }
+    }
+  }
   const queued = messageQueue.filter((m) => m.sessionId === activeId);
   const pinnedChapters = detail?.pinned ?? [];
   const showStarters = Boolean(activeId) && !loadingSession && !running && !messages.length && !isSubagent;
@@ -1660,7 +1674,7 @@ export default function App() {
       case "files": return Boolean(activeId);
       case "terminal": return Boolean(activeId);
       case "swarm": return Boolean(swarm);
-      case "agents": return relatedUnique.length > 0;
+      case "agents": return relatedAgents.size > 0;
       case "diff":
       case "background":
       case "overview": return true;
@@ -1694,7 +1708,7 @@ export default function App() {
         commands={activeExtensions?.commands}
         hasRun={Boolean(work || summary)}
         hasSwarm={Boolean(swarm)}
-        hasAgents={relatedUnique.length > 0}
+        hasAgents={relatedAgents.size > 0}
         canSplit={splitCandidates.length > 0 && splitTabs.length < 2}
         onOpenUrl={(url) => openLinkInCanvas(url)}
         onOpenFile={(path) => openFileInCanvas(path)}
@@ -1779,13 +1793,14 @@ export default function App() {
         return <TerminalPanel key={activeId} sessionId={activeId} cwd={detail?.session.cwd} />;
       case "swarm":
         return swarm
-          ? <Swarm run={swarm} sessionId={activeId} onChanged={() => void refreshDetail()} onClose={() => setRightOpen(false)} />
+          ? <Swarm run={swarm} sessionId={activeId} onChanged={() => void refreshDetail()}
+              onOpenWorker={selectSession} onClose={() => setRightOpen(false)} />
           : null;
       case "agents":
-        return relatedUnique.length ? (
+        return relatedAgents.size ? (
           <div className="bg-panel">
-            {relatedUnique.map((child) => (
-              <button key={child.id} className="bg-panel-row canvas-agent-row" onClick={() => setActiveId(child.id)} title={child.title}>
+            {[...relatedAgents.values()].map((child) => (
+              <button key={child.id} className="bg-panel-row canvas-agent-row" onClick={() => selectSession(child.id)} title={child.title}>
                 <span className="canvas-agent-name">{child.title.replace(/^worker:\s*/i, "") || child.role}</span>
                 <span className="canvas-agent-meta">{child.role} · {timeAgo(child.updatedAt)}</span>
               </button>
@@ -1941,7 +1956,7 @@ export default function App() {
         <div className="subagent-banner">
           <Bot size={14} />
           <span>This is a subagent session. It has its own context window and runs under a parent chat.</span>
-          {parentSessionId && <button onClick={() => setActiveId(parentSessionId)}>Open parent</button>}
+          {parentSessionId && <button onClick={() => selectSession(parentSessionId)}>Open parent</button>}
         </div>
       )}
     </>
@@ -2231,6 +2246,7 @@ export default function App() {
             providerDegraded={providerDegraded}
             stalledIdleMs={stalledIdleMs}
             onOpenSwarm={() => { setRightTab("swarm"); setRightOpen(true); }}
+            onOpenWorker={selectSession}
             onAnswer={(request, answers) => void answer(request, answers)}
             onApproval={(request, approved) => void decideApproval(request, approved)}
             onApprovalDecision={(request, decision, opts) => void decideApprovalRich(request, decision, opts)}
@@ -2379,7 +2395,7 @@ export default function App() {
                   </button>
                 )}
 
-                {relatedUnique.length > 0 && (
+                {relatedAgents.size > 0 && (
                   <button
                     type="button"
                     className={classNames("canvas-strip-tab", effectiveTab === "agents" && "active")}
@@ -2388,7 +2404,7 @@ export default function App() {
                   >
                     <Bot size={13} />
                     <span>Agents</span>
-                    <span className="tab-count">{relatedUnique.length}</span>
+                    <span className="tab-count">{relatedAgents.size}</span>
                     {swarm?.workers.some((worker) => worker.unread) && <span className="agents-unread-dot" title="Worker status needs review" />}
                   </button>
                 )}

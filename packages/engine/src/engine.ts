@@ -21,7 +21,7 @@ import { generateSuggestions } from "./suggestions";
 import { RunAccounting } from "./run-accounting";
 import { evaluateRunHooks, loadRunHooks, RunHookBlocked, runLifecycleHooks } from "./run-hooks";
 import { affectedProjectChecks, learnProjectProfile, projectProfile } from "./project-profile";
-import { captureEvidenceBasis, currentCheckEvidence, directCheck, evidenceFolder, evidenceNeedsRefresh, needsPassingProjectCheck } from "./evidence";
+import { captureEvidenceBasis, currentCheckEvidence, directCheck, evidenceFolder, evidenceNeedsRefresh, filteredCheck, needsPassingProjectCheck } from "./evidence";
 import { checkFileDiagnostics, DiagnosticBaselineTracker } from "./diagnostics";
 import { LspManager } from "./lsp";
 import { analyzeHistoryImages, readImageBase64, recentToolImageKeys, type VisionAnalysisEntry, type VisionProviderCandidate } from "./vision-bridge";
@@ -1049,13 +1049,13 @@ export class QueryEngine {
                 id: id("msg"), sessionId, role: "user", createdAt: now(), turn,
                 parts: [{ type: "text", text: failedChecks.length
                   ? "The latest recorded project checks failed: " + failedChecks.slice(0, 4).join(" | ").slice(0, 1600)
-                    + ". Inspect the existing results, fix failures in scope and rerun the relevant checks. If blocked, state exactly what remains."
+                    + ". Inspect the existing results, fix failures in scope and rerun the relevant checks as standalone commands. If blocked, state exactly what remains."
                   : pending.length
                     ? "The plan still has unfinished steps: " + pending.map((step) => step.title).join("; ").slice(0, 1200)
                       + ". Continue where possible, update the live plan, and report concrete blockers."
                     : missingRecipeEvidence
                       ? missingRecipeEvidence + " Use the available tools to collect the evidence, or explain the concrete blocker."
-                      : "This run edited files without a recorded project check. Run the smallest relevant existing check, fix failures in scope, and report the evidence or the blocker." }],
+                      : "This run edited files without a recorded project check. Run the smallest relevant existing check as a standalone foreground Bash command, with no pipeline or following command, so its exit status is recorded. Fix failures in scope and report the evidence or the blocker." }],
                 meta: { kind: "verification", hidden: true },
               });
               continue;
@@ -1608,7 +1608,8 @@ export class QueryEngine {
       }
     }
 
-    const check = call.name === "Bash" ? directCheck(call.input) : undefined;
+    const checkWithTail = call.name === "Bash" ? filteredCheck(call.input) : undefined;
+    const check = checkWithTail ?? (call.name === "Bash" ? directCheck(call.input) : undefined);
     const isForegroundShell = call.name === "Bash" && !(call.input as { run_in_background?: boolean } | null)?.run_in_background;
     const firstShell = rt.workId && isForegroundShell && rt.shellBaseline === undefined;
     const checkFolder = check && rt.workId ? await evidenceFolder(session.cwd, ctx.shell.cwd) : undefined;
@@ -1652,7 +1653,8 @@ export class QueryEngine {
     }
 
     if (tool) {
-      const exec = await this.registry.execute(call.name, call.input, ctx, call.id, dispatch);
+      const exec = await this.registry.execute(call.name, call.input,
+        checkWithTail ? { ...ctx, preserveCheckPipelineFailure: true } : ctx, call.id, dispatch);
       result = exec.result;
       logPath = exec.logPath;
       status = result.isError ? "error" : "ok";
@@ -1688,7 +1690,9 @@ export class QueryEngine {
       && (ctx.signal.aborted || result.failure?.code === "unknown_outcome" || result.failure?.code === "timeout");
     if (uncertain) {
       result = { ...result, failure: toolFailure("unknown_outcome"),
-        content: result.content + "\nInspect the target before retrying. The outcome is unknown." };
+        content: result.content + (isForegroundShell && result.failure?.code === "timeout"
+          ? "\nThe command may have produced usable output or written files before the timeout. Inspect those results first. If work is missing, diagnose the blocking step and rerun only that step."
+          : "\nInspect the target before retrying. The outcome is unknown.") };
     }
     const postHook = await runLifecycleHooks({
       cwd: session.cwd,
@@ -1734,7 +1738,7 @@ export class QueryEngine {
     }
     if (check && rt.checks) {
       const durationMs = Date.now() - started;
-      const meta = result.metadata as { exitCode?: number; cwd?: string; timedOut?: boolean; interrupted?: boolean } | undefined;
+      const meta = result.metadata as { exitCode?: number; cwd?: string; timedOut?: boolean; interrupted?: boolean; checkPipelineExit?: boolean } | undefined;
       const exitCode = meta?.exitCode;
       const work = rt.workId ? readWork(this.storage, session.id) : null;
       const after = work && checkBasis && !ctx.signal.aborted
@@ -1742,6 +1746,7 @@ export class QueryEngine {
       const scopeChanged = work && meta?.cwd !== undefined && await evidenceFolder(session.cwd, meta.cwd) !== checkFolder;
       const checkReason = meta?.timedOut ? "timeout"
         : ctx.signal.aborted || meta?.interrupted ? "interrupted"
+        : checkWithTail && !meta?.checkPipelineExit ? "scope_unavailable"
         : exitCode === 126 || exitCode === 127 ? "runner_unavailable"
         : exitCode === undefined ? "denied"
         : work && (scopeChanged || !after || !checkBasis) ? "scope_unavailable"

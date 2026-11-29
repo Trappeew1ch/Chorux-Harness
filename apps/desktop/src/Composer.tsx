@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { createPortal } from "react-dom";
 import {
-  BookOpen, Brain, Check, ChevronDown, CircleHelp, Command, FileAudio, FileText, Film,
-  FolderOpen, FolderTree, GitBranch, Hash, Image, Loader2, Map, Maximize2, Mic, Paperclip, Scissors, ArrowUp, ArrowUpDown,
+  BookOpen, Brain, Check, ChevronDown, CircleHelp, Code2, Command, Eye, FileAudio, FileText, Film,
+  FolderOpen, FolderTree, GitBranch, Hash, Image, Loader2, Map, Maximize2, Mic, Minimize2, Paperclip, Pencil, Scissors, ArrowUp, ArrowUpDown,
   Square, Target, Terminal, X,
 } from "lucide-react";
 import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
 import { baseName, classNames } from "./util";
 import { api, attachmentUrl } from "./api";
+import { Markdown } from "./Markdown";
 import { ReasoningControl } from "./ReasoningControl";
 import { PermissionControl } from "./PermissionControl";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
@@ -157,6 +159,8 @@ export function Composer(props: Props) {
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [voiceLang, setVoiceLang] = useState(() => localStorage.getItem("chorux:voice-lang") ?? "");
   const [expandedOpen, setExpandedOpen] = useState(false);
+  const [expandedTab, setExpandedTab] = useState<"write" | "preview">("write");
+  const expandedTaRef = useRef<HTMLTextAreaElement>(null);
   const [inlineBash, setInlineBash] = useState<{
     running?: boolean;
     command: string;
@@ -514,15 +518,15 @@ export function Composer(props: Props) {
       return;
     }
 
-    // `# <fact>` saves straight to project MEMORY.md without an LLM turn
-    if (raw.startsWith("#") && raw.slice(1).trim() && props.sessionId) {
-      const fact = raw.slice(1).trim();
+    // Keep the one-line memory shortcut without intercepting Markdown prompts.
+    const memoryFact = raw.match(/^#[ \t]+([^\r\n]+)$/)?.[1].trim();
+    if (memoryFact && !attachments.length && props.sessionId) {
       setHistoryItems(savePromptHistoryEntry(raw));
       setHistoryCursor(-1);
       setText("");
       try {
-        await api.saveMemoryFact(props.sessionId, fact);
-        props.onToast(`Saved to MEMORY.md: "${fact.slice(0, 60)}"`, "success");
+        await api.saveMemoryFact(props.sessionId, memoryFact);
+        props.onToast(`Saved to MEMORY.md: "${memoryFact.slice(0, 60)}"`, "success");
       } catch (err) {
         props.onToast(err instanceof Error ? err.message : String(err), "error");
         setText(raw);
@@ -701,15 +705,28 @@ export function Composer(props: Props) {
         </div>
       )}
 
-      <textarea
-        ref={taRef}
-        aria-label={`Message ${props.agentName ?? "Chorux"}`}
-        value={text}
-        onChange={(e) => { setText(e.target.value); setPaletteDismissed(false); setMentionDismissed(false); setHistoryCursor(-1); }}
-        onPaste={onPaste}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setTimeout(() => setFocused(false), 120)}
-        onKeyDown={(e) => {
+      <div className="composer-input-wrap">
+        {!expandedOpen && (
+          <button
+            type="button"
+            className={classNames("composer-expand-btn", (text.length >= 80 || text.includes("\n")) && "visible")}
+            onClick={() => { setExpandedTab("write"); setExpandedOpen(true); }}
+            title="Expand editor (⌘⇧E)"
+            aria-label="Expand multiline editor"
+          >
+            <Maximize2 size={12} />
+          </button>
+        )}
+
+        <textarea
+          ref={taRef}
+          aria-label={`Message ${props.agentName ?? "Chorux"}`}
+          value={text}
+          onChange={(e) => { setText(e.target.value); setPaletteDismissed(false); setMentionDismissed(false); setHistoryCursor(-1); }}
+          onPaste={onPaste}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setTimeout(() => setFocused(false), 120)}
+          onKeyDown={(e) => {
           // Shift+Tab cycles permission modes (Plan / Ask / Balanced / Full)
           if (e.key === "Tab" && e.shiftKey) {
             e.preventDefault();
@@ -785,6 +802,7 @@ export function Composer(props: Props) {
         rows={1}
         spellCheck={false}
       />
+      </div>
 
       <div className="composer-bar">
         <div className="composer-left">
@@ -851,15 +869,6 @@ export function Composer(props: Props) {
         <div className="composer-right">
           {uploading && <span className="uploading"><Loader2 size={13} className="spin" /> ingesting…</span>}
           <button
-            type="button"
-            className="voice-btn"
-            onClick={() => setExpandedOpen(true)}
-            title="Expand editor (⌘⇧E)"
-            aria-label="Expand multiline editor"
-          >
-            <Maximize2 size={13} />
-          </button>
-          <button
             className={classNames("voice-btn", recording && "active")}
             onClick={() => void toggleVoice()}
             title={recording ? "Stop recording" : "Voice input (Hex, on-device)"}
@@ -900,7 +909,7 @@ export function Composer(props: Props) {
         </div>
       </div>
 
-      {voiceOpen && (
+      {voiceOpen && createPortal(
         <div className="ultra-modal-backdrop" onMouseDown={() => setVoiceOpen(false)}>
           <div className="ultra-modal" onMouseDown={(e) => e.stopPropagation()}>
             <div className="ultra-modal-glow" />
@@ -946,49 +955,144 @@ export function Composer(props: Props) {
               </>
             )}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
-      {expandedOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Expanded prompt editor" onClick={() => setExpandedOpen(false)}>
-          <div className="expanded-composer-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="shortcuts-head">
-              <span><Maximize2 size={12} style={{ marginRight: 6, verticalAlign: -2 }} />Expanded Prompt Editor</span>
-              <span className="expanded-hint">⌘ Enter to send · Esc to close</span>
-              <button type="button" className="icon-btn" onClick={() => setExpandedOpen(false)} aria-label="Close">
-                <X size={14} />
-              </button>
+      {expandedOpen && (() => {
+        const lineCount = text ? text.split("\n").length : 1;
+        const approxTokens = text.trim() ? Math.max(1, Math.ceil(text.length / 4)) : 0;
+        const closeExpanded = () => {
+          setExpandedOpen(false);
+          requestAnimationFrame(() => taRef.current?.focus());
+        };
+        const insertSnippet = (before: string, after = "") => {
+          setExpandedTab("write");
+          const el = expandedTaRef.current;
+          if (!el) {
+            setText((prev) => `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}${before}${after}`);
+            return;
+          }
+          const start = el.selectionStart ?? text.length;
+          const end = el.selectionEnd ?? start;
+          const selected = text.slice(start, end);
+          const next = text.slice(0, start) + before + selected + after + text.slice(end);
+          const caret = start + before.length + selected.length;
+          setText(next);
+          requestAnimationFrame(() => {
+            el.focus();
+            el.setSelectionRange(caret, caret);
+          });
+        };
+        return createPortal(
+          <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Expanded prompt editor" onClick={closeExpanded}>
+            <div className="expanded-composer-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="expanded-composer-head">
+                <div className="expanded-mode-tabs" role="tablist" aria-label="Editor mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={expandedTab === "write"}
+                    aria-label="Edit markdown"
+                    className={classNames(expandedTab === "write" && "active")}
+                    onClick={() => {
+                      setExpandedTab("write");
+                      requestAnimationFrame(() => expandedTaRef.current?.focus());
+                    }}
+                  >
+                    <Pencil size={11} /> Write
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={expandedTab === "preview"}
+                    aria-label="Preview markdown"
+                    className={classNames(expandedTab === "preview" && "active")}
+                    onClick={() => setExpandedTab("preview")}
+                  >
+                    <Eye size={11} /> Preview
+                  </button>
+                </div>
+
+                <div className="expanded-head-actions">
+                  <button
+                    type="button"
+                    className="ghost-mini"
+                    title="Wrap selection or insert fenced code block"
+                    onClick={() => insertSnippet("```\n", "\n```")}
+                  >
+                    <Code2 size={11} /> Code block
+                  </button>
+                  <span className="expanded-hint">Tab indent · ⌘↵ send</span>
+                  <button type="button" className="icon-btn" onClick={closeExpanded} aria-label="Close">
+                    <Minimize2 size={13} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="expanded-composer-surface">
+                {expandedTab === "write" ? (
+                  <textarea
+                    ref={expandedTaRef}
+                    autoFocus
+                    className="expanded-composer-ta"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="Write a structured prompt, spec, or multi-file request in Markdown…"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") { e.preventDefault(); closeExpanded(); return; }
+                      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "e") {
+                        e.preventDefault();
+                        closeExpanded();
+                        return;
+                      }
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        setExpandedOpen(false);
+                        void submit();
+                        return;
+                      }
+                      if (e.key === "Tab" && !e.shiftKey) {
+                        e.preventDefault();
+                        const el = e.currentTarget;
+                        const start = el.selectionStart;
+                        const end = el.selectionEnd;
+                        const next = text.slice(0, start) + "  " + text.slice(end);
+                        setText(next);
+                        requestAnimationFrame(() => el.setSelectionRange(start + 2, start + 2));
+                      }
+                    }}
+                  />
+                ) : (
+                  <div className="expanded-composer-preview">
+                    {text.trim() ? (
+                      <Markdown text={text} />
+                    ) : (
+                      <div className="expanded-preview-empty">Nothing to preview yet — switch to Write to draft Markdown.</div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="expanded-composer-foot">
+                <span className="expanded-count">
+                  {lineCount} {lineCount === 1 ? "line" : "lines"} · {text.length.toLocaleString()} chars · ~{approxTokens} tok
+                </span>
+                <button type="button" className="ghost" onClick={closeExpanded}>Collapse</button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={props.disabled || (!text.trim() && !attachments.length)}
+                  onClick={() => { setExpandedOpen(false); void submit(); }}
+                >
+                  {props.running ? "Queue" : "Send"}
+                </button>
+              </div>
             </div>
-            <textarea
-              autoFocus
-              className="expanded-composer-ta"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder="Write detailed instructions, specs, or multi-file prompts…"
-              onKeyDown={(e) => {
-                if (e.key === "Escape") { e.preventDefault(); setExpandedOpen(false); return; }
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  setExpandedOpen(false);
-                  void submit();
-                }
-              }}
-            />
-            <div className="rewind-footer">
-              <span className="expanded-count">{text.length.toLocaleString()} chars</span>
-              <button type="button" className="ghost" onClick={() => setExpandedOpen(false)}>Collapse</button>
-              <button
-                type="button"
-                className="primary"
-                disabled={props.disabled || (!text.trim() && !attachments.length)}
-                onClick={() => { setExpandedOpen(false); void submit(); }}
-              >
-                {props.running ? "Queue" : "Send"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        );
+      })()}
 
       <input
         ref={fileRef} type="file" multiple hidden

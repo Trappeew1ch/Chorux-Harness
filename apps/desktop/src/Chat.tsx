@@ -59,6 +59,7 @@ interface Props {
   providerDegraded?: { from: string; to: string; message: string } | null;
   stalledIdleMs?: number | null;
   onOpenSwarm: () => void;
+  onOpenWorker: (sessionId: string) => void;
   onAnswer: (ask: AskRequest, answers: string[]) => void;
   onApproval: (approval: ApprovalRequest, approved: boolean) => void;
   onApprovalDecision?: (
@@ -408,7 +409,11 @@ function MessageActions(props: {
 /* Live ultracode fleet                                                 */
 /* ------------------------------------------------------------------ */
 
-function FleetSection({ fleet, onOpen }: { fleet: import("./types").SwarmRun; onOpen: () => void }) {
+function FleetSection({ fleet, onOpen, onOpenWorker }: {
+  fleet: import("./types").SwarmRun;
+  onOpen: () => void;
+  onOpenWorker: (sessionId: string) => void;
+}) {
   const workers = fleet.workers;
   if (!workers.length) return null;
 
@@ -416,6 +421,7 @@ function FleetSection({ fleet, onOpen }: { fleet: import("./types").SwarmRun; on
   return (
     <div className="subagent-strip">
       {shown.map((w, i) => {
+        const sessionId = w.sessionId;
         const stateClass = w.state === "running" || w.state === "queued" || w.state === "done" || w.state === "failed"
           ? w.state
           : "idle";
@@ -425,7 +431,7 @@ function FleetSection({ fleet, onOpen }: { fleet: import("./types").SwarmRun; on
             key={w.id}
             type="button"
             className="subagent-pill"
-            onClick={onOpen}
+            onClick={() => sessionId ? onOpenWorker(sessionId) : onOpen()}
             title={`${w.role} · ${w.state}${w.model ? ` · ${w.model}` : ""}${w.error ? ` — ${w.error}` : ""}`}
           >
             <span className={classNames("subagent-dot", stateClass)} />
@@ -1244,7 +1250,7 @@ export function Chat(props: Props) {
       )}
 
       {props.fleet && (props.fleet.state === "running" || props.fleet.workers.some((w) => w.state === "running")) && (
-        <FleetSection fleet={props.fleet} onOpen={props.onOpenSwarm} />
+        <FleetSection fleet={props.fleet} onOpen={props.onOpenSwarm} onOpenWorker={props.onOpenWorker} />
       )}
 
       {props.approval && (props.approval.integration && props.sessionId

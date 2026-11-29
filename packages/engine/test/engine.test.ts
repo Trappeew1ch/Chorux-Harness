@@ -113,6 +113,37 @@ describe("QueryEngine loop", () => {
     } finally { engine.dispose(); }
   }, 12_000);
 
+  test.each(["", " 2>&1 | tail -20"])("uses a passing Node test to finish without another verification turn (%s)", async (filter) => {
+    writeFileSync(join(dir, "smoke.test.mjs"),
+      'import assert from "node:assert/strict"; import { answer } from "./answer.mjs"; assert.equal(answer, 4);');
+    const provider = new MockProvider("fixture", [
+      { toolCalls: [{ name: "Write", input: { file_path: "answer.mjs", content: "export const answer = 4;" } }] },
+      { toolCalls: [{ name: "Bash", input: { command: `node --test smoke.test.mjs${filter}` } }] },
+      { text: "The check passed." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(sessionId, "Add the answer export and verify it");
+      expect(readWork(storage, sessionId)).toMatchObject({ state: "verified", evidence: [{ label: "test", status: "passed" }] });
+      expect(storage.listMessages(sessionId).some((message) => message.meta?.kind === "verification")).toBe(false);
+    } finally { engine.dispose(); }
+  }, 12_000);
+
+  test("records the failing test when the tail filter succeeds", async () => {
+    writeFileSync(join(dir, "smoke.test.mjs"), 'import assert from "node:assert/strict"; assert.equal(1, 2);');
+    const provider = new MockProvider("fixture", [
+      { toolCalls: [{ name: "Bash", input: { command: "node --test smoke.test.mjs 2>&1 | tail -20" } }] },
+      { toolCalls: [{ name: "Bash", input: { command: "false | tail -20" } }] },
+      { text: "The test failed." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(sessionId, "Run the test", { verifyCompletion: false });
+      expect(readWork(storage, sessionId)?.evidence).toMatchObject([{ status: "failed", check: { exitCode: 1 } }]);
+      expect(storage.listToolCalls(sessionId).map(({ status }) => status)).toEqual(["error", "ok"]);
+    } finally { engine.dispose(); }
+  }, 12_000);
+
   test("keeps a changing outcome on the same project snapshot visibly blocked", async () => {
     const codes = [1, 0];
     const registry = new ToolRegistry().register({

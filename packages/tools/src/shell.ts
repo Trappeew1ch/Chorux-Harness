@@ -211,9 +211,11 @@ export class PersistentShell {
       this.proc = null;
     }, timeoutMs);
 
-    // The marker is printed on its own line after the command finishes.
+    // Keep the shell's command pipe private. Programs such as ffmpeg read stdin
+    // even when their input comes from a file. Eval preserves cwd and shell state.
+    const script = "'" + command.replaceAll("'", "'\\''") + "'";
     const workingDirectory = process.platform === "win32" ? '$(pwd -W)' : '$PWD';
-    this.proc.stdin!.write(`${command}\nprintf '\\n__CHORUX_END_${id}__%s__%s\\n' "$?" "${workingDirectory}"\n`);
+    this.proc.stdin!.write(`eval ${script} </dev/null; printf '\\n__CHORUX_END_${id}__%s__%s\\n' "$?" "${workingDirectory}"\n`);
     return result;
   }
 
@@ -457,7 +459,7 @@ const BashInput = z.object({
 
 export const BashTool: ToolDefinition<typeof BashInput> = {
   name: "Bash",
-  description: `Execute a shell command in a persistent shell session (cwd and environment persist across calls). Supports timeout and run_in_background for dev servers. For dev servers and watchers, always set run_in_background: true; never use nohup, &, disown or output redirection to detach them. Output is never head/tail-truncated in the middle: large output spills to a log file. Never use it to read or edit files when Read/Edit/Grep can do the job.`,
+  description: `Execute a shell command in a persistent shell session (cwd and environment persist across calls). Foreground stdin is closed unless the command supplies input explicitly. For dev servers and watchers, always set run_in_background: true; never use nohup, &, disown or output redirection to detach them. Output is never head/tail-truncated in the middle: large output spills to a log file. Never use it to read or edit files when Read/Edit/Grep can do the job.`,
   schema: BashInput,
   risk: "destructive-exec",
   concurrency: "serial",
@@ -476,7 +478,17 @@ export const BashTool: ToolDefinition<typeof BashInput> = {
         metadata: { taskId: proc.id, logPath: proc.logPath, port: declaredPort ?? proc.port },
       };
     }
-    const res = await ctx.shell.run(input.command, input.timeout ?? 120_000, sandboxed, trustedPaths);
+    // Scope pipefail to this check so commands later in the persistent shell keep their settings.
+    const pipelineStatusUnavailable = "[Run the test as a standalone command to record its exit status with this shell.]";
+    const command = ctx.preserveCheckPipelineFailure ? `(
+if (set -o pipefail) 2>/dev/null; then
+  set -o pipefail
+else
+  printf '%s\\n' '${pipelineStatusUnavailable}' >&2
+fi
+${input.command}
+)` : input.command;
+    const res = await ctx.shell.run(command, input.timeout ?? 120_000, sandboxed, trustedPaths);
     const detectedPort = detectPort(res.stdout) ?? detectPort(input.command);
     const port = detectedPort && await canConnect(detectedPort) ? String(detectedPort) : undefined;
     if (port) {
@@ -496,6 +508,7 @@ export const BashTool: ToolDefinition<typeof BashInput> = {
         cwd: res.cwd,
         timedOut: res.timedOut,
         interrupted: res.interrupted,
+        ...(ctx.preserveCheckPipelineFailure ? { checkPipelineExit: !res.stdout.includes(pipelineStatusUnavailable) } : {}),
         port: port ? Number(port) : undefined,
         ...(denialHint ? { sandboxDenied: true } : {}),
       },

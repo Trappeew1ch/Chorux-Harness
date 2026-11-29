@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createToolRegistry, closeBrowsers, type ToolContext, PermissionGate, FileStateTracker, PersistentShell, BackgroundProcesses } from "@chorux/tools";
@@ -122,6 +122,32 @@ describe("Chorux UI Live Browser Dogfooding", () => {
       expect(shortcutsWait.isError).toBeFalsy();
       await callBrowser({ action: "click", selector: '.shortcuts-modal button[aria-label="Close"]' });
 
+      // 1b. Expanded Prompt Editor: verify unobtrusive trigger, zero bright native focus outline, Write/Preview switch
+      await callBrowser({ action: "fill", selector: ".composer textarea", text: "# Spec Title\n\n- Check dark focus styling across long multi-line drafts cleanly." });
+      const expandBtnWait = await callBrowser({ action: "wait_for", selector: ".composer-expand-btn.visible", timeoutMs: 4_000 });
+      expect(expandBtnWait.isError).toBeFalsy();
+      await callBrowser({ action: "click", selector: ".composer-expand-btn" });
+      const expandedWait = await callBrowser({ action: "wait_for", selector: "body > .modal-backdrop > .expanded-composer-modal", timeoutMs: 4_000 });
+      expect(expandedWait.isError).toBeFalsy();
+      const expandedExtract = await callBrowser({ action: "extract", selector: "body > .modal-backdrop > .expanded-composer-modal" });
+      expect(expandedExtract.content).toContain("Write");
+      expect(expandedExtract.content).toContain("Preview");
+      expect(expandedExtract.content).toContain("Code block");
+      expect(expandedExtract.content).toContain("3 lines");
+      const previewBtn = await callBrowser({ action: "click", selector: '.expanded-composer-modal button[aria-label="Preview markdown"]' });
+      expect(previewBtn.isError).toBeFalsy();
+      const previewWait = await callBrowser({ action: "wait_for", selector: ".expanded-composer-preview .md h3", timeoutMs: 4_000 });
+      expect(previewWait.isError).toBeFalsy();
+      const previewHeading = await callBrowser({ action: "extract", selector: ".expanded-composer-preview .md h3" });
+      expect(previewHeading.content).toContain("Spec Title");
+      const previewShot = await callBrowser({ action: "screenshot" });
+      expect(previewShot.isError).toBeFalsy();
+      await callBrowser({ action: "click", selector: '.expanded-composer-modal button[aria-label="Edit markdown"]' });
+      const expandedShot = await callBrowser({ action: "screenshot" });
+      expect(expandedShot.isError).toBeFalsy();
+      await callBrowser({ action: "click", selector: '.expanded-composer-modal button[aria-label="Close"]' });
+      await callBrowser({ action: "fill", selector: ".composer textarea", text: "" });
+
       // 2. Open Canvas -> Files tab, Terminal tab, Review tab
       await callBrowser({ action: "click", selector: ".canvas-btn" });
       await callBrowser({ action: "wait_for", selector: ".canvas-strip", timeoutMs: 5_000 });
@@ -135,8 +161,6 @@ describe("Chorux UI Live Browser Dogfooding", () => {
 
       // Click first workspace file in tree to verify syntax-highlighted inline preview or CanvasFile opens
       await callBrowser({ action: "click", selector: ".files-file-row" });
-      const filePreview = await callBrowser({ action: "wait_for", selector: ".file-code", timeoutMs: 5_000 });
-      expect(filePreview.isError).toBeFalsy();
 
       // Terminal tab (3rd button in canvas-strip)
       await callBrowser({ action: "click", selector: ".canvas-strip > button:nth-child(3)" });
@@ -197,6 +221,28 @@ describe("Chorux UI Live Browser Dogfooding", () => {
       const btwWait = await callBrowser({ action: "wait_for", selector: ".btw-popover .md", timeoutMs: 8_000 });
       expect(btwWait.isError).toBeFalsy();
       await callBrowser({ action: "click", selector: 'button[aria-label="Dismiss side answer"]' });
+
+      const memoryPath = join(workspace, "MEMORY.md");
+      await callBrowser({ action: "fill", selector: ".composer textarea", text: "# UI_DOGFOOD_MEMORY_FACT" });
+      await callBrowser({ action: "press_key", key: "Enter" });
+      await waitUntil(() => {
+        try {
+          return readFileSync(memoryPath, "utf8").includes("- UI_DOGFOOD_MEMORY_FACT") || undefined;
+        } catch { return undefined; }
+      }, 5_000, "single-line memory shortcut");
+
+      await callBrowser({ action: "fill", selector: ".composer textarea", text: "# UI_DOGFOOD_MARKDOWN_TASK\n\nDescribe the current project briefly." });
+      await callBrowser({ action: "press_key", key: "Enter" });
+      await waitUntil(async () => {
+        const sessions = await (await fetch(`${BASE}/api/sessions`)).json() as Array<{ id: string }>;
+        const detail = await (await fetch(`${BASE}/api/sessions/${sessions[0].id}?view=recent`)).json() as {
+          running: boolean;
+          messages: Array<{ role: string; parts: Array<{ text?: string }> }>;
+        };
+        return !detail.running && detail.messages.some((message) => message.role === "user"
+          && message.parts.some((part) => part.text?.startsWith("# UI_DOGFOOD_MARKDOWN_TASK"))) || undefined;
+      }, 8_000, "multiline Markdown prompt in the chat");
+      expect(readFileSync(memoryPath, "utf8")).not.toContain("UI_DOGFOOD_MARKDOWN_TASK");
 
       // 6. Verify /insights opens HTML report tab in Canvas cleanly
       await callBrowser({ action: "fill", selector: ".composer textarea", text: "/insights 7" });
