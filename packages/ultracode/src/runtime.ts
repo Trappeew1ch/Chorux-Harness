@@ -86,7 +86,7 @@ const planner = await spawnAgent({
     "",
     "Use Read/Glob/Grep only if you need to identify the relevant directory.",
     "Return ONLY a JSON object:",
-    '{"mode":"answer"|"build","dirs":["dir1"],"answer":"...","plan":"...","work":[{"id":"part","title":"Short task","task":"Concrete acceptance criteria","dependencies":[],"writeScope":["src/part/**"],"tokenBudget":32000}]}',
+    '{"mode":"answer"|"build","dirs":["dir1"],"answer":"...","plan":"...","work":[{"id":"part","title":"Short task","task":"Concrete acceptance criteria","dependencies":[],"writeScope":["src/part/**"]}]}',
     "",
     "Rules:",
     '- mode "answer" for questions, ideas, brainstorming, explanations, reviews of what exists, or any request that should be discussed before editing.',
@@ -317,7 +317,7 @@ export class UltracodeRuntime {
         for (const f of result.filesTouched) worker.currentFile = f;
         if (worktree && result.ok && !runAbort.signal.aborted) {
           const merge = this.worktrees.commitAndMerge(worktree, `chorux(${spec.role}): ${spec.label ?? spec.role}`,
-            { into: target, scope: step?.writeScope });
+            { into: target, scope: step?.writeScope ?? spec.writeScope });
           if (!merge.merged) {
             if (target) {
               integrationFailed = true;
@@ -421,20 +421,21 @@ export class UltracodeRuntime {
       if (verificationAttempted) throw new Error("Declare the worker plan before verifying changes.");
       const plan = understandPlan(input, Math.min(maxTeam, maxTotal - total - 1));
       planStarted = true;
-      planInProgress = true;
+      run.plan = plan.map(({ id, title, dependencies, writeScope, tokenBudget }) => ({
+        id, title, dependencies, writeScope, tokenBudget,
+      }));
+      this.emit({ type: "swarm.run", run });
       const writers = plan.filter((step) => step.writeScope.length);
       if (writers.length && this.worktrees.isGitRepo()) {
         originalBranch = this.worktrees.projectBranch();
         integration = await this.worktrees.createAsync(id("integration"), { signal: runAbort.signal });
         run.integration = { id: integration.id, path: integration.path, branch: integration.branch,
           base: integration.base, targetBranch: originalBranch, state: "assembling" };
+        this.emit({ type: "swarm.run", run });
       } else if (writers.length > 1) {
         throw new Error("Multiple planned writers require a Git checkout for isolated integration.");
       }
-      run.plan = plan.map(({ id, title, dependencies, writeScope, tokenBudget }) => ({
-        id, title, dependencies, writeScope, tokenBudget,
-      }));
-      this.emit({ type: "swarm.run", run });
+      planInProgress = true;
 
       const steps = new Map(plan.map((step) => [step.id, step]));
       const running = new Map<string, Promise<AgentRunResult>>();

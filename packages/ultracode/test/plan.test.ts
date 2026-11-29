@@ -19,9 +19,38 @@ test("validates plan references and scopes before any worker runs", () => {
   expect(() => understandPlan([{ ...plan[0], dependencies: ["consumer"] }, plan[1]], 2)).toThrow("cycle");
   expect(() => understandPlan([{ ...plan[0], dependencies: ["missing"] }], 2)).toThrow("unknown step");
   expect(() => understandPlan([{ ...plan[0], writeScope: ["../secret"] }], 2)).toThrow("write scope");
+  expect(understandPlan([{ ...plan[0], tokenBudget: undefined }], 1)[0]?.tokenBudget).toBeUndefined();
+  expect(() => understandPlan([{ ...plan[0], tokenBudget: 1 }], 1)).toThrow("token budget");
 });
 
-async function runPlanFixture(opts: { dirty?: boolean; outOfScope?: boolean; noChecks?: boolean }) {
+test("publishes the worker plan before reporting a missing Git workspace", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chorux-structured-no-git-"));
+  const storage = new Storage(":memory:");
+  try {
+    const session = storage.createSession({ cwd: dir });
+    const visiblePlans: Array<{ state: string; steps: string[] }> = [];
+    const runtime = new UltracodeRuntime({
+      storage, cwd: dir,
+      emit(event) {
+        if (event.type === "swarm.run" && event.run.plan) {
+          visiblePlans.push({ state: event.run.state, steps: event.run.plan.map((step) => step.id) });
+        }
+      },
+      runAgent: async () => { throw new Error("Workers must not start outside Git"); },
+    });
+    const result = await runtime.run(session.id, "Update the contract and its consumer.", {
+      script: `await runPlan(${JSON.stringify(plan)});`,
+    });
+    expect(visiblePlans[0]).toEqual({ state: "running", steps: ["contract", "consumer"] });
+    expect(result.run.error).toContain("require a Git checkout");
+    expect(result.run.workers).toHaveLength(0);
+  } finally {
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function runPlanFixture(opts: { dirty?: boolean; outOfScope?: boolean; noChecks?: boolean; scripted?: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "chorux-structured-"));
   const storage = new Storage(":memory:");
   try {
@@ -63,7 +92,9 @@ async function runPlanFixture(opts: { dirty?: boolean; outOfScope?: boolean; noC
       },
     });
     const script = `
-      const results = await runPlan(${JSON.stringify(plan)});
+      const results = await ${opts.scripted
+        ? 'runTeam([{ role: "general", label: "Update contract", prompt: "Change contract", isolation: "worktree", writeScope: ["contract.txt"] }])'
+        : `runPlan(${JSON.stringify(plan)})`};
       if (results.some((result) => !result.ok)) throw new Error(results.find((result) => !result.ok).error);
       return { summary: "Workers complete." };
     `;
@@ -102,6 +133,14 @@ test("enforces worker scopes and blocks dependent work without patching the chec
   expect(fixture.result.run.state).toBe("failed");
   expect(fixture.result.run.error).toContain("outside its scope");
   expect(fixture.order).toEqual(["Update contract"]);
+  expect(fixture.head).toBe(fixture.base);
+  expect(fixture.contract).toBe("old");
+}, 30_000);
+
+test("enforces the write scope of isolated scripted workers", async () => {
+  const fixture = await runPlanFixture({ outOfScope: true, scripted: true });
+  expect(fixture.result.run.state).toBe("failed");
+  expect(fixture.result.run.workers[0]?.error).toContain("outside its scope");
   expect(fixture.head).toBe(fixture.base);
   expect(fixture.contract).toBe("old");
 }, 30_000);

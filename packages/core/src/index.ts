@@ -296,7 +296,7 @@ export interface SwarmRunInfo {
   id: string;
   sessionId: string;
   scriptName: string;
-  plan?: Array<{ id: string; title: string; dependencies: string[]; writeScope: string[]; tokenBudget: number }>;
+  plan?: Array<{ id: string; title: string; dependencies: string[]; writeScope: string[]; tokenBudget?: number }>;
   integration?: { id: string; path: string; branch: string; base: string; commit?: string; targetBranch?: string;
     state: "assembling" | "conflicted" | "unverified" | "ready" | "applied"; detail?: string };
   state: "running" | "done" | "failed" | "cancelled";
