@@ -1,0 +1,154 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, resolve } from "node:path";
+import { id, now } from "@chorux/core";
+
+/* ------------------------------------------------------------------ */
+/* Bots: long-lived profiles that run inside ordinary Chorux sessions   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Design reference: DS Bot (https://github.com/Fei-Craft/DS-Bot), Apache-2.0,
+ * reviewed at commit 4a31316bb5c45aa7408c7157d09fd5ad26f7ee50 (2026-11-28).
+ * No code was copied from that project. The one idea reused — a bot is a
+ * long-lived profile with a pinned continuous conversation — is expressed
+ * through Chorux's own session model: a BotProfile stores the bot identity and
+ * a `sessionId` pointing at a regular Chorux session that holds the history,
+ * statuses and the final result. Recorded in NOTICE.md.
+ */
+
+export const BOTS_KV_KEY = "chorux:bots:v1";
+
+export interface BotProfile {
+  id: string;
+  name: string;
+  role: string;
+  model?: string;
+  providerId?: string;
+  notes?: string;
+  sessionId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BotStore {
+  listBots(): BotProfile[];
+  getBot(botId: string): BotProfile | null;
+  saveBot(bot: BotProfile): void;
+  deleteBot(botId: string): boolean;
+  getSession(sessionId: string): { id: string; meta: Record<string, unknown> } | null;
+}
+
+/** Seeds the shipped profiles on first use. Research is always present. */
+export function seedBots(store: BotStore): BotProfile[] {
+  const existing = store.listBots();
+  if (existing.some((bot) => bot.role === "research")) return existing;
+  const seeded: BotProfile = {
+    id: id("bot"), name: "Research", role: "research",
+    notes: "Read-only investigation across files and the web. Reports findings with sources before proposing changes.",
+    createdAt: now(), updatedAt: now(),
+  };
+  store.saveBot(seeded);
+  return store.listBots();
+}
+
+export function cleanBotInput(input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown }) {
+  const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
+  if (!name) return { error: "Name is required." as const };
+  const role = typeof input.role === "string" && input.role.trim() ? input.role.trim().slice(0, 40) : "custom";
+  const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
+  const providerId = typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim().slice(0, 120) : undefined;
+  const notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
+  const sessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim().slice(0, 60) : undefined;
+  return { name, role, model, providerId, notes, sessionId };
+}
+
+export function createBotProfile(store: BotStore, input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown }): BotProfile | { error: string } {
+  const cleaned = cleanBotInput(input);
+  if ("error" in cleaned) return { error: cleaned.error };
+  const bot: BotProfile = {
+    id: id("bot"), name: cleaned.name, role: cleaned.role,
+    ...(cleaned.model ? { model: cleaned.model } : {}),
+    ...(cleaned.providerId ? { providerId: cleaned.providerId } : {}),
+    ...(cleaned.notes ? { notes: cleaned.notes } : {}),
+    createdAt: now(), updatedAt: now(),
+  };
+  store.saveBot(bot);
+  return bot;
+}
+
+export function patchBotProfile(store: BotStore, botId: string, input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown }): BotProfile | { error: string } {
+  const bot = store.getBot(botId);
+  if (!bot) return { error: "Bot not found." };
+  if (input.name !== undefined || input.role !== undefined) {
+    const name = input.name !== undefined ? (typeof input.name === "string" ? input.name.trim().slice(0, 60) : "") : bot.name;
+    if (!name) return { error: "Name is required." };
+    const role = input.role !== undefined
+      ? (typeof input.role === "string" && input.role.trim() ? input.role.trim().slice(0, 40) : "")
+      : bot.role;
+    if (!role) return { error: "Role is required." };
+    bot.name = name;
+    bot.role = role;
+  }
+  if (input.model !== undefined) bot.model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
+  if (input.providerId !== undefined) bot.providerId = typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim().slice(0, 120) : undefined;
+  if (input.notes !== undefined) bot.notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
+  if (input.sessionId !== undefined) {
+    if (typeof input.sessionId !== "string" || !input.sessionId.trim()) bot.sessionId = undefined;
+    else {
+      const sessionId = input.sessionId.trim().slice(0, 60);
+      if (!store.getSession(sessionId)) return { error: "Session not found." };
+      bot.sessionId = sessionId;
+    }
+  }
+  bot.updatedAt = now();
+  store.saveBot(bot);
+  return bot;
+}
+
+/** System context injected into the bot's session run: identity + role. */
+export function botSystemContext(bot: BotProfile): string {
+  const lines = [
+    "## Bot identity (trusted)",
+    `You are operating as the bot "${bot.name}" (role: ${bot.role}).`,
+    "Keep the persona consistent across the conversation; the operator addresses you by name.",
+  ];
+  if (bot.notes) lines.push(`Persona notes: ${bot.notes.slice(0, 4_000)}`);
+  return lines.join("\n");
+}
+
+/**
+ * Resolve the workspace for a run: an absolute path or a URL site label the
+ * agent can work from. URLs are passed through; paths must exist locally.
+ */
+export function resolveRunWorkspace(raw: string, fallbackCwd: string): { cwd: string } | { error: string } {
+  const target = raw.trim();
+  if (!target) return { error: "url required" };
+  if (/^https?:\/\//i.test(target)) return { cwd: fallbackCwd };
+  if (isAbsolute(target) && existsSync(target)) return { cwd: resolve(target) };
+  return { error: `Directory does not exist: ${target}` };
+}
+
+/** Prompt handed to the engine for a bot run. */
+export function botRunPrompt(bot: BotProfile, input: { url: string; question?: string }): string {
+  const question = input.question?.trim();
+  return [
+    `Bot run for ${bot.name} (${bot.role}).`,
+    `Target: ${input.url.trim()}`,
+    question ? `Question: ${question}` : "Review the target and report what matters.",
+    "Operate under your bot persona. Report findings concisely.",
+  ].join("\n");
+}
+
+/** Storage adapter used by the server: KV list with safe parsing. */
+export function listFromKv(store: { getKV<T>(key: string, fallback: T): T }): BotProfile[] {
+  const raw = store.getKV<unknown>(BOTS_KV_KEY, []);
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is BotProfile =>
+    Boolean(item) && typeof (item as BotProfile).id === "string"
+    && typeof (item as BotProfile).name === "string" && typeof (item as BotProfile).role === "string");
+}
+
+export function normalizeHome(path: string): string {
+  return path.replace(/^~(?=\/|$)/, homedir());
+}

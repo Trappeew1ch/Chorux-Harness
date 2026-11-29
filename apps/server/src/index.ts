@@ -45,6 +45,10 @@ import { projectPolicyView, readProjectPolicy, validateProjectPolicy, writeProje
 import { PerformanceMetrics } from "./performance";
 import { SessionEventFeed } from "./session-feed";
 import {
+  BOTS_KV_KEY, botRunPrompt, botSystemContext, createBotProfile, listFromKv, patchBotProfile,
+  resolveRunWorkspace, seedBots, type BotProfile,
+} from "./bots";
+import {
   COMMANDS, EFFORT_COMMAND_VALUES, parseCommand, parseGoalArgs, parseLoopArgs, parseRouteArgs, helpText, type LoopRequest, type ParsedCommand,
 } from "./commands";
 
@@ -69,6 +73,24 @@ process.on("unhandledRejection", (err) => {
 });
 const providerManager = new ProviderManager(storage, process.env, ephemeralRunner ? { secretStore: createSecretStore({ platform: "linux" }) } : {});
 await providerManager.initialize();
+
+/* Bots: long-lived profiles over ordinary Chorux sessions (see ./bots.ts). */
+const botStore = {
+  listBots: () => listFromKv(storage),
+  getBot: (botId: string) => listFromKv(storage).find((bot) => bot.id === botId) ?? null,
+  saveBot: (bot: BotProfile) => {
+    const bots = listFromKv(storage).filter((item) => item.id !== bot.id);
+    bots.push(bot);
+    storage.setKV(BOTS_KV_KEY, bots);
+  },
+  deleteBot: (botId: string) => {
+    const before = listFromKv(storage);
+    storage.setKV(BOTS_KV_KEY, before.filter((item) => item.id !== botId));
+    return before.length !== listFromKv(storage).length;
+  },
+  getSession: (sessionId: string) => storage.getSession(sessionId),
+};
+seedBots(botStore);
 
 function sessionProviderSettings(session: Session) {
   const pinned = typeof session.meta?.providerId === "string" ? session.meta.providerId : undefined;
@@ -2279,6 +2301,80 @@ app.delete("/api/permissions/trusted-paths", async (c) => {
 app.get("/api/sessions", (c) => c.json(visibleSessions()));
 
 app.get("/api/sessions/archived", (c) => c.json(archivedSessions()));
+
+/* -------------------------------- bots -------------------------------- */
+
+app.get("/api/bots", (c) => c.json({ bots: botStore.listBots() }));
+
+app.post("/api/bots", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown };
+  const bot = createBotProfile(botStore, body);
+  if ("error" in bot) return c.json({ error: bot.error }, 400);
+  return c.json({ bot }, 201);
+});
+
+app.patch("/api/bots/:botId", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown;
+  };
+  const bot = patchBotProfile(botStore, c.req.param("botId"), body);
+  if ("error" in bot) return c.json({ error: bot.error }, 404);
+  return c.json({ bot });
+});
+
+app.delete("/api/bots/:botId", (c) => {
+  if (!botStore.deleteBot(c.req.param("botId"))) return c.json({ error: "Bot not found." }, 404);
+  return c.json({ ok: true });
+});
+
+app.post("/api/bots/:botId/runs", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { url?: unknown; question?: unknown };
+  if (typeof body.url !== "string" || !body.url.trim()) return c.json({ error: "url required" }, 400);
+  const question = typeof body.question === "string" && body.question.trim() ? body.question.trim().slice(0, 4_000) : undefined;
+  const input = { url: body.url.trim().slice(0, 2_000), ...(question ? { question } : {}) };
+  const workspace = resolveRunWorkspace(input.url, defaultCwd());
+  if ("error" in workspace) return c.json({ error: workspace.error }, 400);
+
+  // Each bot keeps one continuous conversation: the first run links a fresh
+  // session, later runs reuse it so history, statuses and the result all live
+  // in the ordinary Chorux chat.
+  let sessionId = bot.sessionId;
+  if (sessionId) {
+    const existing = storage.getSession(sessionId);
+    if (!existing || existing.meta?.archived) sessionId = undefined;
+  }
+  const permissions = storage.getKV<{ default: string } | null>("chorux:permissions:v1", null);
+  const mode = permissions && ["readonly", "ask", "auto", "yolo"].includes(permissions.default)
+    ? permissions.default : "auto";
+  const session = sessionId
+    ? storage.getSession(sessionId)!
+    : storage.createSession({
+      cwd: workspace.cwd, title: `bot: ${bot.name}`, model: bot.model,
+      meta: {
+        permissions: mode, kind: "bot", botId: bot.id, botName: bot.name,
+        ...(bot.providerId ? { providerId: bot.providerId } : {}),
+      },
+    });
+  if (engine.isRunning(session.id)) return c.json({ error: "This bot already has an active run." }, 409);
+  if (!sessionId) {
+    bot.sessionId = session.id;
+    bot.updatedAt = now();
+    botStore.saveBot(bot);
+  }
+  const prompt = botRunPrompt(bot, input);
+  if (session.title === "New session" || session.title === "bot: " + bot.name) {
+    const updated = storage.updateSession(session.id, { title: `bot: ${bot.name}` });
+    if (updated) broadcast({ type: "session.updated", session: updated });
+  }
+  void engine.run(session.id, prompt, {
+    systemContext: botSystemContext(bot),
+  }).catch((err) => {
+    broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
+  });
+  return c.json({ sessionId: session.id }, 202);
+});
 
 app.get("/api/stats", (c) => {
   const stats = storage.stats();

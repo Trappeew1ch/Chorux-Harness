@@ -229,6 +229,18 @@ export interface PermissionsInfo {
   default: PermissionMode;
 }
 
+export interface BotProfile {
+  id: string;
+  name: string;
+  role: string;
+  model?: string;
+  providerId?: string;
+  notes?: string;
+  sessionId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface UiPrefs {
   theme: "graphite" | "midnight";
   density: "comfortable" | "compact";

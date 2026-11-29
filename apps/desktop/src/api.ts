@@ -1,6 +1,6 @@
 import type { ClientPerformanceMetric, ProjectPolicy, RouteSlot } from "@chorux/core";
 import type {
-  AskRequest, Attachment, ChatMessage, ChatGptReasoning, ChatGptStatus, Checkpoint, Config, Effort, Goal, PublicProvider,
+  AskRequest, Attachment, BotProfile, ChatMessage, ChatGptReasoning, ChatGptStatus, Checkpoint, Config, Effort, Goal, PublicProvider,
   ProviderTestResult, Session, SessionDetail, SettingsResponse, Stats, Suggestion, SwarmRun, ToolInfo,
 } from "./types";
 
@@ -72,6 +72,18 @@ export const api = {
 
   sessions: () => fetch("/api/sessions").then((r) => json<Session[]>(r)),
   archivedSessions: () => fetch("/api/sessions/archived").then((r) => json<Session[]>(r)),
+  bots: () => fetch("/api/bots").then((r) => json<{ bots: BotProfile[] }>(r)).then((r) => r.bots),
+  createBot: (input: { name: string; role?: string; model?: string; providerId?: string; notes?: string }) =>
+    fetch("/api/bots", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
+      .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
+  patchBot: (botId: string, patch: { name?: string; role?: string; model?: string | null; providerId?: string | null; notes?: string | null; sessionId?: string | null }) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
+      .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
+  deleteBot: (botId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
+  runBot: (botId: string, input: { url: string; question?: string }) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
+      .then((r) => json<{ sessionId: string }>(r)),
   stats: () => fetch("/api/stats").then((r) => json<Stats>(r)),
   session: (id: string, view: "recent" | "meta" = "recent", signal?: AbortSignal) =>
     fetch(`/api/sessions/${id}?view=${view}`, { signal }).then((r) => json<SessionDetail>(r)),
