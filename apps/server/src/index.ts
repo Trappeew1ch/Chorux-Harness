@@ -450,12 +450,16 @@ async function runWorkerAgent(
     const agentFile = join(opts.cwd, ".chorux", "agents", `${spec.role}.md`);
     const custom = existsSync(agentFile) ? readFileSync(agentFile, "utf8").slice(0, 12_000) : "";
     const prompt = custom ? `Custom agent instructions (${spec.role}):\n${custom}\n\n---\n${spec.prompt}` : spec.prompt;
+    // Worktree writers inherit the engine's bounded continuation unless the
+    // orchestrator set a limit. Short Task calls and read-only workers keep
+    // their existing default.
+    const worktreeWriter = spec.isolation === "worktree" && Boolean(spec.writeScope?.length);
     const outcome = await engine.run(sub.id, prompt, {
       effort,
       provider,
       verifyCompletion: slot === "worker" && Boolean(spec.writeScope?.length),
       allowedTools: spec.tools ?? opts.allowedTools,
-      maxTurns: spec.maxTurns ?? opts.maxTurns ?? 24,
+      maxTurns: spec.maxTurns ?? opts.maxTurns ?? (worktreeWriter ? undefined : 24),
       tokenBudget: spec.tokenBudget,
       suppressSuggestions: true,
       signal: opts.signal,
