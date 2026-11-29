@@ -12,6 +12,8 @@ interface Props {
   activeCwd?: string;
   config: Config | null;
   stats: Stats | null;
+  workspaceMode: WorkspaceMode;
+  onModeChange: (mode: WorkspaceMode) => void;
   onSelect: (id: string) => void;
   onCreate: (cwd?: string, title?: string) => Promise<void>;
   onDelete: (id: string) => void;
@@ -26,6 +28,9 @@ interface Props {
 }
 
 interface TreeNode { session: Session; depth: number }
+
+/** Two ways to run Chorux: the ordinary agent chat, or the bot crew. */
+export type WorkspaceMode = "harness" | "bots";
 
 interface MenuState {
   session: Session;
@@ -185,6 +190,19 @@ export function Sidebar(props: Props) {
           <SquarePen size={15} />
           <span>New session</span>
         </button>
+        <div className="workspace-mode" role="group" aria-label="Workspace mode">
+          {(["harness", "bots"] as const).map((mode) => (
+            <button
+              key={mode}
+              className={classNames("workspace-mode-btn", props.workspaceMode === mode && "active")}
+              onClick={() => props.onModeChange(mode)}
+              aria-pressed={props.workspaceMode === mode}
+              title={mode === "harness" ? "Harness: your ordinary Chorux chats" : "Bots: your bot crew"}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
         <button className="side-hide" onClick={props.onToggle} title="Hide sessions">
           <PanelLeft size={15} />
         </button>

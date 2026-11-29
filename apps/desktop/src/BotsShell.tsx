@@ -11,6 +11,8 @@ interface Props {
   sessions: Session[];
   activeSessionId?: string;
   onOpenChat: (sessionId: string) => void;
+  /** Notifies the app that a bot run started, so the draft can be kept warm. */
+  onRunResult?: (botId: string, sessionId: string) => void;
   onError?: (message: string) => void;
 }
 
@@ -94,6 +96,8 @@ export function BotsShell(props: Props) {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [newRole, setNewRole] = useState("research");
+  const [notesDraft, setNotesDraft] = useState<string | null>(null);
+  const [savingNotes, setSavingNotes] = useState(false);
 
   async function refreshBots() {
     try {
@@ -116,13 +120,33 @@ export function BotsShell(props: Props) {
     try {
       const { sessionId } = await api.runBot(active.id, { url: url.trim(), question: question.trim() || undefined });
       await refreshBots();
-      props.onOpenChat(sessionId);
+      setUrl("");
+      setQuestion("");
+      props.onRunResult?.(active.id, sessionId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
       props.onError?.(message);
     } finally {
       setRunning(null);
+    }
+  }
+
+  async function saveNotes() {
+    if (!active || notesDraft === null) return;
+    const trimmed = notesDraft.trim();
+    if (trimmed === (active.notes ?? "").trim()) { setNotesDraft(null); return; }
+    setSavingNotes(true);
+    try {
+      const bot = await api.patchBot(active.id, { notes: trimmed || null });
+      setBots((prev) => (prev ?? []).map((item) => item.id === bot.id ? bot : item));
+      setNotesDraft(null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      props.onError?.(message);
+    } finally {
+      setSavingNotes(false);
     }
   }
 
@@ -206,9 +230,28 @@ export function BotsShell(props: Props) {
               <div>
                 <h3>{active.name}</h3>
                 <span className="bots-detail-role">{active.role}{active.model ? ` · ${active.model}` : ""}</span>
-                {active.notes && <p className="bots-detail-notes">{active.notes}</p>}
               </div>
+              <span className={classNames("bots-row-status", status.tone)}>{status.label}</span>
             </div>
+
+            <label className="bots-notes">
+              <span className="bots-notes-label">Notes</span>
+              <textarea
+                value={notesDraft ?? active.notes ?? ""}
+                placeholder="What this bot should keep in mind across runs."
+                rows={3}
+                onChange={(e) => setNotesDraft(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void saveNotes(); }}
+              />
+              {notesDraft !== null && (
+                <span className="bots-notes-actions">
+                  <button className="bots-notes-save" disabled={savingNotes} onClick={() => void saveNotes()}>
+                    {savingNotes ? "Saving…" : "Save notes"}
+                  </button>
+                  <button className="bots-notes-cancel" onClick={() => setNotesDraft(null)}>Cancel</button>
+                </span>
+              )}
+            </label>
 
             <div className="bots-run">
               <label className="bots-run-field">
@@ -230,7 +273,12 @@ export function BotsShell(props: Props) {
                 />
               </label>
               <div className="bots-run-actions">
-                <button className="bots-run-primary" disabled={!url.trim() || running === active.id} onClick={() => void run()}>
+                <button
+                  className="bots-run-primary"
+                  aria-label={`Run ${active.name} bot`}
+                  disabled={!url.trim() || running === active.id}
+                  onClick={() => void run()}
+                >
                   {running === active.id ? "Running…" : "Run bot"}
                 </button>
                 {activeSession && (

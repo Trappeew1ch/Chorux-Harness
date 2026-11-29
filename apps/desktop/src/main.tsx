@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./styles.css";
+import "./bots.css";
 
 document.documentElement.dataset.choruxBuild = "2026-11-22-a";
 

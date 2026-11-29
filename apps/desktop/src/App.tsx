@@ -14,7 +14,8 @@ import type {
 import { api, eventSource, attachmentUrl } from "./api";
 import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
-import { Sidebar } from "./Sidebar";
+import { Sidebar, type WorkspaceMode } from "./Sidebar";
+import { BotsShell } from "./BotsShell";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { QueueTray, type QueuedMessage } from "./QueueTray";
@@ -260,6 +261,10 @@ export default function App() {
   const [diffToken, setDiffToken] = useState(0);
   const [prefs, setPrefs] = useState<UiPrefs>(loadUiPrefs);
   const [sidebarOpen, setSidebarOpen] = useState(() => prefs.sidebar === "open");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("harness");
+  const [harnessId, setHarnessId] = useState<string>();
+  const [botChatId, setBotChatId] = useState<string>();
+  const [showBotChat, setShowBotChat] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
@@ -1211,6 +1216,34 @@ export default function App() {
     void api.patchSession(id, { unread: false }).catch(() => undefined);
   }
 
+  /** Switch between the ordinary harness chat and the bot crew, keeping the harness chat restorable. */
+  function changeWorkspaceMode(mode: WorkspaceMode) {
+    if (mode === workspaceMode) return;
+    if (mode === "bots") {
+      setHarnessId(activeIdRef.current);
+    } else if (harnessId) {
+      // Coming back from Bots: restore the ordinary chat we left, whether the
+      // current selection moved to a bot chat, one of its children, or the bot list.
+      selectSession(harnessId);
+      setHarnessId(undefined);
+    }
+    setShowBotChat(false);
+    setBotChatId(undefined);
+    setWorkspaceMode(mode);
+  }
+
+  /** Open a bot's chat inside Bots mode; the harness chat stays saved for the way back. */
+  function openBotChat(id: string) {
+    setBotChatId(id);
+    setShowBotChat(true);
+    selectSession(id);
+  }
+
+  function backToBots() {
+    setShowBotChat(false);
+    setBotChatId(undefined);
+  }
+
   async function renameSession(id: string, title: string) {
     try {
       const updated = await api.patchSession(id, { title });
@@ -2089,6 +2122,8 @@ export default function App() {
             activeCwd={detail?.session.cwd}
             config={config}
             stats={stats}
+            workspaceMode={workspaceMode}
+            onModeChange={changeWorkspaceMode}
             onSelect={selectSession}
             onCreate={createSession}
             onDelete={(id) => void deleteSession(id)}
@@ -2102,11 +2137,21 @@ export default function App() {
             worktreeProgress={worktreeProgress}
           />
         )}
-
+        {workspaceMode === "bots" && !showBotChat ? (
+          <BotsShell
+            sessions={sessions}
+            activeSessionId={activeId}
+            onOpenChat={openBotChat}
+            onRunResult={() => void refreshSessions()}
+            onError={(message) => toast(message, "error")}
+          />
+        ) : (
         <main className={classNames("chat-pane", showStarters && "new-chat")}>
           <>
           <div className="chat-head" title={detail?.session.cwd}>
-            {!sidebarOpen && (
+            {showBotChat ? (
+              <button className="icon-btn" title="Back to bots" onClick={backToBots}><PanelLeft size={15} /></button>
+            ) : !sidebarOpen && (
               <button className="icon-btn" title="Show sessions" onClick={() => setSidebarOpen(true)}><PanelLeft size={15} /></button>
             )}
             <span className="crumb-project">{projectName}</span>
@@ -2265,8 +2310,9 @@ export default function App() {
           />
           </>
         </main>
+        )}
 
-        {rightOpen && (
+        {rightOpen && workspaceMode === "harness" && (
           <aside
             className="canvas"
             style={{ width: canvasWidth, flex: `0 0 ${canvasWidth}px` }}
