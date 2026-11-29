@@ -52,9 +52,19 @@ export function seedBots(store: BotStore): BotProfile[] {
   return store.listBots();
 }
 
-export function cleanBotInput(input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown }) {
+export type CleanBotInput = {
+  name: string;
+  role: string;
+  model?: string;
+  providerId?: string;
+  notes?: string;
+  sessionId?: string;
+};
+export type CleanBotResult = { error: string } | CleanBotInput;
+
+export function cleanBotInput(input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown }): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
-  if (!name) return { error: "Name is required." as const };
+  if (!name) return { error: "Name is required." };
   const role = typeof input.role === "string" && input.role.trim() ? input.role.trim().slice(0, 40) : "custom";
   const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
   const providerId = typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim().slice(0, 120) : undefined;

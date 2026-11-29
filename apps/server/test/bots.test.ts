@@ -79,8 +79,10 @@ describe("bot profiles", () => {
   });
 
   test("input cleaning enforces a name and caps length", () => {
-    expect(cleanBotInput({}).error).toBe("Name is required.");
-    expect(cleanBotInput({ name: "   " }).error).toBe("Name is required.");
+    const missingName = cleanBotInput({});
+    expect("error" in missingName && missingName.error).toBe("Name is required.");
+    const blankName = cleanBotInput({ name: "   " });
+    expect("error" in blankName && blankName.error).toBe("Name is required.");
     const cleaned = cleanBotInput({ name: "A".repeat(200), role: "  ops  ", model: " gpt-x ", notes: " note " });
     if ("error" in cleaned) throw new Error("unexpected error");
     expect(cleaned.name.length).toBe(60);
