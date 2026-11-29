@@ -289,7 +289,10 @@ function htmlToText(html: string): string {
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
-    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
+    .replace(/&#(\d+);/g, (_, code: string) => {
+      const value = Number(code);
+      return value > 0 && value <= 0x10ffff ? String.fromCodePoint(value) : " ";
+    })
     .replace(/&amp;/gi, "&")
     .replace(/[ \t\f\v]+/g, " ")
     .replace(/ *\n */g, "\n")
