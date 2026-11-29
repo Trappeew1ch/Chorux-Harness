@@ -297,6 +297,18 @@ function htmlToText(html: string): string {
     .trim();
 }
 
+function withinDeadline<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    if (signal.aborted) {
+      signal.removeEventListener("abort", onAbort);
+      onAbort();
+    }
+  });
+}
+
 export async function fetchPublicBotSource(
   input: string,
   signal?: AbortSignal,
@@ -321,7 +333,7 @@ export async function fetchPublicBotSource(
     for (let hop = 0; ; hop += 1) {
       if (hop > maxRedirects) throw new Error("Too many redirects");
       assertPublicHostname(url.hostname);
-      const resolved = await resolve(url.hostname.replace(/^\[|\]$/g, ""));
+      const resolved = await withinDeadline(resolve(url.hostname.replace(/^\[|\]$/g, "")), controller.signal);
       if (!resolved.length) throw new Error("URL host did not resolve");
       if (resolved.some((record) => isPrivateAddress(record.address))) {
         throw new Error("URL host resolves to a private or local address");
@@ -337,7 +349,7 @@ export async function fetchPublicBotSource(
           url, address: record.address, family: record.family, signal: controller.signal, maxBytes,
         };
         try {
-          response = options.fetchOnce ? await options.fetchOnce(request) : await requestOnce(request);
+          response = await withinDeadline(options.fetchOnce ? options.fetchOnce(request) : requestOnce(request), controller.signal);
           break;
         } catch (error) {
           if (controller.signal.aborted) throw error;

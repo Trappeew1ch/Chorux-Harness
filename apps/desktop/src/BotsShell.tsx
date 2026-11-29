@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { PanelLeft } from "lucide-react";
 import { api } from "./api";
 import type { BotProfile, Session } from "./types";
 import { classNames, timeAgo } from "./util";
@@ -10,6 +11,7 @@ import { classNames, timeAgo } from "./util";
 interface Props {
   sessions: Session[];
   activeSessionId?: string;
+  onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   /** Notifies the app that a bot run started, so the draft can be kept warm. */
   onRunResult?: (botId: string, sessionId: string) => void;
@@ -182,6 +184,11 @@ export function BotsShell(props: Props) {
   return (
     <section className="bots-shell" aria-label="Bots">
       <header className="bots-head">
+        {props.onShowSidebar && (
+          <button type="button" className="icon-btn" title="Show sessions" aria-label="Show sessions" onClick={props.onShowSidebar}>
+            <PanelLeft size={15} />
+          </button>
+        )}
         <div className="bots-head-copy">
           <div className="bots-eyebrow">Bots</div>
           <h2>Your bot crew</h2>
@@ -255,10 +262,10 @@ export function BotsShell(props: Props) {
 
             <div className="bots-run">
               <label className="bots-run-field">
-                <span>Target URL or folder</span>
+                <span>Public source URL</span>
                 <input
                   value={url}
-                  placeholder="https://example.com or /absolute/folder"
+                  placeholder="https://example.com"
                   onChange={(e) => setUrl(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter" && !running) void run(); }}
                 />

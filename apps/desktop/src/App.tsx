@@ -263,7 +263,6 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() => prefs.sidebar === "open");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("harness");
   const [harnessId, setHarnessId] = useState<string>();
-  const [botChatId, setBotChatId] = useState<string>();
   const [showBotChat, setShowBotChat] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1228,20 +1227,17 @@ export default function App() {
       setHarnessId(undefined);
     }
     setShowBotChat(false);
-    setBotChatId(undefined);
     setWorkspaceMode(mode);
   }
 
   /** Open a bot's chat inside Bots mode; the harness chat stays saved for the way back. */
   function openBotChat(id: string) {
-    setBotChatId(id);
     setShowBotChat(true);
     selectSession(id);
   }
 
   function backToBots() {
     setShowBotChat(false);
-    setBotChatId(undefined);
   }
 
   async function renameSession(id: string, title: string) {
@@ -2141,6 +2137,7 @@ export default function App() {
           <BotsShell
             sessions={sessions}
             activeSessionId={activeId}
+            onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
             onOpenChat={openBotChat}
             onRunResult={() => void refreshSessions()}
             onError={(message) => toast(message, "error")}
