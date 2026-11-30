@@ -443,6 +443,7 @@ export type ChoruxEvent =
       outsideWorkspace?: boolean;
     }
   | { type: "hook.fired"; sessionId: string; record: import("./harness").HookExecutionRecord }
+  | { type: "desktop.notify"; sessionId?: string; title: string; message: string; subtitle?: string; sound?: string }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
 
 export * from "./harness";

@@ -17,6 +17,7 @@ import { IntegrationsPanel } from "./Integrations";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { ChatGptConnection } from "./ChatGptConnection";
 import { McpSettingsPanel, HooksSettingsPanel } from "./McpHooksSettings";
+import { desktopNotificationStatus, sendSampleChoruxNotification, type NotificationStatus } from "./notifications";
 import { baseName, classNames, formatDateTime } from "./util";
 
 interface Props {
@@ -145,6 +146,8 @@ export function Settings(props: Props) {
   const [automationBusy, setAutomationBusy] = useState(false);
   const [defaultPermissions, setDefaultPermissions] = useState<PermissionMode>("auto");
   const [macPermissions, setMacPermissions] = useState<Awaited<ReturnType<typeof api.macPermissions>>>();
+  const [notifStatus, setNotifStatus] = useState<NotificationStatus>("prompt");
+  const [notifBusy, setNotifBusy] = useState(false);
   const [allowRules, setAllowRules] = useState<import("./types").PermissionAllowRule[]>([]);
   const [trustedPaths, setTrustedPaths] = useState<string[]>([]);
   const [newRulePattern, setNewRulePattern] = useState("");
@@ -178,6 +181,7 @@ export function Settings(props: Props) {
     let mounted = true;
     const refresh = () => {
       void api.macPermissions().then((result) => { if (mounted) setMacPermissions(result); }).catch(() => undefined);
+      void desktopNotificationStatus().then((status) => { if (mounted) setNotifStatus(status); }).catch(() => undefined);
       void api.permissionRules().then((res) => {
         if (mounted) {
           setAllowRules(res.rules ?? []);
@@ -767,6 +771,37 @@ export function Settings(props: Props) {
               </div>
               {props.activeId && <ProjectPolicySettings key={props.activeId} sessionId={props.activeId}
                 providers={data?.settings.providers ?? []} />}
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Desktop notifications</h2>
+              <div className="settings-group">
+                <div className="settings-row">
+                  <div>
+                    <b>
+                      Chorux notifications
+                      {" "}
+                      <span className={classNames("provider-list-status", notifStatus === "granted" ? "is-default" : notifStatus === "denied" ? "is-warn" : "")}>
+                        {notifStatus === "granted" ? "Allowed" : notifStatus === "denied" ? "Denied" : notifStatus === "unsupported" ? "Unavailable" : "Ready"}
+                      </span>
+                    </b>
+                    <span>Turn completion, approvals, Bot Watch alerts, and Notify tool messages use native OS notifications with Chorux's icon.</span>
+                  </div>
+                  <button
+                    className="ghost-mini"
+                    disabled={notifBusy || notifStatus === "unsupported"}
+                    onClick={() => {
+                      setNotifBusy(true);
+                      void sendSampleChoruxNotification().then(async (ok) => {
+                        setNotifStatus(await desktopNotificationStatus());
+                        props.onToast(
+                          ok ? "Chorux notification sent." : "Notifications are blocked in OS or browser settings.",
+                          ok ? "success" : "error",
+                        );
+                      }).finally(() => setNotifBusy(false));
+                    }}
+                  >
+                    {notifBusy ? "Sending…" : "Send Chorux notification"}
+                  </button>
+                </div>
+              </div>
               {macPermissions?.macOS && (
                 <>
                   <h2 className="settings-group-title" style={{ marginTop: 26 }}>macOS system permissions</h2>
@@ -774,26 +809,33 @@ export function Settings(props: Props) {
                     <div className="settings-row">
                       <div><b>Browser runtime</b><span>{macPermissions.browser ? "Chrome, Chromium or Edge available" : "Chrome, Chromium or Edge required"}</span></div>
                     </div>
-                    {macPermissions.items?.length ? macPermissions.items.map((item) => (
-                      <div className="settings-row" key={item.id}>
-                        <div>
-                          <b>
-                            {item.label}
-                            {" "}
-                            <span className={classNames("provider-list-status", item.status === "granted" ? "is-default" : item.status === "denied" ? "is-warn" : "")}>
-                              {item.status === "granted" ? "Allowed" : item.status === "denied" ? "Action needed" : "On demand"}
-                            </span>
-                          </b>
-                          <span>{item.detail}</span>
+                    {macPermissions.items?.length ? macPermissions.items.map((item) => {
+                      const effectiveStatus = item.id === "notifications" && notifStatus === "granted"
+                        ? "granted"
+                        : item.id === "notifications" && notifStatus === "denied"
+                          ? "denied"
+                          : item.status;
+                      return (
+                        <div className="settings-row" key={item.id}>
+                          <div>
+                            <b>
+                              {item.label}
+                              {" "}
+                              <span className={classNames("provider-list-status", effectiveStatus === "granted" ? "is-default" : effectiveStatus === "denied" ? "is-warn" : "")}>
+                                {effectiveStatus === "granted" ? "Allowed" : effectiveStatus === "denied" ? "Action needed" : "On demand"}
+                              </span>
+                            </b>
+                            <span>{item.detail}</span>
+                          </div>
+                          <button
+                            className="ghost-mini"
+                            onClick={() => void api.openMacPermissions(item.settingsPane).catch((error) => props.onToast(error.message, "error"))}
+                          >
+                            Open System Settings
+                          </button>
                         </div>
-                        <button
-                          className="ghost-mini"
-                          onClick={() => void api.openMacPermissions(item.settingsPane).catch((error) => props.onToast(error.message, "error"))}
-                        >
-                          Open System Settings
-                        </button>
-                      </div>
-                    )) : (
+                      );
+                    }) : (
                       <>
                         <div className="settings-row">
                           <div><b>Screen Recording</b><span>{macPermissions.screenRecording ? "Allowed" : "Grant in macOS to capture the desktop"}</span></div>

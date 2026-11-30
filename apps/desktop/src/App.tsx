@@ -33,6 +33,7 @@ import { ContextMeter } from "./ContextMeter";
 import { FilesPanel } from "./FilesPanel";
 import { TerminalPanel } from "./TerminalPanel";
 import { ShortcutsModal } from "./ShortcutsModal";
+import { ensureNotificationPermission, isWindowFocused, sendChoruxNotification } from "./notifications";
 import { RewindModal } from "./RewindModal";
 import type { BtwState } from "./BtwPopover";
 import { PixelMark } from "./PixelMark";
@@ -391,6 +392,11 @@ export default function App() {
 
   const activeIdRef = useRef<string | undefined>(activeId);
   activeIdRef.current = activeId;
+  const workspaceModeRef = useRef<WorkspaceMode>(workspaceMode);
+  workspaceModeRef.current = workspaceMode;
+  const showBotChatRef = useRef<boolean>(showBotChat);
+  showBotChatRef.current = showBotChat;
+  const sessionStatesRef = useRef(new Map<string, { status?: Session["status"]; lastFinishedAt?: number }>());
   const previewRef = useRef<string | undefined>(undefined);
   const errorBuffer = useRef<string[]>([]);
   const errorTimer = useRef<number | null>(null);
@@ -546,7 +552,12 @@ export default function App() {
   useEffect(() => {
     void refreshConfig();
     void loadStats();
+    void ensureNotificationPermission().catch(() => undefined);
     void api.sessions().then((list) => {
+      for (const session of list) {
+        const lastFinishedAt = typeof session.meta?.lastFinishedAt === "number" ? session.meta.lastFinishedAt : undefined;
+        sessionStatesRef.current.set(session.id, { status: session.status, lastFinishedAt });
+      }
       setSessions(list);
       const saved = rememberedChat();
       const ordinary = list.filter((session) => !isBotSession(session) && !session.meta?.hidden);
@@ -555,12 +566,56 @@ export default function App() {
     const feed = new EventSource("/api/session-events");
     feed.addEventListener("chorux", (raw) => {
       const event = JSON.parse((raw as MessageEvent).data) as ChoruxEvent;
+      if (event.type === "desktop.notify") {
+        void sendChoruxNotification({
+          title: event.title,
+          body: event.message,
+          subtitle: event.subtitle,
+          sound: event.sound,
+          dedupeKey: `tool:${event.sessionId ?? "global"}:${event.title}:${event.message}`,
+          allowWhenFocused: true,
+        });
+        return;
+      }
       if (event.type !== "session.updated" || event.session.meta?.hidden) return;
-      setSessions((previous) => event.session.archived
-        ? previous.filter((session) => session.id !== event.session.id)
-        : previous.some((session) => session.id === event.session.id)
-          ? previous.map((session) => session.id === event.session.id ? event.session : session)
-          : [...previous, event.session]);
+      const next = event.session;
+      const prev = sessionStatesRef.current.get(next.id);
+      const finishedAt = typeof next.meta?.lastFinishedAt === "number" ? next.meta.lastFinishedAt : undefined;
+      sessionStatesRef.current.set(next.id, { status: next.status, lastFinishedAt: finishedAt });
+
+      const isActiveFocused = isWindowFocused() && (
+        isBotSession(next)
+          ? workspaceModeRef.current === "bots" && showBotChatRef.current && next.id === activeIdRef.current
+          : workspaceModeRef.current === "harness" && next.id === activeIdRef.current
+      );
+      const justFinished = next.unread && next.status === "done" && (
+        prev?.status === "working"
+        || (finishedAt !== undefined && finishedAt !== prev?.lastFinishedAt)
+      );
+      if (justFinished && (!isActiveFocused || next.meta?.lastStatus === "watch_update")) {
+        const isWatch = next.meta?.lastStatus === "watch_update";
+        const label = next.title?.trim() || (isBotSession(next) ? "Bot" : "Chat");
+        void sendChoruxNotification({
+          title: isBotSession(next) ? `Chorux · ${label}` : "Chorux · Turn finished",
+          body: isBotSession(next)
+            ? (isWatch ? "Proactive watch update is ready to review." : "Bot task completed.")
+            : `${label} is ready for review.`,
+          dedupeKey: `done:${next.id}`,
+          allowWhenFocused: isWatch && !isActiveFocused,
+        });
+      } else if (next.status === "attention" && prev?.status !== "attention" && !isActiveFocused) {
+        void sendChoruxNotification({
+          title: "Chorux · Needs attention",
+          body: next.title?.trim() || "Approval or answer requested.",
+          dedupeKey: `attention:${next.id}`,
+        });
+      }
+
+      setSessions((previous) => next.archived
+        ? previous.filter((session) => session.id !== next.id)
+        : previous.some((session) => session.id === next.id)
+          ? previous.map((session) => session.id === next.id ? next : session)
+          : [...previous, next]);
     });
     feed.addEventListener("open", () => void refreshSessions());
     return () => feed.close();
@@ -976,14 +1031,11 @@ export default function App() {
         setDiffToken((n) => n + 1);
         void refreshDetail();
         void loadStats();
-        if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
-          try {
-            const note = new Notification("Chorux finished turn", {
-              body: sessions.find((s) => s.id === activeIdRef.current)?.title || "Ready for review",
-            });
-            note.onclick = () => { window.focus(); };
-          } catch { /* ignore */ }
-        }
+        void sendChoruxNotification({
+          title: "Chorux · Turn finished",
+          body: sessions.find((s) => s.id === activeIdRef.current)?.title || "Ready for review.",
+          dedupeKey: `done:${event.sessionId}`,
+        });
         break;
       case "message.start":
         if (historicalRef.current) break;
@@ -1121,12 +1173,11 @@ export default function App() {
           outsideWorkspace: event.outsideWorkspace,
         });
         patchSessionLocal(activeIdRef.current, { status: "attention", unread: false });
-        if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
-          try {
-            const note = new Notification("Chorux needs approval", { body: event.title });
-            note.onclick = () => { window.focus(); };
-          } catch { /* ignore */ }
-        }
+        void sendChoruxNotification({
+          title: "Chorux · Needs approval",
+          body: event.title,
+          dedupeKey: `approval:${event.requestId}`,
+        });
         break;
       case "error":
         toast(event.message, "error");
@@ -1172,9 +1223,7 @@ export default function App() {
       }
       return;
     }
-    if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      void Notification.requestPermission().catch(() => undefined);
-    }
+    void ensureNotificationPermission().catch(() => undefined);
     // Ultracode is a one-shot action for this message only. The session's
     // reasoning level stays normal, so a follow-up like "не понял" is a chat
     // message instead of another fleet.

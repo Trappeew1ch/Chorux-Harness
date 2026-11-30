@@ -119,6 +119,35 @@ describe("Chorux Harness Upgrades E2E", () => {
     } finally {
       rmSync(extraDir, { recursive: true, force: true });
     }
+
+    // Native desktop notification SSE bridge (/api/session-events -> desktop.notify)
+    const abort = new AbortController();
+    const sseRes = await fetch(`${BASE}/api/session-events`, { signal: abort.signal });
+    expect(sseRes.ok).toBe(true);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const notifyRes = await api<{ ok: boolean; delivered: boolean; title: string }>("/api/notifications/desktop", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:4317",
+        "x-chorux-integration": "1",
+      },
+      body: JSON.stringify({ message: "Build ready" }),
+    });
+    expect(notifyRes.ok).toBe(true);
+    expect(notifyRes.delivered).toBe(true);
+    expect(notifyRes.title).toBe("Chorux Notification");
+    let sseChunk = "";
+    for (let i = 0; i < 10; i++) {
+      const part = await reader.read();
+      if (part.value) sseChunk += decoder.decode(part.value);
+      if (sseChunk.includes("desktop.notify")) break;
+    }
+    abort.abort();
+    expect(sseChunk).toContain('"type":"desktop.notify"');
+    expect(sseChunk).toContain('"title":"Chorux Notification"');
+    expect(sseChunk).toContain('"message":"Build ready"');
   });
 
   test("Composer prefixes (! inline bash, # memory save), /btw ephemeral query, Context X-Ray, and /insights", async () => {

@@ -108,6 +108,8 @@ export interface ToolContext {
   onHookEvent?: (event: string, data?: unknown) => void;
   /** Open a URL or HTML document in the Live Preview pane. */
   openPreview?: (url: string, kind?: "url" | "html") => void;
+  /** Deliver a notification through connected Chorux desktop clients; return true if handled. */
+  desktopNotify?: (payload: { title: string; message: string; subtitle?: string; sound?: string }) => boolean | Promise<boolean>;
   /** Local bot connectors bridge (GitHub, Apple Mail, Telegram) and authorized browser vault profiles. */
   connectors?: ConnectorBridge;
   browserProfiles?: BrowserVaultProfile[];

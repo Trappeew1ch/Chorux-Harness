@@ -9,9 +9,11 @@
     "core:default",
     "allow-open-github-link",
     "allow-open-public-link",
+    "allow-focus-main-window",
     "dialog:default",
     "dialog:allow-open",
-    "dialog:allow-save"
+    "dialog:allow-save",
+    "notification:default"
   ],
   "remote": {
     "urls": [

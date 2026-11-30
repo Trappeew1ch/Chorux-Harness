@@ -34,6 +34,16 @@ async fn open_public_link(href: String) -> Result<(), String> {
     open_web_url(url).await
 }
 
+#[tauri::command]
+async fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
 async fn open_web_url(url: tauri::Url) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
@@ -138,7 +148,8 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![open_github_link, open_public_link])
+        .plugin(tauri_plugin_notification::init())
+        .invoke_handler(tauri::generate_handler![open_github_link, open_public_link, focus_main_window])
         .manage(ServerProcess(Mutex::new(None)))
         .setup(|app| {
             let handle = app.handle().clone();

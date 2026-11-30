@@ -77,6 +77,7 @@ export interface EngineDeps {
   onPersistTrustedPath?: (session: Session, dirPath: string) => void;
   connectorsForSession?: (session: Session) => ConnectorBridge | undefined;
   browserProfilesForSession?: (session: Session) => BrowserVaultProfile[] | undefined;
+  desktopNotify?: (session: Session, payload: { title: string; message: string; subtitle?: string; sound?: string }) => boolean | Promise<boolean>;
 }
 
 export interface EngineRunOptions {
@@ -1453,6 +1454,9 @@ export class QueryEngine {
         });
       },
       openPreview: (url, kind = "url") => this.openPreview(session.id, url, kind),
+      desktopNotify: this.deps.desktopNotify
+        ? (payload) => this.deps.desktopNotify!(session, payload)
+        : undefined,
     };
   }
 

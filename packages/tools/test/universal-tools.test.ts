@@ -10,7 +10,7 @@ import {
   BackgroundProcesses, CORE_TOOL_NAMES, createToolRegistry, FileStateTracker, PermissionGate,
   PersistentShell, screenshotBrowser, operationRisk, type ToolContext,
 } from "../src/index";
-import { buildNotificationAppleScript } from "../src/notify";
+import { buildNotificationAppleScript, buildWindowsToastScript } from "../src/notify";
 import { closeBrowsers } from "../src/browser";
 import { isToolAllowed, toAppleScriptExpr } from "../src/mac-automation";
 
@@ -257,6 +257,12 @@ describe("Clipboard & Notify", () => {
     expect(script).toContain('subtitle "Sub"');
     expect(script).toContain('sound name "Glass"');
 
+    const defaultScript = buildNotificationAppleScript({ message: "Watch alert" });
+    expect(defaultScript).toContain('with title "Chorux Notification"');
+    const winScript = buildWindowsToastScript({ message: "A & <B>", subtitle: "Watch" });
+    expect(winScript).toContain("Chorux Notification");
+    expect(winScript).toContain("Watch — A &amp; &lt;B&gt;");
+
     ctx.permissions = new PermissionGate("readonly");
     const ro = await registry.execute("Notify", { message: "blocked" }, ctx);
     expect(ro.risk).toBe("reversible-write");
@@ -268,15 +274,20 @@ describe("Clipboard & Notify", () => {
     expect(ask.result.failure?.code).toBe("declined");
 
     const hookPayloads: Array<{ event: string; payload: unknown }> = [];
+    const desktopPayloads: Array<{ title: string; message: string; subtitle?: string; sound?: string }> = [];
     ctx.onHookEvent = (event, payload) => {
       hookPayloads.push({ event, payload });
     };
+    ctx.desktopNotify = (payload) => {
+      desktopPayloads.push(payload);
+      return true;
+    };
     ctx.permissions = new PermissionGate("auto");
-    const sent = await registry.execute("Notify", { title: "Chorux Test", message: "Notification check" }, ctx);
-    expect(hookPayloads).toEqual([{ event: "Notification", payload: { title: "Chorux Test", message: "Notification check" } }]);
-    if (process.platform === "darwin") {
-      expect(sent.result.isError).toBeFalsy();
-    }
+    const sent = await registry.execute("Notify", { message: "Notification check", sound: "Glass" }, ctx);
+    expect(hookPayloads).toEqual([{ event: "Notification", payload: { title: "Chorux Notification", message: "Notification check" } }]);
+    expect(desktopPayloads).toEqual([{ title: "Chorux Notification", message: "Notification check", sound: "Glass" }]);
+    expect(sent.result.isError).toBeFalsy();
+    expect(sent.result.content).toContain("Chorux Notification");
   });
 });
 

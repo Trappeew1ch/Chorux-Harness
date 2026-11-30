@@ -7,3 +7,8 @@ commands.allow = ["open_github_link"]
 identifier = "allow-open-public-link"
 description = "Open HTTP and HTTPS source citations in the system browser."
 commands.allow = ["open_public_link"]
+
+[[permission]]
+identifier = "allow-focus-main-window"
+description = "Bring the Chorux window forward when activating a desktop notification."
+commands.allow = ["focus_main_window"]

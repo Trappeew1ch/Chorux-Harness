@@ -268,6 +268,18 @@ const engine = new QueryEngine({
   trustedPathsForSession: () => readTrustedPaths(),
   onPersistAllowRule: (session, pattern) => { addPermissionRuleEntry(pattern, "global", session.cwd); },
   onPersistTrustedPath: (_session, dirPath) => { addTrustedPathEntry(dirPath); },
+  desktopNotify: (session, payload) => {
+    if (clients.size === 0) return false;
+    broadcast({
+      type: "desktop.notify",
+      sessionId: session.id,
+      title: payload.title,
+      message: payload.message,
+      ...(payload.subtitle ? { subtitle: payload.subtitle } : {}),
+      ...(payload.sound ? { sound: payload.sound } : {}),
+    });
+    return true;
+  },
 });
 
 const execAsync = promisify(execFile);
@@ -363,7 +375,7 @@ function eventVisibleToSession(event: ChoruxEvent, sessionId: string): boolean {
 }
 
 function sidebarEventData(event: ChoruxEvent, data: string): string | undefined {
-  if (event.type === "session.updated") return data;
+  if (event.type === "session.updated" || event.type === "desktop.notify") return data;
   if (event.type !== "turn.start" && event.type !== "turn.end" && event.type !== "ask.request"
       && event.type !== "approval.request" && event.type !== "swarm.run") return undefined;
   const session = storage.getSession(event.type === "swarm.run" ? event.run.sessionId : event.sessionId);
@@ -2497,6 +2509,33 @@ app.delete("/api/connectors/:id", localIntegrationRequest, async (c) => {
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Could not delete connector." }, 400);
   }
+});
+
+app.post("/api/notifications/desktop", localIntegrationRequest, async (c) => {
+  const body = await c.req.json().catch(() => null) as {
+    title?: string;
+    message?: string;
+    subtitle?: string;
+    sound?: string;
+  } | null;
+  const message = typeof body?.message === "string" ? body.message.trim() : "";
+  if (!message) return c.json({ error: "Provide a notification message." }, 400);
+  const title = typeof body?.title === "string" && body.title.trim()
+    ? body.title.trim()
+    : "Chorux Notification";
+  const subtitle = typeof body?.subtitle === "string" && body.subtitle.trim() ? body.subtitle.trim() : undefined;
+  const sound = typeof body?.sound === "string" && body.sound.trim() ? body.sound.trim() : undefined;
+  const delivered = clients.size > 0;
+  if (delivered) {
+    broadcast({
+      type: "desktop.notify",
+      title,
+      message,
+      ...(subtitle ? { subtitle } : {}),
+      ...(sound ? { sound } : {}),
+    });
+  }
+  return c.json({ ok: true, delivered, clients: clients.size, title, message });
 });
 
 app.get("/api/bots/:botId/routines", (c) => {

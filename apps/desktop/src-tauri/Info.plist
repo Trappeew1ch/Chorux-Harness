@@ -24,5 +24,7 @@
     <string>Chorux uses your microphone only when you start voice dictation to transcribe prompts.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>Chorux reads UI accessibility trees when you ask it to inspect or interact with macOS application interfaces.</string>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>banner</string>
 </dict>
 </plist>
