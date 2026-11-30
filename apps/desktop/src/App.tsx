@@ -633,7 +633,9 @@ export default function App() {
     setModelRoutes(cached?.detail.modelRoutes ?? []);
     setWork(cached?.detail.work ?? null);
     setCheckOutput(null);
-    setArmedUltracode(undefined);
+    // Ultracode is sticky per session: switching chats does not disarm it,
+    // and returning to the session keeps the fleet mode on.
+    if (cached?.detail.session.meta?.ultracodeArmed === true) setArmedUltracode(activeId);
     setEffort(cached?.detail.session.effort === "ultracode" ? "high" : cached?.detail.session.effort ?? "auto");
     setInspectContext(null);
     setBackground(cached?.background ?? []);
@@ -1200,7 +1202,9 @@ export default function App() {
         setProgress(null);
         setMessages((previous) => previous.filter((message) => message.id !== optimistic.id));
       }
-      if (wantsUltra) setArmedUltracode((armed) => armed === sessionId ? undefined : armed);
+      // Ultracode stays armed: the operator chose a fleet mode, so follow-up
+      // prompts keep running with the fleet instead of silently dropping it.
+      if (wantsUltra) void api.patchSession(sessionId, { meta: { ultracodeArmed: true } }).catch(() => undefined);
     } catch (err) {
       if (activeIdRef.current === sessionId) {
         setMessages((prev) => prev.filter((m) => m.id !== optimistic.id));
@@ -2091,10 +2095,12 @@ export default function App() {
         providerLabel={connection?.label ?? (connectionId ? "Connection unavailable" : config?.providerLabel)}
         maxWorkers={config?.maxConcurrent}
         onNewSessionInFolder={newSessionInFolder}
+        onOpenSessionImport={() => toast("Conversation import lands in the next build — the server side is still being written.", "info")}
         onModel={(model) => void updateModelChoice({ model, ...(connection ? { providerId: connection.id } : {}) })}
         onRefreshModels={() => void refreshModels()}
         onEffort={(next) => {
           setArmedUltracode(next === "ultracode" ? activeId : undefined);
+          if (activeId) void api.patchSession(activeId, { meta: { ultracodeArmed: next === "ultracode" } }).catch(() => undefined);
           if (next === "ultracode" || next === effort) return;
           setEffort(next);
           if (activeId) void api.patchSession(activeId, { effort: next }).catch(() => undefined);

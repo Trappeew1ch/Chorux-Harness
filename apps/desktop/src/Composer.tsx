@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentTy
 import { createPortal } from "react-dom";
 import {
   BookOpen, Brain, Check, ChevronDown, CircleHelp, Code2, Command, Eye, FileAudio, FileText, Film,
-  FolderOpen, FolderTree, GitBranch, Hash, Image, Loader2, Map, Maximize2, Mic, Minimize2, Paperclip, Pencil, Scissors, ArrowUp, ArrowUpDown,
+  FolderOpen, FolderTree, GitBranch, Hash, History, Image, Loader2, Map, Maximize2, Mic, Minimize2, Paperclip, Pencil, Scissors, ArrowUp, ArrowUpDown,
   Square, Target, Terminal, X,
 } from "lucide-react";
 import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
@@ -11,7 +11,7 @@ import { api, attachmentUrl } from "./api";
 import { Markdown } from "./Markdown";
 import { ReasoningControl } from "./ReasoningControl";
 import { PermissionControl } from "./PermissionControl";
-import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
+import { chooseWorkspaceFolder } from "./workspace-folder";
 
 import type { ChatViews, ComposerDraft } from "./chat-view";
 
@@ -41,6 +41,7 @@ interface Props {
   providerLabel?: string;
   maxWorkers?: number;
   onNewSessionInFolder: (cwd: string) => Promise<void>;
+  onOpenSessionImport: () => void;
   onModel: (model: string) => void;
   onRefreshModels: () => void;
   onEffort: (effort: Effort) => void;
@@ -149,6 +150,9 @@ export function Composer(props: Props) {
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const workspaceMenuRef = useRef<HTMLDivElement>(null);
+  const workspaceButtonRef = useRef<HTMLButtonElement>(null);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -429,26 +433,30 @@ export function Composer(props: Props) {
   const workspaceName = props.workspace ? baseName(props.workspace) : "Workspace";
   const workspaceLabel = workspaceName.length > 15 ? workspaceName.slice(0, 14) + "…" : workspaceName;
 
-  async function finderFolder(title = "Choose workspace"): Promise<string | null> {
-    try {
-      const selected = await openFolderDialog({ directory: true, multiple: false, title });
-      if (typeof selected === "string") return selected;
-      if (selected === null) return null;
-    } catch { /* Tauri IPC may be unavailable for the remote origin; use the sidecar dialog */ }
-    try {
-      const res = await api.chooseFolder();
-      return res.cwd ?? null;
-    } catch (err) {
+  useEffect(() => {
+    if (!workspaceMenuOpen) return;
+    function dismiss(event: PointerEvent) {
+      if (event.target instanceof Node && !workspaceMenuRef.current?.contains(event.target)) setWorkspaceMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [workspaceMenuOpen]);
+
+  async function finderFolder(title: string): Promise<string | null> {
+    try { return await chooseWorkspaceFolder(title); }
+    catch (err) {
       props.onToast(err instanceof Error ? err.message : String(err), "error");
       return null;
     }
   }
 
   async function newSessionViaFinder() {
-    const selected = await finderFolder("New session folder");
-    if (!selected) return;
+    setWorkspaceMenuOpen(false);
     setWorkspaceBusy(true);
-    try { await props.onNewSessionInFolder(selected); }
+    try {
+      const selected = await finderFolder("New session folder");
+      if (selected) await props.onNewSessionInFolder(selected);
+    } catch { /* App reports session creation errors. */ }
     finally { setWorkspaceBusy(false); }
   }
 
@@ -835,15 +843,42 @@ export function Composer(props: Props) {
               </div>
             )}
           </div>
-          <button
-            className="workspace-btn"
-            onClick={() => void newSessionViaFinder()}
-            disabled={workspaceBusy}
-            title={(props.workspace ?? "Workspace") + " — fixed for this session · click to start a session in another folder"}
-          >
-            <FolderOpen size={13} />
-            <span>{workspaceLabel}</span>
-          </button>
+          <div className="workspace-wrap" ref={workspaceMenuRef}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setWorkspaceMenuOpen(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || !workspaceMenuOpen) return;
+              event.stopPropagation();
+              setWorkspaceMenuOpen(false);
+              workspaceButtonRef.current?.focus();
+            }}>
+            <button type="button" ref={workspaceButtonRef}
+              className={classNames("workspace-btn", workspaceMenuOpen && "active")}
+              onClick={() => { setAttachOpen(false); setWorkspaceMenuOpen((open) => !open); }}
+              disabled={workspaceBusy}
+              aria-expanded={workspaceMenuOpen}
+              title={`${props.workspace ?? "Workspace"} · New session or import`}>
+              {workspaceBusy ? <Loader2 className="spin" size={13} /> : <FolderOpen size={13} />}
+              <span>{workspaceLabel}</span>
+              <ChevronDown size={11} aria-hidden="true" />
+            </button>
+            {workspaceMenuOpen && (
+              <div className="workspace-menu session-entry-menu" role="group" aria-label="Start a session">
+                <button type="button" className="session-entry-option" onClick={() => void newSessionViaFinder()}>
+                  <FolderOpen size={16} />
+                  <span><strong>Choose a folder</strong><small>Start a new session</small></span>
+                </button>
+                <button type="button" className="session-entry-option" onClick={() => {
+                  setWorkspaceMenuOpen(false);
+                  props.onOpenSessionImport();
+                }}>
+                  <History size={16} />
+                  <span><strong>Import a conversation</strong><small>Codex, Claude Code or OpenCode</small></span>
+                </button>
+              </div>
+            )}
+          </div>
           <PermissionControl mode={props.permissions} onChange={props.onPermissions} />
           <ReasoningControl
             sessionId={props.sessionId}

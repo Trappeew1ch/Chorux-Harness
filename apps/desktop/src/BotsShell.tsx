@@ -1,6 +1,6 @@
 import { availableBotAppearance, botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert,
   Clock3, LoaderCircle, PanelLeft, Plus, Radar, ScanSearch, Settings2, Square, X,
@@ -51,6 +51,10 @@ const FACES = {
   focused: { eyes: "M37 40l4 6m18-6-4 6", smile: "M46 58h4", y: 0 },
 };
 
+function portraitColor(appearance: BotAppearance): CSSProperties {
+  return { "--bot-portrait": `hsl(${appearance.hue} 70% 68%)` } as CSSProperties;
+}
+
 function BotFace({ appearance, working = false, size = 36 }: { appearance: BotAppearance; working?: boolean; size?: number }) {
   const gradient = useId();
   const shine = useId();
@@ -98,7 +102,7 @@ export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCr
       {!compact && (
         <div className="bot-roster-head">
           <h2>Your bots</h2>
-          <button type="button" aria-label="New bot" title="New bot" onClick={onCreate}><Plus size={16} /></button>
+          <button type="button" aria-label="New bot" title="New bot" onClick={onCreate}><Plus size={15} /></button>
         </div>
       )}
       {loadError ? (
@@ -111,11 +115,12 @@ export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCr
             const session = sessions.find((item) => item.id === bot.sessionId)
               ?? sessions.find((item) => item.meta.kind === "bot" && item.meta.botId === bot.id);
             const status = presence(session);
+            const appearance = botAppearance(bot);
             return (
               <li key={bot.id}>
-                <button type="button" className="bot-roster-row"
+                <button type="button" className="bot-roster-row" style={portraitColor(appearance)}
                   aria-current={bot.id === activeId ? "true" : undefined} onClick={() => onSelect(bot.id)}>
-                  <BotFace appearance={botAppearance(bot)} working={status.tone === "working"} />
+                  <BotFace appearance={appearance} size={32} working={status.tone === "working"} />
                   <span className="bot-roster-name">
                     <strong>{bot.name}</strong>
                     <small>{status.label === "Ready" && bot.role.toLowerCase() !== bot.name.toLowerCase() ? botRoleLabel(bot.role) : status.label}</small>
@@ -234,37 +239,45 @@ function CreateBot({ bots, onCreate, onClose }: { bots: BotProfile[]; onCreate: 
       <form className="bot-create" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <header>
           <h1>Create a bot</h1>
-          <p>Choose a template or set up your own.</p>
         </header>
-        <div className="bot-template-grid" role="group" aria-label="Bot templates">
-          {BOT_TEMPLATES.map((option) => {
-            const avatar = option.id === template.id ? appearance : availableBotAppearance(option.appearance, usedAppearances);
-            return (
-              <button className="bot-template" key={option.id} type="button" aria-pressed={option.id === template.id}
-                onClick={() => {
-                  if (option.id === template.id) return;
-                  setTemplate(option);
-                  setNotes(option.notes);
-                }}>
-                <BotFace appearance={avatar} size={52} />
-                <span><strong>{option.title}</strong><small>{option.description}</small></span>
-                <span className="bot-template-check" aria-hidden="true">{option.id === template.id && <Check size={13} />}</span>
-              </button>
-            );
-          })}
+        <div className="bot-create-body">
+          <section className="bot-create-templates" aria-label="Bot templates">
+            <h2>Templates</h2>
+            <div className="bot-template-grid">
+              {BOT_TEMPLATES.map((option) => {
+                const avatar = option.id === template.id ? appearance : availableBotAppearance(option.appearance, usedAppearances);
+                return (
+                  <button className="bot-template" key={option.id} type="button" aria-pressed={option.id === template.id}
+                    style={portraitColor(avatar)} onClick={() => {
+                      if (option.id === template.id) return;
+                      setTemplate(option);
+                      setNotes(option.notes);
+                    }}>
+                    <BotFace appearance={avatar} size={45} />
+                    <span><strong>{option.title}</strong><small>{option.description}</small></span>
+                    <span className="bot-template-check" aria-hidden="true">{option.id === template.id && <Check size={13} />}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+          <section className="bot-create-fields" aria-label="Bot details" style={portraitColor(appearance)}>
+            <header className="bot-create-preview">
+              <BotFace appearance={appearance} size={48} />
+              <div><h2>{resultName || "Your bot"}</h2><p>{template.title}</p></div>
+            </header>
+            <label>Name<input value={name} placeholder={template.name || "Give your bot a name"} maxLength={60}
+              onChange={(event) => setName(event.target.value)} /></label>
+            <label>Instructions <span className="bot-optional">Optional</span>
+              <textarea rows={4} value={notes} maxLength={2000} placeholder="How should this bot approach its work?"
+                onChange={(event) => setNotes(event.target.value)} />
+            </label>
+            {error && <p className="bot-error" role="alert">{error}</p>}
+            <button className="bot-button" disabled={busy || !resultName} type="submit">
+              {busy ? "Creating…" : "Create bot"}<ArrowRight size={15} />
+            </button>
+          </section>
         </div>
-        <section className="bot-create-fields" aria-label="Bot details">
-          <label>Name<input value={name} placeholder={template.name || "Give your bot a name"} maxLength={60}
-            onChange={(event) => setName(event.target.value)} /></label>
-          <label>Instructions <span className="bot-optional">Optional</span>
-            <textarea rows={3} value={notes} maxLength={2000} placeholder="How should this bot approach its work?"
-              onChange={(event) => setNotes(event.target.value)} />
-          </label>
-          {error && <p className="bot-error" role="alert">{error}</p>}
-          <button className="bot-button" disabled={busy || !resultName} type="submit">
-            {busy ? "Creating…" : "Create bot"}<ArrowRight size={15} />
-          </button>
-        </section>
       </form>
     </div>
   );
@@ -284,8 +297,11 @@ function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResu
   const [saving, setSaving] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
+  const inspectorId = useId();
   const timeline = useRef<HTMLDivElement>(null);
   const messageInput = useRef<HTMLTextAreaElement>(null);
+  const panelClose = useRef<HTMLButtonElement>(null);
+  const panelTrigger = useRef<HTMLButtonElement | null>(null);
   const stickToEnd = useRef(true);
   const sessionId = session?.id ?? bot.sessionId;
   const sessionWorking = session?.status === "working";
@@ -341,8 +357,23 @@ function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResu
     return () => observer.disconnect();
   }, [draft]);
 
-  function togglePanel(next: typeof panel) {
-    setPanel((previous) => previous === next ? null : next);
+  useLayoutEffect(() => {
+    if (panel) panelClose.current?.focus({ preventScroll: true });
+  }, [panel]);
+
+  function closePanel() {
+    setPanel(null);
+    panelTrigger.current?.focus({ preventScroll: true });
+    panelTrigger.current = null;
+  }
+
+  function togglePanel(next: NonNullable<typeof panel>, trigger: HTMLButtonElement) {
+    if (panel === next) {
+      closePanel();
+      return;
+    }
+    panelTrigger.current = trigger;
+    setPanel(next);
     setConfirmRemove(false);
     setProfileError("");
   }
@@ -399,25 +430,33 @@ function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResu
     }
   }
 
+  const appearance = botAppearance(bot);
   const runStatus = detail?.swarm?.state === "done" ? "Brief ready" : status.label;
+  const inspectorTitle = panel === "activity" ? "Activity" : panel === "watch" ? "Watch a source" : "Profile";
+  const workerProgress = workers.length && `${workers.filter((worker) => worker.state === "done").length} of ${workers.length} finished`;
   return (
     <>
       <header className="bot-room-head">
-        <BotFace appearance={botAppearance(bot)} size={37} working={running} />
+        <BotFace appearance={appearance} size={38} working={running} />
         <div className="bot-room-identity">
           <h1>{bot.name}</h1>
           <span><i className={classNames("bot-presence", status.tone)} />{submitting ? "Starting…" : status.label}</span>
         </div>
-        <button type="button" className={classNames("bot-head-action", panel === "activity" && "active")}
-          title="Activity" aria-pressed={panel === "activity"} onClick={() => togglePanel("activity")}>
-          <Activity size={15} /><span>Activity</span>
-        </button>
-        <button type="button" className={classNames("bot-head-action", panel === "watch" && "active")}
-          title="Watch a source" aria-pressed={panel === "watch"} onClick={() => togglePanel("watch")}>
-          <Radar size={15} /><span>Watch</span>
-        </button>
-        <button type="button" className={classNames("bot-icon", panel === "profile" && "active")} aria-label="Bot profile"
-          title="Bot profile" aria-pressed={panel === "profile"} onClick={() => togglePanel("profile")}><Settings2 size={16} /></button>
+        <div className="bot-room-actions" role="group" aria-label="Bot tools">
+          <button type="button" className="bot-head-action" title="Activity" aria-label="Activity"
+            aria-pressed={panel === "activity"} aria-controls={panel === "activity" ? inspectorId : undefined}
+            onClick={(event) => togglePanel("activity", event.currentTarget)}>
+            <Activity size={15} /><span>Activity</span>
+          </button>
+          <button type="button" className="bot-head-action" title="Watch a source" aria-label="Watch a source"
+            aria-pressed={panel === "watch"} aria-controls={panel === "watch" ? inspectorId : undefined}
+            onClick={(event) => togglePanel("watch", event.currentTarget)}>
+            <Radar size={15} /><span>Watch</span>
+          </button>
+          <button type="button" className="bot-head-action" aria-label="Bot profile" title="Bot profile"
+            aria-pressed={panel === "profile"} aria-controls={panel === "profile" ? inspectorId : undefined}
+            onClick={(event) => togglePanel("profile", event.currentTarget)}><Settings2 size={16} /></button>
+        </div>
       </header>
 
       <div className="bot-workspace">
@@ -430,8 +469,8 @@ function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResu
           }}>
             <div className="bot-thread">
               {isEmpty && (
-                <div className="bot-intro">
-                  <div className="bot-intro-avatar"><BotFace appearance={botAppearance(bot)} size={88} /></div>
+                <div className="bot-intro" style={portraitColor(appearance)}>
+                  <div className="bot-intro-avatar"><BotFace appearance={appearance} size={80} /></div>
                   <h2>What are we researching?</h2>
                   <p>Ask a question or paste a link anywhere in your message.</p>
                 </div>
@@ -446,14 +485,15 @@ function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResu
               {messages.map((message) => (
                 <article key={message.id} className={classNames("bot-message", message.role)}>
                   <header>
-                    {message.role === "assistant" && <BotFace appearance={botAppearance(bot)} size={28} />}
+                    {message.role === "assistant" && <BotFace appearance={appearance} size={28} />}
                     <strong>{message.role === "user" ? "You" : bot.name}</strong>
                     <time dateTime={new Date(message.createdAt).toISOString()}>{timeAgo(message.createdAt)}</time>
                   </header>
                   <Markdown text={message.text} onLink={openSource} />
                 </article>
               ))}
-              {running && <button type="button" className="bot-live" onClick={() => setPanel("activity")}>
+              {running && <button type="button" className="bot-live" aria-pressed={panel === "activity"}
+                aria-controls={panel === "activity" ? inspectorId : undefined} onClick={(event) => togglePanel("activity", event.currentTarget)}>
                 <LoaderCircle size={15} />{submitting ? "Starting research…" : "Research in progress"}<ChevronDown size={14} />
               </button>}
             </div>
@@ -487,23 +527,34 @@ function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResu
                   <button type="button" key={label} onClick={() => {
                     if (!draft.trim()) setDraft(prompt);
                     messageInput.current?.focus();
-                  }}><Icon size={14} />{label}</button>
+                  }}><Icon size={15} />{label}<ArrowRight className="bot-starter-arrow" size={13} /></button>
                 ))}
+                <button type="button" aria-pressed={panel === "watch"} aria-controls={panel === "watch" ? inspectorId : undefined}
+                  onClick={(event) => togglePanel("watch", event.currentTarget)}>
+                  <Radar size={15} />Watch a source<ArrowRight className="bot-starter-arrow" size={13} />
+                </button>
               </div>
             )}
           </div>
         </div>
 
         {panel && (
-          <aside className="bot-inspector" aria-label={panel === "activity" ? "Bot activity" : panel === "watch" ? "Watch a source" : "Bot profile"}>
-            <header><h2>{panel === "activity" ? "Activity" : panel === "watch" ? "Watch a source" : "Profile"}</h2>
-              <button className="bot-icon" type="button" aria-label="Close panel" title="Close panel" onClick={() => setPanel(null)}>
+          <aside className="bot-inspector" id={inspectorId} aria-labelledby={`${inspectorId}-title`} onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.defaultPrevented) return;
+            event.preventDefault();
+            closePanel();
+          }}>
+            <header><h2 id={`${inspectorId}-title`}>{inspectorTitle}</h2>
+              <button ref={panelClose} className="bot-icon" type="button" aria-label="Close panel" title="Close panel" onClick={closePanel}>
                 <X size={16} />
               </button>
             </header>
             {panel === "activity" ? (
               <div className="bot-inspector-content">
-                <div className="bot-inspector-status"><span className={classNames("bot-presence", status.tone)} />{runStatus}</div>
+                <div className="bot-inspector-status">
+                  <span className={classNames("bot-presence", status.tone)} />{runStatus}
+                  {workerProgress ? <small>{workerProgress}</small> : null}
+                </div>
                 {detail?.swarm?.error && status.label !== "Stopped" && <p className="bot-error">{detail.swarm.error}</p>}
                 {workers.length ? <ul className="bot-workers">{workers.map((worker) => <WorkerRow key={worker.id} worker={worker} onOpen={onOpenChat} />)}</ul>
                   : <p className="bot-panel-empty">{running ? "Waiting for the research agents…" : "Research runs will appear here."}</p>}

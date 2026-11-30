@@ -23,6 +23,28 @@ export interface Session {
   archived?: boolean;
 }
 
+export type ExternalChatProvider = "codex" | "claude" | "opencode";
+
+export interface ExternalChatSource {
+  provider: ExternalChatProvider;
+  label: string;
+  available: boolean;
+}
+
+export interface ExternalConversation {
+  id: string;
+  provider: ExternalChatProvider;
+  title: string;
+  cwd?: string;
+  updatedAt: number;
+  messageCount?: number;
+}
+
+export interface SessionImportCatalog {
+  sources: ExternalChatSource[];
+  conversations: ExternalConversation[];
+}
+
 export interface Attachment {
   id: string;
   kind: "image" | "video" | "folder" | "text" | "pdf" | "audio";

@@ -201,6 +201,28 @@ export function botRunPrompt(bot: BotProfile, input: BotRunInput): string {
   ].join("\n");
 }
 
+/**
+ * Condensed conversation history for a bot run. A bot is a long-lived
+ * companion: its runs must see what the operator and the bot said before,
+ * so "продолжай работу" continues instead of starting from nothing.
+ */
+export function botConversationHistory(
+  messages: Array<{ role: string; parts: Array<{ type: string; text?: string }> }>,
+  limit = 6,
+): string {
+  const turns = messages
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({
+      role: message.role,
+      text: message.parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n\n").trim(),
+    }))
+    .filter((turn) => turn.text);
+  return turns.slice(-limit)
+    .map((turn) => `${turn.role === "user" ? "Operator" : "Bot"}: ${turn.text.slice(0, 1500)}`)
+    .join("\n\n")
+    .slice(0, 6000);
+}
+
 /** Storage adapter used by the server: KV list with safe parsing. */
 export function listFromKv(store: { getKV<T>(key: string, fallback: T): T }): BotProfile[] {
   const raw = store.getKV<unknown>(BOTS_KV_KEY, []);
