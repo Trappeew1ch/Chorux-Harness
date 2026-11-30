@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  Check, ExternalLink, Github, Globe, KeyRound, LoaderCircle, Mail, MessageCircle,
-  Plus, RefreshCw, Share2, ShieldAlert, Trash2, Unplug,
+  Check, ExternalLink, KeyRound, LoaderCircle, Plus, RefreshCw, ShieldAlert, Trash2, Unplug,
 } from "lucide-react";
 import { api } from "./api";
+import { connectorBrandStyle, ConnectorBrandIcon } from "./BrandIcons";
 import type { BotConnectorAccess, BotConnectorPublic } from "./types";
 import { classNames } from "./util";
 
@@ -12,14 +12,6 @@ interface Props {
   botName?: string;
   botIsolated?: boolean;
   onChanged?: () => void;
-}
-
-function connectorIcon(connector: BotConnectorPublic) {
-  if (connector.kind === "github") return Github;
-  if (connector.category === "mail") return Mail;
-  if (connector.category === "messaging") return MessageCircle;
-  if (connector.category === "social") return Share2;
-  return Globe;
 }
 
 export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Props) {
@@ -194,7 +186,6 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
       ) : (
         <ul className="bot-conn-list">
           {connectors.map((c) => {
-            const Icon = connectorIcon(c);
             const busy = busyId === c.id;
             const botAccess = botId ? c.botGrants?.[botId] : undefined;
             const connected = c.status === "connected";
@@ -205,7 +196,9 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
             return (
               <li key={c.id} className={classNames("bot-conn-card", connected && "connected", connecting && "connecting")}>
                 <div className="bot-conn-top">
-                  <span className="bot-conn-icon"><Icon size={14} /></span>
+                  <span className="bot-conn-icon" style={connectorBrandStyle(c)}>
+                    <ConnectorBrandIcon connector={c} size={16} />
+                  </span>
                   <div className="bot-conn-title">
                     <div className="bot-conn-name-row">
                       <strong>{c.label}</strong>

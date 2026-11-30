@@ -11,6 +11,7 @@ import {
 import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import { BotWatchPanel } from "./BotWatchPanel";
+import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
@@ -613,6 +614,7 @@ function BotModelPicker({
         aria-expanded={open}
         title={`${binding.modelId} · ${EFFORT_INFO[activeEffort]?.label ?? activeEffort}`}
       >
+        <ProviderBrandIcon providerId={providerId ?? binding.providerLabel} model={binding.modelId} size={12} />
         <span className="bot-model-pill-name">{binding.modelLabel}</span>
         <span className="bot-model-pill-effort">{effortLabel}</span>
         <ChevronDown size={11} className="bot-model-pill-caret" />
@@ -681,7 +683,10 @@ function BotModelPicker({
                         }}
                       >
                         <span className="bot-model-option-main">
-                          <strong>{entry.label}</strong>
+                          <span className="bot-model-option-title">
+                            <ProviderBrandIcon providerId={group.id} model={entry.id} size={13} />
+                            <strong>{entry.label}</strong>
+                          </span>
                           {entry.label !== entry.id && <small>{entry.id}</small>}
                         </span>
                         {selected && <Check size={13} />}
@@ -1842,7 +1847,7 @@ function BotConversation({
                       onClick={() => setInspector("accounts")}
                       title={`${conn.label}${conn.accountLabel ? ` (${conn.accountLabel})` : ""}`}
                     >
-                      <Plug size={10} /> {conn.label}
+                      <ConnectorBrandIcon connector={conn} size={12} /> {conn.label}
                     </button>
                   ))}
                   {grantedConnectors.length === 0 && (

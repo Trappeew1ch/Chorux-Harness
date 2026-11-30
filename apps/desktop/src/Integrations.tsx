@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Braces, Check, Database, Globe2, KeyRound, Loader2, Terminal, X } from "lucide-react";
+import { ArrowUpRight, Check, Globe2, KeyRound, Loader2, X } from "lucide-react";
 import type { IntegrationId } from "@chorux/core";
 import type { IntegrationStatus, IntegrationsView } from "./types";
 import { api } from "./api";
+import { IntegrationBrandIcon } from "./BrandIcons";
 import { classNames } from "./util";
 
 const details = {
   fal: {
-    name: "fal", Icon: Braces, description: "Models, API schemas and media generation",
+    name: "fal", description: "Models, API schemas and media generation",
     doc: "https://fal.ai/docs/documentation/setting-up/mcp",
   },
   supabase: {
-    name: "Supabase", Icon: Database, description: "Project schema, queries and docs · read-only",
+    name: "Supabase", description: "Project schema, queries and docs · read-only",
     doc: "https://supabase.com/docs/guides/ai-tools/mcp",
   },
   "cli-hub": {
-    name: "CLI-Anything", Icon: Terminal, description: "CLI-Hub skill · individual tools on demand",
+    name: "CLI-Anything", description: "CLI-Hub skill · individual tools on demand",
     doc: "https://clianything.cc",
   },
 };
@@ -97,7 +98,7 @@ export function IntegrationsPanel({ sessionId, only, compact, onReady, onSkip }:
 
   function itemCard(item: IntegrationStatus) {
     const { id, status } = item;
-    const { name, Icon, description, doc } = details[id];
+    const { name, description, doc } = details[id];
     const connected = status === "connected";
     const connecting = status === "connecting";
     const remote = id !== "cli-hub";
@@ -106,7 +107,7 @@ export function IntegrationsPanel({ sessionId, only, compact, onReady, onSkip }:
     return (
       <div className="integration-item" key={id}>
         <div className="integration-row">
-          <span className="integration-icon"><Icon size={18} strokeWidth={1.8} /></span>
+          <span className="integration-icon"><IntegrationBrandIcon id={id} size={18} /></span>
           <div className="integration-copy">
             <div className="integration-title"><b>{name}</b><a href={doc} target="_blank" rel="noreferrer" title={`Open ${name} documentation`} aria-label={`${name} documentation`}><ArrowUpRight size={13} /></a></div>
             <span>{description}</span>

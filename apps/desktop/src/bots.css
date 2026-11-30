@@ -3195,9 +3195,9 @@ button.bot-msg-doc-card:hover {
 }
 
 .bot-conn-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
   display: grid;
   place-items: center;
   background: var(--inset);
@@ -3207,8 +3207,14 @@ button.bot-msg-doc-card:hover {
 }
 
 .bot-conn-card.connected .bot-conn-icon {
-  color: var(--green);
-  border-color: color-mix(in oklab, var(--green) 28%, var(--line));
+  border-color: color-mix(in oklab, var(--green) 44%, var(--line));
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--green) 16%, transparent);
+}
+
+.bot-model-option-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .bot-conn-title {
