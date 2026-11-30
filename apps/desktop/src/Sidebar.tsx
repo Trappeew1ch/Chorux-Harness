@@ -26,6 +26,9 @@ interface Props {
   onToggle: () => void;
   onFork: (id: string) => Promise<void>;
   worktreeProgress?: { jobId: string; message: string } | null;
+  width?: number;
+  onChangeWidth?: (width: number) => void;
+  onResetWidth?: () => void;
 }
 
 interface TreeNode { session: Session; depth: number }
@@ -86,7 +89,11 @@ export function Sidebar(props: Props) {
   const [renaming, setRenaming] = useState<RenameState | null>(null);
   const [info, setInfo] = useState<Session | null>(null);
   const [archiving, setArchiving] = useState<string | null>(null);
+  const [draggingWidth, setDraggingWidth] = useState(false);
   const renameCancelled = useRef(false);
+  const stopWidthDrag = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => stopWidthDrag.current?.(), []);
 
   const groups = useMemo(() => {
     const map = new Map<string, Session[]>();
@@ -180,7 +187,66 @@ export function Sidebar(props: Props) {
   const lastProject = props.stats?.lastProject ?? props.config?.defaultCwd;
 
   return (
-    <aside className={classNames("sidebar", Boolean(props.botRoster) && "bots-sidebar")}>
+    <aside
+      className={classNames("sidebar", Boolean(props.botRoster) && "bots-sidebar")}
+      style={props.width ? { width: props.width, flex: `0 0 ${props.width}px` } : undefined}
+    >
+      {props.onChangeWidth && (
+        <div
+          className={classNames("sidebar-resize", draggingWidth && "dragging")}
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          aria-valuemin={210}
+          aria-valuemax={460}
+          aria-valuenow={props.width ?? 252}
+          title="Drag to resize sidebar · double-click to reset"
+          onDoubleClick={() => props.onResetWidth?.()}
+          onKeyDown={(event) => {
+            const currentW = props.width ?? 252;
+            const maxW = Math.min(460, Math.floor(window.innerWidth * 0.45));
+            if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              props.onChangeWidth?.(Math.max(210, currentW - 12));
+            } else if (event.key === "ArrowRight") {
+              event.preventDefault();
+              props.onChangeWidth?.(Math.min(Math.max(240, maxW), currentW + 12));
+            } else if (event.key === "Home") {
+              event.preventDefault();
+              props.onResetWidth?.();
+            }
+          }}
+          onPointerDown={(event) => {
+            event.preventDefault();
+            stopWidthDrag.current?.();
+            const el = event.currentTarget as HTMLElement;
+            const aside = el.parentElement;
+            const startX = event.clientX;
+            const startW = props.width ?? aside?.getBoundingClientRect().width ?? 252;
+            const pointerId = event.pointerId;
+            setDraggingWidth(true);
+            try { el.setPointerCapture(pointerId); } catch { /* synthetic/unsupported */ }
+            const onMove = (moveEvent: PointerEvent) => {
+              const maxW = Math.min(460, Math.floor(window.innerWidth * 0.45));
+              const next = Math.round(startW + (moveEvent.clientX - startX));
+              props.onChangeWidth?.(Math.max(210, Math.min(Math.max(240, maxW), next)));
+            };
+            const finish = () => {
+              window.removeEventListener("pointermove", onMove);
+              window.removeEventListener("pointerup", finish);
+              window.removeEventListener("pointercancel", finish);
+              try { el.releasePointerCapture(pointerId); } catch { /* noop */ }
+              stopWidthDrag.current = null;
+              setDraggingWidth(false);
+            };
+            stopWidthDrag.current = finish;
+            window.addEventListener("pointermove", onMove);
+            window.addEventListener("pointerup", finish);
+            window.addEventListener("pointercancel", finish);
+          }}
+        />
+      )}
       <div className="sidebar-top">
         <div className="workspace-mode" role="group" aria-label="Workspace mode">
           {(["harness", "bots"] as const).map((mode) => (

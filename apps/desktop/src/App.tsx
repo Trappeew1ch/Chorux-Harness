@@ -335,6 +335,10 @@ export default function App() {
     return saved >= 320 && saved <= 1000 ? saved : 480;
   });
   const canvasDrag = useRef<{ startX: number; startW: number } | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    const saved = Number(localStorage.getItem("chorux:sidebar-width"));
+    return saved >= 210 && saved <= 460 ? saved : 252;
+  });
   const appliedPluginThemes = useRef<string[]>([]);
 
   useEffect(() => {
@@ -355,6 +359,10 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem("chorux:canvas-width", String(canvasWidth)); } catch { /* private mode */ }
   }, [canvasWidth]);
+
+  useEffect(() => {
+    try { localStorage.setItem("chorux:sidebar-width", String(sidebarWidth)); } catch { /* private mode */ }
+  }, [sidebarWidth]);
 
   // Sections pinned next to the main one: preview + changes + agents in one
   // window, the way a long run is actually watched.
@@ -2247,6 +2255,9 @@ export default function App() {
             onToggle={() => setSidebarOpen(false)}
             onFork={forkSessionFromMenu}
             worktreeProgress={worktreeProgress}
+            width={sidebarWidth}
+            onChangeWidth={setSidebarWidth}
+            onResetWidth={() => setSidebarWidth(252)}
           />
         )}
         {workspaceMode === "bots" && (
