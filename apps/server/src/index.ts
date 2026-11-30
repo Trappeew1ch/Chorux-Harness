@@ -2443,6 +2443,13 @@ app.delete("/api/bots/:botId", (c) => {
   return c.json({ ok: true });
 });
 
+app.post("/api/bots/:botId/session", (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const session = ownedBotSession(bot) ?? botConversation(bot, defaultCwd());
+  return c.json({ sessionId: session.id });
+});
+
 app.get("/api/bots/:botId/summary", async (c) => {
   const bot = botStore.getBot(c.req.param("botId"));
   if (!bot) return c.json({ error: "Bot not found." }, 404);
@@ -2765,7 +2772,7 @@ app.post("/api/bots/:botId/runs", async (c) => {
   if (!bot) return c.json({ error: "Bot not found." }, 404);
   const input = parseBotRunInput(await c.req.json().catch(() => null));
   if ("error" in input) return c.json({ error: input.error }, 400);
-  const { url, question, message } = input;
+  const { url, question, message, attachments } = input;
   const cwd = defaultCwd();
   const workspace = url ? resolveRunWorkspace(url, cwd) : { cwd };
   if ("error" in workspace) return c.json({ error: workspace.error }, 400);
@@ -2809,8 +2816,10 @@ app.post("/api/bots/:botId/runs", async (c) => {
   const botConns = botConnectors.grantedForBot(latest.id);
   const requestText = message ?? [`Run on ${url}`, ...(question ? [`Question: ${question}`] : [])].join("\n");
   const mentions = mentionedTeammates(requestText, allBots, latest.id);
+  const hasAttachments = Boolean(attachments?.length);
   const wantsAgentLoop = mentions.length === 0 && (
-    input.mode === "agent"
+    hasAttachments
+    || input.mode === "agent"
     || (input.mode !== "research" && !source && (
       Boolean(latest.isChief)
       || caps.includes("files")
@@ -2824,12 +2833,16 @@ app.post("/api/bots/:botId/runs", async (c) => {
     const resolvedEffort = latest.effort && latest.effort !== "ultracode" ? latest.effort
       : session.effort && session.effort !== "ultracode" ? session.effort : "high";
     const systemContext = botSystemContext(latest, allBots, botConns);
+    const allowedTools = hasAttachments
+      ? [...new Set([...allowedToolsForBot(latest, botConns), "Read"])]
+      : allowedToolsForBot(latest, botConns);
     void engine.run(session.id, requestText, {
       systemContext,
       provider: sessionProvider(session),
       effort: resolvedEffort,
-      allowedTools: allowedToolsForBot(latest, botConns),
+      allowedTools,
       maxTurns: 24,
+      ...(hasAttachments ? { attachments } : {}),
     }).catch((err) => {
       broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
     });
@@ -2843,7 +2856,10 @@ app.post("/api/bots/:botId/runs", async (c) => {
 
   const request: ChatMessage = {
     id: id("msg"), sessionId: session.id, role: "user", createdAt: now(),
-    parts: [{ type: "text", text: requestText }],
+    parts: [
+      { type: "text", text: requestText },
+      ...(attachments ?? []).map((attachment) => ({ type: "attachment" as const, attachment })),
+    ],
     meta: { kind: "user", botId: latest.id, ...(url ? { url } : {}) },
   };
   storage.appendMessage(request);
@@ -2853,19 +2869,26 @@ app.post("/api/bots/:botId/runs", async (c) => {
   const literal = (value: string) => JSON.stringify(value).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   const ask = question ?? "Summarize the source's central claims and test them against independent public coverage.";
   const searchTools = ["WebSearch", "WebFetch", ...(caps.includes("browser") ? ["Browser"] : [])];
+  const attachmentBrief = hasAttachments
+    ? `Attached files/media:\n${attachments!.map((a) => `- [${a.kind}] ${a.name}${a.path ? ` (${a.path})` : ""}${a.text ? `\n  Extract: ${a.text.slice(0, 1500)}` : ""}`).join("\n")}`
+    : "";
 
   if (mentions.length > 0) {
     const teamSpecs = mentions.map((mate) => {
       const mateConns = botConnectors.grantedForBot(mate.id);
+      const mateTools = hasAttachments
+        ? [...new Set([...allowedToolsForBot(mate, mateConns), "Read"])]
+        : allowedToolsForBot(mate, mateConns);
       return {
         role: mate.role,
         label: `@${mate.name}`,
-        tools: allowedToolsForBot(mate, mateConns),
+        tools: mateTools,
         maxTurns: 12,
         ...(mate.model ? { model: mate.model } : {}),
         prompt: [
           botSystemContext(mate, allBots, mateConns),
           ...(history ? ["Shared conversation context:", history] : []),
+          ...(attachmentBrief ? [attachmentBrief] : []),
           ...(source?.url ? [`Target URL: ${source.url}`, `EXCERPT:\n${text.slice(0, 2_500)}`] : []),
           `Delegated request from @${latest.name} for @${mate.name}:`,
           requestText,
@@ -3381,7 +3404,15 @@ app.post("/api/sessions/:sessionId/fork", async (c) => {
 
 const ATTACH_MIME: Record<string, string> = {
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-  ".gif": "image/gif", ".bmp": "image/bmp", ".svg": "image/svg+xml", ".mp4": "video/mp4",
+  ".gif": "image/gif", ".bmp": "image/bmp", ".svg": "image/svg+xml",
+  ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".m4v": "video/mp4",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg",
+  ".aac": "audio/aac", ".flac": "audio/flac",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8", ".json": "application/json; charset=utf-8",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
 
 app.get("/api/attachment-status/:attachmentId", (c) => {
@@ -3753,7 +3784,9 @@ app.post("/api/sessions/:sessionId/preview-errors", async (c) => {
 /* ----------------------------- attachments --------------------------- */
 
 const VIDEO_EXT = new Set([".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"]);
+const AUDIO_EXT = new Set([".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac", ".opus", ".wma"]);
 const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+const OFFICE_TEXT_EXT = new Set([".docx", ".doc", ".rtf", ".odt"]);
 const TEXT_EXT = new Set([".txt", ".md", ".mdx", ".log", ".json", ".csv", ".yaml", ".yml", ".toml", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".html", ".css", ".sql", ".sh"]);
 
 app.post("/api/sessions/:sessionId/upload", async (c) => {
@@ -3837,20 +3870,43 @@ app.post("/api/sessions/:sessionId/upload", async (c) => {
       attachments.push({ id: id("att"), kind: "pdf", name: item.file.name, path: item.path, size: item.file.size });
       continue;
     }
-    if (ext === ".mp3" || ext === ".wav" || ext === ".m4a" || ext === ".ogg") {
+    if (AUDIO_EXT.has(ext)) {
       attachments.push({ id: id("att"), kind: "audio", name: item.file.name, path: item.path, size: item.file.size });
       continue;
     }
-    if (TEXT_EXT.has(ext) || item.file.size < 512 * 1024) {
-      let text = "";
-      try { text = readFileSync(item.path, "utf8").slice(0, 200_000); } catch { /* binary */ }
-      attachments.push({
-        id: id("att"), kind: "text", name: item.file.name, path: item.path,
-        size: item.file.size, text, meta: { lines: text.split("\n").length },
-      });
-      continue;
+    if (OFFICE_TEXT_EXT.has(ext) && process.platform === "darwin") {
+      try {
+        const { stdout } = await execAsync("/usr/bin/textutil", ["-convert", "txt", "-stdout", item.path], { timeout: 4_000, maxBuffer: 2 * 1024 * 1024 });
+        const extracted = stdout.slice(0, 200_000).trim();
+        if (extracted) {
+          attachments.push({
+            id: id("att"), kind: "text", name: item.file.name, path: item.path,
+            size: item.file.size, text: extracted, meta: { lines: extracted.split("\n").length, note: `${ext.slice(1).toUpperCase()} text extracted` },
+          });
+          continue;
+        }
+      } catch { /* fall through to binary document attachment */ }
     }
-    attachments.push({ id: id("att"), kind: "text", name: item.file.name, path: item.path, size: item.file.size, text: `[binary file ${item.file.size} bytes]` });
+    if (TEXT_EXT.has(ext) || item.file.size < 512 * 1024) {
+      try {
+        const buf = readFileSync(item.path);
+        const looksBinary = !TEXT_EXT.has(ext) && buf.subarray(0, 8192).includes(0);
+        if (!looksBinary) {
+          const text = buf.toString("utf8").slice(0, 200_000);
+          attachments.push({
+            id: id("att"), kind: "text", name: item.file.name, path: item.path,
+            size: item.file.size, text, meta: { lines: text.split("\n").length },
+          });
+          continue;
+        }
+      } catch { /* binary */ }
+    }
+    const formatNote = ext ? ext.slice(1).toUpperCase() : "Binary";
+    attachments.push({
+      id: id("att"), kind: "text", name: item.file.name, path: item.path,
+      size: item.file.size, text: `[Attached file ${item.file.name} (${formatNote}, ${item.file.size} bytes) at ${item.path}]`,
+      meta: { binary: true, note: formatNote },
+    });
   }
   return c.json({ attachments });
 });

@@ -8,6 +8,7 @@ import {
 import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
 import { baseName, classNames } from "./util";
 import { api, attachmentUrl } from "./api";
+import { filesFromDataTransfer } from "./attachments";
 import { Markdown } from "./Markdown";
 import { ReasoningControl } from "./ReasoningControl";
 import { PermissionControl } from "./PermissionControl";
@@ -108,25 +109,6 @@ interface PaletteItem {
   insert: string;
   kind: "command" | "skill";
   Icon: ComponentType<{ size?: number }>;
-}
-
-async function walkEntry(entry: FileSystemEntry, prefix = ""): Promise<Array<{ file: File; path: string }>> {
-  if (entry.isFile) {
-    const file = await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject));
-    return [{ file, path: prefix ? `${prefix}/${file.name}` : file.name }];
-  }
-  if (entry.isDirectory) {
-    const reader = (entry as FileSystemDirectoryEntry).createReader();
-    const out: Array<{ file: File; path: string }> = [];
-    const readBatch = (): Promise<FileSystemEntry[]> => new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
-    let batch: FileSystemEntry[];
-    do {
-      batch = await readBatch();
-      for (const child of batch) out.push(...await walkEntry(child, prefix ? `${prefix}/${entry.name}` : entry.name));
-    } while (batch.length);
-    return out;
-  }
-  return [];
 }
 
 export function Composer(props: Props) {
@@ -475,16 +457,7 @@ export function Composer(props: Props) {
     event.preventDefault();
     dragDepth.current = 0;
     setDragging(false);
-    const items = Array.from(event.dataTransfer.items ?? []);
-    const entries = items.map((i) => i.webkitGetAsEntry?.()).filter(Boolean) as FileSystemEntry[];
-    if (entries.length) {
-      const collected: Array<{ file: File; path: string }> = [];
-      for (const entry of entries) collected.push(...await walkEntry(entry));
-      await uploadFiles(collected);
-      return;
-    }
-    const files = Array.from(event.dataTransfer.files).map((file) => ({ file, path: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name }));
-    await uploadFiles(files);
+    await uploadFiles(await filesFromDataTransfer(event.dataTransfer));
   }
 
   async function onPaste(event: React.ClipboardEvent) {

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import {
   BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now,
-  type BotAppearance, type BotConnectorAccess, type BotConnectorPublic, type Effort,
+  type Attachment, type BotAppearance, type BotConnectorAccess, type BotConnectorPublic, type Effort,
 } from "@chorux/core";
 
 /* ------------------------------------------------------------------ */
@@ -349,6 +349,34 @@ interface BotRunInput {
   question?: string;
   message?: string;
   mode?: "auto" | "research" | "agent";
+  attachments?: Attachment[];
+}
+
+const VALID_ATTACHMENT_KINDS = new Set<Attachment["kind"]>(["image", "video", "folder", "text", "pdf", "audio"]);
+
+function parseBotAttachments(value: unknown): Attachment[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const cleaned: Attachment[] = [];
+  for (const raw of value.slice(0, 24)) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const attId = typeof item.id === "string" ? item.id.trim().slice(0, 120) : "";
+    const name = typeof item.name === "string" ? item.name.trim().slice(0, 260) : "";
+    const kind = typeof item.kind === "string" && VALID_ATTACHMENT_KINDS.has(item.kind as Attachment["kind"])
+      ? (item.kind as Attachment["kind"]) : null;
+    if (!attId || !name || !kind) continue;
+    cleaned.push({
+      id: attId,
+      kind,
+      name,
+      ...(typeof item.path === "string" && item.path.trim() ? { path: item.path } : {}),
+      ...(typeof item.size === "number" && Number.isFinite(item.size) ? { size: item.size } : {}),
+      ...(typeof item.text === "string" ? { text: item.text } : {}),
+      ...(item.meta && typeof item.meta === "object" && !Array.isArray(item.meta)
+        ? { meta: item.meta as Record<string, unknown> } : {}),
+    });
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function sourceFromMessage(message: string): string | undefined {
@@ -367,15 +395,32 @@ function sourceFromMessage(message: string): string | undefined {
 
 export function parseBotRunInput(value: unknown): BotRunInput | { error: string } {
   if (!value || typeof value !== "object") return { error: "Enter a message to start research." };
-  const body = value as { message?: unknown; url?: unknown; question?: unknown; mode?: unknown };
+  const body = value as { message?: unknown; url?: unknown; question?: unknown; mode?: unknown; attachments?: unknown };
   const mode = body.mode === "research" || body.mode === "agent" ? body.mode : undefined;
+  const attachments = parseBotAttachments(body.attachments);
   if ("message" in body) {
-    const message = typeof body.message === "string" ? body.message.trim() : "";
-    if (!message) return { error: "Enter a message to start research." };
+    const rawMsg = typeof body.message === "string" ? body.message.trim() : "";
+    if (!rawMsg && !attachments?.length) return { error: "Enter a message to start research." };
+    const message = rawMsg || "Inspect the attached files and respond.";
     if (message.length > 4_000) return { error: "Research messages can be up to 4,000 characters." };
     const url = sourceFromMessage(message);
     if (url && url.length > 2_000) return { error: "The source link is too long." };
-    return { message, url, question: message === url ? undefined : message, ...(mode ? { mode } : {}) };
+    return {
+      message,
+      url,
+      question: message === url ? undefined : message,
+      ...(mode ? { mode } : {}),
+      ...(attachments ? { attachments } : {}),
+    };
+  }
+  if (attachments?.length) {
+    const question = typeof body.question === "string" ? body.question.trim().slice(0, 4_000) : "";
+    return {
+      message: question || "Inspect the attached files and respond.",
+      ...(question ? { question } : {}),
+      ...(mode ? { mode } : {}),
+      attachments,
+    };
   }
   const url = typeof body.url === "string" ? body.url.trim().slice(0, 2_000) : "";
   if (!url) return { error: "url required" };

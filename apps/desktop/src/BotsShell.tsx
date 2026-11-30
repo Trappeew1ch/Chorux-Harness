@@ -4,18 +4,19 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
   CalendarClock, Check, CheckCircle2, ChevronDown, CircleAlert, Clock3, Compass, Copy, Crown,
-  FolderOpen, Globe, Link2, LoaderCircle, Lock, Monitor, PanelLeft, PauseCircle, Plug, Plus,
-  Radar, RotateCcw, Search, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square,
-  Terminal, Trash2, Users, X,
+  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Image, Link2, Loader2, LoaderCircle,
+  Lock, Monitor, PanelLeft, Paperclip, PauseCircle, Plug, Plus, Radar, RotateCcw, Search,
+  Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, X,
 } from "lucide-react";
-import { api, eventSource } from "./api";
+import { api, attachmentUrl, eventSource } from "./api";
+import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { Markdown } from "./Markdown";
 import type {
-  Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotProfile, BotWatch,
-  BotWeeklySummary, ChatMessage, Config, Effort, ModelConnection, NewBotProfile, Part, Session,
-  SessionDetail, Suggestion, SwarmWorker,
+  Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotProfile,
+  BotWatch, BotWeeklySummary, ChatMessage, Config, Effort, ModelConnection, NewBotProfile, Part,
+  Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
@@ -285,6 +286,117 @@ function messageText(message: ChatMessage): string {
     .map((part) => (part.type === "text" ? part.text : ""))
     .filter(Boolean)
     .join("\n\n");
+}
+
+function messageAttachments(message: ChatMessage): Attachment[] {
+  return message.parts
+    .filter((part): part is Extract<Part, { type: "attachment" }> => part.type === "attachment")
+    .map((part) => part.attachment);
+}
+
+const ATTACHMENT_ICONS = {
+  image: Image,
+  video: Film,
+  audio: FileAudio,
+  folder: FolderTree,
+  pdf: FileText,
+  text: FileText,
+} as const;
+
+function formatAttachmentBytes(size?: number): string | undefined {
+  if (!size || size <= 0) return undefined;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${Math.round(size / 1024)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function BotMessageAttachments({
+  attachments,
+  onOpenUrl,
+  onInspectImage,
+}: {
+  attachments: Attachment[];
+  onOpenUrl: (url: string) => void;
+  onInspectImage: (att: Attachment) => void;
+}) {
+  if (!attachments.length) return null;
+  return (
+    <div className="bot-msg-attachments">
+      {attachments.map((att) => {
+        const Icon = ATTACHMENT_ICONS[att.kind] ?? FileText;
+        const sizeLabel = formatAttachmentBytes(att.size);
+        const mediaUrl = att.path ? attachmentUrl(att.path) : null;
+        if (att.kind === "image" && mediaUrl) {
+          return (
+            <button
+              key={att.id}
+              type="button"
+              className="bot-msg-img-card"
+              onClick={() => onInspectImage(att)}
+              title={`${att.name}${sizeLabel ? ` (${sizeLabel})` : ""} — Click to preview`}
+            >
+              <img src={mediaUrl} alt={att.name} loading="lazy" />
+              <span className="bot-msg-media-meta">
+                <Image size={11} />
+                <span>{att.name}</span>
+                {sizeLabel && <em>{sizeLabel}</em>}
+              </span>
+            </button>
+          );
+        }
+        if (att.kind === "video" && mediaUrl) {
+          return (
+            <div key={att.id} className="bot-msg-video-card">
+              <video src={mediaUrl} controls preload="metadata" playsInline />
+              <div className="bot-msg-doc-meta">
+                <Film size={12} />
+                <span>{att.name}</span>
+                {sizeLabel && <em>{sizeLabel}</em>}
+              </div>
+            </div>
+          );
+        }
+        if (att.kind === "audio" && mediaUrl) {
+          return (
+            <div key={att.id} className="bot-msg-audio-card">
+              <div className="bot-msg-doc-meta">
+                <FileAudio size={13} />
+                <span>{att.name}</span>
+                {sizeLabel && <em>{sizeLabel}</em>}
+              </div>
+              <audio src={mediaUrl} controls preload="metadata" />
+            </div>
+          );
+        }
+        const metaNote = typeof att.meta?.note === "string" ? att.meta.note : undefined;
+        const lineCount = typeof att.meta?.lines === "number" ? `${att.meta.lines} lines` : undefined;
+        const subtitle = [att.kind.toUpperCase(), lineCount, sizeLabel, metaNote].filter(Boolean).join(" · ");
+        return mediaUrl && att.kind !== "folder" ? (
+          <button
+            key={att.id}
+            type="button"
+            className={classNames("bot-msg-doc-card", `kind-${att.kind}`)}
+            onClick={() => onOpenUrl(new URL(mediaUrl, window.location.origin).toString())}
+            title={att.path ?? att.name}
+          >
+            <span className="bot-msg-doc-icon"><Icon size={15} /></span>
+            <span className="bot-msg-doc-info">
+              <strong>{att.name}</strong>
+              {subtitle && <small>{subtitle}</small>}
+            </span>
+          </button>
+        ) : (
+          <div key={att.id} className={classNames("bot-msg-doc-card", `kind-${att.kind}`)} title={att.path ?? att.name}>
+            <span className="bot-msg-doc-icon"><Icon size={15} /></span>
+            <span className="bot-msg-doc-info">
+              <strong>{att.name}</strong>
+              {subtitle && <small>{subtitle}</small>}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function messageTools(message: ChatMessage): Array<{ id: string; name: string; input: unknown; isError?: boolean }> {
@@ -1040,6 +1152,11 @@ function BotConversation({
 
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [lightbox, setLightbox] = useState<Attachment | null>(null);
   const [runMode, setRunMode] = useState<BotRunMode>("auto");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
@@ -1071,6 +1188,10 @@ function BotConversation({
   const threadRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const attachFileRef = useRef<HTMLInputElement>(null);
+  const attachMediaRef = useRef<HTMLInputElement>(null);
+  const attachWrapRef = useRef<HTMLDivElement>(null);
+  const dragDepth = useRef(0);
   const [followBottom, setFollowBottom] = useState(true);
 
   const sessionId = session?.id ?? bot.sessionId;
@@ -1091,7 +1212,42 @@ function BotConversation({
     setSavedSkillMsgId(null);
     setSendError(undefined);
     setRoutineDraft(undefined);
+    setAttachments([]);
+    setAttachOpen(false);
+    setLightbox(null);
   }, [bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.approvalPolicy, bot.cwd, bot.isolated, bot.isChief]);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setLightbox(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  useEffect(() => {
+    if (!attachOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (!attachWrapRef.current?.contains(event.target as Node)) setAttachOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [attachOpen]);
+
+  useEffect(() => {
+    const pendingVideos = attachments.filter((a) => a.kind === "video" && a.meta?.processing);
+    if (!pendingVideos.length) return;
+    const timer = window.setInterval(() => {
+      void Promise.all(pendingVideos.map((a) => api.attachmentStatus(a.id).catch(() => null))).then((results) => {
+        const ready = results.filter((r): r is { pending: false; attachment: Attachment } => Boolean(r && !r.pending && r.attachment));
+        if (!ready.length) return;
+        const byId = new Map(ready.map((r) => [r.attachment.id, r.attachment]));
+        setAttachments((prev) => prev.map((item) => byId.get(item.id) ?? item));
+      });
+    }, 1_500);
+    return () => window.clearInterval(timer);
+  }, [attachments]);
 
   const loadMonitorMeta = useCallback(async () => {
     try {
@@ -1216,9 +1372,49 @@ function BotConversation({
     await api.patchBot(bot.id, patch);
   }
 
+  async function resolveUploadSessionId(): Promise<string> {
+    if (sessionId) return sessionId;
+    const createdId = await api.ensureBotSession(bot.id);
+    onRunResult(bot.id, createdId);
+    return createdId;
+  }
+
+  async function uploadBotFiles(files: UploadCandidate[]) {
+    if (!files.length) return;
+    setUploading(true);
+    setSendError(undefined);
+    try {
+      const targetSessionId = await resolveUploadSessionId();
+      const added = await api.upload(targetSessionId, files);
+      setAttachments((prev) => [...prev, ...added]);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not attach files");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function attachBotFolder() {
+    setAttachOpen(false);
+    const selected = await chooseWorkspaceFolder("Attach folder for bot");
+    if (!selected) return;
+    setUploading(true);
+    setSendError(undefined);
+    try {
+      const targetSessionId = await resolveUploadSessionId();
+      const attachment = await api.folderAttachment(targetSessionId, selected);
+      setAttachments((prev) => [...prev, attachment]);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not attach folder");
+    } finally {
+      setUploading(false);
+    }
+  }
+
   async function sendMessage(text?: string) {
     const content = (text ?? draft).trim();
-    if (!content || sending) return;
+    const attached = text ? [] : attachments;
+    if ((!content && attached.length === 0) || sending || uploading) return;
     if (content === "/routine" || content.startsWith("/routine ")) {
       const stripped = content.replace(/^\/routine\s*/, "").trim();
       setRoutineDraft(stripped || undefined);
@@ -1231,15 +1427,23 @@ function BotConversation({
     setFollowBottom(true);
     if (!text) {
       setDraft("");
+      setAttachments([]);
       setMentionQuery(null);
     }
     try {
-      const result = await api.runBot(bot.id, { message: content, mode: runMode });
+      const result = await api.runBot(bot.id, {
+        ...(content ? { message: content } : {}),
+        mode: runMode,
+        ...(attached.length ? { attachments: attached } : {}),
+      });
       onRunResult(bot.id, result.sessionId);
       await loadSessionDetail();
     } catch (err) {
       setSendError(err instanceof Error ? err.message : "Could not send message to bot");
-      if (!text) setDraft(content);
+      if (!text) {
+        setDraft(content);
+        if (attached.length) setAttachments((cur) => [...attached, ...cur]);
+      }
     } finally {
       setSending(false);
     }
@@ -1461,8 +1665,39 @@ function BotConversation({
       </header>
 
       <div className="bot-main">
-        <section className="bot-chat">
+        <section
+          className={classNames("bot-chat", dragging && "dragging")}
+          onDragEnter={(event) => {
+            if (event.dataTransfer?.types.includes("Files")) {
+              dragDepth.current += 1;
+              setDragging(true);
+            }
+          }}
+          onDragOver={(event) => {
+            if (event.dataTransfer?.types.includes("Files")) {
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "copy";
+            }
+          }}
+          onDragLeave={() => {
+            dragDepth.current = Math.max(0, dragDepth.current - 1);
+            if (dragDepth.current === 0) setDragging(false);
+          }}
+          onDrop={(event) => {
+            event.preventDefault();
+            dragDepth.current = 0;
+            setDragging(false);
+            if (!event.dataTransfer) return;
+            void filesFromDataTransfer(event.dataTransfer).then(uploadBotFiles);
+          }}
+        >
           <div className="bot-stage-backdrop" aria-hidden="true" />
+          {dragging && (
+            <div className="bot-drop-overlay" role="status">
+              <Paperclip size={22} />
+              <strong>Drop files, photos, video, PDF or folders for {bot.name}</strong>
+            </div>
+          )}
 
           {messages.length === 0 ? (
             <div className="bot-empty">
@@ -1564,13 +1799,14 @@ function BotConversation({
             >
               {messages.map((message, index) => {
                 const text = messageText(message);
+                const msgAttachments = messageAttachments(message);
                 const tools = messageTools(message);
                 const isUser = message.role === "user";
                 const failure = !isUser ? detectProviderFailure(text) : null;
                 const isLast = index === messages.length - 1;
                 const prev = index > 0 ? messages[index - 1] : undefined;
                 const showStamp = !prev || (message.createdAt - prev.createdAt) > 5 * 60_000;
-                if (!text && !tools.length && !isUser) return null;
+                if (!text && !tools.length && !msgAttachments.length && !isUser) return null;
 
                 return (
                   <article
@@ -1584,21 +1820,39 @@ function BotConversation({
                     )}
                     {isUser ? (
                       <div className="bot-user-wrap">
-                        <div className="bot-user-bubble">
-                          <div className="bot-user-text">{formatMentionParts(text)}</div>
-                        </div>
-                        <div className="bot-msg-actions user">
-                          <button type="button" onClick={() => void handleCopy(message.id, text)} title="Copy prompt">
-                            {copiedId === message.id ? <Check size={11} /> : <Copy size={11} />}
-                          </button>
-                          <button type="button" onClick={() => openRoutineFromPrompt(text)} title="Turn into routine">
-                            <CalendarClock size={11} />
-                          </button>
-                        </div>
+                        {msgAttachments.length > 0 && (
+                          <BotMessageAttachments
+                            attachments={msgAttachments}
+                            onOpenUrl={openExternalLink}
+                            onInspectImage={setLightbox}
+                          />
+                        )}
+                        {text && (
+                          <div className="bot-user-bubble">
+                            <div className="bot-user-text">{formatMentionParts(text)}</div>
+                          </div>
+                        )}
+                        {text && (
+                          <div className="bot-msg-actions user">
+                            <button type="button" onClick={() => void handleCopy(message.id, text)} title="Copy prompt">
+                              {copiedId === message.id ? <Check size={11} /> : <Copy size={11} />}
+                            </button>
+                            <button type="button" onClick={() => openRoutineFromPrompt(text)} title="Turn into routine">
+                              <CalendarClock size={11} />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="bot-assistant-block">
                         {tools.length > 0 && <MessageToolTrail tools={tools} />}
+                        {msgAttachments.length > 0 && (
+                          <BotMessageAttachments
+                            attachments={msgAttachments}
+                            onOpenUrl={openExternalLink}
+                            onInspectImage={setLightbox}
+                          />
+                        )}
 
                         {text && (
                           <div className="bot-assistant-bubble">
@@ -1737,22 +1991,104 @@ function BotConversation({
               className="bot-composer"
               onSubmit={(event) => { event.preventDefault(); void sendMessage(); }}
             >
+              {(attachments.length > 0 || uploading) && (
+                <div className="bot-attach-chips" aria-label="Attached files">
+                  {attachments.map((att) => {
+                    const Icon = ATTACHMENT_ICONS[att.kind] ?? FileText;
+                    const sizeLabel = formatAttachmentBytes(att.size);
+                    return (
+                      <span key={att.id} className="bot-attach-chip" title={att.path ?? att.name}>
+                        {att.kind === "image" && att.path ? (
+                          <>
+                            <img className="bot-attach-thumb" src={attachmentUrl(att.path)} alt="" />
+                            <img className="bot-attach-full" src={attachmentUrl(att.path)} alt="" />
+                          </>
+                        ) : (
+                          <Icon size={12} />
+                        )}
+                        {att.kind === "video" && Boolean(att.meta?.processing) && (
+                          <Loader2 size={11} className="spin" aria-label="Processing video frames" />
+                        )}
+                        <span className="bot-attach-name">{att.name}</span>
+                        {sizeLabel && <em className="bot-attach-meta">{sizeLabel}</em>}
+                        <button
+                          type="button"
+                          onClick={() => setAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                          aria-label={`Remove ${att.name}`}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    );
+                  })}
+                  {uploading && (
+                    <span className="bot-attach-uploading">
+                      <Loader2 size={11} className="spin" /> Uploading…
+                    </span>
+                  )}
+                </div>
+              )}
+
               <textarea
                 ref={composerRef}
                 rows={2}
                 value={draft}
                 onChange={(event) => updateDraft(event.target.value, event.target.selectionStart)}
+                onPaste={(event) => {
+                  const files = Array.from(event.clipboardData?.files ?? []);
+                  if (!files.length) return;
+                  event.preventDefault();
+                  void uploadBotFiles(files.map((file) => ({ file, path: file.name })));
+                }}
                 onKeyDown={onComposerKeyDown}
                 placeholder={
                   teammates.length > 0
-                    ? `Message ${bot.name}… Type @ to involve teammates, or /routine to automate`
-                    : `Message ${bot.name}… Paste a question, task, or type /routine to schedule`
+                    ? `Message ${bot.name}… Type @ to involve teammates, drop files, or /routine`
+                    : `Message ${bot.name}… Drop media or docs, paste images, or type /routine`
                 }
                 aria-label="Message bot"
               />
 
               <div className="bot-composer-bar">
                 <div className="bot-composer-tools">
+                  <div className="bot-attach-wrap" ref={attachWrapRef}>
+                    <button
+                      type="button"
+                      className={classNames("bot-attach-trigger", attachOpen && "active")}
+                      onClick={() => setAttachOpen((open) => !open)}
+                      disabled={uploading}
+                      aria-expanded={attachOpen}
+                      aria-label="Attach files, media, or folder"
+                      title="Attach photos, video, audio, PDF, documents, or folders"
+                    >
+                      {uploading ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
+                    </button>
+                    {attachOpen && (
+                      <div className="bot-attach-menu" role="menu" aria-label="Attach files or media">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setAttachOpen(false); attachMediaRef.current?.click(); }}
+                        >
+                          <Image size={13} /> <span>Media (Photo, Video, Audio)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => { setAttachOpen(false); attachFileRef.current?.click(); }}
+                        >
+                          <FileText size={13} /> <span>Document or File</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void attachBotFolder()}
+                        >
+                          <FolderOpen size={13} /> <span>Folder</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <BotModelPicker
                     config={config}
                     providerId={bot.providerId}
@@ -1829,7 +2165,7 @@ function BotConversation({
                     <button
                       type="submit"
                       className="bot-send-btn"
-                      disabled={!draft.trim() || sending}
+                      disabled={(!draft.trim() && attachments.length === 0) || sending || uploading}
                       aria-label="Send message"
                     >
                       <ArrowUp size={15} />
@@ -1837,8 +2173,58 @@ function BotConversation({
                   )}
                 </div>
               </div>
+              <input
+                ref={attachFileRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []).map((file) => ({ file, path: file.name }));
+                  event.target.value = "";
+                  void uploadBotFiles(files);
+                }}
+              />
+              <input
+                ref={attachMediaRef}
+                type="file"
+                accept="image/*,video/*,audio/*"
+                multiple
+                hidden
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []).map((file) => ({ file, path: file.name }));
+                  event.target.value = "";
+                  void uploadBotFiles(files);
+                }}
+              />
             </form>
           </div>
+          {lightbox?.path && (
+            <div
+              className="bot-lightbox"
+              role="dialog"
+              aria-modal="true"
+              aria-label={lightbox.name}
+              onClick={() => setLightbox(null)}
+            >
+              <div className="bot-lightbox-inner" onClick={(event) => event.stopPropagation()}>
+                <div className="bot-lightbox-head">
+                  <span>{lightbox.name}</span>
+                  <div className="bot-lightbox-actions">
+                    <button
+                      type="button"
+                      onClick={() => openExternalLink(new URL(attachmentUrl(lightbox.path!), window.location.origin).toString())}
+                    >
+                      Open
+                    </button>
+                    <button type="button" onClick={() => setLightbox(null)} aria-label="Close preview">
+                      <X size={15} />
+                    </button>
+                  </div>
+                </div>
+                <img src={attachmentUrl(lightbox.path)} alt={lightbox.name} />
+              </div>
+            </div>
+          )}
         </section>
 
         {inspector && (

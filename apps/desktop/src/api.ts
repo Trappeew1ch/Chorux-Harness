@@ -85,7 +85,10 @@ export const api = {
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
   deleteBot: (botId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
-  runBot: (botId: string, input: { message: string; mode?: "auto" | "research" | "agent" }) =>
+  ensureBotSession: (botId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/session`, { method: "POST" })
+      .then((r) => json<{ sessionId: string }>(r)).then((res) => res.sessionId),
+  runBot: (botId: string, input: { message?: string; mode?: "auto" | "research" | "agent"; attachments?: Attachment[] }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
       .then((r) => json<{ sessionId: string; url?: string; mode?: string }>(r)),
   botWatch: (id: string, signal?: AbortSignal) =>

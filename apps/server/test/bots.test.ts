@@ -153,6 +153,17 @@ describe("bot runs", () => {
     expect(parseBotRunInput({ url: "https://example.com", question: " pricing? " }))
       .toEqual({ url: "https://example.com", question: "pricing?" });
     expect(parseBotRunInput({ url: "file:///etc" })).toHaveProperty("error");
+
+    const mediaOnly = parseBotRunInput({
+      message: " ",
+      attachments: [{ id: "att_1", kind: "image", name: "screen.png", path: "/tmp/screen.png" }],
+    });
+    expect("error" in mediaOnly).toBe(false);
+    if (!("error" in mediaOnly)) {
+      expect(mediaOnly.message).toBe("Inspect the attached files and respond.");
+      expect(mediaOnly.attachments).toHaveLength(1);
+      expect(mediaOnly.attachments?.[0]?.name).toBe("screen.png");
+    }
   });
 
   test("run prompt carries the bot identity, target and question", () => {
