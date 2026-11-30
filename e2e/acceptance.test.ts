@@ -714,6 +714,51 @@ describe("Acceptance: responsive chat history", () => {
     expect(foreign.status).toBe(404);
   });
 
+  test("recent view and history pagination deliver multiple visible turns across heavy tool activity", async () => {
+    const database = new Storage(join(dataDir, "chorux.db"));
+    const session = database.createSession({ cwd: workspace, title: "Dense tool turns" });
+    try {
+      for (let t = 1; t <= 6; t++) {
+        const base = t * 10_000;
+        database.appendMessage({
+          id: `${session.id}_u${t}`, sessionId: session.id, role: "user", createdAt: base,
+          parts: [{ type: "text", text: `Prompt ${t}` }],
+        });
+        for (let step = 0; step < 18; step++) {
+          database.appendMessage({
+            id: `${session.id}_tc_${t}_${step}`, sessionId: session.id, role: "assistant",
+            createdAt: base + step * 2 + 1, turn: step + 1,
+            parts: [
+              { type: "thinking", text: `Thinking ${t}.${step}` },
+              { type: "tool_call", id: `call_${t}_${step}`, name: "Read", input: { file_path: "README.md" } },
+            ],
+          });
+          database.appendMessage({
+            id: `${session.id}_tr_${t}_${step}`, sessionId: session.id, role: "user",
+            createdAt: base + step * 2 + 2, turn: step + 1, meta: { kind: "tool_results" },
+            parts: [{ type: "tool_result", id: `call_${t}_${step}`, name: "Read", content: "ok" }],
+          });
+        }
+        database.appendMessage({
+          id: `${session.id}_a${t}`, sessionId: session.id, role: "assistant",
+          createdAt: base + 100, parts: [{ type: "text", text: `Reply ${t}` }],
+        });
+      }
+    } finally { database.close(); }
+
+    const route = `/api/sessions/${session.id}`;
+    const recent = await api<{ messages: ChatMessage[]; before?: string }>(`${route}?view=recent`);
+    const visibleUserInRecent = recent.messages.filter((m) => m.role === "user" && m.meta?.kind !== "tool_results");
+    expect(visibleUserInRecent.length).toBeGreaterThanOrEqual(3);
+    expect(recent.messages[0]?.id).toBe(`${session.id}_u4`);
+
+    const older = await api<typeof recent>(`${route}/history?before=${recent.before}`);
+    const visibleUserInOlder = older.messages.filter((m) => m.role === "user" && m.meta?.kind !== "tool_results");
+    expect(visibleUserInOlder.length).toBeGreaterThanOrEqual(3);
+    expect(older.messages.some((m) => m.id === `${session.id}_u1`)).toBe(true);
+    expect(older.before).toBeUndefined();
+  });
+
   test("streams phase events and retains a measured completion summary", async () => {
     const session = await api<{ id: string }>("/api/sessions", {
       method: "POST", headers: { "content-type": "application/json" },

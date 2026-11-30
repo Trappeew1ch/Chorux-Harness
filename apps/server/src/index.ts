@@ -33,6 +33,7 @@ import { commitGitChanges, getGitStatusSummary, getWorkingTreeDiff, listWorkspac
 import { computeContextBreakdown } from "./context-xray";
 import { Integrations, isIntegrationId } from "./integrations";
 import { BotConnectorsManager } from "./connectors";
+import { paginateTranscriptMessages } from "./transcript";
 import {
   analyzeVideo, folderAttachment, localTranscriber, mapFolder, prepareImage, textAttachment, videoAttachment,
 } from "@chorux/ingest";
@@ -3088,10 +3089,14 @@ app.post("/api/sessions", async (c) => {
   return c.json(sessionView(session), 201);
 });
 
-const CHAT_PAGE_SIZE = 30;
-
 function transcriptPage(sessionId: string, before?: string, through?: string, around?: string) {
-  const page = storage.messagePage(sessionId, CHAT_PAGE_SIZE, before, through, around);
+  const page = paginateTranscriptMessages(
+    (id, limit, b, t, a) => storage.messagePage(id, limit, b, t, a),
+    sessionId,
+    before,
+    through,
+    around,
+  );
   if (!page) return null;
   return {
     ...page,

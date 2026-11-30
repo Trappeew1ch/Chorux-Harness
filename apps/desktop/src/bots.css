@@ -1899,6 +1899,29 @@ button.bot-msg-doc-card:hover {
   background: #0c0d10;
 }
 
+.bot-history-more {
+  align-self: center;
+  margin: 2px auto 8px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11.5px;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.bot-history-more:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--line-soft);
+  background: var(--panel-3);
+}
+
+.bot-history-more:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .bot-send-btn {
   width: 30px;
   height: 30px;

@@ -1,6 +1,6 @@
 import { availableBotAppearance, botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
   CalendarClock, Check, CheckCircle2, ChevronDown, CircleAlert, Clock3, Compass, Copy, Crown,
@@ -1193,6 +1193,13 @@ function BotConversation({
   const attachWrapRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
   const [followBottom, setFollowBottom] = useState(true);
+  const [olderMessages, setOlderMessages] = useState<ChatMessage[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | undefined>(undefined);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const botPrependRef = useRef<{ height: number; top: number } | undefined>(undefined);
+  const botHistoryRequestedRef = useRef<string | undefined>(undefined);
+  const botOlderExhaustedRef = useRef(false);
+  const botUserBrowsedUpRef = useRef(false);
 
   const sessionId = session?.id ?? bot.sessionId;
   const working = sending || Boolean(detail?.running) || session?.status === "working";
@@ -1274,6 +1281,17 @@ function BotConversation({
     }
   }, [session?.id, session?.unread]);
 
+  useEffect(() => {
+    setOlderMessages([]);
+    setOlderCursor(undefined);
+    setLoadingOlder(false);
+    botPrependRef.current = undefined;
+    botHistoryRequestedRef.current = undefined;
+    botOlderExhaustedRef.current = false;
+    botUserBrowsedUpRef.current = false;
+    setFollowBottom(true);
+  }, [sessionId]);
+
   const loadSessionDetail = useCallback(async (signal?: AbortSignal) => {
     if (!sessionId) {
       setDetail(null);
@@ -1281,11 +1299,41 @@ function BotConversation({
     }
     try {
       const next = await api.session(sessionId, "recent", signal);
-      if (!signal?.aborted) setDetail(next);
+      if (!signal?.aborted) {
+        setDetail(next);
+        if (!botOlderExhaustedRef.current) {
+          setOlderCursor((prev) => prev ?? next.before);
+        }
+      }
     } catch (err) {
       if ((err as Error).name !== "AbortError") { /* ignore */ }
     }
   }, [sessionId]);
+
+  const loadOlderBotMessages = useCallback(async () => {
+    if (!sessionId || !olderCursor || loadingOlder) return;
+    if (botHistoryRequestedRef.current === olderCursor) return;
+    const cursor = olderCursor;
+    botUserBrowsedUpRef.current = true;
+    setFollowBottom(false);
+    const el = threadRef.current;
+    if (el) botPrependRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    botHistoryRequestedRef.current = cursor;
+    setLoadingOlder(true);
+    try {
+      const page = await api.history(sessionId, { before: cursor });
+      setOlderMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...page.messages.filter((m) => !seen.has(m.id)), ...prev];
+      });
+      botOlderExhaustedRef.current = !page.before;
+      setOlderCursor(page.before);
+    } catch {
+      botHistoryRequestedRef.current = undefined;
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [sessionId, olderCursor, loadingOlder]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1315,15 +1363,25 @@ function BotConversation({
   }, [sessionId, loadSessionDetail]);
 
   const messages = useMemo(() => {
-    const base = detail?.messages ?? [];
+    const recent = detail?.messages ?? [];
+    const recentIds = new Set(recent.map((m) => m.id));
+    const base = [...olderMessages.filter((m) => !recentIds.has(m.id)), ...recent];
     if (detail?.inFlight && !base.some((m) => m.id === detail.inFlight?.id)) {
       return [...base, detail.inFlight];
     }
     return base;
-  }, [detail]);
+  }, [detail, olderMessages]);
+
+  useLayoutEffect(() => {
+    const el = threadRef.current;
+    if (!el || !botPrependRef.current) return;
+    el.scrollTop = botPrependRef.current.top + el.scrollHeight - botPrependRef.current.height;
+    botPrependRef.current = undefined;
+    setFollowBottom(false);
+  }, [messages.length, olderCursor]);
 
   useEffect(() => {
-    if (followBottom) {
+    if (followBottom && !botPrependRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: "auto" });
     }
   }, [messages.length, followBottom, working]);
@@ -1794,9 +1852,39 @@ function BotConversation({
               ref={threadRef}
               onScroll={(event) => {
                 const el = event.currentTarget;
-                setFollowBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 72);
+                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                const atBottom = distFromBottom < 48;
+                setFollowBottom(atBottom);
+                if (!atBottom && el.scrollTop < 180) {
+                  botUserBrowsedUpRef.current = true;
+                  void loadOlderBotMessages();
+                } else if (atBottom && el.scrollTop > 160) {
+                  botUserBrowsedUpRef.current = false;
+                }
+              }}
+              onWheel={(event) => {
+                const el = event.currentTarget;
+                if (event.deltaY >= -2) return;
+                botUserBrowsedUpRef.current = true;
+                if (el.scrollTop < 180) {
+                  setFollowBottom(false);
+                  void loadOlderBotMessages();
+                }
               }}
             >
+              {olderCursor && (
+                <button
+                  type="button"
+                  className="bot-history-more"
+                  disabled={loadingOlder}
+                  onClick={() => {
+                    botHistoryRequestedRef.current = undefined;
+                    void loadOlderBotMessages();
+                  }}
+                >
+                  {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+                </button>
+              )}
               {messages.map((message, index) => {
                 const text = messageText(message);
                 const msgAttachments = messageAttachments(message);

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bookmark, Check, ChevronDown, ChevronRight, Copy, FileAudio, FileText, Film, FlaskConical, FolderTree,
   Activity, AlertTriangle, EyeOff,
@@ -582,6 +582,8 @@ export function Chat(props: Props) {
   const previousScrollTop = useRef<number | undefined>(undefined);
   const prepend = useRef<{ height: number; top: number } | undefined>(undefined);
   const historyRequested = useRef<string | undefined>(undefined);
+  const userBrowsedUp = useRef(false);
+  const topSentinelRef = useRef<HTMLDivElement>(null);
   const positionFrame = useRef<number | undefined>(undefined);
   useLayoutEffect(() => () => {
     if (positionFrame.current !== undefined) cancelAnimationFrame(positionFrame.current);
@@ -613,19 +615,51 @@ export function Chat(props: Props) {
     });
   }
 
-  function requestOlder() {
+  const requestOlder = useCallback(() => {
     if (!props.olderCursor || props.loadingOlder) return;
+    if (historyRequested.current === props.olderCursor) return;
+    userBrowsedUp.current = true;
+    stick.current = false;
     const el = scrollRef.current;
     if (el) prepend.current = { height: el.scrollHeight, top: el.scrollTop };
     historyRequested.current = props.olderCursor;
     props.onLoadOlder();
+  }, [props.olderCursor, props.loadingOlder, props.onLoadOlder]);
+
+  function handleManualLoadOlder() {
+    historyRequested.current = undefined;
+    requestOlder();
   }
+
+  useEffect(() => {
+    if (props.loadingOlder || !props.olderCursor || historyRequested.current !== props.olderCursor) return;
+    const timer = window.setTimeout(() => {
+      if (historyRequested.current === props.olderCursor) historyRequested.current = undefined;
+    }, 1_500);
+    return () => window.clearTimeout(timer);
+  }, [props.loadingOlder, props.olderCursor]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    const target = topSentinelRef.current;
+    if (!root || !target || !props.olderCursor || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!restored.current || !userBrowsedUp.current || props.loadingOlder) return;
+        if (entries.some((entry) => entry.isIntersecting)) requestOlder();
+      },
+      { root, rootMargin: "240px 0px 0px 0px" },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [props.olderCursor, props.loadingOlder, requestOlder]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || props.loading || (!props.messages.length && !props.running)) return;
     if (prepend.current && props.olderCursor !== historyRequested.current) {
       el.scrollTop = prepend.current.top + el.scrollHeight - prepend.current.height;
+      previousScrollTop.current = el.scrollTop;
       prepend.current = undefined;
       stick.current = false;
     } else if (!restored.current) {
@@ -638,6 +672,7 @@ export function Chat(props: Props) {
         : undefined;
       el.scrollTop = stick.current ? el.scrollHeight : anchoredTop ?? saved?.top ?? 0;
       previousScrollTop.current = el.scrollTop;
+      if (!stick.current) userBrowsedUp.current = true;
       restored.current = true;
     } else if (stick.current) el.scrollTop = el.scrollHeight;
   }, [props.sessionId, props.chatViews, props.loading, props.messages, props.olderCursor,
@@ -683,9 +718,23 @@ export function Chat(props: Props) {
           if (!restored.current) return;
           const previous = previousScrollTop.current ?? el.scrollTop;
           previousScrollTop.current = el.scrollTop;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const scrolledUp = el.scrollTop < previous;
+          if (scrolledUp) userBrowsedUp.current = true;
+          const atBottom = distFromBottom < 48 && (!scrolledUp || el.scrollHeight - el.clientHeight <= 48);
+          stick.current = el.scrollTop < 160 && userBrowsedUp.current ? false : atBottom;
+          if (atBottom && el.scrollTop > 160) userBrowsedUp.current = false;
           if (props.sessionId && !(props.onReturnToLatest && stick.current)) rememberPosition(el, props.sessionId);
-          if (el.scrollTop < 100 && el.scrollTop < previous && historyRequested.current !== props.olderCursor && !stick.current) requestOlder();
+          if (el.scrollTop < 240 && (scrolledUp || userBrowsedUp.current)) requestOlder();
+        }}
+        onWheel={(event) => {
+          const el = event.currentTarget;
+          if (!restored.current || event.deltaY >= -2) return;
+          userBrowsedUp.current = true;
+          if (el.scrollTop < 240) {
+            stick.current = false;
+            requestOlder();
+          }
         }}
       >
         <div className="chat-column">
@@ -1139,10 +1188,12 @@ export function Chat(props: Props) {
 
   return renderChat(
     <>
-      {props.onReturnToLatest && <button className="ghost-mini history-more" onClick={() => { stick.current = true; props.onReturnToLatest?.(); }}>Back to latest messages</button>}
-      {props.olderCursor && <button className="ghost-mini history-more" disabled={props.loadingOlder} onClick={requestOlder}>
-        {props.loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
-      </button>}
+      {props.onReturnToLatest && <button className="ghost-mini history-more" onClick={() => { stick.current = true; userBrowsedUp.current = false; props.onReturnToLatest?.(); }}>Back to latest messages</button>}
+      <div ref={topSentinelRef} className="history-top-sentinel">
+        {props.olderCursor && <button className="ghost-mini history-more" disabled={props.loadingOlder} onClick={handleManualLoadOlder}>
+          {props.loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+        </button>}
+      </div>
       {casual ? (
         <>
           {!casualView.some((item) => item.kind === "message" && item.isLastUser) && props.work && props.onResumeWork && props.onShowEvidence && (
