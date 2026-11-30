@@ -2,3 +2,8 @@
 identifier = "allow-open-github-link"
 description = "Allows the Chorux window to open GitHub links in the system browser."
 commands.allow = ["open_github_link"]
+
+[[permission]]
+identifier = "allow-open-public-link"
+description = "Open HTTP and HTTPS source citations in the system browser."
+commands.allow = ["open_public_link"]

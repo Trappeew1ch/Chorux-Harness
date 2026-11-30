@@ -69,7 +69,7 @@ code, pre { font-family: var(--mono); }
   width: 252px; flex: 0 0 252px; display: flex; flex-direction: column;
   border-right: 1px solid var(--line); background: var(--bg-soft); min-height: 0;
 }
-.sidebar-top { display: flex; gap: 4px; margin: 12px 12px 0; }
+.sidebar-top { display: flex; gap: 7px; margin: 13px 12px 4px; }
 .side-hide {
   width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; color: var(--dim);
   flex: 0 0 36px;
@@ -129,8 +129,8 @@ code, pre { font-family: var(--mono); }
 }
 .session-status { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: transparent; }
 .session-status.working { background: #8d8d94; animation: session-working 1.15s ease-in-out infinite; }
-.session-status.attention { background: var(--attention); box-shadow: 0 0 8px rgba(185,190,200,.45); }
-.session-status.done { background: #7da9dc; box-shadow: 0 0 8px rgba(125,169,220,.35); }
+.session-status.attention { background: #ceced1; box-shadow: 0 0 8px rgba(185,190,200,.45); }
+.session-status.done { background: #c4c4c9; box-shadow: 0 0 8px #c4c4c94d; }
 .session-status.idle { background: transparent; }
 .session-title { min-width: 0; flex: 1; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
 .session-row.active .session-title { color: var(--ink); }
@@ -1368,7 +1368,6 @@ svg.lucide { stroke-width: 1.65; }
   background: transparent; display: inline-flex; align-items: center; justify-content: flex-start;
   gap: 10px; padding: 0 12px; color: var(--muted); font-size: 12.5px;
 }
-.sidebar-top .side-action { flex: 1 1 auto; width: auto; }
 .side-action svg { flex: 0 0 auto; }
 .side-action:hover, .side-action.active { color: var(--ink); background: var(--panel); }
 .side-caret-inline {
@@ -2029,8 +2028,8 @@ svg.lucide { stroke-width: 1.65; }
   box-shadow: inset 2px 0 0 var(--agent-accent, var(--attention)), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 .session-status.working {
-  background: var(--agent-accent, #7da9dc);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--agent-accent, #7da9dc) 65%, transparent);
+  background: #a1a1a8;
+  box-shadow: 0 0 8px #a1a1a855;
 }
 
 .chat-pane {

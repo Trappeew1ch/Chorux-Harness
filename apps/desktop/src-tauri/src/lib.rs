@@ -18,6 +18,23 @@ async fn open_github_link(href: String) -> Result<(), String> {
         return Err("Expected a GitHub URL".into());
     }
 
+    open_web_url(url).await
+}
+
+#[tauri::command]
+async fn open_public_link(href: String) -> Result<(), String> {
+    let url = tauri::Url::parse(&href).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Expected an HTTP or HTTPS link without credentials".into());
+    }
+    open_web_url(url).await
+}
+
+async fn open_web_url(url: tauri::Url) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
         let mut command = Command::new("/usr/bin/open");
@@ -31,7 +48,7 @@ async fn open_github_link(href: String) -> Result<(), String> {
         let mut command = Command::new("xdg-open");
 
         let status = command.arg(url.as_str()).status().map_err(|e| e.to_string())?;
-        if status.success() { Ok(()) } else { Err(format!("Could not open GitHub: {status}")) }
+        if status.success() { Ok(()) } else { Err(format!("Could not open link: {status}")) }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -121,7 +138,7 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![open_github_link])
+        .invoke_handler(tauri::generate_handler![open_github_link, open_public_link])
         .manage(ServerProcess(Mutex::new(None)))
         .setup(|app| {
             let handle = app.handle().clone();

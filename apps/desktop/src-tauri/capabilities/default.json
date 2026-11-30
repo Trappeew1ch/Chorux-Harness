@@ -8,6 +8,7 @@
   "permissions": [
     "core:default",
     "allow-open-github-link",
+    "allow-open-public-link",
     "dialog:default",
     "dialog:allow-open",
     "dialog:allow-save"

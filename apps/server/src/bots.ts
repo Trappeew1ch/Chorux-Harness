@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
-import { id, now } from "@chorux/core";
+import { BOT_GAZES, BOT_SHAPES, availableBotAppearance, botAppearance, id, now, type BotAppearance } from "@chorux/core";
 
 /* ------------------------------------------------------------------ */
 /* Bots: long-lived profiles that run inside ordinary Chorux sessions   */
@@ -27,6 +27,7 @@ export interface BotProfile {
   providerId?: string;
   notes?: string;
   sessionId?: string;
+  appearance?: BotAppearance;
   createdAt: number;
   updatedAt: number;
 }
@@ -73,7 +74,17 @@ export function cleanBotInput(input: { name?: unknown; role?: unknown; model?: u
   return { name, role, model, providerId, notes, sessionId };
 }
 
-export function createBotProfile(store: BotStore, input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown }): BotProfile | { error: string } {
+function readAppearance(value: unknown): BotAppearance | undefined {
+  if (!value || typeof value !== "object") return;
+  const input = value as { hue?: unknown; shape?: unknown; gaze?: unknown };
+  const shape = BOT_SHAPES.find((item) => item === input.shape);
+  const gaze = BOT_GAZES.find((item) => item === input.gaze);
+  if (typeof input.hue === "number" && input.hue >= 0 && input.hue < 360 && shape && gaze) {
+    return { hue: input.hue, shape, gaze };
+  }
+}
+
+export function createBotProfile(store: BotStore, input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; appearance?: unknown }): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
   if ("error" in cleaned) return { error: cleaned.error };
   const bot: BotProfile = {
@@ -83,6 +94,8 @@ export function createBotProfile(store: BotStore, input: { name?: unknown; role?
     ...(cleaned.notes ? { notes: cleaned.notes } : {}),
     createdAt: now(), updatedAt: now(),
   };
+  const preferred = readAppearance(input.appearance) ?? botAppearance(bot);
+  bot.appearance = availableBotAppearance(preferred, store.listBots().map(botAppearance));
   store.saveBot(bot);
   return bot;
 }
@@ -139,12 +152,50 @@ export function resolveRunWorkspace(raw: string, fallbackCwd: string): { cwd: st
   return { error: `Directory does not exist: ${target}` };
 }
 
+interface BotRunInput {
+  url?: string;
+  question?: string;
+  message?: string;
+}
+
+function sourceFromMessage(message: string): string | undefined {
+  for (const [match] of message.matchAll(/https?:\/\/[^\s<>"'`«»“”]+/gi)) {
+    let url = match.replace(/[.,!?;:…]+$/u, "");
+    // Strip wrapping punctuation while keeping balanced brackets in URLs, such as Wikipedia titles.
+    for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
+      const excess = url.split(close).length - url.split(open).length;
+      for (let i = 0; i < excess && url.endsWith(close); i++) url = url.slice(0, -1);
+    }
+    try {
+      if (new URL(url).hostname) return url;
+    } catch { /* Other text may contain the actual link. */ }
+  }
+}
+
+export function parseBotRunInput(value: unknown): BotRunInput | { error: string } {
+  if (!value || typeof value !== "object") return { error: "Enter a message to start research." };
+  const body = value as { message?: unknown; url?: unknown; question?: unknown };
+  if ("message" in body) {
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+    if (!message) return { error: "Enter a message to start research." };
+    if (message.length > 4_000) return { error: "Research messages can be up to 4,000 characters." };
+    const url = sourceFromMessage(message);
+    if (url && url.length > 2_000) return { error: "The source link is too long." };
+    return { message, url, question: message === url ? undefined : message };
+  }
+  const url = typeof body.url === "string" ? body.url.trim().slice(0, 2_000) : "";
+  if (!url) return { error: "url required" };
+  if (!/^https?:\/\//i.test(url)) return { error: "A public http(s) URL is required." };
+  const question = typeof body.question === "string" ? body.question.trim().slice(0, 4_000) : "";
+  return { url, question: question || undefined };
+}
+
 /** Prompt handed to the engine for a bot run. */
-export function botRunPrompt(bot: BotProfile, input: { url: string; question?: string }): string {
+export function botRunPrompt(bot: BotProfile, input: BotRunInput): string {
   const question = input.question?.trim();
   return [
     `Bot run for ${bot.name} (${bot.role}).`,
-    `Target: ${input.url.trim()}`,
+    ...(input.url ? [`Target: ${input.url.trim()}`] : []),
     question ? `Question: ${question}` : "Review the target and report what matters.",
     "Operate under your bot persona. Report findings concisely.",
   ].join("\n");

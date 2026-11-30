@@ -165,6 +165,21 @@ if (!impl.ok) throw new Error(impl.error || "Implementation worker failed");
 return { summary: impl.summary };
 `;
 
+/** Normalize persisted terminal runs, including snapshots saved before workers acknowledged an abort. */
+export function settleUnfinishedWorkers(run: SwarmRunInfo): SwarmRunInfo {
+  if (run.state === "running") return run;
+  const reason = run.error ?? "The parent run ended before this worker finished.";
+  const workers = run.workers.map((worker): SwarmWorkerInfo =>
+    worker.state === "queued" || worker.state === "running"
+      ? { ...worker, state: "cancelled", progress: undefined, error: reason, endedAt: run.endedAt }
+      : worker);
+  return { ...run, workers, stats: {
+    ...run.stats,
+    done: workers.filter((worker) => worker.state === "done").length,
+    failed: workers.filter((worker) => worker.state === "failed" || worker.state === "cancelled").length,
+  } };
+}
+
 export class UltracodeRuntime {
   private locks = new ScopeLocks();
   private worktrees: WorktreeManager;
@@ -265,10 +280,12 @@ export class UltracodeRuntime {
       const release = await semaphore.acquire();
       if (this.cancelled.has(run.id) || runAbort.signal.aborted) {
         release();
-        worker.state = "cancelled";
-        worker.error = "Aborted by user";
-        worker.endedAt = now();
-        this.emit({ type: "swarm.worker", runId: run.id, worker });
+        if (!run.endedAt) {
+          worker.state = "cancelled";
+          worker.error = "Aborted by user";
+          worker.endedAt = now();
+          this.emit({ type: "swarm.worker", runId: run.id, worker });
+        }
         return { ok: false, summary: "Ultracode run aborted.", filesTouched: [], tokensIn: 0, tokensOut: 0, error: "Aborted by user" };
       }
       worker.state = "running";
@@ -303,6 +320,7 @@ export class UltracodeRuntime {
             this.emit({ type: "swarm.worker", runId: run.id, worker });
           },
         });
+        if (run.endedAt) return result;
         worker.tokensIn += result.tokensIn;
         worker.tokensOut += result.tokensOut;
         worker.model = result.model ?? spec.model;
@@ -342,18 +360,22 @@ export class UltracodeRuntime {
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        worker.state = runAbort.signal.aborted ? "cancelled" : "failed";
-        worker.error = message;
-        run.stats.failed++;
         const result: AgentRunResult = { ok: false, summary: `Worker failed: ${message}`, filesTouched: [], tokensIn: 0, tokensOut: 0, error: message };
-        results.push(result);
+        if (!run.endedAt) {
+          worker.state = runAbort.signal.aborted ? "cancelled" : "failed";
+          worker.error = message;
+          run.stats.failed++;
+          results.push(result);
+        }
         return result;
       } finally {
         releaseLocks();
         release();
-        worker.endedAt = now();
-        run.stats.tokens = (run.stats.tokens ?? 0) + worker.tokensIn + worker.tokensOut;
-        this.emit({ type: "swarm.worker", runId: run.id, worker });
+        if (!run.endedAt) {
+          worker.endedAt = now();
+          run.stats.tokens = (run.stats.tokens ?? 0) + worker.tokensIn + worker.tokensOut;
+          this.emit({ type: "swarm.worker", runId: run.id, worker });
+        }
       }
     };
 
@@ -533,11 +555,12 @@ export class UltracodeRuntime {
       if (needsReview && !verified) run.error = "The changes did not pass review.";
       if (this.cancelled.has(run.id)) run.error = "Aborted by user";
     } catch (err) {
-      scriptError = err instanceof Error ? err.message : String(err);
-      run.error = scriptError;
+      const stopped = this.cancelled.has(run.id);
+      if (!stopped) scriptError = err instanceof Error ? err.message : String(err);
+      run.error = stopped ? "Aborted by user" : scriptError;
       run.state = "failed";
       if (run.integration?.state === "assembling") run.integration.state = "unverified";
-      this.emit({ type: "error", sessionId, message: `Ultracode orchestrator failed: ${scriptError}` });
+      if (!stopped) this.emit({ type: "error", sessionId, message: `Ultracode orchestrator failed: ${scriptError}` });
     } finally {
       run.endedAt = now();
       if (this.cancelled.has(run.id) && run.state === "running") {
@@ -546,6 +569,7 @@ export class UltracodeRuntime {
       }
       // A timeout or an early script return must not leave workers running.
       runAbort.abort();
+      Object.assign(run, settleUnfinishedWorkers(run));
       this.runAborts.delete(run.id);
       this.cancelled.delete(run.id);
       this.emit({ type: "swarm.run", run });
@@ -573,6 +597,7 @@ export class UltracodeRuntime {
     scriptReturn: unknown,
     customScript: boolean,
   ): string {
+    if (run.error === "Aborted by user") return "Stopped by user.";
     const scriptSummary = scriptReturn && typeof scriptReturn === "object"
       && typeof (scriptReturn as { summary?: unknown }).summary === "string"
       ? (scriptReturn as { summary: string }).summary

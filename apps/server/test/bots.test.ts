@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Storage } from "@chorux/storage";
 import {
   BOTS_KV_KEY, botRunPrompt, botSystemContext, cleanBotInput, createBotProfile, listFromKv,
-  patchBotProfile, resolveRunWorkspace, seedBots,
+  parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
 } from "../src/bots";
 
 function tempStorage() {
@@ -78,6 +78,31 @@ describe("bot profiles", () => {
     } finally { storage.close(); rmSync(folder, { recursive: true, force: true }); }
   });
 
+  test("persists template instructions and keeps repeated template colors distinct", () => {
+    const { folder, storage } = tempStorage();
+    try {
+      const store = adapter(storage);
+      const first = createBotProfile(store, {
+        name: "Verify", role: "fact-check", notes: "Give a verdict with sources.",
+        appearance: { hue: 37, shape: "square", gaze: "focused" },
+      });
+      const second = createBotProfile(store, {
+        name: "Second Verify", role: "fact-check",
+        appearance: { hue: 37, shape: "square", gaze: "focused" },
+      });
+      if ("error" in first || "error" in second) throw new Error("Profile creation failed");
+      expect(store.getBot(first.id)).toMatchObject({
+        notes: "Give a verdict with sources.",
+        appearance: { hue: 37, shape: "square", gaze: "focused" },
+      });
+      expect(second.appearance?.hue).not.toBe(first.appearance?.hue);
+      expect(second.appearance?.shape).toBe("square");
+      expect(second.appearance?.gaze).toBe("focused");
+      expect(botSystemContext(first)).toContain("Give a verdict with sources.");
+      expect(store.getBot(second.id)?.appearance).toEqual(second.appearance);
+    } finally { storage.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
   test("input cleaning enforces a name and caps length", () => {
     const missingName = cleanBotInput({});
     expect("error" in missingName && missingName.error).toBe("Name is required.");
@@ -106,6 +131,28 @@ describe("bot runs", () => {
       const empty = resolveRunWorkspace("   ", folder);
       expect("error" in empty).toBe(true);
     } finally { storage.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  test("finds a source inside a message while preserving the full text", () => {
+    const url = "https://example.com/Read_(article)?edition=2#sources";
+    for (const message of [
+      `${url} Summarize the main points.`,
+      `Read [this article](${url}) and check the methodology.`,
+      `Compare the claims in this article:\n<${url}>\nSummarize any gaps.`,
+      `Find the primary sources in (${url}).`,
+    ]) {
+      expect(parseBotRunInput({ message })).toEqual({ url, message, question: message });
+    }
+    expect(parseBotRunInput({ message: url })).toEqual({ url, message: url, question: undefined });
+  });
+
+  test("accepts research questions without a link and keeps the legacy request format", () => {
+    const message = "Which primary sources explain the history of public libraries?";
+    expect(parseBotRunInput({ message })).toEqual({ message, url: undefined, question: message });
+    expect(parseBotRunInput({ message: " " })).toEqual({ error: "Enter a message to start research." });
+    expect(parseBotRunInput({ url: "https://example.com", question: " pricing? " }))
+      .toEqual({ url: "https://example.com", question: "pricing?" });
+    expect(parseBotRunInput({ url: "file:///etc" })).toHaveProperty("error");
   });
 
   test("run prompt carries the bot identity, target and question", () => {

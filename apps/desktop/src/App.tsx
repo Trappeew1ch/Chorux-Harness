@@ -7,7 +7,7 @@ import {
   Pause, Play, Plus, RotateCcw, RotateCw, SquareTerminal, Table2, Target, Terminal, Video, X,
 } from "lucide-react";
 import type {
-  ChoruxEvent, ApprovalRequest, AskRequest, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
+  ChoruxEvent, ApprovalRequest, AskRequest, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
   Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
@@ -15,7 +15,7 @@ import { api, eventSource, attachmentUrl } from "./api";
 import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar, type WorkspaceMode } from "./Sidebar";
-import { BotsShell } from "./BotsShell";
+import { BotsRoster, BotsShell } from "./BotsShell";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { QueueTray, type QueuedMessage } from "./QueueTray";
@@ -36,7 +36,7 @@ import { RewindModal } from "./RewindModal";
 import type { BtwState } from "./BtwPopover";
 import { PixelMark } from "./PixelMark";
 import { failureLabel } from "./failures";
-import { baseName, classNames, timeAgo } from "./util";
+import { baseName, classNames, isBotSession, timeAgo } from "./util";
 
 type RightTab = "home" | "run" | "preview" | "files" | "terminal" | "swarm" | "agents" | "diff" | "background" | "overview";
 
@@ -264,6 +264,24 @@ export default function App() {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("harness");
   const [harnessId, setHarnessId] = useState<string>();
   const [showBotChat, setShowBotChat] = useState(false);
+  const [bots, setBots] = useState<BotProfile[] | null>(null);
+  const [botLoadError, setBotLoadError] = useState<string>();
+  const [selectedBotId, setSelectedBotId] = useState<string>();
+  const [creatingBot, setCreatingBot] = useState(false);
+  const selectedBot = bots?.find((bot) => bot.id === selectedBotId) ?? bots?.[0];
+
+  const refreshBots = useCallback(async () => {
+    try {
+      setBots(await api.bots());
+      setBotLoadError(undefined);
+    } catch (err) {
+      setBotLoadError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+  useEffect(() => {
+    if (workspaceMode === "bots") void refreshBots();
+  }, [workspaceMode, refreshBots]);
+
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
@@ -521,7 +539,8 @@ export default function App() {
     void api.sessions().then((list) => {
       setSessions(list);
       const saved = rememberedChat();
-      setActiveId((id) => id ?? list.find((session) => session.id === saved)?.id ?? list[0]?.id);
+      const ordinary = list.filter((session) => !isBotSession(session) && !session.meta?.hidden);
+      setActiveId((id) => id ?? ordinary.find((session) => session.id === saved)?.id ?? ordinary[0]?.id);
     }).catch((err) => toast(`Cannot reach Chorux server: ${err instanceof Error ? err.message : String(err)}`, "error"));
     const feed = new EventSource("/api/session-events");
     feed.addEventListener("chorux", (raw) => {
@@ -538,9 +557,9 @@ export default function App() {
   }, [refreshConfig, refreshSessions, loadStats, toast]);
 
   useEffect(() => {
-    if (activeId) rememberChat(activeId);
+    if (activeId && workspaceMode === "harness") rememberChat(activeId);
     chatViews.flush();
-  }, [activeId, chatViews]);
+  }, [activeId, chatViews, workspaceMode]);
 
   useEffect(() => {
     const flushWhenHidden = () => { if (document.hidden) chatViews.flush(); };
@@ -1220,13 +1239,15 @@ export default function App() {
     if (mode === workspaceMode) return;
     if (mode === "bots") {
       setHarnessId(activeIdRef.current);
-    } else if (harnessId) {
-      // Coming back from Bots: restore the ordinary chat we left, whether the
-      // current selection moved to a bot chat, one of its children, or the bot list.
-      selectSession(harnessId);
+    } else {
+      const ordinary = sessions.filter((session) => !isBotSession(session) && !session.meta?.hidden);
+      const saved = harnessId ?? rememberedChat();
+      const previous = ordinary.find((session) => session.id === saved) ?? ordinary[0];
+      if (previous) selectSession(previous.id);
       setHarnessId(undefined);
     }
     setShowBotChat(false);
+    setCreatingBot(false);
     setWorkspaceMode(mode);
   }
 
@@ -1239,6 +1260,39 @@ export default function App() {
   function backToBots() {
     setShowBotChat(false);
   }
+
+  function selectBot(id: string) {
+    setSelectedBotId(id);
+    setShowBotChat(false);
+    setCreatingBot(false);
+  }
+
+  function openCreateBot() {
+    setShowBotChat(false);
+    setCreatingBot(true);
+  }
+
+  async function createBotProfile(profile: NewBotProfile) {
+    const bot = await api.createBot(profile);
+    setBots((previous) => [...(previous ?? []), bot]);
+    setSelectedBotId(bot.id);
+    setCreatingBot(false);
+  }
+
+  async function saveBotNotes(id: string, notes: string) {
+    const updated = await api.patchBot(id, { notes: notes || null });
+    setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, notes: updated.notes } : bot) ?? previous);
+  }
+
+  async function removeBotProfile(id: string) {
+    await api.deleteBot(id);
+    setBots((previous) => previous?.filter((bot) => bot.id !== id) ?? previous);
+  }
+
+  const botRosterProps = {
+    bots, activeId: creatingBot ? undefined : selectedBot?.id, sessions, loadError: botLoadError,
+    onSelect: selectBot, onCreate: openCreateBot, onRetry: () => void refreshBots(),
+  };
 
   async function renameSession(id: string, title: string) {
     try {
@@ -1255,7 +1309,7 @@ export default function App() {
       await api.patchSession(id, { archived: true });
       const remaining = sessions.filter((s) => s.id !== id);
       setSessions(remaining);
-      if (activeId === id) setActiveId(remaining[0]?.id);
+      if (activeId === id) setActiveId(remaining.find((s) => isBotSession(s) === (workspaceMode === "bots"))?.id);
           } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -1520,7 +1574,7 @@ export default function App() {
       setMessageQueue((previous) => previous.filter((item) => item.sessionId !== id));
       setSessions(remaining);
       void loadStats();
-      if (activeId === id) setActiveId(remaining[0]?.id);
+      if (activeId === id) setActiveId(remaining.find((s) => isBotSession(s) === (workspaceMode === "bots"))?.id);
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -1990,7 +2044,7 @@ export default function App() {
       )}
     </>
   );
-  const chatComposer = isSubagent ? null : (
+  const chatComposer = isSubagent || workspaceMode === "bots" ? null : (
     <div className={classNames("composer-dock", queued.length > 0 && "has-queue")}>
       <QueueTray
         items={queued}
@@ -2056,6 +2110,8 @@ export default function App() {
     </div>
   );
 
+  const workspaceSessions = sessions.filter((session) => isBotSession(session) === (workspaceMode === "bots"));
+
   return (
     <div className={classNames(
       "app",
@@ -2065,17 +2121,24 @@ export default function App() {
     )}
       style={{ "--agent-accent": prefs.agentAccent } as CSSProperties}
     >
-      {searchOpen && <ChatSearch sessions={sessions} actions={paletteActions} activeId={activeId}
+      {searchOpen && <ChatSearch sessions={workspaceSessions} actions={paletteActions} workspace={workspaceMode}
+        activeId={workspaceMode === "bots" && !showBotChat ? undefined : activeId}
         onFile={(path) => { setSettingsOpen(false); void openFileInCanvas(path); }}
         onClose={() => setSearchOpen(false)} onSelect={(id, messageId) => {
         setSearchOpen(false);
         setSettingsOpen(false);
-        selectSession(id);
+        if (workspaceMode === "bots") {
+          const botId = sessions.find((session) => session.id === id)?.meta.botId;
+          if (typeof botId === "string") setSelectedBotId(botId);
+          setCreatingBot(false);
+          openBotChat(id);
+        } else selectSession(id);
         if (messageId) setJumpTarget({ sessionId: id, messageId });
         else if (sessions.find((session) => session.id === id)?.status === "attention") setAttentionSession(id);
       }} />}
       {settingsOpen ? (
         <Settings key={settingsSection}
+          workspaceMode={workspaceMode}
           initialSection={settingsSection}
           prefs={prefs}
           onPrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
@@ -2113,15 +2176,24 @@ export default function App() {
       <div className="workspace">
         {sidebarOpen && (
           <Sidebar
-            sessions={sessions}
+            sessions={workspaceSessions}
             activeId={activeId}
             activeCwd={detail?.session.cwd}
             config={config}
             stats={stats}
             workspaceMode={workspaceMode}
             onModeChange={changeWorkspaceMode}
+            botRoster={workspaceMode === "bots" ? <BotsRoster {...botRosterProps} /> : undefined}
             onSelect={selectSession}
-            onCreate={createSession}
+            onCreate={async (cwd, title) => {
+              if (workspaceMode === "bots") {
+                setHarnessId(undefined);
+                setShowBotChat(false);
+                setCreatingBot(false);
+                setWorkspaceMode("harness");
+              }
+              await createSession(cwd, title);
+            }}
             onDelete={(id) => void deleteSession(id)}
             onRename={renameSession}
             onArchive={archiveSession}
@@ -2133,21 +2205,34 @@ export default function App() {
             worktreeProgress={worktreeProgress}
           />
         )}
-        {workspaceMode === "bots" && !showBotChat ? (
-          <BotsShell
-            sessions={sessions}
-            activeSessionId={activeId}
-            onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
-            onOpenChat={openBotChat}
-            onRunResult={() => void refreshSessions()}
-            onError={(message) => toast(message, "error")}
-          />
-        ) : (
+        {workspaceMode === "bots" && (
+          <div className="bot-workspace-host" hidden={showBotChat}>
+            <BotsShell
+              bot={selectedBot}
+              bots={bots ?? []}
+              session={selectedBot ? sessions.find((session) => session.id === selectedBot.sessionId)
+                ?? sessions.find((session) => session.meta.kind === "bot" && session.meta.botId === selectedBot.id) : undefined}
+              compactRoster={<BotsRoster {...botRosterProps} compact />}
+              creating={creatingBot}
+              onCreate={createBotProfile}
+              onCloseCreate={() => setCreatingBot(false)}
+              onSave={saveBotNotes}
+              onRemove={removeBotProfile}
+              onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+              onOpenChat={openBotChat}
+              onRunResult={(id, sessionId) => {
+                setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, sessionId } : bot) ?? previous);
+                void refreshSessions();
+              }}
+            />
+          </div>
+        )}
+        {(workspaceMode === "harness" || showBotChat) && (
         <main className={classNames("chat-pane", showStarters && "new-chat")}>
           <>
           <div className="chat-head" title={detail?.session.cwd}>
             {showBotChat ? (
-              <button className="icon-btn" title="Back to bots" onClick={backToBots}><PanelLeft size={15} /></button>
+              <button className="icon-btn" aria-label="Back to bots" title="Back to bots" onClick={backToBots}><PanelLeft size={15} /></button>
             ) : !sidebarOpen && (
               <button className="icon-btn" title="Show sessions" onClick={() => setSidebarOpen(true)}><PanelLeft size={15} /></button>
             )}

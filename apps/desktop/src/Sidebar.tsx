@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Archive, ChevronDown, ChevronRight, GitBranch, MoreHorizontal, PanelLeft, Plus, Search, Settings, SquarePen,
+  Archive, Bot, ChevronDown, ChevronRight, GitBranch, Terminal, MoreHorizontal, PanelLeft, Plus, Search, Settings, SquarePen,
 } from "lucide-react";
 import type { Config, Session, SessionStatus, Stats } from "./types";
 import { api } from "./api";
@@ -13,6 +13,7 @@ interface Props {
   config: Config | null;
   stats: Stats | null;
   workspaceMode: WorkspaceMode;
+  botRoster?: ReactNode;
   onModeChange: (mode: WorkspaceMode) => void;
   onSelect: (id: string) => void;
   onCreate: (cwd?: string, title?: string) => Promise<void>;
@@ -179,17 +180,8 @@ export function Sidebar(props: Props) {
   const lastProject = props.stats?.lastProject ?? props.config?.defaultCwd;
 
   return (
-    <aside className="sidebar">
+    <aside className={classNames("sidebar", Boolean(props.botRoster) && "bots-sidebar")}>
       <div className="sidebar-top">
-        <button
-          className="side-action"
-          onClick={() => void create(lastProject)}
-          disabled={busy}
-          title="New session"
-        >
-          <SquarePen size={15} />
-          <span>New session</span>
-        </button>
         <div className="workspace-mode" role="group" aria-label="Workspace mode">
           {(["harness", "bots"] as const).map((mode) => (
             <button
@@ -199,7 +191,7 @@ export function Sidebar(props: Props) {
               aria-pressed={props.workspaceMode === mode}
               title={mode === "harness" ? "Harness: your ordinary Chorux chats" : "Bots: your bot crew"}
             >
-              {mode}
+              {mode === "harness" ? <><Terminal size={14} /> Chorux</> : <><Bot size={14} /> Bots</>}
             </button>
           ))}
         </div>
@@ -209,6 +201,11 @@ export function Sidebar(props: Props) {
       </div>
 
       <div className="sidebar-actions">
+        <button className="side-action sidebar-new-session" onClick={() => void create(lastProject)}
+          disabled={busy} title="New session">
+          <SquarePen size={15} />
+          <span>New session</span>
+        </button>
         <button
           className="side-action"
           onClick={props.onOpenSearch}
@@ -221,11 +218,11 @@ export function Sidebar(props: Props) {
         </button>
       </div>
 
-      {props.worktreeProgress && (
+      {!props.botRoster && props.worktreeProgress && (
         <div className="sidebar-worktree-progress"><GitBranch size={12} /><span>{props.worktreeProgress.message}</span></div>
       )}
 
-      <div className="session-list">
+      {props.botRoster ?? <div className="session-list">
         {groups.map((group) => {
           const isCollapsed = collapsed.has(group.cwd);
           const isActive = group.cwd === activeProject;
@@ -281,7 +278,7 @@ export function Sidebar(props: Props) {
                             onClick={() => props.onSelect(session.id)}
                             title={session.title}
                           >
-                            <span className={classNames("session-status", status)} />
+                            <span className={classNames("session-status", status)} title={statusLabel(status)} />
                             <span className="session-title">{session.title}</span>
                           </button>
                         )}
@@ -314,9 +311,9 @@ export function Sidebar(props: Props) {
         {!groups.length && (
           <div className="sidebar-empty">No sessions yet.</div>
         )}
-      </div>
+      </div>}
 
-      {menu && (
+      {!props.botRoster && menu && (
         <div
           className="session-menu"
           style={{ left: menu.x, top: menu.y }}
@@ -340,7 +337,7 @@ export function Sidebar(props: Props) {
         </div>
       )}
 
-      {info && (
+      {!props.botRoster && info && (
         <div className="session-info-backdrop" onMouseDown={() => setInfo(null)}>
           <div className="session-info" onMouseDown={(e) => e.stopPropagation()}>
             <div className="session-info-head">

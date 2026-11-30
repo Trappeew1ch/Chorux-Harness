@@ -344,16 +344,19 @@ export class Storage {
       ORDER BY created_at, rowid`).all(sessionId) as Array<{ id: string; role: ChatMessage["role"]; title: string | null }>;
   }
 
-  searchConversation(query: string, limit = 24) {
+  searchConversation(query: string, limit = 24, workspace?: "harness" | "bots") {
+    const scope = workspace === "bots" ? 1 : workspace === "harness" ? 0 : null;
     return this.db.query(`SELECT s.id AS sessionId, m.id AS messageId, s.title, s.cwd,
       substr(p.value ->> '$.text', max(1, instr(chorux_fold(p.value ->> '$.text'), ?) - 35), 150) AS snippet
       FROM messages m JOIN sessions s ON s.id=m.session_id
       JOIN json_each(m.parts) p ON p.value ->> '$.type' = 'text'
       WHERE coalesce(json_extract(s.meta,'$.hidden'),0)=0
         AND coalesce(json_extract(s.meta,'$.archived'),0)=0
+        AND (? IS NULL OR (coalesce(json_extract(s.meta, '$.kind') = 'bot', 0)
+          OR coalesce(json_type(s.meta, '$.botId') = 'text', 0)) = ?)
         AND coalesce(json_extract(m.meta,'$.hidden'),0)=0
         AND instr(chorux_fold(p.value ->> '$.text'), ?) > 0
-      GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?`).all(query, query, limit) as Array<{
+      GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?`).all(query, scope, scope, query, limit) as Array<{
         sessionId: string; messageId: string; title: string; cwd: string; snippet: string;
       }>;
   }

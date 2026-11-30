@@ -20,10 +20,11 @@ interface Entry {
   run: () => void;
 }
 
-export function ChatSearch({ sessions, actions, activeId, onFile, onClose, onSelect }: {
+export function ChatSearch({ sessions, actions, activeId, workspace, onFile, onClose, onSelect }: {
   sessions: Session[];
   actions: PaletteAction[];
   activeId?: string;
+  workspace: "harness" | "bots";
   onFile: (path: string) => void;
   onClose: () => void;
   onSelect: (sessionId: string, messageId?: string) => void;
@@ -78,7 +79,7 @@ export function ChatSearch({ sessions, actions, activeId, onFile, onClose, onSel
         ? api.workspaceFiles(activeId, filter, abort.signal).then((files) => files.map((file): Entry => ({
             id: file.path, title: baseName(file.name), description: file.name, category: "Files", run: () => callbacks.current.onFile(file.path),
           })))
-        : api.chatSearch(filter, abort.signal).then((messages) => messages.map((message): Entry => ({
+        : api.chatSearch(filter, abort.signal, workspace).then((messages) => messages.map((message): Entry => ({
             id: message.messageId, title: message.title, description: message.snippet, category: "Messages",
             run: () => callbacks.current.onSelect(message.sessionId, message.messageId),
           })));
@@ -89,7 +90,7 @@ export function ChatSearch({ sessions, actions, activeId, onFile, onClose, onSel
       });
     }, 140);
     return () => { abort.abort(); window.clearTimeout(timer); };
-  }, [filter, mode, activeId]);
+  }, [filter, mode, activeId, workspace]);
 
   const changeMode = (prefix: string) => {
     setQuery(prefix);

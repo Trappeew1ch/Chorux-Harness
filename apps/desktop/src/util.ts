@@ -133,3 +133,8 @@ export function formatDateTime(ts: number): string {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
   });
 }
+
+
+export function isBotSession(session: { meta: Record<string, unknown> }) {
+  return session.meta?.kind === "bot" || typeof session.meta?.botId === "string";
+}

@@ -73,7 +73,7 @@ export const api = {
   sessions: () => fetch("/api/sessions").then((r) => json<Session[]>(r)),
   archivedSessions: () => fetch("/api/sessions/archived").then((r) => json<Session[]>(r)),
   bots: () => fetch("/api/bots").then((r) => json<{ bots: BotProfile[] }>(r)).then((r) => r.bots),
-  createBot: (input: { name: string; role?: string; model?: string; providerId?: string; notes?: string }) =>
+  createBot: (input: { name: string } & Partial<Omit<import("./types").NewBotProfile, "name">>) =>
     fetch("/api/bots", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
   patchBot: (botId: string, patch: { name?: string; role?: string; model?: string | null; providerId?: string | null; notes?: string | null; sessionId?: string | null }) =>
@@ -81,9 +81,18 @@ export const api = {
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
   deleteBot: (botId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
-  runBot: (botId: string, input: { url: string; question?: string }) =>
+  runBot: (botId: string, input: { message: string }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
       .then((r) => json<{ sessionId: string }>(r)),
+  botWatch: (id: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/${encodeURIComponent(id)}/watch`, { signal })
+      .then((r) => json<{ watch: import("./types").BotWatch | null }>(r)).then(({ watch }) => watch),
+  saveBotWatch: (id: string, input: Pick<import("./types").BotWatch, "url" | "intervalMinutes" | "enabled">) =>
+    fetch(`/api/bots/${encodeURIComponent(id)}/watch`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
+      .then((r) => json<{ watch: import("./types").BotWatch }>(r)).then(({ watch }) => watch),
+  checkBotWatch: (id: string) =>
+    fetch(`/api/bots/${encodeURIComponent(id)}/watch/check`, { method: "POST" })
+      .then((r) => json<{ watch: import("./types").BotWatch | null }>(r)).then(({ watch }) => watch),
   stats: () => fetch("/api/stats").then((r) => json<Stats>(r)),
   session: (id: string, view: "recent" | "meta" = "recent", signal?: AbortSignal) =>
     fetch(`/api/sessions/${id}?view=${view}`, { signal }).then((r) => json<SessionDetail>(r)),
@@ -94,8 +103,8 @@ export const api = {
     if (cursor.around) params.set("around", cursor.around);
     return fetch(`/api/sessions/${id}/history?${params}`, { signal }).then((r) => json<{ messages: ChatMessage[]; before?: string }>(r));
   },
-  chatSearch: (query: string, signal: AbortSignal) =>
-    fetch(`/api/chat-search?q=${encodeURIComponent(query)}`, { signal }).then((r) => json<Array<{
+  chatSearch: (query: string, signal: AbortSignal, workspace: "harness" | "bots") =>
+    fetch(`/api/chat-search?q=${encodeURIComponent(query)}&workspace=${workspace}`, { signal }).then((r) => json<Array<{
       sessionId: string; messageId: string; title: string; cwd: string; snippet: string;
     }>>(r)),
   toolOutput: (sessionId: string, messageId: string, toolId: string, signal?: AbortSignal) =>

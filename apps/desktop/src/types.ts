@@ -1,3 +1,4 @@
+import type { BotAppearance } from "@chorux/core";
 import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 import type { RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
@@ -237,9 +238,23 @@ export interface BotProfile {
   providerId?: string;
   notes?: string;
   sessionId?: string;
+  appearance?: BotAppearance;
   createdAt: number;
   updatedAt: number;
 }
+
+export interface BotWatch {
+  url: string;
+  intervalMinutes: number;
+  enabled: boolean;
+  nextCheckAt: number;
+  lastCheckedAt?: number;
+  outcome?: "baseline" | "unchanged" | "changed" | "error";
+  error?: string;
+}
+
+export type NewBotProfile = Pick<BotProfile, "name" | "role" | "notes" | "model" | "providerId" | "appearance">;
+
 
 export interface UiPrefs {
   theme: "graphite" | "midnight";

@@ -1,327 +1,555 @@
-import { useEffect, useState } from "react";
-import { PanelLeft } from "lucide-react";
+import { availableBotAppearance, botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert,
+  Clock3, LoaderCircle, PanelLeft, Plus, Radar, ScanSearch, Settings2, Square, X,
+} from "lucide-react";
 import { api } from "./api";
-import type { BotProfile, Session } from "./types";
+import { BotWatchPanel } from "./BotWatchPanel";
+import { Markdown } from "./Markdown";
+import type { BotProfile, ChatMessage, NewBotProfile, Session, SessionDetail, SwarmWorker } from "./types";
 import { classNames, timeAgo } from "./util";
 
-/* ------------------------------------------------------------------ */
-/* Bots shell: original round SVG bots with eyes, profile list, runs    */
-/* ------------------------------------------------------------------ */
+interface RosterProps {
+  bots: BotProfile[] | null;
+  activeId?: string;
+  sessions: Session[];
+  loadError?: string;
+  onSelect: (id: string) => void;
+  onCreate: () => void;
+  onRetry: () => void;
+  compact?: boolean;
+}
 
 interface Props {
-  sessions: Session[];
-  activeSessionId?: string;
+  bot?: BotProfile;
+  bots: BotProfile[];
+  session?: Session;
+  compactRoster?: React.ReactNode;
+  creating: boolean;
+  onCreate: (profile: NewBotProfile) => Promise<void>;
+  onCloseCreate: () => void;
+  onSave: (id: string, notes: string) => Promise<void>;
+  onRemove: (id: string) => Promise<void>;
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
-  /** Notifies the app that a bot run started, so the draft can be kept warm. */
-  onRunResult?: (botId: string, sessionId: string) => void;
-  onError?: (message: string) => void;
+  onRunResult: (botId: string, sessionId: string) => void;
 }
 
-/**
- * Deterministic per-bot face. The palette, shapes and composition are
- * original Chorux artwork: a soft round body with a gradient hull, two eyes
- * that can look, blink or sleep, a mouth for the "working" mood, plus a role
- * badge that doubles as an antenna.
- */
-const BOT_PALETTE: Record<string, { hull: [string, string]; glow: string; badge: string }> = {
-  research: { hull: ["#5b8bd6", "#31548f"], glow: "rgba(91,139,214,.45)", badge: "#8fd0ff" },
-  custom: { hull: ["#8f7bd6", "#53418f"], glow: "rgba(143,123,214,.45)", badge: "#c0a9ff" },
+const SHAPES: Record<BotAppearance["shape"], string> = {
+  round: "M48 6a42 42 0 1 1 0 84a42 42 0 1 1 0-84Z",
+  square: "M48 8C79 8 88 17 88 48S79 88 48 88 8 79 8 48 17 8 48 8Z",
+  triangle: "M36 13c5-10 19-10 24 0l27 46c8 14-2 26-15 26H24C11 85 1 73 9 59Z",
+  diamond: "M35 12q13-11 26 0l23 22q14 14 0 28L61 84q-13 11-26 0L12 62q-14-14 0-28Z",
 };
-const FALLBACK_PALETTE = BOT_PALETTE.custom;
 
-function paletteFor(role: string) {
-  return BOT_PALETTE[role] ?? FALLBACK_PALETTE;
-}
+const FACES = {
+  calm: { eyes: "M38 39v9m20-9v9", smile: "M45 58q3 3 6 0", y: 0 },
+  side: { eyes: "M44 39v9m16-9v9", smile: "M49 57q3 3 6 0", y: 1 },
+  bright: { eyes: "M38 41v6m20-7v9", smile: "M43 57q5 6 10 0", y: 6 },
+  focused: { eyes: "M37 40l4 6m18-6-4 6", smile: "M46 58h4", y: 0 },
+};
 
-function BotFace({ bot, mood = "idle", size = 34 }: { bot: BotProfile; mood?: "idle" | "working" | "sleep"; size?: number }) {
-  const palette = paletteFor(bot.role);
-  const sleeping = mood === "sleep";
-  const working = mood === "working";
-  const eyeR = 3.1;
-  const eyeGap = 8.2;
-  const eyeY = -1.5;
-  const eyes = sleeping
-    ? [
-      <path key="l" d={`M ${-eyeGap - eyeR} ${eyeY} q ${eyeR} ${-eyeR * 0.9} ${eyeR * 2} 0`} />,
-      <path key="r" d={`M ${eyeGap - eyeR} ${eyeY} q ${eyeR} ${-eyeR * 0.9} ${eyeR * 2} 0`} />,
-    ]
-    : [
-      <circle key="l" cx={-eyeGap} cy={eyeY} r={eyeR} />,
-      <circle key="r" cx={eyeGap} cy={eyeY} r={eyeR} />,
-    ];
-  const mouth = working
-    ? <path d="M -4.6 6.4 q 4.6 3.4 9.2 0" />
-    : <path d="M -3.4 6.6 q 3.4 2.2 6.8 0" />;
+function BotFace({ appearance, working = false, size = 36 }: { appearance: BotAppearance; working?: boolean; size?: number }) {
+  const gradient = useId();
+  const shine = useId();
+  const { hue, shape, gaze } = appearance;
+  const face = FACES[gaze];
   return (
-    <svg
-      className={classNames("bot-face", working && "working", sleeping && "sleeping")}
-      viewBox="-20 -20 40 40"
-      width={size}
-      height={size}
-      role="img"
-      aria-label={`${bot.name} bot`}
-    >
+    <svg className={classNames("bot-orb", working && "working")} viewBox="0 0 96 96"
+      width={size} height={size} aria-hidden="true" data-shape={shape} data-gaze={gaze} data-hue={hue.toFixed(2)}>
       <defs>
-        <radialGradient id={`hull-${bot.id}`} cx="38%" cy="30%" r="80%">
-          <stop offset="0%" stopColor={palette.hull[0]} />
-          <stop offset="100%" stopColor={palette.hull[1]} />
+        <radialGradient id={gradient} cx=".32" cy=".19" r=".86">
+          <stop stopColor={`hsl(${hue} 80% 87%)`} />
+          <stop offset=".53" stopColor={`hsl(${hue} 66% 66%)`} />
+          <stop offset="1" stopColor={`hsl(${hue} 51% 45%)`} />
         </radialGradient>
+        <linearGradient id={shine} x2=".7" y2="1">
+          <stop stopColor="#fff" stopOpacity=".58" />
+          <stop offset=".6" stopColor="#fff" stopOpacity=".06" />
+          <stop offset="1" stopColor="#fff" stopOpacity=".22" />
+        </linearGradient>
       </defs>
-      <circle cx="0" cy="0" r="15.5" fill={`url(#hull-${bot.id})`} stroke="rgba(255,255,255,.28)" strokeWidth="1.1" />
-      <ellipse cx="-5" cy="-7.5" rx="5.4" ry="3" fill="rgba(255,255,255,.20)" transform="rotate(-18 -5 -7.5)" />
-      <g className="bot-face-eyes" fill="#101418" stroke="none">{eyes}</g>
-      <g className="bot-face-mouth" fill="none" stroke="#101418" strokeWidth="1.4" strokeLinecap="round">{mouth}</g>
-      <g transform={`translate(0 -15.5) rotate(${working ? -14 : -6})`}>
-        <line x1="0" y1="0" x2="0" y2="-4.6" stroke={palette.badge} strokeWidth="1.3" strokeLinecap="round" />
-        <circle cx="0" cy="-6.2" r="2.1" fill={palette.badge} className="bot-face-antenna" />
+      <path d={SHAPES[shape]} fill={`url(#${gradient})`} stroke={`url(#${shine})`} strokeWidth="1.7" />
+      <g transform={`translate(0 ${face.y})`} fill="none" stroke="#202537" strokeLinecap="round">
+        <path className="bot-orb-eyes" d={face.eyes} strokeWidth="7" />
+        <path d={face.smile} strokeWidth="2" />
       </g>
     </svg>
   );
 }
 
-function botStatus(session: Session | undefined): { label: string; tone: "working" | "attention" | "done" | "idle" } {
-  const status = session?.status ?? "idle";
-  if (status === "working") return { label: "Working", tone: "working" };
-  if (status === "attention") return { label: "Needs input", tone: "attention" };
-  if (status === "done") return { label: "Has new output", tone: "done" };
-  return { label: session ? "Idle" : "Not started", tone: "idle" };
+function presence(session?: Session, detail?: SessionDetail | null) {
+  if (session?.status === "attention") return { label: "Needs input", tone: "attention" };
+  if (detail?.running || session?.status === "working") return { label: "Working", tone: "working" };
+  if (session?.unread && session.meta.lastStatus === "watch_update") return { label: "Watch update", tone: "done" };
+  if (detail?.swarm?.state === "cancelled" || detail?.swarm?.error === "Aborted by user")
+    return { label: "Stopped", tone: "idle" };
+  if (detail?.swarm?.state === "failed" || session?.meta.lastStatus === "error")
+    return { label: "Run failed", tone: "attention" };
+  if (session?.status === "done") return { label: "Result ready", tone: "done" };
+  return { label: "Ready", tone: "idle" };
 }
 
-export function BotsShell(props: Props) {
-  const [bots, setBots] = useState<BotProfile[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [url, setUrl] = useState("");
-  const [question, setQuestion] = useState("");
-  const [running, setRunning] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newRole, setNewRole] = useState("research");
-  const [notesDraft, setNotesDraft] = useState<string | null>(null);
-  const [savingNotes, setSavingNotes] = useState(false);
-
-  async function refreshBots() {
-    try {
-      setBots(await api.bots());
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  useEffect(() => { void refreshBots(); }, []);
-
-  const active = bots?.find((bot) => bot.id === selected) ?? bots?.find((bot) => bot.role === "research") ?? null;
-  const activeSession = active?.sessionId ? props.sessions.find((session) => session.id === active.sessionId) : undefined;
-  const status = botStatus(activeSession);
-
-  async function run() {
-    if (!active || !url.trim()) return;
-    setRunning(active.id);
-    try {
-      const { sessionId } = await api.runBot(active.id, { url: url.trim(), question: question.trim() || undefined });
-      await refreshBots();
-      setUrl("");
-      setQuestion("");
-      props.onRunResult?.(active.id, sessionId);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      props.onError?.(message);
-    } finally {
-      setRunning(null);
-    }
-  }
-
-  async function saveNotes() {
-    if (!active || notesDraft === null) return;
-    const trimmed = notesDraft.trim();
-    if (trimmed === (active.notes ?? "").trim()) { setNotesDraft(null); return; }
-    setSavingNotes(true);
-    try {
-      const bot = await api.patchBot(active.id, { notes: trimmed || null });
-      setBots((prev) => (prev ?? []).map((item) => item.id === bot.id ? bot : item));
-      setNotesDraft(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      props.onError?.(message);
-    } finally {
-      setSavingNotes(false);
-    }
-  }
-
-  async function createBot() {
-    if (!newName.trim()) return;
-    setCreating(true);
-    try {
-      const bot = await api.createBot({ name: newName.trim(), role: newRole.trim() || "research" });
-      setBots(await api.bots());
-      setSelected(bot.id);
-      setNewName("");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      props.onError?.(message);
-    } finally {
-      setCreating(false);
-    }
-  }
-
-  async function removeBot(bot: BotProfile) {
-    try {
-      await api.deleteBot(bot.id);
-      if (selected === bot.id) setSelected(null);
-      await refreshBots();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      props.onError?.(message);
-    }
-  }
-
+export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCreate, onRetry, compact }: RosterProps) {
   return (
-    <section className="bots-shell" aria-label="Bots">
-      <header className="bots-head">
-        {props.onShowSidebar && (
-          <button type="button" className="icon-btn" title="Show sessions" aria-label="Show sessions" onClick={props.onShowSidebar}>
-            <PanelLeft size={15} />
-          </button>
-        )}
-        <div className="bots-head-copy">
-          <div className="bots-eyebrow">Bots</div>
-          <h2>Your bot crew</h2>
-          <p>Long-lived profiles with one continuous chat each. Runs, statuses and results live in the ordinary Chorux chat.</p>
+    <nav className={classNames("bot-roster", compact && "compact")} aria-label="Bots">
+      {!compact && (
+        <div className="bot-roster-head">
+          <h2>Your bots</h2>
+          <button type="button" aria-label="New bot" title="New bot" onClick={onCreate}><Plus size={16} /></button>
         </div>
-      </header>
-
-      {error && <div className="bots-error" role="alert">{error}</div>}
-
-      <div className="bots-layout">
-        <ul className="bots-list">
-          {(bots ?? []).map((bot) => {
-            const session = bot.sessionId ? props.sessions.find((s) => s.id === bot.sessionId) : undefined;
-            const info = botStatus(session);
-            const mood = info.tone === "working" ? "working" : info.tone === "idle" ? "sleep" : "idle";
+      )}
+      {loadError ? (
+        <button type="button" className="bot-text-action" onClick={onRetry}>Retry loading bots</button>
+      ) : !bots ? (
+        <p className="bot-roster-empty" role="status">Loading bots…</p>
+      ) : bots.length ? (
+        <ul className="bot-roster-list">
+          {bots.map((bot) => {
+            const session = sessions.find((item) => item.id === bot.sessionId)
+              ?? sessions.find((item) => item.meta.kind === "bot" && item.meta.botId === bot.id);
+            const status = presence(session);
             return (
               <li key={bot.id}>
-                <button
-                  className={classNames("bots-row", active?.id === bot.id && "active")}
-                  onClick={() => setSelected(bot.id)}
-                >
-                  <BotFace bot={bot} mood={mood} />
-                  <span className="bots-row-copy">
-                    <span className="bots-row-name">{bot.name}</span>
-                    <span className="bots-row-role">
-                      {bot.role}
-                      {session ? ` · ${timeAgo(session.updatedAt)}` : ""}
-                    </span>
+                <button type="button" className="bot-roster-row"
+                  aria-current={bot.id === activeId ? "true" : undefined} onClick={() => onSelect(bot.id)}>
+                  <BotFace appearance={botAppearance(bot)} working={status.tone === "working"} />
+                  <span className="bot-roster-name">
+                    <strong>{bot.name}</strong>
+                    <small>{status.label === "Ready" && bot.role.toLowerCase() !== bot.name.toLowerCase() ? botRoleLabel(bot.role) : status.label}</small>
                   </span>
-                  <span className={classNames("bots-row-status", info.tone)}>{info.label}</span>
+                  <span className={classNames("bot-presence", status.tone)} title={status.label} />
                 </button>
-                {active?.id === bot.id && bot.role !== "research" && (
-                  <button className="bots-row-remove" title="Delete bot" onClick={() => void removeBot(bot)}>Delete</button>
-                )}
               </li>
             );
           })}
-          {!bots && <li className="bots-empty">Loading bots…</li>}
-          {bots && !bots.length && <li className="bots-empty">No bots yet. Create one below.</li>}
         </ul>
-
-        {active && (
-          <div className="bots-detail">
-            <div className="bots-detail-head">
-              <BotFace bot={active} mood={status.tone === "working" ? "working" : "idle"} size={56} />
-              <div>
-                <h3>{active.name}</h3>
-                <span className="bots-detail-role">{active.role}{active.model ? ` · ${active.model}` : ""}</span>
-              </div>
-              <span className={classNames("bots-row-status", status.tone)}>{status.label}</span>
-            </div>
-
-            <label className="bots-notes">
-              <span className="bots-notes-label">Notes</span>
-              <textarea
-                value={notesDraft ?? active.notes ?? ""}
-                placeholder="What this bot should keep in mind across runs."
-                rows={3}
-                onChange={(e) => setNotesDraft(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void saveNotes(); }}
-              />
-              {notesDraft !== null && (
-                <span className="bots-notes-actions">
-                  <button className="bots-notes-save" disabled={savingNotes} onClick={() => void saveNotes()}>
-                    {savingNotes ? "Saving…" : "Save notes"}
-                  </button>
-                  <button className="bots-notes-cancel" onClick={() => setNotesDraft(null)}>Cancel</button>
-                </span>
-              )}
-            </label>
-
-            <div className="bots-run">
-              <label className="bots-run-field">
-                <span>Public source URL</span>
-                <input
-                  value={url}
-                  placeholder="https://example.com"
-                  onChange={(e) => setUrl(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && !running) void run(); }}
-                />
-              </label>
-              <label className="bots-run-field">
-                <span>Question (optional)</span>
-                <input
-                  value={question}
-                  placeholder="What should this bot find out?"
-                  onChange={(e) => setQuestion(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && !running) void run(); }}
-                />
-              </label>
-              <div className="bots-run-actions">
-                <button
-                  className="bots-run-primary"
-                  aria-label={`Run ${active.name} bot`}
-                  disabled={!url.trim() || running === active.id}
-                  onClick={() => void run()}
-                >
-                  {running === active.id ? "Running…" : "Run bot"}
-                </button>
-                {activeSession && (
-                  <button className="bots-run-open" onClick={() => props.onOpenChat(activeSession.id)}>
-                    Open chat
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <form
-        className="bots-new"
-        onSubmit={(e) => { e.preventDefault(); void createBot(); }}
-      >
-        <div className="bots-eyebrow">New bot</div>
-        <div className="bots-new-row">
-          <input
-            value={newName}
-            placeholder="Name"
-            onChange={(e) => setNewName(e.target.value)}
-            aria-label="Bot name"
-          />
-          <input
-            value={newRole}
-            placeholder="Role (research, ops…)"
-            onChange={(e) => setNewRole(e.target.value)}
-            aria-label="Bot role"
-          />
-          <button type="submit" disabled={!newName.trim() || creating}>{creating ? "Adding…" : "Add bot"}</button>
-        </div>
-      </form>
-    </section>
+      ) : <p className="bot-roster-empty">No bots yet.</p>}
+      {compact && <button className="bot-icon" type="button" aria-label="New bot" title="New bot" onClick={onCreate}><Plus size={16} /></button>}
+    </nav>
   );
 }
 
-export { BotFace };
+const STARTERS = [
+  { label: "Summarize an article", prompt: "Summarize the main points in this article: ", Icon: BookOpen },
+  { label: "Check a claim", prompt: "Find primary sources that support or refute this claim: ", Icon: ScanSearch },
+];
+
+const WORKER_LABELS: Record<string, string> = {
+  "source-reader": "Read the source",
+  "research-planner": "Frame the question",
+  corroborator: "Check other sources",
+  "public-researcher": "Find public sources",
+  "brief-writer": "Write the brief",
+};
+
+const WORKER_STATUS = {
+  queued: { label: "Queued", Icon: Clock3 },
+  running: { label: "Working", Icon: LoaderCircle },
+  done: { label: "Done", Icon: Check },
+  failed: { label: "Failed", Icon: CircleAlert },
+  cancelled: { label: "Stopped", Icon: Square },
+};
+
+function WorkerRow({ worker, onOpen }: { worker: SwarmWorker; onOpen: (id: string) => void }) {
+  const { label, Icon } = WORKER_STATUS[worker.state];
+  const sessionId = worker.sessionId;
+  const name = WORKER_LABELS[worker.role] ?? worker.label;
+  const content = <>
+    <span className={classNames("bot-worker-icon", worker.state)}><Icon size={15} /></span>
+    <span className="bot-worker-label">
+      <strong>{name}</strong>
+      <small>{worker.error || worker.progress || label}</small>
+    </span>
+    {sessionId && <ArrowRight size={13} />}
+  </>;
+  return <li>{sessionId ? (
+    <button type="button" className="bot-worker" onClick={() => onOpen(sessionId)} aria-label={`Open ${name} · ${label}`}>
+      {content}
+    </button>
+  ) : <div className="bot-worker">{content}</div>}</li>;
+}
+
+function conversationText(message: ChatMessage) {
+  return message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n\n").trim();
+}
+
+const BOT_TEMPLATES = [
+  {
+    id: "web-research", name: "Scout", title: "Research", description: "Trace a topic back to the best sources.",
+    appearance: { hue: 177, shape: "round", gaze: "calm" },
+    notes: "Find reliable primary sources, explain what each source supports, and flag what remains unknown.",
+  },
+  {
+    id: "fact-check", name: "Verify", title: "Fact check", description: "Check claims one by one against the evidence.",
+    appearance: { hue: 37, shape: "square", gaze: "focused" },
+    notes: "Break the prompt into checkable claims. For each, give a verdict, cite the strongest evidence and explain any uncertainty.",
+  },
+  {
+    id: "briefing", name: "Brief", title: "Briefing", description: "Turn the findings into a short, readable brief.",
+    appearance: { hue: 278, shape: "triangle", gaze: "bright" },
+    notes: "Start with the answer for a busy reader. Follow with the key findings and their sources. Keep background and uncertainty short and explicit.",
+  },
+  {
+    id: "custom", name: "", title: "Blank bot", description: "Give your bot a name and your own instructions.",
+    appearance: { hue: 344, shape: "diamond", gaze: "side" },
+    notes: "",
+  },
+] as const satisfies readonly {
+  id: string; name: string; title: string; description: string; appearance: BotAppearance; notes: string;
+}[];
+
+function botRoleLabel(role: string) {
+  if (role === "custom") return "Custom";
+  return BOT_TEMPLATES.find((template) => template.id === role)?.title ?? role;
+}
+
+function CreateBot({ bots, onCreate, onClose }: { bots: BotProfile[]; onCreate: Props["onCreate"]; onClose: () => void }) {
+  const [template, setTemplate] = useState<(typeof BOT_TEMPLATES)[number]>(BOT_TEMPLATES[0]);
+  const [name, setName] = useState("");
+  const [notes, setNotes] = useState<string>(template.notes);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const usedAppearances = bots.map(botAppearance);
+  const appearance = availableBotAppearance(template.appearance, usedAppearances);
+  const resultName = name.trim() || template.name;
+
+  async function submit() {
+    if (busy || !resultName) return;
+    setBusy(true);
+    setError("");
+    try { await onCreate({ name: resultName, role: template.id, notes: notes.trim(), appearance }); }
+    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    finally { setBusy(false); }
+  }
+  return (
+    <div className="bot-create-page" onKeyDown={(event) => {
+      if (event.key === "Escape" && !busy) onClose();
+    }}>
+      <header className="bot-create-bar">
+        <button type="button" className="bot-head-action" disabled={busy} onClick={onClose}><ArrowLeft size={15} /> Bots</button>
+      </header>
+      <form className="bot-create" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+        <header>
+          <h1>Create a bot</h1>
+          <p>Choose a template or set up your own.</p>
+        </header>
+        <div className="bot-template-grid" role="group" aria-label="Bot templates">
+          {BOT_TEMPLATES.map((option) => {
+            const avatar = option.id === template.id ? appearance : availableBotAppearance(option.appearance, usedAppearances);
+            return (
+              <button className="bot-template" key={option.id} type="button" aria-pressed={option.id === template.id}
+                onClick={() => {
+                  if (option.id === template.id) return;
+                  setTemplate(option);
+                  setNotes(option.notes);
+                }}>
+                <BotFace appearance={avatar} size={52} />
+                <span><strong>{option.title}</strong><small>{option.description}</small></span>
+                <span className="bot-template-check" aria-hidden="true">{option.id === template.id && <Check size={13} />}</span>
+              </button>
+            );
+          })}
+        </div>
+        <section className="bot-create-fields" aria-label="Bot details">
+          <label>Name<input value={name} placeholder={template.name || "Give your bot a name"} maxLength={60}
+            onChange={(event) => setName(event.target.value)} /></label>
+          <label>Instructions <span className="bot-optional">Optional</span>
+            <textarea rows={3} value={notes} maxLength={2000} placeholder="How should this bot approach its work?"
+              onChange={(event) => setNotes(event.target.value)} />
+          </label>
+          {error && <p className="bot-error" role="alert">{error}</p>}
+          <button className="bot-button" disabled={busy || !resultName} type="submit">
+            {busy ? "Creating…" : "Create bot"}<ArrowRight size={15} />
+          </button>
+        </section>
+      </form>
+    </div>
+  );
+}
+
+function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResult }: Omit<Props, "bot" | "bots" | "creating" | "compactRoster" | "onShowSidebar" | "onCreate" | "onCloseCreate"> & { bot: BotProfile }) {
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [error, setError] = useState("");
+  const [profileError, setProfileError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [panel, setPanel] = useState<"activity" | "watch" | "profile" | null>(null);
+  const [notes, setNotes] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const timeline = useRef<HTMLDivElement>(null);
+  const messageInput = useRef<HTMLTextAreaElement>(null);
+  const stickToEnd = useRef(true);
+  const sessionId = session?.id ?? bot.sessionId;
+  const sessionWorking = session?.status === "working";
+  const status = presence(session, detail);
+  const running = submitting || Boolean(detail?.running) || sessionWorking || session?.status === "attention";
+  const workers = detail?.swarm?.workers ?? [];
+  const messages = (detail?.messages ?? [])
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({ ...message, text: conversationText(message) }))
+    .filter((message) => message.text);
+  const lastMessage = messages.at(-1);
+  const loadPending = Boolean(sessionId && !detail && !loadError);
+  const isEmpty = !messages.length && !loadPending && !loadError && !running;
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function load(id: string) {
+      try {
+        const result = await api.session(id, "recent", controller.signal);
+        if (controller.signal.aborted) return;
+        setDetail(result);
+        setLoadError("");
+        if (result.running) timer = setTimeout(() => void load(id), 1200);
+      } catch (err) {
+        if (!controller.signal.aborted) setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    void load(sessionId);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [sessionId, sessionWorking, session?.updatedAt, reload]);
+
+  useLayoutEffect(() => {
+    if (stickToEnd.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+  }, [lastMessage?.id, running, loadPending]);
+
+  useLayoutEffect(() => {
+    const input = messageInput.current;
+    if (!input) return;
+    const fit = () => {
+      input.style.height = "0px";
+      input.style.height = `${input.scrollHeight}px`;
+    };
+    fit();
+    let width = input.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (input.clientWidth === width) return;
+      width = input.clientWidth;
+      fit();
+    });
+    observer.observe(input);
+    return () => observer.disconnect();
+  }, [draft]);
+
+  function togglePanel(next: typeof panel) {
+    setPanel((previous) => previous === next ? null : next);
+    setConfirmRemove(false);
+    setProfileError("");
+  }
+
+  async function run() {
+    const message = draft.trim();
+    if (running || !message) return;
+    setSubmitting(true);
+    setError("");
+    stickToEnd.current = true;
+    try {
+      const { sessionId: id } = await api.runBot(bot.id, { message });
+      onRunResult(bot.id, id);
+      setDraft((current) => current === draft ? "" : current);
+      setReload((value) => value + 1);
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    finally { setSubmitting(false); }
+  }
+
+  async function stop() {
+    if (!sessionId || stopping) return;
+    setStopping(true);
+    setError("");
+    try { await api.abort(sessionId); setReload((value) => value + 1); }
+    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    finally { setStopping(false); }
+  }
+
+  async function save() {
+    if (notes === null || saving) return;
+    setSaving(true);
+    setProfileError("");
+    try {
+      await onSave(bot.id, notes.trim());
+      setNotes(null);
+    } catch (err) { setProfileError(err instanceof Error ? err.message : String(err)); }
+    finally { setSaving(false); }
+  }
+
+  async function remove() {
+    setSaving(true);
+    setProfileError("");
+    try { await onRemove(bot.id); }
+    catch (err) { setProfileError(err instanceof Error ? err.message : String(err)); }
+    finally { setSaving(false); }
+  }
+
+  function openSource(href: string) {
+    if (!/^https?:\/\//i.test(href)) return;
+    if (isTauri()) {
+      void invoke("open_public_link", { href }).catch((reason) => setError(String(reason)));
+    } else {
+      window.open(href, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  const runStatus = detail?.swarm?.state === "done" ? "Brief ready" : status.label;
+  return (
+    <>
+      <header className="bot-room-head">
+        <BotFace appearance={botAppearance(bot)} size={37} working={running} />
+        <div className="bot-room-identity">
+          <h1>{bot.name}</h1>
+          <span><i className={classNames("bot-presence", status.tone)} />{submitting ? "Starting…" : status.label}</span>
+        </div>
+        <button type="button" className={classNames("bot-head-action", panel === "activity" && "active")}
+          title="Activity" aria-pressed={panel === "activity"} onClick={() => togglePanel("activity")}>
+          <Activity size={15} /><span>Activity</span>
+        </button>
+        <button type="button" className={classNames("bot-head-action", panel === "watch" && "active")}
+          title="Watch a source" aria-pressed={panel === "watch"} onClick={() => togglePanel("watch")}>
+          <Radar size={15} /><span>Watch</span>
+        </button>
+        <button type="button" className={classNames("bot-icon", panel === "profile" && "active")} aria-label="Bot profile"
+          title="Bot profile" aria-pressed={panel === "profile"} onClick={() => togglePanel("profile")}><Settings2 size={16} /></button>
+      </header>
+
+      <div className="bot-workspace">
+        <div className={classNames("bot-chat", isEmpty && "empty")}>
+          <div className="bot-timeline" ref={timeline} onScroll={(event) => {
+            const element = event.currentTarget;
+            const next = element.scrollHeight - element.scrollTop - element.clientHeight < 70;
+            stickToEnd.current = next;
+            setAtBottom(next);
+          }}>
+            <div className="bot-thread">
+              {isEmpty && (
+                <div className="bot-intro">
+                  <div className="bot-intro-avatar"><BotFace appearance={botAppearance(bot)} size={88} /></div>
+                  <h2>What are we researching?</h2>
+                  <p>Ask a question or paste a link anywhere in your message.</p>
+                </div>
+              )}
+              {loadPending && <p className="bot-load-status" role="status">Loading conversation…</p>}
+              {loadError && <div className="bot-load-status" role="alert">
+                <span>{loadError}</span><button className="bot-text-action" onClick={() => setReload((value) => value + 1)}>Retry</button>
+              </div>}
+              {detail?.before && sessionId && <button type="button" className="bot-older" onClick={() => onOpenChat(sessionId)}>
+                Open full conversation
+              </button>}
+              {messages.map((message) => (
+                <article key={message.id} className={classNames("bot-message", message.role)}>
+                  <header>
+                    {message.role === "assistant" && <BotFace appearance={botAppearance(bot)} size={28} />}
+                    <strong>{message.role === "user" ? "You" : bot.name}</strong>
+                    <time dateTime={new Date(message.createdAt).toISOString()}>{timeAgo(message.createdAt)}</time>
+                  </header>
+                  <Markdown text={message.text} onLink={openSource} />
+                </article>
+              ))}
+              {running && <button type="button" className="bot-live" onClick={() => setPanel("activity")}>
+                <LoaderCircle size={15} />{submitting ? "Starting research…" : "Research in progress"}<ChevronDown size={14} />
+              </button>}
+            </div>
+          </div>
+          <div className="bot-composer-wrap">
+            {!isEmpty && !atBottom && <button type="button" className="bot-to-end" aria-label="Jump to latest"
+              onClick={() => timeline.current?.scrollTo({ top: timeline.current.scrollHeight })}><ArrowDown size={16} /></button>}
+            <form className="bot-composer" onSubmit={(event) => { event.preventDefault(); void run(); }}>
+              <textarea ref={messageInput} aria-label={`Message ${bot.name}`} placeholder={`Message ${bot.name}…`}
+                value={draft} maxLength={4000} rows={1} onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }} />
+              {running && !submitting && sessionId ? (
+                <button type="button" className="bot-send" aria-label="Stop run" title="Stop run"
+                  disabled={stopping} onClick={() => void stop()}><Square size={14} fill="currentColor" /></button>
+              ) : (
+                <button type="submit" className="bot-send" aria-label="Send message" title="Send message (Enter)"
+                  disabled={running || !draft.trim()}>
+                  {submitting ? <LoaderCircle className="bot-send-loading" size={16} /> : <ArrowUp size={19} strokeWidth={2.4} />}
+                </button>
+              )}
+            </form>
+            {error && <p className="bot-error" role="alert">{error}</p>}
+            {isEmpty && (
+              <div className="bot-starters">
+                {STARTERS.map(({ label, prompt, Icon }) => (
+                  <button type="button" key={label} onClick={() => {
+                    if (!draft.trim()) setDraft(prompt);
+                    messageInput.current?.focus();
+                  }}><Icon size={14} />{label}</button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {panel && (
+          <aside className="bot-inspector" aria-label={panel === "activity" ? "Bot activity" : panel === "watch" ? "Watch a source" : "Bot profile"}>
+            <header><h2>{panel === "activity" ? "Activity" : panel === "watch" ? "Watch a source" : "Profile"}</h2>
+              <button className="bot-icon" type="button" aria-label="Close panel" title="Close panel" onClick={() => setPanel(null)}>
+                <X size={16} />
+              </button>
+            </header>
+            {panel === "activity" ? (
+              <div className="bot-inspector-content">
+                <div className="bot-inspector-status"><span className={classNames("bot-presence", status.tone)} />{runStatus}</div>
+                {detail?.swarm?.error && status.label !== "Stopped" && <p className="bot-error">{detail.swarm.error}</p>}
+                {workers.length ? <ul className="bot-workers">{workers.map((worker) => <WorkerRow key={worker.id} worker={worker} onOpen={onOpenChat} />)}</ul>
+                  : <p className="bot-panel-empty">{running ? "Waiting for the research agents…" : "Research runs will appear here."}</p>}
+                {sessionId && <button type="button" className="bot-text-action" onClick={() => onOpenChat(sessionId)}>Open full conversation <ArrowRight size={13} /></button>}
+              </div>
+            ) : panel === "watch" ? <BotWatchPanel botId={bot.id} /> : (
+              <div className="bot-inspector-content">
+                <div className="bot-profile-role"><span>Role</span><strong>{botRoleLabel(bot.role)}</strong></div>
+                {bot.model && <div className="bot-profile-role"><span>Model</span><strong>{bot.model}</strong></div>}
+                <label className="bot-notes">Notes<textarea rows={5} maxLength={2000}
+                  value={notes ?? bot.notes ?? ""} placeholder="What should this bot remember?"
+                  onChange={(event) => setNotes(event.target.value)} /></label>
+                {notes !== null && <div className="bot-profile-actions">
+                  <button className="bot-button" type="button" onClick={() => void save()} disabled={saving}>Save notes</button>
+                  <button className="bot-text-action" type="button" onClick={() => setNotes(null)} disabled={saving}>Cancel</button>
+                </div>}
+                {profileError && <p className="bot-error" role="alert">{profileError}</p>}
+                {bot.role !== "research" && (
+                  <div className="bot-profile-remove">
+                    {confirmRemove ? <>
+                      <p>Remove this bot profile?</p>
+                      <button className="bot-danger" type="button" onClick={() => void remove()} disabled={saving || running}>Remove</button>
+                      <button className="bot-text-action" type="button" onClick={() => setConfirmRemove(false)} disabled={saving}>Cancel</button>
+                    </> : <button type="button" className="bot-danger" onClick={() => setConfirmRemove(true)} disabled={running}>Remove bot</button>}
+                  </div>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function BotsShell(props: Props) {
+  return (
+    <section className="bots-shell" aria-label="Bots workspace">
+      {props.onShowSidebar && <div className="bot-compact-bar">
+        <button type="button" className="bot-icon" title="Show sidebar" aria-label="Show sidebar"
+          onClick={props.onShowSidebar}><PanelLeft size={16} /></button>{props.compactRoster}
+      </div>}
+      {props.bot && <div className="bot-conversation" hidden={props.creating}>
+        <BotConversation key={props.bot.id} {...props} bot={props.bot} />
+      </div>}
+      {props.creating && <CreateBot bots={props.bots} onCreate={props.onCreate} onClose={props.onCloseCreate} />}
+    </section>
+  );
+}

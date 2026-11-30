@@ -1,3 +1,4 @@
+import { isBotSession } from "./util";
 import { ProjectPolicySettings } from "./ProjectPolicySettings";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
@@ -18,6 +19,7 @@ import { McpSettingsPanel, HooksSettingsPanel } from "./McpHooksSettings";
 import { baseName, classNames, formatDateTime } from "./util";
 
 interface Props {
+  workspaceMode: "harness" | "bots";
   initialSection?: SettingsSection;
   onClose: () => void;
   onSaved: (patch: { provider: string; providerLabel: string; model: string; mock: boolean }, settings: PublicSettings) => void;
@@ -202,7 +204,7 @@ export function Settings(props: Props) {
 
   async function loadArchived() {
     setArchiveLoading(true);
-    try { setArchived(await api.archivedSessions()); }
+    try { setArchived((await api.archivedSessions()).filter((s) => isBotSession(s) === (props.workspaceMode === "bots"))); }
     catch { /* archive is optional until the server answers */ }
     finally { setArchiveLoading(false); }
   }

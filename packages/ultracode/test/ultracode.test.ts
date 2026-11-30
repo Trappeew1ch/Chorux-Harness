@@ -167,9 +167,30 @@ describe("Ultracode orchestration runtime", () => {
     expect(h.runtime.cancel(h.sessionId)).toBe(true);
     const res = await running;
     expect(res.run.state).toBe("failed");
-    expect(res.run.error).toContain("Aborted");
+    expect(res.run.error).toBe("Aborted by user");
+    expect(res.summary).toBe("Stopped by user.");
+    expect(h.events.some((event) => event.type === "error")).toBe(false);
     expect(h.calls.length).toBe(1);
     h.cleanup();
+  });
+
+  test("terminal timeout cancels live worker records even if a provider settles later", async () => {
+    const h = harness({ delay: 70 });
+    try {
+      const res = await h.runtime.run(h.sessionId, "timeout a worker", {
+        script: `await spawnAgent({role:"Research",prompt:"read"}); return {};`,
+        requireVerification: false,
+        timeoutMs: 15,
+      });
+      expect(res.run.state).toBe("failed");
+      expect(res.run.error).toContain("timed out");
+      expect(res.run.workers[0].state).toBe("cancelled");
+      expect(res.run.workers[0].endedAt).toBe(res.run.endedAt);
+      const events = h.events.length;
+      await Bun.sleep(90);
+      expect(res.run.workers[0].state).toBe("cancelled");
+      expect(h.events).toHaveLength(events);
+    } finally { h.cleanup(); }
   });
 
   test("sandbox exposes orchestration APIs but not process/require/fetch", async () => {

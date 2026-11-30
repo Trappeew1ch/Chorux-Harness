@@ -1,0 +1,83 @@
+import { describe, expect, test } from "bun:test";
+import { BotWatchRunner, configureBotWatch, publicBotWatch, type BotWatch } from "../src/bot-watch";
+
+function fixture() {
+  let clock = 10_000;
+  let watch: BotWatch | undefined = configureBotWatch("bot_test", {
+    url: "https://example.com#section", enabled: true, intervalMinutes: 15,
+  }, undefined, clock);
+  let body = "Page title\nEarlier version";
+  let fetchError: string | undefined;
+  let fetches = 0;
+  const reports: string[] = [];
+  const runner = new BotWatchRunner({
+    get: () => watch,
+    commit: (result, report) => { watch = result; if (report) reports.push(report); },
+    fetchSource: async (url) => {
+      fetches++;
+      if (fetchError) throw new Error(fetchError);
+      return { url, text: body };
+    },
+    now: () => clock,
+  });
+  return {
+    runner, reports, state: () => watch, fetches: () => fetches,
+    due: () => { clock = watch?.nextCheckAt ?? clock; },
+    setBody: (text: string) => { body = text; },
+    setError: (error?: string) => { fetchError = error; },
+    pause: () => { if (watch) watch = configureBotWatch(watch.botId, { ...watch, enabled: false }, watch, clock); },
+  };
+}
+
+describe("public source watch", () => {
+  test("records a baseline and posts one report only when the public text changes", async () => {
+    const h = fixture();
+    expect((await h.runner.check("bot_test"))?.outcome).toBe("baseline");
+    expect(h.state()?.url).toBe("https://example.com/");
+    expect(publicBotWatch(h.state())).not.toHaveProperty("baseline");
+    h.setBody("Page  title\n Earlier version \n");
+    await h.runner.check("bot_test");
+    expect(h.fetches()).toBe(1);
+    h.due();
+    expect((await h.runner.check("bot_test"))?.outcome).toBe("unchanged");
+    h.setBody("Page title\nNew version");
+    h.due();
+    expect((await h.runner.check("bot_test"))?.outcome).toBe("changed");
+    expect(h.reports).toHaveLength(1);
+    expect(h.reports[0]).toContain("New version");
+    expect(h.reports[0]).toContain("Earlier version");
+    h.due();
+    await h.runner.check("bot_test");
+    expect(h.reports).toHaveLength(1);
+  });
+
+  test("posts a failure once, retains the baseline, and stops scheduled checks when paused", async () => {
+    const h = fixture();
+    await h.runner.check("bot_test");
+    const baseline = h.state()?.baseline;
+    h.setError("Host timed out");
+    h.due();
+    expect((await h.runner.check("bot_test"))?.outcome).toBe("error");
+    h.due();
+    await h.runner.check("bot_test");
+    expect(h.reports).toHaveLength(1);
+    expect(h.state()?.baseline).toBe(baseline);
+    h.setError(undefined);
+    h.pause();
+    const before = h.fetches();
+    await h.runner.check("bot_test");
+    expect(h.fetches()).toBe(before);
+    expect((await h.runner.check("bot_test", true))?.outcome).toBe("unchanged");
+    expect(h.state()?.enabled).toBe(false);
+  });
+
+  test("rejects a local address and discards results from a watch changed during its fetch", async () => {
+    expect(() => configureBotWatch("bot_test", { url: "https://127.0.0.1", enabled: true, intervalMinutes: 15 })).toThrow();
+    const h = fixture();
+    const check = h.runner.check("bot_test");
+    h.pause();
+    await check;
+    expect(h.state()?.baseline).toBeUndefined();
+    expect(h.reports).toEqual([]);
+  });
+});
