@@ -1,0 +1,211 @@
+import { describe, expect, test } from "bun:test";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SecretStore } from "@chorux/security";
+import { Storage } from "@chorux/storage";
+import { allowedToolsForBot, botSystemContext, type BotProfile } from "../src/bots";
+import { BOT_CONNECTORS_KV_KEY, BotConnectorsManager } from "../src/connectors";
+
+function memSecrets(): { store: SecretStore; data: Map<string, string> } {
+  const data = new Map<string, string>();
+  const store: SecretStore = {
+    platform: "darwin",
+    service: "test-connectors",
+    async get(account) { return data.get(account) ?? null; },
+    async set(account, value) { data.set(account, value); },
+    async delete(account) { return data.delete(account); },
+    async exists(account) { return data.has(account); },
+    async getMany(accounts) { return new Map(accounts.map((a) => [a, data.get(a) ?? null])); },
+    async setMany(entries) { return entries.map((e) => { data.set(e.account, e.value); return { account: e.account, status: "written" as const }; }); },
+    async deleteMany(accounts) { return accounts.map((a) => ({ account: a, status: data.delete(a) ? "deleted" as const : "not-found" as const })); },
+    async migrate() { return []; },
+    async migrateSecrets() { return []; },
+  };
+  return { store, data };
+}
+
+function makeBot(id: string, name: string, isolated = false): BotProfile {
+  return {
+    id,
+    name,
+    role: "research",
+    isolated,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+describe("BotConnectorsManager", () => {
+  test("auto-detects local gh CLI, connects in 1 click, keeps secret out of KV, and enforces Read vs Act", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chorux-conn-"));
+    const storage = new Storage(join(dir, "test.db"));
+    const hostsPath = join(dir, "hosts.yml");
+    writeFileSync(hostsPath, "github.com:\n    user: octocat\n");
+    const { store: secrets, data: secretMap } = memSecrets();
+
+    const bots = [makeBot("bot_pub", "Research"), makeBot("bot_priv", "Private", true)];
+    const apiCalls: Array<{ url: string; method: string }> = [];
+
+    const mgr = new BotConnectorsManager({
+      storage,
+      dataDir: dir,
+      secretStore: secrets,
+      hostsYmlPath: hostsPath,
+      findBrowser: async () => "/usr/bin/chrome",
+      execImpl: async (file, args) => {
+        if (file === "gh" && args[0] === "auth" && args[1] === "token") {
+          return { stdout: "gho_secret_token_123456\n", stderr: "" };
+        }
+        throw new Error(`Unexpected exec: ${file}`);
+      },
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        apiCalls.push({ url, method: init?.method ?? "GET" });
+        if (url.endsWith("/user")) return new Response(JSON.stringify({ login: "octocat" }), { status: 200 });
+        if (url.includes("/notifications")) return new Response(JSON.stringify([{ id: "n1", unread: true, reason: "mention", updated_at: "2026-11-30T10:00:00Z", subject: { title: "PR review", type: "PullRequest" }, repository: { full_name: "chorux/app" } }]), { status: 200 });
+        if (url.includes("/comments")) return new Response(JSON.stringify({ id: 99, body: "LGTM" }), { status: 201 });
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+    });
+
+    try {
+      const before = await mgr.listPublic();
+      const ghBefore = before.connectors.find((c) => c.id === "github")!;
+      expect(ghBefore.autoDetected).toBe("@octocat");
+
+      const connected = await mgr.connect("github", { mode: "auto-gh" }, bots);
+      expect(connected.status).toBe("connected");
+      expect(connected.accountLabel).toBe("@octocat");
+      expect(secretMap.get("connector:github:token")).toBe("gho_secret_token_123456");
+
+      // Secret never written to SQLite KV JSON
+      const rawKv = JSON.stringify(storage.getKV(BOT_CONNECTORS_KV_KEY, {}));
+      expect(rawKv).not.toContain("gho_secret_token_123456");
+
+      // Non-isolated bot gets default read grant; private isolated bot stays locked out
+      expect(mgr.grantedForBot("bot_pub")).toHaveLength(1);
+      expect(mgr.grantedForBot("bot_pub")[0].access).toBe("read");
+      expect(mgr.grantedForBot("bot_priv")).toHaveLength(0);
+      expect(allowedToolsForBot(bots[0], mgr.grantedForBot("bot_pub"))).toContain("Connector");
+      expect(botSystemContext(bots[0], bots, mgr.grantedForBot("bot_pub"))).toContain("@octocat");
+
+      // Read allowed, Write blocked in Read-only mode
+      const bridge = mgr.bridgeForBot("bot_pub")!;
+      const readRes = await bridge.run({ action: "github", op: "notifications" });
+      expect(readRes.isError).toBeFalsy();
+      expect(readRes.content).toContain("PR review");
+
+      const blockedWrite = await bridge.run({ action: "github", op: "comment", repo: "chorux/app", number: 12, body: "LGTM" });
+      expect(blockedWrite.isError).toBe(true);
+      expect(blockedWrite.content).toContain("Read-only");
+
+      // Elevate to Read & Act -> write succeeds
+      mgr.patchConnector("github", { botId: "bot_pub", access: "act" });
+      const okWrite = await bridge.run({ action: "github", op: "comment", repo: "chorux/app", number: 12, body: "LGTM" });
+      expect(okWrite.isError).toBeFalsy();
+      expect(apiCalls.some((c) => c.method === "POST" && c.url.includes("/comments"))).toBe(true);
+    } finally {
+      mgr.close();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Telegram 2-step token + /start chat auto-detection works locally", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chorux-tg-"));
+    const storage = new Storage(join(dir, "test.db"));
+    const { store: secrets } = memSecrets();
+    const bots = [makeBot("bot_1", "Notifier")];
+    let hasStartUpdate = false;
+
+    const mgr = new BotConnectorsManager({
+      storage,
+      dataDir: dir,
+      secretStore: secrets,
+      hostsYmlPath: join(dir, "missing"),
+      findBrowser: async () => undefined,
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/getMe")) return new Response(JSON.stringify({ ok: true, result: { username: "chorux_test_bot" } }), { status: 200 });
+        if (url.includes("/getUpdates")) {
+          const result = hasStartUpdate
+            ? [{ update_id: 10, message: { message_id: 1, date: 1700000000, text: "/start", from: { username: "bogdan" }, chat: { id: 777001, username: "bogdan" } } }]
+            : [];
+          return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
+        }
+        if (url.endsWith("/sendMessage")) {
+          const payload = JSON.parse(String(init?.body ?? "{}"));
+          expect(payload.chat_id).toBe("777001");
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 55 } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch,
+    });
+
+    try {
+      const step1 = await mgr.connect("telegram", { mode: "telegram-token", token: "123456:ABCDEF_valid_bot_token_001" }, bots);
+      expect(step1.status).toBe("connected");
+      expect(step1.accountLabel).toContain("@chorux_test_bot");
+
+      hasStartUpdate = true;
+      const step2 = await mgr.connect("telegram", { mode: "telegram-detect-chat" }, bots);
+      expect(step2.accountLabel).toBe("@chorux_test_bot → @bogdan");
+
+      const res = await mgr.bridgeForBot("bot_1")!.run({ action: "telegram", op: "send_message", text: "Morning report" });
+      expect(res.isError).toBeFalsy();
+      expect(res.content).toContain("55");
+    } finally {
+      mgr.close();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Browser Vault custom website lifecycle saves persistent profile and cleans on disconnect", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chorux-bv-"));
+    const storage = new Storage(join(dir, "test.db"));
+    const { store: secrets } = memSecrets();
+    const bots = [makeBot("bot_social", "Social")];
+
+    const mgr = new BotConnectorsManager({
+      storage,
+      dataDir: dir,
+      secretStore: secrets,
+      hostsYmlPath: join(dir, "missing"),
+      findBrowser: async () => "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      spawnBrowserLogin: (_exe, profileDir) => {
+        mkdirSync(join(profileDir, "Default"), { recursive: true });
+        writeFileSync(join(profileDir, "Local State"), "{}");
+        const fake = new EventEmitter() as ChildProcess;
+        fake.kill = () => true;
+        return fake;
+      },
+    });
+
+    try {
+      const custom = mgr.createCustomWebConnector({ label: "Notion", loginUrl: "https://www.notion.so/login", botId: "bot_social" }, bots);
+      expect(custom.custom).toBe(true);
+      expect(custom.domains).toContain("notion.so");
+
+      const started = await mgr.connect(custom.id, { mode: "browser-start", botId: "bot_social" }, bots);
+      expect(started.status).toBe("connecting");
+
+      const finished = await mgr.connect(custom.id, { mode: "browser-finish", botId: "bot_social" }, bots);
+      expect(finished.status).toBe("connected");
+
+      const profiles = mgr.browserProfilesForBot("bot_social");
+      expect(profiles).toHaveLength(1);
+      expect(profiles[0].domains).toContain("notion.so");
+      expect(existsSync(profiles[0].dir)).toBe(true);
+
+      await mgr.disconnect(custom.id);
+      expect(mgr.browserProfilesForBot("bot_social")).toHaveLength(0);
+      expect(existsSync(profiles[0].dir)).toBe(false);
+    } finally {
+      mgr.close();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,0 +1,470 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Check, ExternalLink, Github, Globe, KeyRound, LoaderCircle, Mail, MessageCircle,
+  Plus, RefreshCw, Share2, ShieldAlert, Trash2, Unplug,
+} from "lucide-react";
+import { api } from "./api";
+import type { BotConnectorAccess, BotConnectorPublic } from "./types";
+import { classNames } from "./util";
+
+interface Props {
+  botId?: string;
+  botName?: string;
+  botIsolated?: boolean;
+  onChanged?: () => void;
+}
+
+function connectorIcon(connector: BotConnectorPublic) {
+  if (connector.kind === "github") return Github;
+  if (connector.category === "mail") return Mail;
+  if (connector.category === "messaging") return MessageCircle;
+  if (connector.category === "social") return Share2;
+  return Globe;
+}
+
+export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Props) {
+  const [connectors, setConnectors] = useState<BotConnectorPublic[]>([]);
+  const [browserAvailable, setBrowserAvailable] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string>();
+  const [testResults, setTestResults] = useState<Record<string, string>>({});
+
+  const [tokenModeFor, setTokenModeFor] = useState<string | null>(null);
+  const [tokenInput, setTokenInput] = useState<Record<string, string>>({});
+
+  const [addingCustom, setAddingCustom] = useState(false);
+  const [customLabel, setCustomLabel] = useState("");
+  const [customUrl, setCustomUrl] = useState("https://");
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await api.connectors(signal);
+      if (!signal?.aborted) {
+        setConnectors(res.connectors);
+        setBrowserAvailable(res.browserAvailable);
+        setError(undefined);
+      }
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") {
+        setError(err instanceof Error ? err.message : "Could not load connectors.");
+      }
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setLoading(true);
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  const anyConnecting = connectors.some((c) => c.status === "connecting");
+  useEffect(() => {
+    if (!anyConnecting) return;
+    const timer = setInterval(() => void load(), 1800);
+    return () => clearInterval(timer);
+  }, [anyConnecting, load]);
+
+  async function runConnect(id: string, input: { mode?: string; token?: string; access?: BotConnectorAccess }) {
+    setBusyId(id);
+    setError(undefined);
+    try {
+      await api.connectConnector(id, { ...input, ...(botId ? { botId } : {}) });
+      if (input.token) {
+        setTokenInput((cur) => ({ ...cur, [id]: "" }));
+        setTokenModeFor((cur) => (cur === id ? null : cur));
+      }
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Connection failed.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function toggleBotGrant(connector: BotConnectorPublic, nextAccess: BotConnectorAccess | null) {
+    if (!botId) return;
+    setBusyId(connector.id);
+    setError(undefined);
+    try {
+      await api.patchConnector(connector.id, { botId, access: nextAccess });
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update bot access.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleTest(id: string) {
+    setBusyId(id);
+    setError(undefined);
+    try {
+      const res = await api.testConnector(id);
+      setTestResults((cur) => ({ ...cur, [id]: res.summary }));
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Check failed.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDisconnect(id: string) {
+    setBusyId(id);
+    setError(undefined);
+    try {
+      await api.disconnectConnector(id);
+      setTestResults((cur) => {
+        const copy = { ...cur };
+        delete copy[id];
+        return copy;
+      });
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Disconnect failed.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleAddCustom(event: React.FormEvent) {
+    event.preventDefault();
+    if (!customLabel.trim() || !customUrl.trim()) return;
+    setBusyId("custom");
+    setError(undefined);
+    try {
+      const created = await api.createCustomConnector({
+        label: customLabel.trim(),
+        loginUrl: customUrl.trim(),
+        ...(botId ? { botId } : {}),
+      });
+      setAddingCustom(false);
+      setCustomLabel("");
+      setCustomUrl("https://");
+      await api.connectConnector(created.id, { mode: "browser-start", ...(botId ? { botId } : {}) });
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add website.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDeleteCustom(id: string) {
+    setBusyId(id);
+    setError(undefined);
+    try {
+      await api.deleteConnector(id);
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete site.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <div className={classNames(botId ? "bot-inspector-content" : "connectors-settings-wrap")}>
+      <div className="bot-conn-intro">
+        <p className="bot-watch-intro">
+          {botId
+            ? `1–2 click local accounts for ${botName ?? "this bot"}. Credentials stay strictly on your Mac (Keychain + local Chrome vault) with zero cloud fees.`
+            : "Connect personal accounts locally in 1–2 clicks. Each bot only accesses accounts you explicitly allow."}
+        </p>
+        {botId && botIsolated && (
+          <p className="bot-conn-privacy-note">
+            <ShieldAlert size={12} /> Private bot: external accounts remain disabled unless you turn them on here.
+          </p>
+        )}
+      </div>
+
+      {error && <p className="bot-error" role="alert">{error}</p>}
+
+      {loading ? (
+        <p className="bot-panel-empty" role="status">Checking local accounts…</p>
+      ) : (
+        <ul className="bot-conn-list">
+          {connectors.map((c) => {
+            const Icon = connectorIcon(c);
+            const busy = busyId === c.id;
+            const botAccess = botId ? c.botGrants?.[botId] : undefined;
+            const connected = c.status === "connected";
+            const connecting = c.status === "connecting";
+            const showTokenForm = tokenModeFor === c.id || (c.id === "github" && !c.autoDetected && !connected);
+            const needsTelegramChat = c.id === "telegram" && connected && c.accountLabel?.includes("Detect chat");
+
+            return (
+              <li key={c.id} className={classNames("bot-conn-card", connected && "connected", connecting && "connecting")}>
+                <div className="bot-conn-top">
+                  <span className="bot-conn-icon"><Icon size={14} /></span>
+                  <div className="bot-conn-title">
+                    <div className="bot-conn-name-row">
+                      <strong>{c.label}</strong>
+                      {connected && (
+                        <span className="bot-conn-status on">
+                          <Check size={10} /> Connected
+                        </span>
+                      )}
+                      {connecting && (
+                        <span className="bot-conn-status wait">
+                          <LoaderCircle size={10} className="spin" /> Signing in…
+                        </span>
+                      )}
+                    </div>
+                    <span className="bot-conn-sub">
+                      {c.accountLabel || c.description}
+                    </span>
+                  </div>
+                </div>
+
+                {c.error && <p className="bot-error">{c.error}</p>}
+                {testResults[c.id] && (
+                  <div className="bot-conn-test-ok">
+                    <Check size={11} /> {testResults[c.id]}
+                  </div>
+                )}
+
+                {connected ? (
+                  <div className="bot-conn-connected-controls">
+                    {botId && (
+                      <div className="bot-conn-grant-row">
+                        <label className="bot-conn-enable">
+                          <input
+                            type="checkbox"
+                            disabled={busy}
+                            checked={Boolean(botAccess)}
+                            onChange={(e) => void toggleBotGrant(c, e.target.checked ? c.defaultAccess : null)}
+                          />
+                          <span>Enable for {botName ?? "bot"}</span>
+                        </label>
+                        {botAccess && (
+                          <div className="bot-mode-group" role="group" aria-label={`${c.label} permission mode`}>
+                            {(["read", "act"] as const).map((perm) => (
+                              <button
+                                key={perm}
+                                type="button"
+                                disabled={busy}
+                                className={classNames("bot-mode-btn", botAccess === perm && "active")}
+                                onClick={() => void toggleBotGrant(c, perm)}
+                                title={perm === "read" ? "Read, monitor & create drafts safely" : "Allow posting, replying, commenting & sending"}
+                              >
+                                {perm === "read" ? "Read" : "Read & Act"}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {needsTelegramChat && (
+                      <div className="bot-conn-step">
+                        <span>Step 2: Send <code>/start</code> to your bot in Telegram, then link your chat:</span>
+                        <button
+                          type="button"
+                          className="bot-button"
+                          disabled={busy}
+                          onClick={() => void runConnect(c.id, { mode: "telegram-detect-chat" })}
+                        >
+                          {busy ? "Checking…" : "Detect my chat"}
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="bot-watch-actions">
+                      <button type="button" className="bot-text-action" disabled={busy} onClick={() => void handleTest(c.id)}>
+                        <RefreshCw size={11} /> Test
+                      </button>
+                      {c.authType === "browser-vault" && (
+                        <button type="button" className="bot-text-action" disabled={busy || !browserAvailable}
+                          onClick={() => void runConnect(c.id, { mode: "browser-start" })}>
+                          Re-login
+                        </button>
+                      )}
+                      <button type="button" className="bot-danger" disabled={busy} onClick={() => void handleDisconnect(c.id)}>
+                        <Unplug size={11} /> Disconnect
+                      </button>
+                      {c.custom && (
+                        <button type="button" className="bot-danger" disabled={busy} onClick={() => void handleDeleteCustom(c.id)}>
+                          <Trash2 size={11} /> Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : connecting && c.authType === "browser-vault" ? (
+                  <div className="bot-conn-step">
+                    <span>Sign in inside the opened Chrome window, then save:</span>
+                    <div className="bot-conn-btn-row">
+                      <button
+                        type="button"
+                        className="bot-button primary"
+                        disabled={busy}
+                        onClick={() => void runConnect(c.id, { mode: "browser-finish" })}
+                      >
+                        {busy ? "Saving…" : "I signed in · Save session"}
+                      </button>
+                      <button
+                        type="button"
+                        className="bot-text-action"
+                        disabled={busy}
+                        onClick={() => void runConnect(c.id, { mode: "browser-cancel" })}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bot-conn-setup">
+                    {c.authType === "cli-or-token" && (
+                      <>
+                        {c.autoDetected && (
+                          <div className="bot-conn-btn-row">
+                            <button
+                              type="button"
+                              className="bot-button primary"
+                              disabled={busy}
+                              onClick={() => void runConnect(c.id, { mode: "auto-gh" })}
+                            >
+                              {busy ? "Connecting…" : `Connect ${c.autoDetected} (1 click)`}
+                            </button>
+                            <button
+                              type="button"
+                              className="bot-text-action"
+                              onClick={() => setTokenModeFor((cur) => (cur === c.id ? null : c.id))}
+                            >
+                              <KeyRound size={11} /> {showTokenForm ? "Hide token" : "Use token"}
+                            </button>
+                          </div>
+                        )}
+                        {showTokenForm && (
+                          <div className="bot-conn-token-form">
+                            <input
+                              type="password"
+                              className="bot-conn-input"
+                              placeholder="Paste GitHub PAT (ghp_... / github_pat_...)"
+                              value={tokenInput[c.id] ?? ""}
+                              onChange={(e) => setTokenInput((cur) => ({ ...cur, [c.id]: e.target.value }))}
+                            />
+                            <div className="bot-conn-btn-row">
+                              <button
+                                type="button"
+                                className="bot-button"
+                                disabled={busy || !(tokenInput[c.id] ?? "").trim()}
+                                onClick={() => void runConnect(c.id, { mode: "token", token: tokenInput[c.id] })}
+                              >
+                                Save token
+                              </button>
+                              <a
+                                className="bot-text-action"
+                                href="https://github.com/settings/tokens/new?scopes=notifications,repo,read:user"
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Create token <ExternalLink size={10} />
+                              </a>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {c.authType === "os-native" && (
+                      <button
+                        type="button"
+                        className="bot-button primary"
+                        disabled={busy}
+                        onClick={() => void runConnect(c.id, { mode: "native" })}
+                      >
+                        {busy ? "Connecting…" : "Connect Apple Mail (1 click)"}
+                      </button>
+                    )}
+
+                    {c.authType === "browser-vault" && (
+                      <div className="bot-conn-btn-row">
+                        <button
+                          type="button"
+                          className="bot-button"
+                          disabled={busy || !browserAvailable}
+                          onClick={() => void runConnect(c.id, { mode: "browser-start" })}
+                        >
+                          {busy ? "Opening browser…" : browserAvailable ? "Sign in in Browser" : "Install Chrome/Chromium"}
+                        </button>
+                        {c.custom && (
+                          <button type="button" className="bot-danger" disabled={busy} onClick={() => void handleDeleteCustom(c.id)}>
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {c.authType === "bot-token" && (
+                      <div className="bot-conn-token-form">
+                        <input
+                          type="password"
+                          className="bot-conn-input"
+                          placeholder="Paste @BotFather token (123456:ABC...)"
+                          value={tokenInput[c.id] ?? ""}
+                          onChange={(e) => setTokenInput((cur) => ({ ...cur, [c.id]: e.target.value }))}
+                        />
+                        <div className="bot-conn-btn-row">
+                          <button
+                            type="button"
+                            className="bot-button"
+                            disabled={busy || !(tokenInput[c.id] ?? "").trim()}
+                            onClick={() => void runConnect(c.id, { mode: "telegram-token", token: tokenInput[c.id] })}
+                          >
+                            {busy ? "Verifying…" : "Connect bot"}
+                          </button>
+                          <a className="bot-text-action" href="https://t.me/BotFather" target="_blank" rel="noreferrer">
+                            Open @BotFather <ExternalLink size={10} />
+                          </a>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <div className="bot-conn-custom-wrap">
+        {!addingCustom ? (
+          <button type="button" className="bot-button" onClick={() => setAddingCustom(true)}>
+            <Plus size={13} /> Add any website (Notion, Instagram, Linear…)
+          </button>
+        ) : (
+          <form className="bot-watch-form bot-routine-form" onSubmit={(e) => void handleAddCustom(e)}>
+            <label>
+              Site name
+              <span className="bot-watch-field">
+                <input value={customLabel} onChange={(e) => setCustomLabel(e.target.value)} placeholder="e.g. Notion, Instagram, VC.ru" required />
+              </span>
+            </label>
+            <label>
+              Login URL
+              <span className="bot-watch-field">
+                <input value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://..." required />
+              </span>
+            </label>
+            <div className="bot-profile-actions">
+              <button type="submit" className="bot-button primary" disabled={busyId === "custom" || !customLabel.trim()}>
+                {busyId === "custom" ? "Opening…" : "Add & open sign-in"}
+              </button>
+              <button type="button" className="bot-text-action" onClick={() => setAddingCustom(false)}>Cancel</button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

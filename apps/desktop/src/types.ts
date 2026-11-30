@@ -1,8 +1,13 @@
-import type { BotAppearance } from "@chorux/core";
+import type {
+  BotAppearance, BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic,
+  BotConnectorStatus, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
+} from "@chorux/core";
 import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
-import type { RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
-export type { ModelRouteUse, RunProgress, RunSummary, WorkRun } from "@chorux/core";
+export type {
+  BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic, BotConnectorStatus,
+  ModelRouteUse, RunProgress, RunSummary, WorkRun,
+} from "@chorux/core";
 
 export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";
 export type Risk = "read-only" | "reversible-write" | "destructive-exec";

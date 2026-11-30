@@ -14,6 +14,7 @@ import { api } from "./api";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { PixelMark } from "./PixelMark";
 import { IntegrationsPanel } from "./Integrations";
+import { ConnectorsPanel } from "./ConnectorsPanel";
 import { ChatGptConnection } from "./ChatGptConnection";
 import { McpSettingsPanel, HooksSettingsPanel } from "./McpHooksSettings";
 import { baseName, classNames, formatDateTime } from "./util";
@@ -1031,9 +1032,21 @@ export function Settings(props: Props) {
             <div className="settings-panel-empty">Open a chat to manage its workspace skills.</div>
           ))}
 
-          {section === "integrations" && (props.activeId
-            ? <IntegrationsPanel key={props.activeId} sessionId={props.activeId} />
-            : <div className="settings-panel-empty">Open a chat to manage workspace integrations.</div>)}
+          {section === "integrations" && (
+            <div className="settings-section-stack">
+              <div className="settings-panel-header">
+                <h3>Bot Accounts & Local Connectors</h3>
+              </div>
+              <ConnectorsPanel />
+              <div className="settings-panel-divider" />
+              <div className="settings-panel-header">
+                <h3>Workspace Tool Integrations</h3>
+              </div>
+              {props.activeId
+                ? <IntegrationsPanel key={props.activeId} sessionId={props.activeId} />
+                : <div className="settings-panel-empty">Open a chat to manage workspace MCP integrations (fal, Supabase, CLI-Anything).</div>}
+            </div>
+          )}
 
           {section === "plugins" && (props.activeId ? (
             <PluginsSection key={props.activeId} sessionId={props.activeId} onToast={props.onToast} onChanged={props.onConfigChanged} />

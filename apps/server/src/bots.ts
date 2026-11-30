@@ -1,7 +1,10 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
-import { BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now, type BotAppearance, type Effort } from "@chorux/core";
+import {
+  BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now,
+  type BotAppearance, type BotConnectorAccess, type BotConnectorPublic, type Effort,
+} from "@chorux/core";
 
 /* ------------------------------------------------------------------ */
 /* Bots: long-lived profiles that run inside ordinary Chorux sessions   */
@@ -70,15 +73,21 @@ export function botCapabilities(bot: Pick<BotProfile, "role" | "capabilities">):
   return bot.capabilities?.length ? bot.capabilities : defaultCapabilitiesForRole(bot.role);
 }
 
-export function allowedToolsForBot(bot: Pick<BotProfile, "role" | "capabilities">): string[] {
+export type GrantedBotConnector = { connector: BotConnectorPublic; access: BotConnectorAccess };
+
+export function allowedToolsForBot(
+  bot: Pick<BotProfile, "role" | "capabilities">,
+  connectors: GrantedBotConnector[] = [],
+): string[] {
   const caps = new Set(botCapabilities(bot));
   const tools: string[] = [];
   if (caps.has("web")) tools.push("WebSearch", "WebFetch");
-  if (caps.has("browser")) tools.push("Browser");
+  if (caps.has("browser") || connectors.some((c) => c.connector.authType === "browser-vault")) tools.push("Browser");
   if (caps.has("files")) tools.push("Read", "Glob", "Grep", "Edit", "Write");
   if (caps.has("terminal")) tools.push("Bash");
   if (caps.has("delegate")) tools.push("Task");
-  return tools;
+  if (connectors.length > 0) tools.push("Connector");
+  return [...new Set(tools)];
 }
 
 function readCapabilities(value: unknown): BotCapability[] | undefined | { error: string } {
@@ -234,8 +243,12 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
   return bot;
 }
 
-/** System context injected into the bot's session run: identity, role, capabilities & non-isolated crew. */
-export function botSystemContext(bot: BotProfile, teammates: BotProfile[] = []): string {
+/** System context injected into the bot's session run: identity, role, capabilities, connectors & non-isolated crew. */
+export function botSystemContext(
+  bot: BotProfile,
+  teammates: BotProfile[] = [],
+  connectors: GrantedBotConnector[] = [],
+): string {
   const caps = botCapabilities(bot);
   const lines = [
     "## Bot identity (trusted)",
@@ -244,6 +257,17 @@ export function botSystemContext(bot: BotProfile, teammates: BotProfile[] = []):
     `Enabled capabilities: ${caps.join(", ")}.`,
     "Proactive standard: verify primary evidence before concluding, surface concrete next steps you can run next (Offer-First), and explicitly list any uncertainty or blockers.",
   ];
+  if (connectors.length > 0) {
+    lines.push("## Connected personal accounts (authorized for this bot)");
+    for (const { connector, access } of connectors) {
+      const modeText = access === "act" ? "Read & Act (can post/send/comment/mark)" : "Read-only (triage, read, create drafts only)";
+      const detail = connector.authType === "browser-vault"
+        ? `use Browser tool (auto-authenticated for ${connector.domains?.join(", ")})`
+        : `use Connector tool (${connector.kind})`;
+      lines.push(`- ${connector.label}${connector.accountLabel ? ` [${connector.accountLabel}]` : ""}: ${modeText} — ${detail}.`);
+    }
+    lines.push("Respect each account's Read-only vs Read & Act boundary. Never ask the operator to paste passwords in chat.");
+  }
   if (bot.notes) lines.push(`Persona notes & memory: ${bot.notes.slice(0, 4_000)}`);
   const publicPeers = !bot.isolated
     ? teammates.filter((peer) => peer.id !== bot.id && !peer.isolated)

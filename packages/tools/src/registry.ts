@@ -10,6 +10,7 @@ import { WebSearchTool, WebFetchTool } from "./search";
 import { InstallSkillTool, SkillTool, ToolSearchTool } from "./skills";
 import { InspectVideoFramesTool } from "./frames";
 import { BrowserTool } from "./browser";
+import { ConnectorTool } from "./connectors";
 import { ConnectIntegrationTool } from "./integrations";
 import { ScreenshotTool } from "./screenshots";
 import { ShowInCanvasTool } from "./canvas";
@@ -40,7 +41,7 @@ export function createToolRegistry(): ToolRegistry {
     // OS, desktop, productivity & LSP
     MacAutomationTool, DesktopControlTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
     // Multimodal
-    InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectIntegrationTool, ShowInCanvasTool,
+    InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectorTool, ConnectIntegrationTool, ShowInCanvasTool,
   ]);
 }
 

@@ -4,21 +4,22 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, CalendarClock,
   Check, ChevronDown, CircleAlert, Clock3, Compass, Copy, Cpu, Crown, FolderOpen, Globe,
-  Link2, LoaderCircle, Lock, PanelLeft, Plus, Radar, RotateCcw, Settings2, ShieldCheck,
+  Link2, LoaderCircle, Lock, PanelLeft, Plug, Plus, Radar, RotateCcw, Settings2, ShieldCheck,
   SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, X,
 } from "lucide-react";
 import { api, eventSource } from "./api";
 import { BotWatchPanel } from "./BotWatchPanel";
+import { ConnectorsPanel } from "./ConnectorsPanel";
 import { Markdown } from "./Markdown";
 import type {
-  Automation, BotCapability, BotProfile, BotWatch, ChatMessage, Config, Effort,
+  Automation, BotCapability, BotConnectorPublic, BotProfile, BotWatch, ChatMessage, Config, Effort,
   ModelConnection, NewBotProfile, Part, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 export type BotRunMode = "auto" | "research" | "agent";
-type InspectorTab = "activity" | "routines" | "profile";
+type InspectorTab = "activity" | "routines" | "accounts" | "profile";
 
 export interface BotPatchPayload {
   name?: string;
@@ -952,6 +953,7 @@ function BotConversation({
   const [modelSignal, setModelSignal] = useState(0);
   const [watch, setWatch] = useState<BotWatch | null>(null);
   const [routines, setRoutines] = useState<Automation[]>([]);
+  const [connectors, setConnectors] = useState<BotConnectorPublic[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
@@ -993,12 +995,14 @@ function BotConversation({
 
   const loadMonitorMeta = useCallback(async () => {
     try {
-      const [nextWatch, nextRoutines] = await Promise.all([
+      const [nextWatch, nextRoutines, nextConns] = await Promise.all([
         api.botWatch(bot.id).catch(() => null),
         api.botRoutines(bot.id).catch(() => []),
+        api.connectors().then((r) => r.connectors).catch(() => []),
       ]);
       setWatch(nextWatch);
       setRoutines(nextRoutines);
+      setConnectors(nextConns);
     } catch { /* ignore */ }
   }, [bot.id]);
 
@@ -1228,6 +1232,10 @@ function BotConversation({
   const workers = detail?.swarm?.workers ?? [];
   const activeRoutineCount = routines.filter((r) => r.enabled).length;
   const enabledProactiveCount = activeRoutineCount + (watch?.enabled ? 1 : 0);
+  const grantedConnectors = useMemo(
+    () => connectors.filter((c) => c.status === "connected" && Boolean(c.botGrants?.[bot.id])),
+    [connectors, bot.id],
+  );
   const suggestions = (!working && detail?.suggestions?.length) ? detail.suggestions : [];
   const activeTool = detail?.activeTools?.[0];
   const latestUserPrompt = [...messages].reverse().find((m) => m.role === "user");
@@ -1331,6 +1339,17 @@ function BotConversation({
             <button
               type="button"
               role="tab"
+              aria-selected={inspector === "accounts"}
+              className={classNames("bot-seg-btn", inspector === "accounts" && "active")}
+              onClick={() => toggleInspector("accounts")}
+            >
+              <Plug size={13} />
+              <span>Accounts</span>
+              {grantedConnectors.length > 0 && <em className="bot-seg-count pulse">{grantedConnectors.length}</em>}
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={inspector === "profile"}
               className={classNames("bot-seg-btn", inspector === "profile" && "active")}
               onClick={() => toggleInspector("profile")}
@@ -1380,6 +1399,26 @@ function BotConversation({
                     <span className="bot-stage-pill private">
                       <Lock size={11} /> Isolated memory
                     </span>
+                  )}
+                  {grantedConnectors.map((conn) => (
+                    <button
+                      key={conn.id}
+                      type="button"
+                      className="bot-stage-pill account"
+                      onClick={() => setInspector("accounts")}
+                      title={`${conn.label}${conn.accountLabel ? ` (${conn.accountLabel})` : ""}`}
+                    >
+                      <Plug size={10} /> {conn.label}
+                    </button>
+                  ))}
+                  {grantedConnectors.length === 0 && (
+                    <button
+                      type="button"
+                      className="bot-stage-pill connect-cta"
+                      onClick={() => setInspector("accounts")}
+                    >
+                      <Plus size={10} /> Connect GitHub / Mail / X
+                    </button>
                   )}
                 </div>
 
@@ -1705,6 +1744,7 @@ function BotConversation({
               <strong>
                 {inspector === "activity" && "Live telemetry & crew"}
                 {inspector === "routines" && "Proactive Watch & Routines"}
+                {inspector === "accounts" && "Local Accounts & Vault"}
                 {inspector === "profile" && "Bot Identity & Access"}
               </strong>
               <button
@@ -1756,6 +1796,11 @@ function BotConversation({
                     <span>
                       <Clock3 size={12} /> {activeRoutineCount} active {activeRoutineCount === 1 ? "routine" : "routines"}
                     </span>
+                    <span>
+                      <Plug size={12} /> {grantedConnectors.length > 0
+                        ? `Connected: ${grantedConnectors.map((c) => c.label).join(", ")}`
+                        : "No accounts connected yet"}
+                    </span>
                   </div>
                 </div>
 
@@ -1795,6 +1840,15 @@ function BotConversation({
               <BotWatchPanel
                 botId={bot.id}
                 initialPrompt={routineDraft}
+                onChanged={() => void loadMonitorMeta()}
+              />
+            )}
+
+            {inspector === "accounts" && (
+              <ConnectorsPanel
+                botId={bot.id}
+                botName={bot.name}
+                botIsolated={Boolean(bot.isolated)}
                 onChanged={() => void loadMonitorMeta()}
               />
             )}

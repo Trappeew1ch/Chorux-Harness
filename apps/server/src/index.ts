@@ -32,6 +32,7 @@ import { inspectMacOsPermissions, openMacOsSettingsPane } from "./macos-permissi
 import { commitGitChanges, getGitStatusSummary, getWorkingTreeDiff, listWorkspaceTree, revertGitChange, stageGitFiles, writeWorkspaceFile } from "./git-ops";
 import { computeContextBreakdown } from "./context-xray";
 import { Integrations, isIntegrationId } from "./integrations";
+import { BotConnectorsManager } from "./connectors";
 import {
   analyzeVideo, folderAttachment, localTranscriber, mapFolder, prepareImage, textAttachment, videoAttachment,
 } from "@chorux/ingest";
@@ -143,6 +144,7 @@ function sessionProvider(session: Session) {
 
 const registry: ToolRegistry = createToolRegistry();
 const integrations = new Integrations(storage, extensionsChanged);
+const botConnectors = new BotConnectorsManager({ storage, dataDir: dataDir() });
 const mcpManager = new McpManager();
 const ptyManager = new PtyManager();
 const lspManagers = new Map<string, LspManager>();
@@ -250,6 +252,10 @@ const engine = new QueryEngine({
   mcpForSession: ephemeralRunner ? undefined : (session) => integrations.registry(session.cwd, mcpManager.registryFor(session.cwd)),
   prepareIntegrations: ephemeralRunner ? undefined : (session) => integrations.prepare(session.cwd),
   integrationReady: ephemeralRunner ? undefined : (session, id) => integrations.ready(session.cwd, id),
+  connectorsForSession: (session) => typeof session.meta?.botId === "string"
+    ? botConnectors.bridgeForBot(session.meta.botId) : undefined,
+  browserProfilesForSession: (session) => typeof session.meta?.botId === "string"
+    ? botConnectors.browserProfilesForBot(session.meta.botId) : undefined,
   lspForWorkspace: (cwd) => getLspManager(cwd),
   ptyInput: {
     write: (taskId, data) => ptyManager.write(taskId, data),
@@ -2422,6 +2428,77 @@ app.delete("/api/bots/:botId", (c) => {
   return c.json({ ok: true });
 });
 
+app.get("/api/connectors", localIntegrationRequest, async (c) => {
+  return c.json(await botConnectors.listPublic());
+});
+
+app.post("/api/connectors/custom", localIntegrationRequest, async (c) => {
+  const body = await c.req.json().catch(() => null) as { label?: string; loginUrl?: string; botId?: string } | null;
+  if (!body || typeof body.label !== "string" || typeof body.loginUrl !== "string") {
+    return c.json({ error: "Provide label and loginUrl." }, 400);
+  }
+  try {
+    const connector = botConnectors.createCustomWebConnector(
+      { label: body.label, loginUrl: body.loginUrl, ...(typeof body.botId === "string" ? { botId: body.botId } : {}) },
+      botStore.listBots(),
+    );
+    return c.json({ connector }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not add custom website connector." }, 400);
+  }
+});
+
+app.post("/api/connectors/:id/connect", localIntegrationRequest, async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    mode?: string; token?: string; botId?: string; access?: "read" | "act";
+  };
+  try {
+    const connector = await botConnectors.connect(c.req.param("id"), body, botStore.listBots());
+    return c.json({ connector });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not connect account." }, 400);
+  }
+});
+
+app.patch("/api/connectors/:id", localIntegrationRequest, async (c) => {
+  const body = await c.req.json().catch(() => null) as {
+    botId?: string; access?: "read" | "act" | null; defaultAccess?: "read" | "act";
+  } | null;
+  if (!body) return c.json({ error: "Invalid request body." }, 400);
+  try {
+    const connector = botConnectors.patchConnector(c.req.param("id"), body);
+    return c.json({ connector });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not update connector." }, 400);
+  }
+});
+
+app.post("/api/connectors/:id/test", localIntegrationRequest, async (c) => {
+  try {
+    return c.json(await botConnectors.testConnector(c.req.param("id")));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Connector check failed." }, 400);
+  }
+});
+
+app.post("/api/connectors/:id/disconnect", localIntegrationRequest, async (c) => {
+  try {
+    const connector = await botConnectors.disconnect(c.req.param("id"));
+    return c.json({ connector });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not disconnect." }, 400);
+  }
+});
+
+app.delete("/api/connectors/:id", localIntegrationRequest, async (c) => {
+  try {
+    await botConnectors.deleteCustom(c.req.param("id"));
+    return c.json({ ok: true });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not delete connector." }, 400);
+  }
+});
+
 app.get("/api/bots/:botId/routines", (c) => {
   const botId = c.req.param("botId");
   if (!botStore.getBot(botId)) return c.json({ error: "Bot not found." }, 404);
@@ -2616,22 +2693,29 @@ app.post("/api/bots/:botId/runs", async (c) => {
   const session = owned ?? botConversation(latest, workspace.cwd);
   const allBots = botStore.listBots();
   const caps = botCapabilities(latest);
+  const botConns = botConnectors.grantedForBot(latest.id);
   const requestText = message ?? [`Run on ${url}`, ...(question ? [`Question: ${question}`] : [])].join("\n");
   const mentions = mentionedTeammates(requestText, allBots, latest.id);
   const wantsAgentLoop = mentions.length === 0 && (
     input.mode === "agent"
-    || (input.mode !== "research" && !source && (Boolean(latest.isChief) || caps.includes("files") || caps.includes("terminal") || caps.includes("delegate")))
+    || (input.mode !== "research" && !source && (
+      Boolean(latest.isChief)
+      || caps.includes("files")
+      || caps.includes("terminal")
+      || caps.includes("delegate")
+      || botConns.length > 0
+    ))
   );
 
   if (wantsAgentLoop) {
     const resolvedEffort = latest.effort && latest.effort !== "ultracode" ? latest.effort
       : session.effort && session.effort !== "ultracode" ? session.effort : "high";
-    const systemContext = botSystemContext(latest, allBots);
+    const systemContext = botSystemContext(latest, allBots, botConns);
     void engine.run(session.id, requestText, {
       systemContext,
       provider: sessionProvider(session),
       effort: resolvedEffort,
-      allowedTools: allowedToolsForBot(latest),
+      allowedTools: allowedToolsForBot(latest, botConns),
       maxTurns: 24,
     }).catch((err) => {
       broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
@@ -2658,27 +2742,30 @@ app.post("/api/bots/:botId/runs", async (c) => {
   const searchTools = ["WebSearch", "WebFetch", ...(caps.includes("browser") ? ["Browser"] : [])];
 
   if (mentions.length > 0) {
-    const teamSpecs = mentions.map((mate) => ({
-      role: mate.role,
-      label: `@${mate.name}`,
-      tools: allowedToolsForBot(mate),
-      maxTurns: 12,
-      ...(mate.model ? { model: mate.model } : {}),
-      prompt: [
-        botSystemContext(mate, allBots),
-        ...(history ? ["Shared conversation context:", history] : []),
-        ...(source?.url ? [`Target URL: ${source.url}`, `EXCERPT:\n${text.slice(0, 2_500)}`] : []),
-        `Delegated request from @${latest.name} for @${mate.name}:`,
-        requestText,
-        "Reply directly with your evidence-backed contribution as @" + mate.name + ".",
-      ].join("\n\n"),
-    }));
+    const teamSpecs = mentions.map((mate) => {
+      const mateConns = botConnectors.grantedForBot(mate.id);
+      return {
+        role: mate.role,
+        label: `@${mate.name}`,
+        tools: allowedToolsForBot(mate, mateConns),
+        maxTurns: 12,
+        ...(mate.model ? { model: mate.model } : {}),
+        prompt: [
+          botSystemContext(mate, allBots, mateConns),
+          ...(history ? ["Shared conversation context:", history] : []),
+          ...(source?.url ? [`Target URL: ${source.url}`, `EXCERPT:\n${text.slice(0, 2_500)}`] : []),
+          `Delegated request from @${latest.name} for @${mate.name}:`,
+          requestText,
+          "Reply directly with your evidence-backed contribution as @" + mate.name + ".",
+        ].join("\n\n"),
+      };
+    });
     const teamScript = `
 const teamResults = await runTeam(${JSON.stringify(teamSpecs)});
 const brief = await spawnAgent({
   role: "coordinator", label: ${literal(`${latest.name}: synthesis`)}, tools: [], maxTurns: 6,
   prompt: [
-    ${literal(botSystemContext(latest, allBots))},
+    ${literal(botSystemContext(latest, allBots, botConns))},
     ${literal(history ? `Conversation so far:\n\n${history}` : "")},
     "Operator request: " + ${literal(requestText)},
     "Teammate reports:\\n" + teamResults.map((r, i) => "### " + (${JSON.stringify(mentions.map((m) => `@${m.name}`))} [i] || "Teammate") + (r.ok ? "" : " (incomplete)") + "\\n" + r.summary).filter(Boolean).join("\\n\\n"),
@@ -4798,6 +4885,7 @@ const automationRunner = new AutomationRunner({
     }
     try {
       const ownerBot = findBotByAutomationId(a.id);
+      const ownerConns = ownerBot ? botConnectors.grantedForBot(ownerBot.id) : [];
       const session = storage.getSession(sessionId);
       const effort = a.effort && EFFORTS.includes(a.effort) ? a.effort
         : ownerBot?.effort && EFFORTS.includes(ownerBot.effort) ? ownerBot.effort : undefined;
@@ -4805,9 +4893,9 @@ const automationRunner = new AutomationRunner({
         effort,
         ...(session ? { provider: sessionProvider(session) } : {}),
         ...(ownerBot ? {
-          systemContext: botSystemContext(ownerBot, botStore.listBots())
+          systemContext: botSystemContext(ownerBot, botStore.listBots(), ownerConns)
             + "\nYou are executing a scheduled proactive routine. Lead with concrete findings or a ready draft, never take destructive side effects unasked, and suggest 1-2 concrete next steps.",
-          allowedTools: allowedToolsForBot(ownerBot),
+          allowedTools: allowedToolsForBot(ownerBot, ownerConns),
         } : {}),
         maxTurns: 40,
         suppressSuggestions: !ownerBot,
@@ -5090,6 +5178,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     providerManager.chatGpt.dispose();
     integrations.close();
+    botConnectors.close();
     closeBrowsers();
     ptyManager.disposeAll();
     for (const lsp of lspManagers.values()) lsp.dispose();

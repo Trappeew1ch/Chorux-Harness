@@ -119,6 +119,30 @@ export const api = {
   runBotRoutine: (botId: string, routineId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`, { method: "POST" })
       .then((r) => json<{ started: boolean }>(r)),
+  connectors: (signal?: AbortSignal) =>
+    fetch("/api/connectors", { headers: integrationHeaders, signal })
+      .then((r) => json<{ connectors: import("./types").BotConnectorPublic[]; browserAvailable: boolean; platform: string }>(r)),
+  createCustomConnector: (input: { label: string; loginUrl: string; botId?: string }) =>
+    fetch("/api/connectors/custom", {
+      method: "POST", headers: integrationHeaders, body: JSON.stringify(input),
+    }).then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
+  connectConnector: (id: string, input: { mode?: string; token?: string; botId?: string; access?: import("./types").BotConnectorAccess }) =>
+    fetch(`/api/connectors/${encodeURIComponent(id)}/connect`, {
+      method: "POST", headers: integrationHeaders, body: JSON.stringify(input),
+    }).then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
+  patchConnector: (id: string, patch: { botId?: string; access?: import("./types").BotConnectorAccess | null; defaultAccess?: import("./types").BotConnectorAccess }) =>
+    fetch(`/api/connectors/${encodeURIComponent(id)}`, {
+      method: "PATCH", headers: integrationHeaders, body: JSON.stringify(patch),
+    }).then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
+  testConnector: (id: string) =>
+    fetch(`/api/connectors/${encodeURIComponent(id)}/test`, { method: "POST", headers: integrationHeaders })
+      .then((r) => json<{ ok: boolean; summary: string; connector: import("./types").BotConnectorPublic }>(r)),
+  disconnectConnector: (id: string) =>
+    fetch(`/api/connectors/${encodeURIComponent(id)}/disconnect`, { method: "POST", headers: integrationHeaders })
+      .then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
+  deleteConnector: (id: string) =>
+    fetch(`/api/connectors/${encodeURIComponent(id)}`, { method: "DELETE", headers: integrationHeaders })
+      .then((r) => json<{ ok: boolean }>(r)),
   stats: () => fetch("/api/stats").then((r) => json<Stats>(r)),
   session: (id: string, view: "recent" | "meta" = "recent", signal?: AbortSignal) =>
     fetch(`/api/sessions/${id}?view=${view}`, { signal }).then((r) => json<SessionDetail>(r)),

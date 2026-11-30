@@ -46,6 +46,30 @@ const ROUTINE_PRESETS = [
     precheck: "git status --porcelain | grep -q .",
     prompt: "Review uncommitted changes or recent logs cleanly as a draft brief without modifying files.",
   },
+  {
+    label: "GitHub triage",
+    name: "GitHub notifications & PRs",
+    scheduleKind: "weekdays" as AutomationScheduleKind,
+    scheduleTime: "09:30",
+    precheck: "",
+    prompt: "Use the Connector tool (github: notifications & my_prs) to summarize unread notifications, review requests, and priority open issues, then suggest 2 concrete next actions.",
+  },
+  {
+    label: "Inbox brief",
+    name: "Daily inbox triage",
+    scheduleKind: "daily" as AutomationScheduleKind,
+    scheduleTime: "09:00",
+    precheck: "",
+    prompt: "Check unread messages via the connected Mail account (Apple Mail or Gmail Web), group urgent items vs newsletters, and offer to create draft replies.",
+  },
+  {
+    label: "Social mentions",
+    name: "Social mentions & feed",
+    scheduleKind: "daily" as AutomationScheduleKind,
+    scheduleTime: "18:00",
+    precheck: "",
+    prompt: "Inspect connected social accounts (X / LinkedIn / Reddit) via Browser Vault for unread replies, bookmarks, or high-signal mentions and draft 2 reply ideas.",
+  },
 ];
 
 interface Props {

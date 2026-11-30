@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import {
-  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ApprovalMetadata, type ApprovalResponsePayload, type BtwResponse, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ApprovalMetadata, type ApprovalResponsePayload, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
   type Effort, type EvidenceBasis, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
   EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, now, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
 } from "@chorux/core";
@@ -75,6 +75,8 @@ export interface EngineDeps {
   trustedPathsForSession?: (session: Session) => string[];
   onPersistAllowRule?: (session: Session, pattern: string) => void;
   onPersistTrustedPath?: (session: Session, dirPath: string) => void;
+  connectorsForSession?: (session: Session) => ConnectorBridge | undefined;
+  browserProfilesForSession?: (session: Session) => BrowserVaultProfile[] | undefined;
 }
 
 export interface EngineRunOptions {
@@ -1346,6 +1348,8 @@ export class QueryEngine {
       registry: this.registry,
       mcp: this.deps.mcpForSession?.(session) ?? this.deps.mcp,
       integrationReady: this.deps.integrationReady ? (id) => this.deps.integrationReady!(session, id) : undefined,
+      connectors: this.deps.connectorsForSession?.(session),
+      browserProfiles: this.deps.browserProfilesForSession?.(session),
       spawnAgent: this.spawner
         ? (spec) => this.spawner!(spec, { sessionId: session.id })
         : undefined,

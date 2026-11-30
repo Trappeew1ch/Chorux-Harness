@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import type { ToolResult } from "@chorux/core";
-import type { ToolDefinition } from "./index";
+import type { ToolContext, ToolDefinition } from "./index";
 import { screenshotBrowser } from "./screenshots";
 
 const smokeSchema = z.object({ url: z.url().max(2048), selector: z.string().trim().min(1).max(400) });
@@ -16,6 +16,7 @@ const inputSchema = z.discriminatedUnion("action", [
     action: z.literal("open"),
     url: z.url().max(4096),
     headed: z.boolean().optional().describe("Open a visible browser window instead of headless mode"),
+    connector: z.string().max(120).optional().describe("Optional authorized browser vault connector ID"),
   }),
   z.object({ action: z.literal("inspect") }),
   z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional() }),
@@ -97,12 +98,16 @@ interface ProtocolResult {
 
 type Pending = (message: ProtocolResult) => void;
 const browsers = new Map<string, BrowserSession>();
+const activeBrowserKeys = new Map<string, string>();
 
 interface LaunchOptions {
   observe?: (event: ProtocolResult) => void;
   headed?: boolean;
   downloadDir?: string;
   captureTelemetry?: boolean;
+  profileDir?: string;
+  profileLabel?: string;
+  profileAccess?: "read" | "act";
 }
 
 const MAX_CONSOLE_LOGS = 200;
@@ -121,6 +126,8 @@ class BrowserSession {
   private networkOrder: string[] = [];
   private networkById = new Map<string, NetworkEntry>();
   readonly headed: boolean;
+  readonly profileAccess?: "read" | "act";
+  readonly profileLabel?: string;
   private readonly downloadDir?: string;
   private readonly captureTelemetry: boolean;
   private readonly observe?: (event: ProtocolResult) => void;
@@ -128,6 +135,8 @@ class BrowserSession {
 
   constructor(private readonly child: ChildProcess, profile: string, opts: LaunchOptions = {}) {
     this.headed = Boolean(opts.headed);
+    this.profileAccess = opts.profileAccess;
+    this.profileLabel = opts.profileLabel;
     this.downloadDir = opts.downloadDir;
     this.captureTelemetry = Boolean(opts.captureTelemetry);
     this.observe = opts.observe;
@@ -139,7 +148,9 @@ class BrowserSession {
     child.once("error", () => this.close());
     child.once("close", () => {
       this.close();
-      void rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+      if (!opts.profileDir) {
+        void rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+      }
     });
   }
 
@@ -327,7 +338,8 @@ class BrowserSession {
 }
 
 async function launchBrowser(executable: string, opts: LaunchOptions = {}): Promise<BrowserSession> {
-  const profile = await mkdtemp(join(tmpdir(), "chorux-browser-"));
+  const profile = opts.profileDir ?? await mkdtemp(join(tmpdir(), "chorux-browser-"));
+  if (opts.profileDir) await mkdir(profile, { recursive: true, mode: 0o700 });
   const flags = [
     ...(opts.headed ? [] : ["--headless=new"]),
     "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
@@ -341,24 +353,52 @@ async function launchBrowser(executable: string, opts: LaunchOptions = {}): Prom
   return new BrowserSession(child, profile, opts);
 }
 
-async function browserFor(sessionId: string, cwd: string, headed?: boolean): Promise<BrowserSession> {
-  const existing = browsers.get(sessionId);
+function matchBrowserProfile(ctx: ToolContext, url: URL, explicitConnector?: string) {
+  const profiles = ctx.browserProfiles ?? [];
+  if (!profiles.length) return undefined;
+  if (explicitConnector) return profiles.find((p) => p.id === explicitConnector);
+  const host = url.hostname.toLowerCase();
+  return profiles.find((p) => p.domains.some((d) => {
+    const clean = d.toLowerCase();
+    return host === clean || host.endsWith(`.${clean}`);
+  }));
+}
+
+async function browserFor(
+  sessionId: string,
+  cwd: string,
+  headed?: boolean,
+  profile?: { id: string; label: string; dir: string; access: "read" | "act" },
+): Promise<BrowserSession> {
+  const key = profile ? `${sessionId}:profile:${profile.id}` : sessionId;
+  activeBrowserKeys.set(sessionId, key);
+  const existing = browsers.get(key);
   if (existing && !existing.closed) {
     if (headed === undefined || existing.headed === headed) return existing;
     existing.close();
-    browsers.delete(sessionId);
+    browsers.delete(key);
   }
   for (const [id, session] of browsers) if (session.closed) browsers.delete(id);
   if (browsers.size >= 5) throw new Error("Five chats have open browsers. Close one before opening a new browser.");
   const executable = await screenshotBrowser();
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to use the browser.");
-  const browser = await launchBrowser(executable, {
-    headed: Boolean(headed),
-    downloadDir: join(cwd, ".chorux", "tmp", "downloads"),
-    captureTelemetry: true,
-  });
-  browsers.set(sessionId, browser);
-  return browser;
+  try {
+    const browser = await launchBrowser(executable, {
+      headed: Boolean(headed),
+      downloadDir: join(cwd, ".chorux", "tmp", "downloads"),
+      captureTelemetry: true,
+      profileDir: profile?.dir,
+      profileLabel: profile?.label,
+      profileAccess: profile?.access,
+    });
+    browsers.set(key, browser);
+    return browser;
+  } catch (err) {
+    if (profile) {
+      throw new Error(`Could not open browser profile for ${profile.label}. Close any open sign-in window first and retry. (${err instanceof Error ? err.message : String(err)})`);
+    }
+    throw err;
+  }
 }
 
 export async function probeBrowser(): Promise<"missing" | "launch_failed" | "render_failed" | "ready"> {
@@ -543,12 +583,18 @@ function resolveCdpKey(rawKey: string): { key: string; code: string; keyCode: nu
 
 export function closeBrowsers(sessionId?: string) {
   if (sessionId) {
-    browsers.get(sessionId)?.close();
-    browsers.delete(sessionId);
+    for (const [key, browser] of [...browsers.entries()]) {
+      if (key === sessionId || key.startsWith(`${sessionId}:`)) {
+        browser.close();
+        browsers.delete(key);
+      }
+    }
+    activeBrowserKeys.delete(sessionId);
     return;
   }
   for (const browser of browsers.values()) browser.close();
   browsers.clear();
+  activeBrowserKeys.clear();
 }
 
 const INTERACTIVE_ACTIONS = new Set(["click", "fill", "press_key", "select", "hover"]);
@@ -573,10 +619,17 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
       throw new Error("Browser interaction is unavailable in read-only plan mode.");
     }
     const url = input.action === "open" ? httpUrl(input.url) : undefined;
+    const matchedProfile = url ? matchBrowserProfile(ctx, url, input.action === "open" ? input.connector : undefined) : undefined;
+    const activeKey = activeBrowserKeys.get(ctx.sessionId) ?? ctx.sessionId;
     const browser = url
-      ? await browserFor(ctx.sessionId, ctx.cwd, input.action === "open" ? input.headed : undefined)
-      : browsers.get(ctx.sessionId);
+      ? await browserFor(ctx.sessionId, ctx.cwd, input.action === "open" ? input.headed : undefined, matchedProfile)
+      : browsers.get(activeKey);
     if (!browser || browser.closed) throw new Error("Open a page with Browser first.");
+    if (browser.profileAccess === "read" && (input.action === "fill" || input.action === "press_key" || input.action === "select")) {
+      throw new Error(
+        `Connector "${browser.profileLabel ?? "browser profile"}" is in Read-only mode. Switch it to "Read & Act" in Accounts to type, select, or submit actions.`,
+      );
+    }
     return browser.use(ctx.signal, async (signal) => {
       if (url) {
         const { errorText } = await browser.page("Page.navigate", { url: url.href }, signal);

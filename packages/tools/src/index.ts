@@ -1,9 +1,10 @@
-import type { ApprovalMetadata, ApprovalResponsePayload, LspServerStatus, WorkStep } from "@chorux/core";
-import { z } from "zod";
-import {
-  type ChoruxEvent, type IntegrationId, type AgentRunResult, type AgentSpec, type Risk, type Suggestion, type ToolResult,
-  type AttachmentRef, type ProjectPolicy, type ToolFailureCode, toolFailure,
+import type {
+  AgentRunResult, AgentSpec, ApprovalMetadata, ApprovalResponsePayload, AttachmentRef, BrowserVaultProfile,
+  ChoruxEvent, ConnectorBridge, IntegrationId, LspServerStatus, ProjectPolicy, Risk, Suggestion,
+  ToolFailureCode, ToolResult, WorkStep,
 } from "@chorux/core";
+import { z } from "zod";
+import { toolFailure } from "@chorux/core";
 import { riskAssessmentForTool } from "@chorux/security";
 import type { Storage } from "@chorux/storage";
 import { createHash } from "node:crypto";
@@ -107,6 +108,9 @@ export interface ToolContext {
   onHookEvent?: (event: string, data?: unknown) => void;
   /** Open a URL or HTML document in the Live Preview pane. */
   openPreview?: (url: string, kind?: "url" | "html") => void;
+  /** Local bot connectors bridge (GitHub, Apple Mail, Telegram) and authorized browser vault profiles. */
+  connectors?: ConnectorBridge;
+  browserProfiles?: BrowserVaultProfile[];
   /** Registry used by Task/ToolSearch (set by the harness). */
   registry?: ToolRegistry;
 }
@@ -807,6 +811,7 @@ export * from "./plan";
 export * from "./collab";
 export * from "./skills";
 export { browserSmoke, closeBrowsers, probeBrowser, readBrowserSmoke } from "./browser";
+export { ConnectorTool } from "./connectors";
 export * from "./search";
 export * from "./frames";
 export * from "./registry";
