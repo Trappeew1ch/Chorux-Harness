@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "@chorux/storage";
 import {
-  BOTS_KV_KEY, botConversationHistory, botRunPrompt, botSystemContext, cleanBotInput, createBotProfile, listFromKv,
-  parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
+  BOTS_KV_KEY, allowedToolsForBot, botConversationHistory, botRunPrompt, botSystemContext, cleanBotInput,
+  createBotProfile, listFromKv, mentionedTeammates, parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
 } from "../src/bots";
 
 function tempStorage() {
@@ -175,5 +175,40 @@ describe("bot runs", () => {
     expect(history).toContain("Bot: Found Grok Bot on GitHub.");
     expect(history).not.toContain("HTTP 429");
     expect(history).not.toContain("Orchestrator error");
+  });
+
+  test("persists model, effort, cwd, capabilities, isolation and skips private bots in mentions", () => {
+    const { folder, storage } = tempStorage();
+    try {
+      const store = adapter(storage);
+      const chief = createBotProfile(store, {
+        name: "Chief", role: "chief", model: "claude-sonnet-4", providerId: "anthropic",
+        effort: "xhigh", cwd: folder, capabilities: ["web", "browser", "files", "delegate"], isChief: true,
+      });
+      const vault = createBotProfile(store, {
+        name: "Vault", role: "workspace", isolated: true, capabilities: ["files"],
+      });
+      const verify = createBotProfile(store, {
+        name: "Verify", role: "fact-check", model: "gpt-5", capabilities: ["web"],
+      });
+      if ("error" in chief || "error" in vault || "error" in verify) throw new Error("unexpected create error");
+      expect(chief.model).toBe("claude-sonnet-4");
+      expect(chief.providerId).toBe("anthropic");
+      expect(chief.effort).toBe("xhigh");
+      expect(chief.isChief).toBe(true);
+      expect(allowedToolsForBot(chief)).toEqual(["WebSearch", "WebFetch", "Browser", "Read", "Glob", "Grep", "Edit", "Write", "Task"]);
+      expect(allowedToolsForBot(verify)).toEqual(["WebSearch", "WebFetch"]);
+
+      expect(botSystemContext(chief, store.listBots())).toContain("@Verify");
+      expect(botSystemContext(chief, store.listBots())).not.toContain("@Vault");
+      const matched = mentionedTeammates("Ask @Verify and @Vault to review this", store.listBots(), chief.id);
+      expect(matched.map((item) => item.name)).toEqual(["Verify"]);
+
+      const cleared = patchBotProfile(store, chief.id, { model: null, providerId: null, effort: null, isolated: false });
+      if ("error" in cleared) throw new Error("unexpected patch error");
+      expect(cleared.model).toBeUndefined();
+      expect(cleared.providerId).toBeUndefined();
+      expect(cleared.effort).toBeUndefined();
+    } finally { storage.close(); rmSync(folder, { recursive: true, force: true }); }
   });
 });

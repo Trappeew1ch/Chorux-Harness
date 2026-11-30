@@ -252,12 +252,19 @@ export interface PermissionsInfo {
   default: PermissionMode;
 }
 
+export type BotCapability = "web" | "browser" | "files" | "terminal" | "delegate";
+
 export interface BotProfile {
   id: string;
   name: string;
   role: string;
   model?: string;
   providerId?: string;
+  effort?: Effort;
+  cwd?: string;
+  capabilities?: BotCapability[];
+  isolated?: boolean;
+  isChief?: boolean;
   notes?: string;
   sessionId?: string;
   appearance?: BotAppearance;
@@ -269,13 +276,18 @@ export interface BotWatch {
   url: string;
   intervalMinutes: number;
   enabled: boolean;
+  instruction?: string;
+  autoAnalyze?: boolean;
   nextCheckAt: number;
   lastCheckedAt?: number;
   outcome?: "baseline" | "unchanged" | "changed" | "error";
   error?: string;
 }
 
-export type NewBotProfile = Pick<BotProfile, "name" | "role" | "notes" | "model" | "providerId" | "appearance">;
+export type NewBotProfile = Pick<
+  BotProfile,
+  "name" | "role" | "notes" | "model" | "providerId" | "effort" | "cwd" | "capabilities" | "isolated" | "isChief" | "appearance"
+>;
 
 
 export interface UiPrefs {

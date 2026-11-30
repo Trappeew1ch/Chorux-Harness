@@ -76,23 +76,49 @@ export const api = {
   createBot: (input: { name: string } & Partial<Omit<import("./types").NewBotProfile, "name">>) =>
     fetch("/api/bots", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
-  patchBot: (botId: string, patch: { name?: string; role?: string; model?: string | null; providerId?: string | null; notes?: string | null; sessionId?: string | null }) =>
+  patchBot: (botId: string, patch: {
+    name?: string; role?: string; model?: string | null; providerId?: string | null; effort?: string | null;
+    cwd?: string | null; capabilities?: import("./types").BotCapability[]; isolated?: boolean; isChief?: boolean;
+    notes?: string | null; sessionId?: string | null;
+  }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
   deleteBot: (botId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
-  runBot: (botId: string, input: { message: string }) =>
+  runBot: (botId: string, input: { message: string; mode?: "auto" | "research" | "agent" }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
-      .then((r) => json<{ sessionId: string }>(r)),
+      .then((r) => json<{ sessionId: string; url?: string; mode?: string }>(r)),
   botWatch: (id: string, signal?: AbortSignal) =>
     fetch(`/api/bots/${encodeURIComponent(id)}/watch`, { signal })
       .then((r) => json<{ watch: import("./types").BotWatch | null }>(r)).then(({ watch }) => watch),
-  saveBotWatch: (id: string, input: Pick<import("./types").BotWatch, "url" | "intervalMinutes" | "enabled">) =>
+  saveBotWatch: (id: string, input: Pick<import("./types").BotWatch, "url" | "intervalMinutes" | "enabled" | "instruction" | "autoAnalyze">) =>
     fetch(`/api/bots/${encodeURIComponent(id)}/watch`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
       .then((r) => json<{ watch: import("./types").BotWatch }>(r)).then(({ watch }) => watch),
   checkBotWatch: (id: string) =>
     fetch(`/api/bots/${encodeURIComponent(id)}/watch/check`, { method: "POST" })
       .then((r) => json<{ watch: import("./types").BotWatch | null }>(r)).then(({ watch }) => watch),
+  botRoutines: (botId: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/routines`, { signal })
+      .then((r) => json<{ routines: import("./types").Automation[] }>(r)).then(({ routines }) => routines),
+  createBotRoutine: (botId: string, input: {
+    name: string; prompt: string; scheduleKind: import("./types").AutomationScheduleKind; scheduleTime: string;
+    cron?: string | null; precheck?: string | null; enabled?: boolean;
+  }) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/routines`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
+      .then((r) => json<{ routine: import("./types").Automation }>(r)).then(({ routine }) => routine),
+  patchBotRoutine: (botId: string, routineId: string, patch: Partial<{
+    name: string; prompt: string; scheduleKind: import("./types").AutomationScheduleKind; scheduleTime: string;
+    cron: string | null; precheck: string | null; enabled: boolean;
+  }>) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
+    }).then((r) => json<{ routine: import("./types").Automation }>(r)).then(({ routine }) => routine),
+  deleteBotRoutine: (botId: string, routineId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`, { method: "DELETE" })
+      .then((r) => json<{ ok: boolean }>(r)),
+  runBotRoutine: (botId: string, routineId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`, { method: "POST" })
+      .then((r) => json<{ started: boolean }>(r)),
   stats: () => fetch("/api/stats").then((r) => json<Stats>(r)),
   session: (id: string, view: "recent" | "meta" = "recent", signal?: AbortSignal) =>
     fetch(`/api/sessions/${id}?view=${view}`, { signal }).then((r) => json<SessionDetail>(r)),

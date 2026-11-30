@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { BotWatchRunner, configureBotWatch, publicBotWatch, type BotWatch } from "../src/bot-watch";
+import { BotWatchRunner, configureBotWatch, publicBotWatch, type BotWatch, type WatchChangeContext } from "../src/bot-watch";
 
 function fixture() {
   let clock = 10_000;
@@ -79,5 +79,28 @@ describe("public source watch", () => {
     await check;
     expect(h.state()?.baseline).toBeUndefined();
     expect(h.reports).toEqual([]);
+  });
+
+  test("supports 5m interval, instruction metadata, and emits proactive change context", async () => {
+    let clock = 50_000;
+    let watch: BotWatch | undefined = configureBotWatch("bot_p", {
+      url: "https://example.com/releases", intervalMinutes: 5, enabled: true,
+      instruction: "Flag new versions or pricing changes.", autoAnalyze: true,
+    }, undefined, clock);
+    let body = "v1.0 release";
+    let lastChange: WatchChangeContext | undefined;
+    const runner = new BotWatchRunner({
+      get: () => watch,
+      commit: (next, _report, change) => { watch = next; lastChange = change; },
+      fetchSource: async (url) => ({ url, text: body }),
+      now: () => clock,
+    });
+    await runner.check("bot_p");
+    body = "v1.1 release — new API pricing";
+    clock += 5 * 60_000;
+    await runner.check("bot_p");
+    expect(lastChange?.instruction).toBe("Flag new versions or pricing changes.");
+    expect(lastChange?.autoAnalyze).toBe(true);
+    expect(lastChange?.details).toContain("v1.1 release");
   });
 });

@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
-import { BOT_GAZES, BOT_SHAPES, availableBotAppearance, botAppearance, id, now, type BotAppearance } from "@chorux/core";
+import { BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now, type BotAppearance, type Effort } from "@chorux/core";
 
 /* ------------------------------------------------------------------ */
 /* Bots: long-lived profiles that run inside ordinary Chorux sessions   */
@@ -18,6 +18,8 @@ import { BOT_GAZES, BOT_SHAPES, availableBotAppearance, botAppearance, id, now, 
  */
 
 export const BOTS_KV_KEY = "chorux:bots:v1";
+export const BOT_CAPABILITIES = ["web", "browser", "files", "terminal", "delegate"] as const;
+export type BotCapability = typeof BOT_CAPABILITIES[number];
 
 export interface BotProfile {
   id: string;
@@ -25,6 +27,11 @@ export interface BotProfile {
   role: string;
   model?: string;
   providerId?: string;
+  effort?: Effort;
+  cwd?: string;
+  capabilities?: BotCapability[];
+  isolated?: boolean;
+  isChief?: boolean;
   notes?: string;
   sessionId?: string;
   appearance?: BotAppearance;
@@ -53,25 +60,101 @@ export function seedBots(store: BotStore): BotProfile[] {
   return store.listBots();
 }
 
+export function defaultCapabilitiesForRole(role: string): BotCapability[] {
+  if (role === "chief") return ["web", "browser", "files", "delegate"];
+  if (role === "workspace") return ["web", "browser", "files", "terminal"];
+  return ["web", "browser"];
+}
+
+export function botCapabilities(bot: Pick<BotProfile, "role" | "capabilities">): BotCapability[] {
+  return bot.capabilities?.length ? bot.capabilities : defaultCapabilitiesForRole(bot.role);
+}
+
+export function allowedToolsForBot(bot: Pick<BotProfile, "role" | "capabilities">): string[] {
+  const caps = new Set(botCapabilities(bot));
+  const tools: string[] = [];
+  if (caps.has("web")) tools.push("WebSearch", "WebFetch");
+  if (caps.has("browser")) tools.push("Browser");
+  if (caps.has("files")) tools.push("Read", "Glob", "Grep", "Edit", "Write");
+  if (caps.has("terminal")) tools.push("Bash");
+  if (caps.has("delegate")) tools.push("Task");
+  return tools;
+}
+
+function readCapabilities(value: unknown): BotCapability[] | undefined | { error: string } {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return { error: "capabilities must be an array." };
+  const valid = value.filter((item): item is BotCapability =>
+    typeof item === "string" && (BOT_CAPABILITIES as readonly string[]).includes(item));
+  return [...new Set(valid)];
+}
+
+function readEffort(value: unknown): Effort | undefined | null | { error: string } {
+  if (value === undefined) return undefined;
+  if (value === null || value === "") return null;
+  if (typeof value !== "string" || !(EFFORTS as readonly string[]).includes(value) || value === "ultracode") {
+    return { error: "Choose a valid reasoning effort (standard, high, or xhigh)." };
+  }
+  return value as Effort;
+}
+
+function readBotCwd(value: unknown): string | undefined | null | { error: string } {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") return { error: "Workspace folder must be a path." };
+  const raw = value.trim();
+  if (!raw) return null;
+  const expanded = resolve(raw.replace(/^~(?=\/|$)/, homedir()));
+  if (!isAbsolute(expanded) || !existsSync(expanded)) return { error: `Directory does not exist: ${raw}` };
+  try {
+    if (!statSync(expanded).isDirectory()) return { error: `Path is not a directory: ${raw}` };
+  } catch {
+    return { error: `Directory unavailable: ${raw}` };
+  }
+  return expanded;
+}
+
 export type CleanBotInput = {
   name: string;
   role: string;
   model?: string;
   providerId?: string;
+  effort?: Effort;
+  cwd?: string;
+  capabilities?: BotCapability[];
+  isolated?: boolean;
+  isChief?: boolean;
   notes?: string;
   sessionId?: string;
 };
 export type CleanBotResult = { error: string } | CleanBotInput;
 
-export function cleanBotInput(input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown }): CleanBotResult {
+export function cleanBotInput(input: {
+  name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
+  capabilities?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+}): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
   if (!name) return { error: "Name is required." };
   const role = typeof input.role === "string" && input.role.trim() ? input.role.trim().slice(0, 40) : "custom";
   const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
   const providerId = typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim().slice(0, 120) : undefined;
+  const effort = readEffort(input.effort);
+  if (effort && typeof effort === "object") return effort;
+  const cwd = readBotCwd(input.cwd);
+  if (cwd && typeof cwd === "object") return cwd;
+  const capabilities = readCapabilities(input.capabilities);
+  if (capabilities && !Array.isArray(capabilities)) return capabilities;
   const notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
   const sessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim().slice(0, 60) : undefined;
-  return { name, role, model, providerId, notes, sessionId };
+  return {
+    name, role, model, providerId,
+    ...(effort ? { effort } : {}),
+    ...(cwd ? { cwd } : {}),
+    capabilities: capabilities ?? defaultCapabilitiesForRole(role),
+    ...(input.isolated === true ? { isolated: true } : {}),
+    ...(input.isChief === true || role === "chief" ? { isChief: true } : {}),
+    notes, sessionId,
+  };
 }
 
 function readAppearance(value: unknown): BotAppearance | undefined {
@@ -84,13 +167,21 @@ function readAppearance(value: unknown): BotAppearance | undefined {
   }
 }
 
-export function createBotProfile(store: BotStore, input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; appearance?: unknown }): BotProfile | { error: string } {
+export function createBotProfile(store: BotStore, input: {
+  name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
+  capabilities?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
+}): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
   if ("error" in cleaned) return { error: cleaned.error };
   const bot: BotProfile = {
     id: id("bot"), name: cleaned.name, role: cleaned.role,
     ...(cleaned.model ? { model: cleaned.model } : {}),
     ...(cleaned.providerId ? { providerId: cleaned.providerId } : {}),
+    ...(cleaned.effort ? { effort: cleaned.effort } : {}),
+    ...(cleaned.cwd ? { cwd: cleaned.cwd } : {}),
+    ...(cleaned.capabilities ? { capabilities: cleaned.capabilities } : {}),
+    ...(cleaned.isolated ? { isolated: true } : {}),
+    ...(cleaned.isChief ? { isChief: true } : {}),
     ...(cleaned.notes ? { notes: cleaned.notes } : {}),
     createdAt: now(), updatedAt: now(),
   };
@@ -100,7 +191,10 @@ export function createBotProfile(store: BotStore, input: { name?: unknown; role?
   return bot;
 }
 
-export function patchBotProfile(store: BotStore, botId: string, input: { name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; notes?: unknown; sessionId?: unknown }): BotProfile | { error: string } {
+export function patchBotProfile(store: BotStore, botId: string, input: {
+  name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
+  capabilities?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+}): BotProfile | { error: string } {
   const bot = store.getBot(botId);
   if (!bot) return { error: "Bot not found." };
   if (input.name !== undefined || input.role !== undefined) {
@@ -115,6 +209,17 @@ export function patchBotProfile(store: BotStore, botId: string, input: { name?: 
   }
   if (input.model !== undefined) bot.model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
   if (input.providerId !== undefined) bot.providerId = typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim().slice(0, 120) : undefined;
+  const effort = readEffort(input.effort);
+  if (effort && typeof effort === "object") return effort;
+  if (effort !== undefined) bot.effort = effort ?? undefined;
+  const cwd = readBotCwd(input.cwd);
+  if (cwd && typeof cwd === "object") return cwd;
+  if (cwd !== undefined) bot.cwd = cwd ?? undefined;
+  const capabilities = readCapabilities(input.capabilities);
+  if (capabilities && !Array.isArray(capabilities)) return capabilities;
+  if (capabilities !== undefined) bot.capabilities = capabilities;
+  if (typeof input.isolated === "boolean") bot.isolated = input.isolated || undefined;
+  if (typeof input.isChief === "boolean") bot.isChief = input.isChief || undefined;
   if (input.notes !== undefined) bot.notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
   if (input.sessionId !== undefined) {
     if (typeof input.sessionId !== "string" || !input.sessionId.trim()) bot.sessionId = undefined;
@@ -129,15 +234,48 @@ export function patchBotProfile(store: BotStore, botId: string, input: { name?: 
   return bot;
 }
 
-/** System context injected into the bot's session run: identity + role. */
-export function botSystemContext(bot: BotProfile): string {
+/** System context injected into the bot's session run: identity, role, capabilities & non-isolated crew. */
+export function botSystemContext(bot: BotProfile, teammates: BotProfile[] = []): string {
+  const caps = botCapabilities(bot);
   const lines = [
     "## Bot identity (trusted)",
-    `You are operating as the bot "${bot.name}" (role: ${bot.role}).`,
+    `You are operating as the bot "${bot.name}" (role: ${bot.role}${bot.isChief ? ", Chief of Staff" : ""}${bot.isolated ? ", Private isolated mode" : ""}).`,
     "Keep the persona consistent across the conversation; the operator addresses you by name.",
+    `Enabled capabilities: ${caps.join(", ")}.`,
+    "Proactive standard: verify primary evidence before concluding, surface concrete next steps you can run next (Offer-First), and explicitly list any uncertainty or blockers.",
   ];
-  if (bot.notes) lines.push(`Persona notes: ${bot.notes.slice(0, 4_000)}`);
+  if (bot.notes) lines.push(`Persona notes & memory: ${bot.notes.slice(0, 4_000)}`);
+  const publicPeers = !bot.isolated
+    ? teammates.filter((peer) => peer.id !== bot.id && !peer.isolated)
+    : [];
+  if (publicPeers.length) {
+    lines.push(
+      "Team roster (shared non-private teammates; operator can @mention them to collaborate): "
+      + publicPeers.map((peer) => `@${peer.name} (${peer.role})`).join(", "),
+    );
+  }
   return lines.join("\n");
+}
+
+/** Match non-isolated teammates addressed with @BotName in an operator message. */
+export function mentionedTeammates(message: string, bots: BotProfile[], currentBotId: string): BotProfile[] {
+  const peers = bots.filter((bot) => bot.id !== currentBotId && !bot.isolated);
+  const found: BotProfile[] = [];
+  const lower = message.toLowerCase();
+  for (const peer of peers) {
+    const token = `@${peer.name.toLowerCase()}`;
+    let at = lower.indexOf(token);
+    while (at !== -1) {
+      const before = at === 0 ? " " : lower[at - 1];
+      const after = lower[at + token.length] ?? " ";
+      if (/[\s(["',.:;!?]/.test(before) && /[\s)\]"',.:;!?]/.test(after)) {
+        found.push(peer);
+        break;
+      }
+      at = lower.indexOf(token, at + token.length);
+    }
+  }
+  return found.slice(0, 4);
 }
 
 /**
@@ -156,6 +294,7 @@ interface BotRunInput {
   url?: string;
   question?: string;
   message?: string;
+  mode?: "auto" | "research" | "agent";
 }
 
 function sourceFromMessage(message: string): string | undefined {
@@ -174,20 +313,21 @@ function sourceFromMessage(message: string): string | undefined {
 
 export function parseBotRunInput(value: unknown): BotRunInput | { error: string } {
   if (!value || typeof value !== "object") return { error: "Enter a message to start research." };
-  const body = value as { message?: unknown; url?: unknown; question?: unknown };
+  const body = value as { message?: unknown; url?: unknown; question?: unknown; mode?: unknown };
+  const mode = body.mode === "research" || body.mode === "agent" ? body.mode : undefined;
   if ("message" in body) {
     const message = typeof body.message === "string" ? body.message.trim() : "";
     if (!message) return { error: "Enter a message to start research." };
     if (message.length > 4_000) return { error: "Research messages can be up to 4,000 characters." };
     const url = sourceFromMessage(message);
     if (url && url.length > 2_000) return { error: "The source link is too long." };
-    return { message, url, question: message === url ? undefined : message };
+    return { message, url, question: message === url ? undefined : message, ...(mode ? { mode } : {}) };
   }
   const url = typeof body.url === "string" ? body.url.trim().slice(0, 2_000) : "";
   if (!url) return { error: "url required" };
   if (!/^https?:\/\//i.test(url)) return { error: "A public http(s) URL is required." };
   const question = typeof body.question === "string" ? body.question.trim().slice(0, 4_000) : "";
-  return { url, question: question || undefined };
+  return { url, question: question || undefined, ...(mode ? { mode } : {}) };
 }
 
 /** Prompt handed to the engine for a bot run. */

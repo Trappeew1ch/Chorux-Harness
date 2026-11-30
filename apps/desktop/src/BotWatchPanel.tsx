@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Link2, Pause, Play, RefreshCw } from "lucide-react";
+import {
+  BellRing, ChevronDown, Clock, Link2, Pause, Play, Plus, RefreshCw, Sparkles, Terminal, Trash2,
+} from "lucide-react";
 import { api } from "./api";
-import type { BotWatch } from "./types";
+import type { Automation, AutomationScheduleKind, BotWatch } from "./types";
 import { formatDateTime } from "./util";
 
 const INTERVALS = [
+  { minutes: 5, label: "Every 5 minutes" },
   { minutes: 15, label: "Every 15 minutes" },
   { minutes: 60, label: "Hourly" },
   { minutes: 360, label: "Every 6 hours" },
   { minutes: 1440, label: "Daily" },
 ];
+
 const OUTCOMES: Record<NonNullable<BotWatch["outcome"]>, string> = {
   baseline: "First snapshot saved",
   unchanged: "No change",
@@ -17,17 +21,83 @@ const OUTCOMES: Record<NonNullable<BotWatch["outcome"]>, string> = {
   error: "Check failed",
 };
 
-export function BotWatchPanel({ botId }: { botId: string }) {
+const SCHEDULES: Array<{ value: AutomationScheduleKind; label: string }> = [
+  { value: "hourly", label: "Hourly" },
+  { value: "daily", label: "Daily" },
+  { value: "weekdays", label: "Weekdays" },
+  { value: "weekly", label: "Weekly" },
+  { value: "cron", label: "Custom cron" },
+];
+
+const ROUTINE_PRESETS = [
+  {
+    label: "Morning brief",
+    name: "Morning research brief",
+    scheduleKind: "daily" as AutomationScheduleKind,
+    scheduleTime: "09:00",
+    precheck: "",
+    prompt: "Check primary sources in my tracked domain, summarize key updates overnight, and suggest 2 concrete next actions.",
+  },
+  {
+    label: "Silent patrol",
+    name: "Silent change patrol",
+    scheduleKind: "hourly" as AutomationScheduleKind,
+    scheduleTime: "09:00",
+    precheck: "git status --porcelain | grep -q .",
+    prompt: "Review uncommitted changes or recent logs cleanly as a draft brief without modifying files.",
+  },
+];
+
+interface Props {
+  botId: string;
+  initialPrompt?: string;
+  onChanged?: () => void;
+}
+
+export function BotWatchPanel({ botId, initialPrompt, onChanged }: Props) {
+  const [tab, setTab] = useState<"watch" | "routines">(initialPrompt ? "routines" : "watch");
   const [watch, setWatch] = useState<BotWatch | null>();
-  const [draft, setDraft] = useState<{ url: string; intervalMinutes: number }>();
+  const [draft, setDraft] = useState<{
+    url: string;
+    intervalMinutes: number;
+    instruction: string;
+    autoAnalyze: boolean;
+  }>();
   const [pending, setPending] = useState<"save" | "check" | null>(null);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
   const requestVersion = useRef(0);
+
+  const [routines, setRoutines] = useState<Automation[]>([]);
+  const [routinesLoading, setRoutinesLoading] = useState(true);
+  const [routineError, setRoutineError] = useState("");
+  const [creatingRoutine, setCreatingRoutine] = useState(Boolean(initialPrompt));
+  const [routineBusy, setRoutineBusy] = useState<string | null>(null);
+  const [rName, setRName] = useState("");
+  const [rPrompt, setRPrompt] = useState(initialPrompt ?? "");
+  const [rKind, setRKind] = useState<AutomationScheduleKind>("daily");
+  const [rTime, setRTime] = useState("09:00");
+  const [rCron, setRCron] = useState("0 9 * * *");
+  const [rPrecheck, setRPrecheck] = useState("");
+
+  useEffect(() => {
+    if (!initialPrompt) return;
+    setTab("routines");
+    setCreatingRoutine(true);
+    setRPrompt(initialPrompt);
+    if (!rName.trim()) setRName("Scheduled brief");
+  }, [initialPrompt]);
+
   const busy = pending !== null;
   const url = draft?.url ?? watch?.url ?? "";
   const intervalMinutes = draft?.intervalMinutes ?? watch?.intervalMinutes ?? 60;
-  const changed = !watch || url.trim() !== watch.url || intervalMinutes !== watch.intervalMinutes;
+  const instruction = draft?.instruction ?? watch?.instruction ?? "";
+  const autoAnalyze = draft?.autoAnalyze ?? watch?.autoAnalyze ?? true;
+  const changed = !watch
+    || url.trim() !== watch.url
+    || intervalMinutes !== watch.intervalMinutes
+    || (instruction.trim() || "") !== (watch.instruction ?? "")
+    || autoAnalyze !== (watch.autoAnalyze ?? true);
 
   useEffect(() => {
     if (busy) return;
@@ -35,13 +105,19 @@ export function BotWatchPanel({ botId }: { botId: string }) {
     const load = async () => {
       const version = requestVersion.current;
       try {
-        const result = await api.botWatch(botId, controller.signal);
+        const [watchRes, routinesRes] = await Promise.all([
+          api.botWatch(botId, controller.signal),
+          api.botRoutines(botId, controller.signal),
+        ]);
         if (controller.signal.aborted || version !== requestVersion.current) return;
-        setWatch(result);
+        setWatch(watchRes);
+        setRoutines(routinesRes);
         setLoadError("");
+        setRoutinesLoading(false);
       } catch (err) {
         if (!controller.signal.aborted && version === requestVersion.current) {
           setLoadError(err instanceof Error ? err.message : String(err));
+          setRoutinesLoading(false);
         }
       }
     };
@@ -50,7 +126,7 @@ export function BotWatchPanel({ botId }: { botId: string }) {
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [botId, busy]);
 
-  async function act(operation: () => Promise<BotWatch | null>, saved = false) {
+  async function actWatch(operation: () => Promise<BotWatch | null>, saved = false) {
     if (busy) return;
     requestVersion.current += 1;
     setPending(saved ? "save" : "check");
@@ -58,54 +134,278 @@ export function BotWatchPanel({ botId }: { botId: string }) {
     try {
       setWatch(await operation());
       if (saved) setDraft(undefined);
+      onChanged?.();
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
     finally { setPending(null); }
   }
 
-  function save(enabled: boolean) {
-    return act(() => api.saveBotWatch(botId, { url, intervalMinutes, enabled }), true);
+  function saveWatch(enabled: boolean) {
+    return actWatch(
+      () => api.saveBotWatch(botId, {
+        url,
+        intervalMinutes,
+        enabled,
+        ...(instruction.trim() ? { instruction: instruction.trim() } : { instruction: undefined }),
+        autoAnalyze,
+      }),
+      true,
+    );
   }
+
+  async function submitRoutine(event: React.FormEvent) {
+    event.preventDefault();
+    if (!rName.trim() || !rPrompt.trim() || routineBusy) return;
+    setRoutineBusy("create");
+    setRoutineError("");
+    try {
+      const created = await api.createBotRoutine(botId, {
+        name: rName.trim(),
+        prompt: rPrompt.trim(),
+        scheduleKind: rKind,
+        scheduleTime: rTime,
+        cron: rKind === "cron" ? rCron.trim() : null,
+        precheck: rPrecheck.trim() || null,
+        enabled: true,
+      });
+      setRoutines((prev) => [...prev, created]);
+      setRName("");
+      setRPrompt("");
+      setRPrecheck("");
+      setCreatingRoutine(false);
+      onChanged?.();
+    } catch (err) {
+      setRoutineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRoutineBusy(null);
+    }
+  }
+
+  async function toggleRoutine(routine: Automation) {
+    setRoutineBusy(routine.id);
+    setRoutineError("");
+    try {
+      const updated = await api.patchBotRoutine(botId, routine.id, { enabled: !routine.enabled });
+      setRoutines((prev) => prev.map((item) => item.id === updated.id ? updated : item));
+      onChanged?.();
+    } catch (err) { setRoutineError(err instanceof Error ? err.message : String(err)); }
+    finally { setRoutineBusy(null); }
+  }
+
+  async function runRoutineNow(routineId: string) {
+    setRoutineBusy(routineId);
+    setRoutineError("");
+    try {
+      await api.runBotRoutine(botId, routineId);
+      onChanged?.();
+    } catch (err) { setRoutineError(err instanceof Error ? err.message : String(err)); }
+    finally { setRoutineBusy(null); }
+  }
+
+  async function removeRoutine(routineId: string) {
+    setRoutineBusy(routineId);
+    setRoutineError("");
+    try {
+      await api.deleteBotRoutine(botId, routineId);
+      setRoutines((prev) => prev.filter((item) => item.id !== routineId));
+      onChanged?.();
+    } catch (err) { setRoutineError(err instanceof Error ? err.message : String(err)); }
+    finally { setRoutineBusy(null); }
+  }
+
+  const activeRoutineCount = routines.filter((r) => r.enabled).length;
 
   return (
     <div className="bot-inspector-content">
-      <p className="bot-watch-intro">Chorux checks a public page while it’s running and posts changes in this conversation.</p>
-      {watch === undefined && !loadError && <p className="bot-watch-intro" role="status">Loading watch…</p>}
-      <form className="bot-watch-form" onSubmit={(event) => { event.preventDefault(); void save(watch?.enabled ?? true); }}>
-        <label>Source URL<span className="bot-watch-field">
-          <Link2 size={14} aria-hidden="true" />
-          <input type="text" inputMode="url" value={url} placeholder="https://…"
-            disabled={busy} maxLength={2048} onChange={(event) => setDraft({ url: event.target.value, intervalMinutes })} />
-        </span></label>
-        <label>Check frequency<span className="bot-watch-field bot-watch-select">
-          <select value={intervalMinutes} disabled={busy}
-            onChange={(event) => setDraft({ url, intervalMinutes: Number(event.target.value) })}>
-            {INTERVALS.map(({ minutes, label }) => <option key={minutes} value={minutes}>{label}</option>)}
-          </select>
-          <ChevronDown size={14} aria-hidden="true" />
-        </span></label>
-        {changed && <button className="bot-button" type="submit" disabled={busy || !url.trim() || watch === undefined}>
-          {pending === "save" ? "Saving…" : watch ? "Save watch" : "Start watching"}
-        </button>}
-      </form>
-      {watch && (
-        <div className="bot-watch-status">
-          <strong role="status"><span className={watch.enabled ? "bot-presence done" : "bot-presence"} />{watch.enabled ? "Watching" : "Paused"}</strong>
-          <dl>
-            {watch.enabled && <><dt>Next check</dt><dd>{formatDateTime(watch.nextCheckAt)}</dd></>}
-            {watch.lastCheckedAt && <><dt>Last check</dt><dd>{formatDateTime(watch.lastCheckedAt)}</dd></>}
-            {watch.outcome && <><dt>Result</dt><dd>{OUTCOMES[watch.outcome]}</dd></>}
-          </dl>
-          {watch.error && <p className="bot-error">{watch.error}</p>}
-          <div className="bot-watch-actions">
-            <button className="bot-text-action" type="button" disabled={busy || changed}
-              onClick={() => void save(!watch.enabled)}>{watch.enabled ? <Pause size={13} /> : <Play size={13} />}{watch.enabled ? "Pause" : "Resume"}</button>
-            <button className="bot-text-action" type="button" disabled={busy || changed}
-              onClick={() => void act(() => api.checkBotWatch(botId))}><RefreshCw size={13} />{pending === "check" ? "Checking…" : "Check now"}</button>
-          </div>
+      <div className="bot-subtabs" role="tablist" aria-label="Proactive monitor modes">
+        <button type="button" role="tab" aria-selected={tab === "watch"} onClick={() => setTab("watch")}>
+          <BellRing size={13} />
+          <span>Page watch</span>
+          {watch?.enabled && <i className="bot-subtab-dot" aria-hidden="true" />}
+        </button>
+        <button type="button" role="tab" aria-selected={tab === "routines"} onClick={() => setTab("routines")}>
+          <Clock size={13} />
+          <span>Routines</span>
+          {activeRoutineCount > 0 && <em className="bot-subtab-count">{activeRoutineCount}</em>}
+        </button>
+      </div>
+
+      {tab === "watch" ? (
+        <>
+          <p className="bot-watch-intro">
+            Polls a public page for zero tokens until text changes, then wakes this bot to brief you proactively.
+          </p>
+          {watch === undefined && !loadError && <p className="bot-watch-intro" role="status">Loading watch…</p>}
+          <form className="bot-watch-form" onSubmit={(event) => { event.preventDefault(); void saveWatch(watch?.enabled ?? true); }}>
+            <label>Source URL<span className="bot-watch-field">
+              <Link2 size={14} aria-hidden="true" />
+              <input type="text" inputMode="url" value={url} placeholder="https://…"
+                disabled={busy} maxLength={2048} onChange={(event) => setDraft({ url: event.target.value, intervalMinutes, instruction, autoAnalyze })} />
+            </span></label>
+            <label>Check frequency<span className="bot-watch-field bot-watch-select">
+              <select value={intervalMinutes} disabled={busy}
+                onChange={(event) => setDraft({ url, intervalMinutes: Number(event.target.value), instruction, autoAnalyze })}>
+                {INTERVALS.map(({ minutes, label }) => <option key={minutes} value={minutes}>{label}</option>)}
+              </select>
+              <ChevronDown size={14} aria-hidden="true" />
+            </span></label>
+            <label>AI focus when changed <span className="bot-optional">Optional</span>
+              <textarea rows={2} maxLength={500} value={instruction} disabled={busy}
+                placeholder="e.g. Highlight pricing updates, changelog items, or breaking news and suggest next steps."
+                onChange={(event) => setDraft({ url, intervalMinutes, instruction: event.target.value, autoAnalyze })} />
+            </label>
+            <label className="bot-toggle-row">
+              <input type="checkbox" checked={autoAnalyze} disabled={busy}
+                onChange={(event) => setDraft({ url, intervalMinutes, instruction, autoAnalyze: event.target.checked })} />
+              <span>
+                <strong>AI analysis on change</strong>
+                <small>Wake the bot for a cited takeaway instead of posting raw diff only</small>
+              </span>
+            </label>
+            {changed && <button className="bot-button" type="submit" disabled={busy || !url.trim() || watch === undefined}>
+              {pending === "save" ? "Saving…" : watch ? "Save watch" : "Start watching"}
+            </button>}
+          </form>
+          {watch && (
+            <div className="bot-watch-status">
+              <strong role="status">
+                <span className={watch.enabled ? "bot-presence done pulse" : "bot-presence"} />
+                {watch.enabled ? "Watching" : "Paused"}
+              </strong>
+              <dl>
+                {watch.enabled && <><dt>Next check</dt><dd>{formatDateTime(watch.nextCheckAt)}</dd></>}
+                {watch.lastCheckedAt && <><dt>Last check</dt><dd>{formatDateTime(watch.lastCheckedAt)}</dd></>}
+                {watch.outcome && <><dt>Result</dt><dd>{OUTCOMES[watch.outcome]}</dd></>}
+              </dl>
+              {watch.error && <p className="bot-error">{watch.error}</p>}
+              <div className="bot-watch-actions">
+                <button className="bot-text-action" type="button" disabled={busy || changed}
+                  onClick={() => void saveWatch(!watch.enabled)}>{watch.enabled ? <Pause size={13} /> : <Play size={13} />}{watch.enabled ? "Pause" : "Resume"}</button>
+                <button className="bot-text-action" type="button" disabled={busy || changed}
+                  onClick={() => void actWatch(() => api.checkBotWatch(botId))}><RefreshCw size={13} />{pending === "check" ? "Checking…" : "Check now"}</button>
+              </div>
+            </div>
+          )}
+          {error && <p className="bot-error" role="alert">{error}</p>}
+        </>
+      ) : (
+        <div className="bot-routines">
+          <p className="bot-watch-intro">
+            Autonomous schedules pinned to this bot. Optional prechecks skip the model (0 tokens) until something changes.
+          </p>
+
+          {!creatingRoutine ? (
+            <div className="bot-routine-create-bar">
+              <button type="button" className="bot-button" onClick={() => setCreatingRoutine(true)}>
+                <Plus size={14} /> New routine
+              </button>
+              <div className="bot-routine-presets">
+                {ROUTINE_PRESETS.map((preset) => (
+                  <button key={preset.label} type="button" className="bot-preset-chip"
+                    onClick={() => {
+                      setRName(preset.name);
+                      setRPrompt(preset.prompt);
+                      setRKind(preset.scheduleKind);
+                      setRTime(preset.scheduleTime);
+                      setRPrecheck(preset.precheck);
+                      setCreatingRoutine(true);
+                    }}>
+                    <Sparkles size={11} /> {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <form className="bot-watch-form bot-routine-form" onSubmit={(event) => void submitRoutine(event)}>
+              <label>Routine name
+                <input value={rName} onChange={(e) => setRName(e.target.value)} placeholder="Daily AI & X release digest" maxLength={80} required />
+              </label>
+              <label>Prompt for {botId ? "this bot" : "bot"}
+                <textarea rows={3} value={rPrompt} onChange={(e) => setRPrompt(e.target.value)}
+                  placeholder="What should the bot check, draft, or report proactively?" maxLength={4000} required />
+              </label>
+              <div className="bot-routine-row-2">
+                <label>Schedule
+                  <span className="bot-watch-field bot-watch-select">
+                    <select value={rKind} onChange={(e) => setRKind(e.target.value as AutomationScheduleKind)}>
+                      {SCHEDULES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                    </select>
+                    <ChevronDown size={14} aria-hidden="true" />
+                  </span>
+                </label>
+                {rKind === "cron" ? (
+                  <label>Cron
+                    <input value={rCron} onChange={(e) => setRCron(e.target.value)} placeholder="0 9 * * *" />
+                  </label>
+                ) : rKind !== "hourly" ? (
+                  <label>Local time
+                    <input type="time" value={rTime} onChange={(e) => setRTime(e.target.value)} />
+                  </label>
+                ) : <span />}
+              </div>
+              <label>Zero-token shell precheck <span className="bot-optional">Optional</span>
+                <span className="bot-watch-field">
+                  <Terminal size={13} aria-hidden="true" />
+                  <input value={rPrecheck} onChange={(e) => setRPrecheck(e.target.value)}
+                    placeholder="Exit 0 to run LLM; non-zero skips silently" />
+                </span>
+              </label>
+              <div className="bot-profile-actions">
+                <button type="submit" className="bot-button" disabled={Boolean(routineBusy) || !rName.trim() || !rPrompt.trim()}>
+                  {routineBusy === "create" ? "Saving…" : "Save routine"}
+                </button>
+                <button type="button" className="bot-text-action" onClick={() => setCreatingRoutine(false)}>Cancel</button>
+              </div>
+            </form>
+          )}
+
+          {routineError && <p className="bot-error" role="alert">{routineError}</p>}
+
+          {routinesLoading ? (
+            <p className="bot-panel-empty">Loading routines…</p>
+          ) : routines.length ? (
+            <ul className="bot-routine-list">
+              {routines.map((routine) => (
+                <li key={routine.id} className="bot-routine-card">
+                  <div className="bot-routine-head">
+                    <span className={classNamesDot(routine.enabled, routine.lastOutcome)} />
+                    <strong>{routine.name}</strong>
+                    <small>{routine.scheduleKind === "cron" ? routine.cron : routine.scheduleKind === "hourly" ? "Hourly" : `${routine.scheduleKind} · ${routine.scheduleTime}`}</small>
+                  </div>
+                  <p className="bot-routine-prompt">{routine.prompt}</p>
+                  <div className="bot-routine-meta">
+                    {routine.precheck && <span className="bot-tag">0-token precheck</span>}
+                    {routine.lastOutcome && <span className={`bot-tag outcome-${routine.lastOutcome}`}>{routine.lastOutcome}</span>}
+                    {routine.lastRunAt > 0 && <time>{formatDateTime(routine.lastRunAt)}</time>}
+                  </div>
+                  {routine.lastError && <p className="bot-error">{routine.lastError}</p>}
+                  <div className="bot-watch-actions">
+                    <button type="button" className="bot-text-action" disabled={Boolean(routineBusy)} onClick={() => void toggleRoutine(routine)}>
+                      {routine.enabled ? <Pause size={12} /> : <Play size={12} />}
+                      {routine.enabled ? "Pause" : "Resume"}
+                    </button>
+                    <button type="button" className="bot-text-action" disabled={Boolean(routineBusy)} onClick={() => void runRoutineNow(routine.id)}>
+                      <RefreshCw size={12} /> Run now
+                    </button>
+                    <button type="button" className="bot-danger" disabled={Boolean(routineBusy)} onClick={() => void removeRoutine(routine.id)}>
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : !creatingRoutine && (
+            <p className="bot-panel-empty">No scheduled routines yet. Add a morning brief or silent monitor above.</p>
+          )}
         </div>
       )}
-      {error && <p className="bot-error" role="alert">{error}</p>}
       {loadError && <p className="bot-error" role="alert">{loadError}</p>}
     </div>
   );
+}
+
+function classNamesDot(enabled: boolean, outcome: string | null) {
+  if (!enabled) return "bot-presence";
+  if (outcome === "failed") return "bot-presence attention";
+  if (outcome === "running") return "bot-presence working";
+  return "bot-presence done";
 }

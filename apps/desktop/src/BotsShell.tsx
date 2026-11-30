@@ -1,21 +1,45 @@
 import { availableBotAppearance, botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
-  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert,
-  Clock3, LoaderCircle, PanelLeft, Plus, Radar, ScanSearch, Settings2, Square, X,
+  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, CalendarClock,
+  Check, ChevronDown, CircleAlert, Clock3, Compass, Copy, Cpu, Crown, FolderOpen, Globe,
+  Link2, LoaderCircle, Lock, PanelLeft, Plus, Radar, RotateCcw, Settings2, ShieldCheck,
+  SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, eventSource } from "./api";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { Markdown } from "./Markdown";
-import type { BotProfile, ChatMessage, NewBotProfile, Session, SessionDetail, SwarmWorker } from "./types";
-import { classNames, timeAgo } from "./util";
+import type {
+  Automation, BotCapability, BotProfile, BotWatch, ChatMessage, Config, Effort,
+  ModelConnection, NewBotProfile, Part, Session, SessionDetail, Suggestion, SwarmWorker,
+} from "./types";
+import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
+import { chooseWorkspaceFolder } from "./workspace-folder";
+
+export type BotRunMode = "auto" | "research" | "agent";
+type InspectorTab = "activity" | "routines" | "profile";
+
+export interface BotPatchPayload {
+  name?: string;
+  role?: string;
+  model?: string | null;
+  providerId?: string | null;
+  effort?: Effort | null;
+  cwd?: string | null;
+  capabilities?: BotCapability[];
+  isolated?: boolean;
+  isChief?: boolean;
+  notes?: string | null;
+  sessionId?: string | null;
+}
 
 interface RosterProps {
   bots: BotProfile[] | null;
   activeId?: string;
   sessions: Session[];
   loadError?: string;
+  defaultModel?: string;
   onSelect: (id: string) => void;
   onCreate: () => void;
   onRetry: () => void;
@@ -25,17 +49,149 @@ interface RosterProps {
 interface Props {
   bot?: BotProfile;
   bots: BotProfile[];
+  config?: Config | null;
   session?: Session;
   compactRoster?: React.ReactNode;
   creating: boolean;
   onCreate: (profile: NewBotProfile) => Promise<void>;
   onCloseCreate: () => void;
   onSave: (id: string, notes: string) => Promise<void>;
+  onPatch?: (id: string, patch: BotPatchPayload) => Promise<BotProfile | void>;
   onRemove: (id: string) => Promise<void>;
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
+  onOpenSettings?: () => void;
   onRunResult: (botId: string, sessionId: string) => void;
 }
+
+interface RoleTemplate {
+  role: string;
+  label: string;
+  tagline: string;
+  description: string;
+  notes: string;
+  capabilities: BotCapability[];
+  effort: Effort;
+  isChief?: boolean;
+  appearance: BotAppearance;
+  starters: Array<{ title: string; prompt: string; kind?: "routine" }>;
+}
+
+const TEMPLATES: RoleTemplate[] = [
+  {
+    role: "chief",
+    label: "Chief",
+    tagline: "Team orchestrator",
+    description: "Delegates tasks to @teammates, steers multi-step workspace work, and merges findings.",
+    notes: "Coordinate specialist bots via @mentions when tasks benefit from parallel verification or execution. Lead with executive takeaways, explicit risks, and actionable next options.",
+    capabilities: ["web", "browser", "files", "terminal", "delegate"],
+    effort: "high",
+    isChief: true,
+    appearance: { hue: 264, shape: "diamond", gaze: "focused" },
+    starters: [
+      { title: "Run cross-bot briefing", prompt: "Audit our highest-priority topic today, pull any helpful perspective from teammates with @mentions, and synthesize a decision brief." },
+      { title: "Inspect local workspace", prompt: "Inspect the workspace status, recent changes, and open TODOs, then recommend the next 3 concrete improvements." },
+      { title: "Monitor competitor launch", prompt: "Track competitor pricing and changelog updates weekly and brief only when meaningful product shifts happen.", kind: "routine" },
+      { title: "Research + verify claim", prompt: "Investigate this topic in depth, cross-check disputed numbers across primary sources, and flag weak claims." },
+    ],
+  },
+  {
+    role: "research",
+    label: "Research",
+    tagline: "Deep web & citations",
+    description: "Searches live sources, opens pages, compares primary evidence, and delivers cited briefs.",
+    notes: "Synthesize live sources cleanly with inline citations, concrete dates, exact numbers, and competing viewpoints.",
+    capabilities: ["web", "browser"],
+    effort: "auto",
+    appearance: { hue: 214, shape: "round", gaze: "calm" },
+    starters: [
+      { title: "Compare tools side-by-side", prompt: "Compare the top 4 options in this category across architecture, pricing, limits, and real user trade-offs." },
+      { title: "Digest latest docs", prompt: "Summarize recent release notes and breaking changes from the official documentation." },
+      { title: "Build reading watchlist", prompt: "Check key ecosystem updates every weekday morning at 09:00 and post a crisp summary only if something changed.", kind: "routine" },
+      { title: "Market landscape scan", prompt: "Map emerging open-source alternatives gaining traction right now, with GitHub stars, licenses, and core differentiators." },
+    ],
+  },
+  {
+    role: "fact-check",
+    label: "Fact check",
+    tagline: "Primary-source audit",
+    description: "Pressure-tests claims, verifies numbers and timestamps, and spots stale or biased sources.",
+    notes: "Challenge assumptions ruthlessly. Trace every statistic and quote to its primary origin and separate verified facts from rumor.",
+    capabilities: ["web", "browser"],
+    effort: "high",
+    appearance: { hue: 158, shape: "square", gaze: "focused" },
+    starters: [
+      { title: "Audit a product claim", prompt: "Check every benchmark, limitation, and fine-print caveat behind this announcement against independent sources." },
+      { title: "Verify timeline & dates", prompt: "Reconstruct the exact chronology of events using primary announcements, commits, and official changelogs." },
+      { title: "Find counter-evidence", prompt: "Collect strongest technical criticisms, known outages, and failure modes reported by real users." },
+      { title: "Pricing & quota check", prompt: "Verify current pricing tiers, rate limits, and quota rules directly from official docs." },
+    ],
+  },
+  {
+    role: "ops",
+    label: "Workspace Ops",
+    tagline: "Files, builds & shell",
+    description: "Reads, edits, writes, tests, and executes commands inside an assigned project folder.",
+    notes: "Work directly inside the assigned workspace directory. Read existing patterns first, run targeted checks after edits, and keep reports concise with exact paths and outcomes.",
+    capabilities: ["files", "terminal", "web"],
+    effort: "high",
+    appearance: { hue: 34, shape: "triangle", gaze: "bright" },
+    starters: [
+      { title: "Audit codebase health", prompt: "Inspect the assigned workspace structure, run health/test checks, and summarize failing areas or tech debt." },
+      { title: "Pre-merge review", prompt: "Inspect git status and diff in this repository, identify edge cases or missing tests, and verify typecheck." },
+      { title: "Silent CI / log watch", prompt: "Run a zero-token shell precheck hourly and alert in this room only if tests or disk/build health regress.", kind: "routine" },
+      { title: "Scaffold or refactor module", prompt: "Propose a minimal clean plan to update the target module, wait for confirmation on big changes, then implement and test." },
+    ],
+  },
+  {
+    role: "monitor",
+    label: "Monitor",
+    tagline: "Zero-token sentinel",
+    description: "Watches live URLs, releases, docs, or metrics quietly and triggers LLM analysis only on delta.",
+    notes: "Stay signal-focused. Summarize only what actually changed compared to baseline, why it matters, and what action (if any) is recommended.",
+    capabilities: ["web", "browser"],
+    effort: "standard",
+    appearance: { hue: 188, shape: "round", gaze: "side" },
+    starters: [
+      { title: "Watch a docs / status page", prompt: "https://docs.chorux.dev — monitor this page and brief me whenever new releases or breaking changes appear.", kind: "routine" },
+      { title: "Daily morning brief", prompt: "Summarize major AI & developer tool announcements from the past 24 hours in 5 high-signal bullets.", kind: "routine" },
+      { title: "Track pricing or quota changes", prompt: "Watch the target pricing page and report exact tier or rate-limit deltas immediately when text changes.", kind: "routine" },
+      { title: "One-off baseline scan", prompt: "Fetch and capture a clean structured baseline summary of the page or service I want to track." },
+    ],
+  },
+  {
+    role: "custom",
+    label: "Blank bot",
+    tagline: "Custom setup",
+    description: "Start clean with custom instructions, dedicated model choice, workspace binding, and privacy.",
+    notes: "",
+    capabilities: ["web", "browser", "files"],
+    effort: "auto",
+    appearance: { hue: 332, shape: "diamond", gaze: "calm" },
+    starters: [
+      { title: "Define operating persona", prompt: "Help me refine your permanent memory notes, goals, and preferred report format." },
+      { title: "Set proactive routine", prompt: "Set up a recurring morning check or web page monitor for my workflow.", kind: "routine" },
+      { title: "Analyze attached goal", prompt: "Break down this objective into concrete steps, unknowns, and quick wins." },
+      { title: "Delegate or collaborate", prompt: "Show me which teammates you can collaborate with via @mentions." },
+    ],
+  },
+];
+
+const CAPABILITY_META: Array<{
+  id: BotCapability;
+  label: string;
+  short: string;
+  description: string;
+  icon: typeof Globe;
+}> = [
+  { id: "web", label: "Web search", short: "Web", description: "Live search & HTTP page extraction", icon: Globe },
+  { id: "browser", label: "Built-in browser", short: "Browser", description: "Interactive rendering, JS sites & login sessions", icon: Compass },
+  { id: "files", label: "Workspace files", short: "Files", description: "Read, search, edit & write inside bot folder", icon: FolderOpen },
+  { id: "terminal", label: "Terminal", short: "Shell", description: "Execute shell scripts, tests & builds in folder", icon: Terminal },
+  { id: "delegate", label: "Delegate @team", short: "Team", description: "Hand off sub-tasks to other non-isolated bots", icon: Users },
+];
+
+const EFFORT_ORDER: Effort[] = ["auto", "standard", "high", "xhigh", "ultracode"];
 
 const SHAPES: Record<BotAppearance["shape"], string> = {
   round: "M48 6a42 42 0 1 1 0 84a42 42 0 1 1 0-84Z",
@@ -51,8 +207,136 @@ const FACES = {
   focused: { eyes: "M37 40l4 6m18-6-4 6", smile: "M46 58h4", y: 0 },
 };
 
+function templateForRole(role?: string): RoleTemplate {
+  return TEMPLATES.find((entry) => entry.role === role) ?? TEMPLATES[TEMPLATES.length - 1];
+}
+
+function defaultCapsForRole(role?: string): BotCapability[] {
+  return [...templateForRole(role).capabilities];
+}
+
 function portraitColor(appearance: BotAppearance): CSSProperties {
-  return { "--bot-portrait": `hsl(${appearance.hue} 70% 68%)` } as CSSProperties;
+  return { "--bot-portrait": `hsl(${appearance.hue.toFixed(1)} 74% 66%)` } as CSSProperties;
+}
+
+function openExternalLink(url: string) {
+  if (isTauri()) {
+    void invoke("open_external", { url }).catch(() => window.open(url, "_blank", "noopener"));
+    return;
+  }
+  window.open(url, "_blank", "noopener");
+}
+
+function messageText(message: ChatMessage): string {
+  return message.parts
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function messageTools(message: ChatMessage): Array<{ id: string; name: string; input: unknown; isError?: boolean }> {
+  const resultErrors = new Map<string, boolean>();
+  const tools: Array<{ id: string; name: string; input: unknown; isError?: boolean }> = [];
+  for (const part of message.parts) {
+    if (part.type === "tool_result") resultErrors.set(part.id, Boolean(part.isError));
+  }
+  for (const part of message.parts) {
+    if (part.type === "tool_call") {
+      tools.push({ id: part.id, name: part.name, input: part.input, isError: resultErrors.get(part.id) });
+    }
+  }
+  return tools;
+}
+
+function detectProviderFailure(text: string): string | null {
+  if (!text) return null;
+  if (/^\*\*Provider error\*\*|usage limit reached|HTTP 429|Rate limit|Incomplete research|Orchestrator error/i.test(text)) {
+    const line = text.split("\n").find((entry) => entry.trim()) ?? text;
+    return line.replace(/\*\*/g, "").trim();
+  }
+  return null;
+}
+
+function shortModelName(model?: string, connections?: ModelConnection[]): string {
+  if (!model) return "Default model";
+  for (const conn of connections ?? []) {
+    const found = conn.catalog?.find((entry) => entry.id === model);
+    if (found?.label) return found.label;
+  }
+  return model.length > 28 ? `${model.slice(0, 26)}…` : model;
+}
+
+function buildConnectionGroups(config?: Config | null): Array<{ id: string; label: string; models: Array<{ id: string; label: string }> }> {
+  if (!config) return [];
+  if (config.connections?.length) {
+    return config.connections.map((conn) => {
+      const seen = new Set<string>();
+      const models: Array<{ id: string; label: string }> = [];
+      for (const item of conn.catalog ?? []) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          models.push({ id: item.id, label: item.label || item.id });
+        }
+      }
+      for (const id of [conn.model, ...(conn.models ?? [])]) {
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          models.push({ id, label: id });
+        }
+      }
+      return { id: conn.id, label: conn.label, models };
+    });
+  }
+  const list = Array.from(new Set([config.model, ...(config.models ?? [])].filter(Boolean)));
+  return [{
+    id: config.defaultProviderId ?? "default",
+    label: config.providerLabel || config.provider || "Provider",
+    models: list.map((id) => ({ id, label: id })),
+  }];
+}
+
+function resolveActiveBinding(
+  config: Config | null | undefined,
+  providerId?: string | null,
+  model?: string | null,
+): { providerLabel: string; modelId: string; modelLabel: string; isOverride: boolean } {
+  const connections = config?.connections ?? [];
+  const conn = (providerId ? connections.find((c) => c.id === providerId) : undefined)
+    ?? (config?.defaultProviderId ? connections.find((c) => c.id === config.defaultProviderId) : undefined)
+    ?? connections[0];
+  const effectiveModel = model || conn?.model || config?.model || "Not configured";
+  return {
+    providerLabel: conn?.label || config?.providerLabel || config?.provider || "Default",
+    modelId: effectiveModel,
+    modelLabel: shortModelName(effectiveModel, connections),
+    isOverride: Boolean(model || providerId),
+  };
+}
+
+const PHASE_LABELS: Record<string, string> = {
+  preparing: "Preparing context",
+  provider: "Connecting to model",
+  thinking: "Thinking",
+  responding: "Writing response",
+  retrying: "Retrying provider",
+  tools: "Running tools",
+  checkpoint: "Saving checkpoint",
+};
+
+function workerIcon(state: SwarmWorker["state"]) {
+  if (state === "running" || state === "queued") return <LoaderCircle size={12} className="spin" />;
+  if (state === "done") return <Check size={12} />;
+  return <CircleAlert size={12} />;
+}
+
+function formatMentionParts(text: string): React.ReactNode {
+  const chunks = text.split(/(@[A-Za-z0-9_.-]+)/g);
+  if (chunks.length === 1) return text;
+  return chunks.map((chunk, idx) =>
+    chunk.startsWith("@") && chunk.length > 1
+      ? <span key={idx} className="bot-mention-token">{chunk}</span>
+      : <span key={idx}>{chunk}</span>,
+  );
 }
 
 function BotFace({ appearance, working = false, size = 36 }: { appearance: BotAppearance; working?: boolean; size?: number }) {
@@ -65,542 +349,1639 @@ function BotFace({ appearance, working = false, size = 36 }: { appearance: BotAp
       width={size} height={size} aria-hidden="true" data-shape={shape} data-gaze={gaze} data-hue={hue.toFixed(2)}>
       <defs>
         <radialGradient id={gradient} cx=".32" cy=".19" r=".86">
-          <stop stopColor={`hsl(${hue} 80% 87%)`} />
-          <stop offset=".53" stopColor={`hsl(${hue} 66% 66%)`} />
-          <stop offset="1" stopColor={`hsl(${hue} 51% 45%)`} />
+          <stop stopColor={`hsl(${hue} 82% 88%)`} />
+          <stop offset=".53" stopColor={`hsl(${hue} 68% 66%)`} />
+          <stop offset="1" stopColor={`hsl(${hue} 52% 45%)`} />
         </radialGradient>
         <linearGradient id={shine} x2=".7" y2="1">
-          <stop stopColor="#fff" stopOpacity=".58" />
+          <stop stopColor="#fff" stopOpacity=".6" />
           <stop offset=".6" stopColor="#fff" stopOpacity=".06" />
-          <stop offset="1" stopColor="#fff" stopOpacity=".22" />
+          <stop offset="1" stopColor="#fff" stopOpacity=".24" />
         </linearGradient>
       </defs>
       <path d={SHAPES[shape]} fill={`url(#${gradient})`} stroke={`url(#${shine})`} strokeWidth="1.7" />
-      <g transform={`translate(0 ${face.y})`} fill="none" stroke="#202537" strokeLinecap="round">
+      <g transform={`translate(0 ${face.y})`} fill="none" stroke="#181c2c" strokeLinecap="round">
         <path className="bot-orb-eyes" d={face.eyes} strokeWidth="7" />
-        <path d={face.smile} strokeWidth="2" />
+        <path d={face.smile} strokeWidth="4.6" />
       </g>
     </svg>
   );
 }
 
-function presence(session?: Session, detail?: SessionDetail | null) {
-  if (session?.status === "attention") return { label: "Needs input", tone: "attention" };
-  if (detail?.running || session?.status === "working") return { label: "Working", tone: "working" };
-  if (session?.unread && session.meta.lastStatus === "watch_update") return { label: "Watch update", tone: "done" };
-  if (detail?.swarm?.state === "cancelled" || detail?.swarm?.error === "Aborted by user")
-    return { label: "Stopped", tone: "idle" };
-  if (detail?.swarm?.state === "failed" || session?.meta.lastStatus === "error")
-    return { label: "Run failed", tone: "attention" };
-  if (session?.status === "done") return { label: "Result ready", tone: "done" };
-  return { label: "Ready", tone: "idle" };
-}
+function BotModelPicker({
+  config,
+  providerId,
+  model,
+  effort = "auto",
+  onSelectModel,
+  onSelectEffort,
+  onResetDefault,
+  onOpenSettings,
+  align = "bottom",
+  compact = false,
+  openSignal = 0,
+}: {
+  config?: Config | null;
+  providerId?: string | null;
+  model?: string | null;
+  effort?: Effort | null;
+  onSelectModel: (providerId: string | undefined, model: string) => void;
+  onSelectEffort?: (effort: Effort) => void;
+  onResetDefault?: () => void;
+  onOpenSettings?: () => void;
+  align?: "top" | "bottom";
+  compact?: boolean;
+  openSignal?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
 
-export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCreate, onRetry, compact }: RosterProps) {
+  useEffect(() => {
+    if (openSignal > 0) setOpen(true);
+  }, [openSignal]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const groups = useMemo(() => buildConnectionGroups(config), [config]);
+  const totalModels = groups.reduce((sum, g) => sum + g.models.length, 0);
+  const binding = resolveActiveBinding(config, providerId, model);
+  const activeEffort = effort ?? "auto";
+  const effortLabel = EFFORT_INFO[activeEffort]?.short ?? activeEffort;
+
+  const filteredGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return groups;
+    return groups
+      .map((group) => ({
+        ...group,
+        models: group.models.filter(
+          (entry) => entry.id.toLowerCase().includes(q)
+            || entry.label.toLowerCase().includes(q)
+            || group.label.toLowerCase().includes(q),
+        ),
+      }))
+      .filter((group) => group.models.length > 0);
+  }, [groups, query]);
+
   return (
-    <nav className={classNames("bot-roster", compact && "compact")} aria-label="Bots">
-      {!compact && (
-        <div className="bot-roster-head">
-          <h2>Your bots</h2>
-          <button type="button" aria-label="New bot" title="New bot" onClick={onCreate}><Plus size={15} /></button>
+    <div className="bot-model-picker" ref={rootRef}>
+      <button
+        type="button"
+        className={classNames("bot-model-pill", compact && "compact", open && "open", binding.isOverride && "custom")}
+        onClick={() => setOpen((was) => !was)}
+        aria-expanded={open}
+        title={`${binding.providerLabel} · ${binding.modelId} (${EFFORT_INFO[activeEffort]?.label ?? activeEffort})`}
+      >
+        <Cpu size={compact ? 12 : 13} />
+        <span className="bot-model-pill-provider">{binding.providerLabel}</span>
+        <span className="bot-model-pill-sep">·</span>
+        <span className="bot-model-pill-name">{binding.modelLabel}</span>
+        {!compact && <span className="bot-model-pill-effort">{effortLabel}</span>}
+        <ChevronDown size={12} className="bot-model-pill-caret" />
+      </button>
+
+      {open && (
+        <div className={classNames("bot-model-popover", align === "top" ? "up" : "down")} role="dialog" aria-label="Choose model and effort">
+          <div className="bot-model-pop-head">
+            <span>Model & Reasoning</span>
+            {binding.isOverride && onResetDefault && (
+              <button
+                type="button"
+                className="bot-text-action"
+                onClick={() => { onResetDefault(); setOpen(false); }}
+              >
+                Use workspace default
+              </button>
+            )}
+          </div>
+
+          {onSelectEffort && (
+            <div className="bot-effort-strip" role="group" aria-label="Reasoning effort">
+              {EFFORT_ORDER.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  className={classNames("bot-effort-btn", activeEffort === item && "active")}
+                  onClick={() => onSelectEffort(item)}
+                  title={EFFORT_INFO[item].description}
+                >
+                  {EFFORT_INFO[item].short}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {totalModels > 6 && (
+            <input
+              type="search"
+              className="bot-model-search"
+              placeholder="Filter models or providers..."
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              autoFocus
+            />
+          )}
+
+          <div className="bot-model-list">
+            {filteredGroups.length === 0 ? (
+              <p className="bot-panel-empty">No models match “{query}”.</p>
+            ) : (
+              filteredGroups.map((group) => (
+                <div key={group.id} className="bot-model-group">
+                  <div className="bot-model-group-label">{group.label}</div>
+                  {group.models.map((entry) => {
+                    const selected = entry.id === binding.modelId
+                      && (!providerId || group.id === providerId || groups.length === 1);
+                    return (
+                      <button
+                        key={`${group.id}:${entry.id}`}
+                        type="button"
+                        className={classNames("bot-model-option", selected && "selected")}
+                        onClick={() => {
+                          onSelectModel(group.id === "default" ? undefined : group.id, entry.id);
+                          setOpen(false);
+                        }}
+                      >
+                        <span className="bot-model-option-main">
+                          <strong>{entry.label}</strong>
+                          {entry.label !== entry.id && <small>{entry.id}</small>}
+                        </span>
+                        {selected && <Check size={13} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+
+          {onOpenSettings && (
+            <div className="bot-model-pop-foot">
+              <button
+                type="button"
+                className="bot-text-action"
+                onClick={() => { setOpen(false); onOpenSettings(); }}
+              >
+                <Settings2 size={12} /> Configure providers & API keys
+              </button>
+            </div>
+          )}
         </div>
       )}
-      {loadError ? (
-        <button type="button" className="bot-text-action" onClick={onRetry}>Retry loading bots</button>
-      ) : !bots ? (
-        <p className="bot-roster-empty" role="status">Loading bots…</p>
-      ) : bots.length ? (
-        <ul className="bot-roster-list">
-          {bots.map((bot) => {
-            const session = sessions.find((item) => item.id === bot.sessionId)
-              ?? sessions.find((item) => item.meta.kind === "bot" && item.meta.botId === bot.id);
-            const status = presence(session);
-            const appearance = botAppearance(bot);
-            return (
-              <li key={bot.id}>
-                <button type="button" className="bot-roster-row" style={portraitColor(appearance)}
-                  aria-current={bot.id === activeId ? "true" : undefined} onClick={() => onSelect(bot.id)}>
-                  <BotFace appearance={appearance} size={32} working={status.tone === "working"} />
-                  <span className="bot-roster-name">
-                    <strong>{bot.name}</strong>
-                    <small>{status.label === "Ready" && bot.role.toLowerCase() !== bot.name.toLowerCase() ? botRoleLabel(bot.role) : status.label}</small>
-                  </span>
-                  <span className={classNames("bot-presence", status.tone)} title={status.label} />
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      ) : <p className="bot-roster-empty">No bots yet.</p>}
-      {compact && <button className="bot-icon" type="button" aria-label="New bot" title="New bot" onClick={onCreate}><Plus size={16} /></button>}
-    </nav>
+    </div>
   );
 }
 
-const STARTERS = [
-  { label: "Summarize an article", prompt: "Summarize the main points in this article: ", Icon: BookOpen },
-  { label: "Check a claim", prompt: "Find primary sources that support or refute this claim: ", Icon: ScanSearch },
-];
-
-const WORKER_LABELS: Record<string, string> = {
-  "source-reader": "Read the source",
-  "research-planner": "Frame the question",
-  corroborator: "Check other sources",
-  "public-researcher": "Find public sources",
-  "brief-writer": "Write the brief",
-};
-
-const WORKER_STATUS = {
-  queued: { label: "Queued", Icon: Clock3 },
-  running: { label: "Working", Icon: LoaderCircle },
-  done: { label: "Done", Icon: Check },
-  failed: { label: "Failed", Icon: CircleAlert },
-  cancelled: { label: "Stopped", Icon: Square },
-};
-
-function WorkerRow({ worker, onOpen }: { worker: SwarmWorker; onOpen: (id: string) => void }) {
-  const { label, Icon } = WORKER_STATUS[worker.state];
-  const sessionId = worker.sessionId;
-  const name = WORKER_LABELS[worker.role] ?? worker.label;
-  const content = <>
-    <span className={classNames("bot-worker-icon", worker.state)}><Icon size={15} /></span>
-    <span className="bot-worker-label">
-      <strong>{name}</strong>
-      <small>{worker.error || worker.progress || label}</small>
-    </span>
-    {sessionId && <ArrowRight size={13} />}
-  </>;
-  return <li>{sessionId ? (
-    <button type="button" className="bot-worker" onClick={() => onOpen(sessionId)} aria-label={`Open ${name} · ${label}`}>
-      {content}
-    </button>
-  ) : <div className="bot-worker">{content}</div>}</li>;
-}
-
-function conversationText(message: ChatMessage) {
-  return message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n\n").trim();
-}
-
-const BOT_TEMPLATES = [
-  {
-    id: "web-research", name: "Scout", title: "Research", description: "Trace a topic back to the best sources.",
-    appearance: { hue: 177, shape: "round", gaze: "calm" },
-    notes: "Find reliable primary sources, explain what each source supports, and flag what remains unknown.",
-  },
-  {
-    id: "fact-check", name: "Verify", title: "Fact check", description: "Check claims one by one against the evidence.",
-    appearance: { hue: 37, shape: "square", gaze: "focused" },
-    notes: "Break the prompt into checkable claims. For each, give a verdict, cite the strongest evidence and explain any uncertainty.",
-  },
-  {
-    id: "briefing", name: "Brief", title: "Briefing", description: "Turn the findings into a short, readable brief.",
-    appearance: { hue: 278, shape: "triangle", gaze: "bright" },
-    notes: "Start with the answer for a busy reader. Follow with the key findings and their sources. Keep background and uncertainty short and explicit.",
-  },
-  {
-    id: "custom", name: "", title: "Blank bot", description: "Give your bot a name and your own instructions.",
-    appearance: { hue: 344, shape: "diamond", gaze: "side" },
-    notes: "",
-  },
-] as const satisfies readonly {
-  id: string; name: string; title: string; description: string; appearance: BotAppearance; notes: string;
-}[];
-
-function botRoleLabel(role: string) {
-  if (role === "custom") return "Custom";
-  return BOT_TEMPLATES.find((template) => template.id === role)?.title ?? role;
-}
-
-function CreateBot({ bots, onCreate, onClose }: { bots: BotProfile[]; onCreate: Props["onCreate"]; onClose: () => void }) {
-  const [template, setTemplate] = useState<(typeof BOT_TEMPLATES)[number]>(BOT_TEMPLATES[0]);
-  const [name, setName] = useState("");
-  const [notes, setNotes] = useState<string>(template.notes);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const usedAppearances = bots.map(botAppearance);
-  const appearance = availableBotAppearance(template.appearance, usedAppearances);
-  const resultName = name.trim() || template.name;
-
-  async function submit() {
-    if (busy || !resultName) return;
-    setBusy(true);
-    setError("");
-    try { await onCreate({ name: resultName, role: template.id, notes: notes.trim(), appearance }); }
-    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-    finally { setBusy(false); }
+export function BotsRoster({ bots, activeId, sessions, loadError, defaultModel, onSelect, onCreate, onRetry, compact = false }: RosterProps) {
+  const statusByBot = new Map<string, Session["status"]>();
+  const sessionByBot = new Map<string, Session>();
+  for (const session of sessions) {
+    if (session.meta.kind === "bot" && typeof session.meta.botId === "string") {
+      statusByBot.set(session.meta.botId, session.status);
+      sessionByBot.set(session.meta.botId, session);
+    }
   }
+
   return (
-    <div className="bot-create-page" onKeyDown={(event) => {
-      if (event.key === "Escape" && !busy) onClose();
-    }}>
-      <header className="bot-create-bar">
-        <button type="button" className="bot-head-action" disabled={busy} onClick={onClose}><ArrowLeft size={15} /> Bots</button>
-      </header>
-      <form className="bot-create" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-        <header>
-          <h1>Create a bot</h1>
-        </header>
-        <div className="bot-create-body">
-          <section className="bot-create-templates" aria-label="Bot templates">
-            <h2>Templates</h2>
-            <div className="bot-template-grid">
-              {BOT_TEMPLATES.map((option) => {
-                const avatar = option.id === template.id ? appearance : availableBotAppearance(option.appearance, usedAppearances);
-                return (
-                  <button className="bot-template" key={option.id} type="button" aria-pressed={option.id === template.id}
-                    style={portraitColor(avatar)} onClick={() => {
-                      if (option.id === template.id) return;
-                      setTemplate(option);
-                      setNotes(option.notes);
-                    }}>
-                    <BotFace appearance={avatar} size={45} />
-                    <span><strong>{option.title}</strong><small>{option.description}</small></span>
-                    <span className="bot-template-check" aria-hidden="true">{option.id === template.id && <Check size={13} />}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-          <section className="bot-create-fields" aria-label="Bot details" style={portraitColor(appearance)}>
-            <header className="bot-create-preview">
-              <BotFace appearance={appearance} size={48} />
-              <div><h2>{resultName || "Your bot"}</h2><p>{template.title}</p></div>
-            </header>
-            <label>Name<input value={name} placeholder={template.name || "Give your bot a name"} maxLength={60}
-              onChange={(event) => setName(event.target.value)} /></label>
-            <label>Instructions <span className="bot-optional">Optional</span>
-              <textarea rows={4} value={notes} maxLength={2000} placeholder="How should this bot approach its work?"
-                onChange={(event) => setNotes(event.target.value)} />
-            </label>
-            {error && <p className="bot-error" role="alert">{error}</p>}
-            <button className="bot-button" disabled={busy || !resultName} type="submit">
-              {busy ? "Creating…" : "Create bot"}<ArrowRight size={15} />
+    <div className={classNames("bot-roster", compact && "compact")}>
+      {!compact && (
+        <div className="bot-roster-head">
+          <div className="bot-roster-title">
+            <span>Bots</span>
+            {bots && <em className="bot-roster-count">{bots.length}</em>}
+          </div>
+          <button className="bot-new-btn" onClick={onCreate} aria-label="New bot" title="Create bot">
+            <Plus size={14} />
+          </button>
+        </div>
+      )}
+      {bots === null && loadError ? (
+        <div className="bot-roster-empty">
+          <p>{loadError}</p>
+          <button className="bot-retry" onClick={onRetry}>Retry</button>
+        </div>
+      ) : bots === null ? (
+        <div className="bot-roster-empty" role="status">Loading bots…</div>
+      ) : (
+        <div className="bot-roster-list" role="list">
+          {bots.map((bot) => {
+            const appearance = botAppearance(bot);
+            const session = sessionByBot.get(bot.id);
+            const status = statusByBot.get(bot.id);
+            const unread = Boolean(session?.unread);
+            const active = bot.id === activeId;
+            const dotClass = status === "working"
+              ? "working"
+              : unread
+                ? "unread"
+                : status === "done"
+                  ? "done"
+                  : "";
+            const shownModel = bot.model ? shortModelName(bot.model) : defaultModel ? shortModelName(defaultModel) : undefined;
+            return (
+              <button
+                key={bot.id}
+                role="listitem"
+                aria-label={`Open ${bot.name}`}
+                aria-current={active ? "true" : undefined}
+                className={classNames("bot-card", active && "active")}
+                style={portraitColor(appearance)}
+                onClick={() => onSelect(bot.id)}
+              >
+                <span className="bot-card-orb-wrap">
+                  <BotFace appearance={appearance} working={status === "working"} size={compact ? 26 : 34} />
+                  {dotClass && <span className={classNames("bot-card-dot", dotClass)} aria-hidden="true" />}
+                </span>
+                <span className="bot-card-body">
+                  <span className="bot-card-top">
+                    <strong>{bot.name}</strong>
+                    {bot.isChief && <Crown size={11} className="bot-badge-icon chief" aria-label="Chief" />}
+                    {bot.isolated && <Lock size={11} className="bot-badge-icon private" aria-label="Private" />}
+                  </span>
+                  {!compact && (
+                    <span className="bot-card-meta">
+                      <span className="bot-card-role">{templateForRole(bot.role).label}</span>
+                      {shownModel && <span className="bot-card-model">{shownModel}</span>}
+                    </span>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+          {compact && (
+            <button className="bot-card add-compact" onClick={onCreate} aria-label="New bot">
+              <Plus size={14} /><span>New bot</span>
             </button>
-          </section>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CreateBot({
+  bots,
+  config,
+  onCreate,
+  onCancel,
+  onOpenSettings,
+  canCancel,
+}: {
+  bots: BotProfile[];
+  config?: Config | null;
+  onCreate: (profile: NewBotProfile) => Promise<void>;
+  onCancel: () => void;
+  onOpenSettings?: () => void;
+  canCancel: boolean;
+}) {
+  const [template, setTemplate] = useState<RoleTemplate>(TEMPLATES[0]);
+  const [name, setName] = useState("");
+  const [notes, setNotes] = useState(TEMPLATES[0].notes);
+  const [notesEdited, setNotesEdited] = useState(false);
+  const [providerId, setProviderId] = useState<string | undefined>(undefined);
+  const [model, setModel] = useState<string | undefined>(undefined);
+  const [effort, setEffort] = useState<Effort>(TEMPLATES[0].effort);
+  const [capabilities, setCapabilities] = useState<BotCapability[]>(TEMPLATES[0].capabilities);
+  const [cwd, setCwd] = useState<string>("");
+  const [isolated, setIsolated] = useState(false);
+  const [hueOffset, setHueOffset] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+
+  const usedAppearances = useMemo(() => bots.map((entry) => botAppearance(entry)), [bots]);
+  const baseAppearance = useMemo(
+    () => availableBotAppearance(template.appearance, usedAppearances),
+    [template, usedAppearances],
+  );
+  const appearance: BotAppearance = useMemo(() => ({
+    ...baseAppearance,
+    hue: (baseAppearance.hue + hueOffset) % 360,
+  }), [baseAppearance, hueOffset]);
+
+  function pickTemplate(next: RoleTemplate) {
+    setTemplate(next);
+    setEffort(next.effort);
+    setCapabilities([...next.capabilities]);
+    if (!notesEdited) setNotes(next.notes);
+  }
+
+  function toggleCap(cap: BotCapability) {
+    if (cap === "delegate" && isolated) return;
+    setCapabilities((current) =>
+      current.includes(cap) ? current.filter((item) => item !== cap) : [...current, cap],
+    );
+  }
+
+  async function pickFolder() {
+    const picked = await chooseWorkspaceFolder("Choose bot workspace folder");
+    if (picked) setCwd(picked);
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setSaving(true);
+    setError(undefined);
+    try {
+      const cleanedCaps = isolated ? capabilities.filter((c) => c !== "delegate") : capabilities;
+      await onCreate({
+        name: name.trim() || template.label,
+        role: template.role,
+        model: model || undefined,
+        providerId: providerId || undefined,
+        effort,
+        cwd: cwd.trim() || undefined,
+        capabilities: cleanedCaps,
+        isolated,
+        isChief: Boolean(template.isChief && !isolated),
+        notes: notes.trim() || undefined,
+        appearance,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create bot");
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="bot-create-scroll">
+      <form className="bot-create" style={portraitColor(appearance)} onSubmit={(event) => void submit(event)}>
+        <div className="bot-create-top">
+          <button
+            type="button"
+            className="bot-orb-picker"
+            onClick={() => setHueOffset((offset) => (offset + 47) % 360)}
+            title="Click to cycle bot aura color"
+          >
+            <div className="bot-create-halo">
+              <BotFace appearance={appearance} size={64} />
+            </div>
+            <span className="bot-orb-hint">Click aura</span>
+          </button>
+          <div className="bot-create-head">
+            <span className="bot-eyebrow">Create specialized agent</span>
+            <h2>Give this bot a clear role, model & boundary</h2>
+            <p>Each bot owns a persistent workspace room, model override, proactive routines, and tool permissions.</p>
+          </div>
+          {canCancel && (
+            <button type="button" className="icon-btn" onClick={onCancel} aria-label="Close panel">
+              <X size={16} />
+            </button>
+          )}
+        </div>
+
+        <div className="bot-template-grid" role="radiogroup" aria-label="Bot role template">
+          {TEMPLATES.map((entry) => {
+            const active = entry.role === template.role;
+            return (
+              <button
+                key={entry.role}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={classNames("bot-template-card", active && "active")}
+                onClick={() => pickTemplate(entry)}
+              >
+                <div className="bot-template-head">
+                  <strong>{entry.label}</strong>
+                  <span>{entry.tagline}</span>
+                </div>
+                <p>{entry.description}</p>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="bot-create-fields">
+          <div className="bot-create-row">
+            <label className="bot-field">
+              <span>Name</span>
+              <input
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder={template.label}
+                autoFocus
+              />
+            </label>
+
+            <div className="bot-field">
+              <span>Model & reasoning</span>
+              <BotModelPicker
+                config={config}
+                providerId={providerId}
+                model={model}
+                effort={effort}
+                onSelectModel={(pid, nextModel) => { setProviderId(pid); setModel(nextModel); }}
+                onSelectEffort={setEffort}
+                onResetDefault={() => { setProviderId(undefined); setModel(undefined); }}
+                onOpenSettings={onOpenSettings}
+              />
+            </div>
+          </div>
+
+          <div className="bot-create-row">
+            <div className="bot-field">
+              <span>Capabilities</span>
+              <div className="bot-cap-grid">
+                {CAPABILITY_META.map((cap) => {
+                  const Icon = cap.icon;
+                  const disabled = cap.id === "delegate" && isolated;
+                  const active = !disabled && capabilities.includes(cap.id);
+                  return (
+                    <button
+                      key={cap.id}
+                      type="button"
+                      disabled={disabled}
+                      className={classNames("bot-cap-chip", active && "active")}
+                      onClick={() => toggleCap(cap.id)}
+                      title={cap.description}
+                    >
+                      <Icon size={12} />
+                      <span>{cap.short}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="bot-field">
+              <span>Workspace folder <em className="bot-optional">Optional</em></span>
+              <div className="bot-folder-row">
+                <button type="button" className="bot-folder-btn" onClick={() => void pickFolder()}>
+                  <FolderOpen size={13} />
+                  <span>{cwd ? baseName(cwd) : (config?.defaultCwd ? `Default (${baseName(config.defaultCwd)})` : "Choose folder…")}</span>
+                </button>
+                {cwd && (
+                  <button type="button" className="icon-btn" onClick={() => setCwd("")} aria-label="Clear workspace folder">
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <label className="bot-toggle-card">
+            <span className="bot-toggle-copy">
+              <strong><Lock size={13} /> Private (isolated) bot</strong>
+              <small>Hidden from other bots’ @mentions and prevented from delegating tasks outward.</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={isolated}
+              onChange={(event) => setIsolated(event.target.checked)}
+            />
+          </label>
+
+          <label className="bot-field">
+            <span>Standing instructions & memory <em className="bot-optional">Optional</em></span>
+            <textarea
+              rows={3}
+              value={notes}
+              onChange={(event) => { setNotesEdited(true); setNotes(event.target.value); }}
+              placeholder="Sources to trust, formatting conventions, folders or deliverables it owns…"
+            />
+          </label>
+        </div>
+
+        {error && <p className="bot-error" role="alert">{error}</p>}
+
+        <div className="bot-create-actions">
+          {canCancel && <button type="button" className="bot-text-action" onClick={onCancel}>Cancel</button>}
+          <button type="submit" className="bot-button primary" disabled={saving}>
+            {saving ? "Creating bot…" : "Create bot"}
+          </button>
         </div>
       </form>
     </div>
   );
 }
 
-function BotConversation({ bot, session, onSave, onRemove, onOpenChat, onRunResult }: Omit<Props, "bot" | "bots" | "creating" | "compactRoster" | "onShowSidebar" | "onCreate" | "onCloseCreate"> & { bot: BotProfile }) {
+function MessageToolTrail({ tools }: { tools: Array<{ id: string; name: string; input: unknown; isError?: boolean }> }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!tools.length) return null;
+  const uniqueNames = Array.from(new Set(tools.map((t) => t.name)));
+  const summary = uniqueNames.slice(0, 3).join(", ") + (uniqueNames.length > 3 ? ` +${uniqueNames.length - 3}` : "");
+
+  return (
+    <div className="bot-tool-trail">
+      <button
+        type="button"
+        className={classNames("bot-tool-summary", expanded && "open")}
+        onClick={() => setExpanded((v) => !v)}
+        aria-expanded={expanded}
+      >
+        <SlidersHorizontal size={11} />
+        <span>Used {tools.length} {tools.length === 1 ? "tool" : "tools"} · {summary}</span>
+        <ChevronDown size={11} className="bot-tool-caret" />
+      </button>
+      {expanded && (
+        <ul className="bot-tool-list">
+          {tools.map((tool) => {
+            const subject = toolSubject(tool.name, tool.input);
+            return (
+              <li key={tool.id} className={classNames("bot-tool-item", tool.isError && "error")}>
+                <span className="bot-tool-verb">{toolVerb(tool.name)}</span>
+                {subject && <span className="bot-tool-subj">{subject}</span>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function BotConversation({
+  bot,
+  bots,
+  config,
+  session,
+  compactRoster,
+  onSave,
+  onPatch,
+  onRemove,
+  onShowSidebar,
+  onOpenChat,
+  onOpenSettings,
+  onRunResult,
+}: {
+  bot: BotProfile;
+  bots: BotProfile[];
+  config?: Config | null;
+  session?: Session;
+  compactRoster?: React.ReactNode;
+  onSave: (id: string, notes: string) => Promise<void>;
+  onPatch?: (id: string, patch: BotPatchPayload) => Promise<BotProfile | void>;
+  onRemove: (id: string) => Promise<void>;
+  onShowSidebar?: () => void;
+  onOpenChat: (sessionId: string) => void;
+  onOpenSettings?: () => void;
+  onRunResult: (botId: string, sessionId: string) => void;
+}) {
+  const appearance = botAppearance(bot);
+  const template = templateForRole(bot.role);
+  const botCapabilities = bot.capabilities ?? defaultCapsForRole(bot.role);
+  const teammates = useMemo(
+    () => (bot.isolated || !botCapabilities.includes("delegate"))
+      ? []
+      : bots.filter((other) => other.id !== bot.id && !other.isolated),
+    [bots, bot.id, bot.isolated, botCapabilities],
+  );
+
   const [detail, setDetail] = useState<SessionDetail | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const [reload, setReload] = useState(0);
-  const [error, setError] = useState("");
-  const [profileError, setProfileError] = useState("");
   const [draft, setDraft] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [panel, setPanel] = useState<"activity" | "watch" | "profile" | null>(null);
-  const [notes, setNotes] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [runMode, setRunMode] = useState<BotRunMode>("auto");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string>();
+  const [inspector, setInspector] = useState<InspectorTab | null>("activity");
+  const [routineDraft, setRoutineDraft] = useState<string | undefined>(undefined);
+  const [modelSignal, setModelSignal] = useState(0);
+  const [watch, setWatch] = useState<BotWatch | null>(null);
+  const [routines, setRoutines] = useState<Automation[]>([]);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+
+  // Profile editor state
+  const [pName, setPName] = useState(bot.name);
+  const [pRole, setPRole] = useState(bot.role);
+  const [pNotes, setPNotes] = useState(bot.notes ?? "");
+  const [pCaps, setPCaps] = useState<BotCapability[]>(botCapabilities);
+  const [pCwd, setPCwd] = useState(bot.cwd ?? "");
+  const [pIsolated, setPIsolated] = useState(Boolean(bot.isolated));
+  const [pChief, setPChief] = useState(Boolean(bot.isChief));
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const [atBottom, setAtBottom] = useState(true);
-  const inspectorId = useId();
-  const timeline = useRef<HTMLDivElement>(null);
-  const messageInput = useRef<HTMLTextAreaElement>(null);
-  const panelClose = useRef<HTMLButtonElement>(null);
-  const panelTrigger = useRef<HTMLButtonElement | null>(null);
-  const stickToEnd = useRef(true);
+
+  const threadRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [followBottom, setFollowBottom] = useState(true);
+
   const sessionId = session?.id ?? bot.sessionId;
-  const sessionWorking = session?.status === "working";
-  const status = presence(session, detail);
-  const running = submitting || Boolean(detail?.running) || sessionWorking || session?.status === "attention";
-  const workers = detail?.swarm?.workers ?? [];
-  const messages = (detail?.messages ?? [])
-    .filter((message) => message.role === "user" || message.role === "assistant")
-    .map((message) => ({ ...message, text: conversationText(message) }))
-    .filter((message) => message.text);
-  const lastMessage = messages.at(-1);
-  const loadPending = Boolean(sessionId && !detail && !loadError);
-  const isEmpty = !messages.length && !loadPending && !loadError && !running;
+  const working = sending || Boolean(detail?.running) || session?.status === "working";
+  const binding = resolveActiveBinding(config, bot.providerId, bot.model);
 
   useEffect(() => {
-    if (!sessionId) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function load(id: string) {
-      try {
-        const result = await api.session(id, "recent", controller.signal);
-        if (controller.signal.aborted) return;
-        setDetail(result);
-        setLoadError("");
-        if (result.running) timer = setTimeout(() => void load(id), 1200);
-      } catch (err) {
-        if (!controller.signal.aborted) setLoadError(err instanceof Error ? err.message : String(err));
-      }
+    setPName(bot.name);
+    setPRole(bot.role);
+    setPNotes(bot.notes ?? "");
+    setPCaps(bot.capabilities ?? defaultCapsForRole(bot.role));
+    setPCwd(bot.cwd ?? "");
+    setPIsolated(Boolean(bot.isolated));
+    setPChief(Boolean(bot.isChief));
+    setConfirmRemove(false);
+    setSavedNotice(false);
+    setSendError(undefined);
+    setRoutineDraft(undefined);
+  }, [bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.cwd, bot.isolated, bot.isChief]);
+
+  const loadMonitorMeta = useCallback(async () => {
+    try {
+      const [nextWatch, nextRoutines] = await Promise.all([
+        api.botWatch(bot.id).catch(() => null),
+        api.botRoutines(bot.id).catch(() => []),
+      ]);
+      setWatch(nextWatch);
+      setRoutines(nextRoutines);
+    } catch { /* ignore */ }
+  }, [bot.id]);
+
+  useEffect(() => {
+    void loadMonitorMeta();
+  }, [loadMonitorMeta]);
+
+  useEffect(() => {
+    if (session?.id && session.unread) {
+      void api.patchSession(session.id, { unread: false }).catch(() => undefined);
     }
-    void load(sessionId);
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [sessionId, sessionWorking, session?.updatedAt, reload]);
+  }, [session?.id, session?.unread]);
 
-  useLayoutEffect(() => {
-    if (stickToEnd.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
-  }, [lastMessage?.id, running, loadPending]);
-
-  useLayoutEffect(() => {
-    const input = messageInput.current;
-    if (!input) return;
-    const fit = () => {
-      input.style.height = "0px";
-      input.style.height = `${input.scrollHeight}px`;
-    };
-    fit();
-    let width = input.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (input.clientWidth === width) return;
-      width = input.clientWidth;
-      fit();
-    });
-    observer.observe(input);
-    return () => observer.disconnect();
-  }, [draft]);
-
-  useLayoutEffect(() => {
-    if (panel) panelClose.current?.focus({ preventScroll: true });
-  }, [panel]);
-
-  function closePanel() {
-    setPanel(null);
-    panelTrigger.current?.focus({ preventScroll: true });
-    panelTrigger.current = null;
-  }
-
-  function togglePanel(next: NonNullable<typeof panel>, trigger: HTMLButtonElement) {
-    if (panel === next) {
-      closePanel();
+  const loadSessionDetail = useCallback(async (signal?: AbortSignal) => {
+    if (!sessionId) {
+      setDetail(null);
       return;
     }
-    panelTrigger.current = trigger;
-    setPanel(next);
-    setConfirmRemove(false);
-    setProfileError("");
-  }
-
-  async function run() {
-    const message = draft.trim();
-    if (running || !message) return;
-    setSubmitting(true);
-    setError("");
-    stickToEnd.current = true;
     try {
-      const { sessionId: id } = await api.runBot(bot.id, { message });
-      onRunResult(bot.id, id);
-      setDraft((current) => current === draft ? "" : current);
-      setReload((value) => value + 1);
-    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-    finally { setSubmitting(false); }
-  }
+      const next = await api.session(sessionId, "recent", signal);
+      if (!signal?.aborted) setDetail(next);
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") { /* ignore */ }
+    }
+  }, [sessionId]);
 
-  async function stop() {
-    if (!sessionId || stopping) return;
-    setStopping(true);
-    setError("");
-    try { await api.abort(sessionId); setReload((value) => value + 1); }
-    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
-    finally { setStopping(false); }
-  }
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadSessionDetail(controller.signal);
+    if (!sessionId) return () => controller.abort();
 
-  async function save() {
-    if (notes === null || saving) return;
-    setSaving(true);
-    setProfileError("");
-    try {
-      await onSave(bot.id, notes.trim());
-      setNotes(null);
-    } catch (err) { setProfileError(err instanceof Error ? err.message : String(err)); }
-    finally { setSaving(false); }
-  }
+    const source = eventSource(sessionId);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRefresh = () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void loadSessionDetail(controller.signal);
+      }, 280);
+    };
+    source.onmessage = () => scheduleRefresh();
+    const poll = setInterval(() => {
+      void loadSessionDetail(controller.signal);
+    }, 3000);
 
-  async function remove() {
-    setSaving(true);
-    setProfileError("");
-    try { await onRemove(bot.id); }
-    catch (err) { setProfileError(err instanceof Error ? err.message : String(err)); }
-    finally { setSaving(false); }
-  }
+    return () => {
+      controller.abort();
+      if (timer) clearTimeout(timer);
+      clearInterval(poll);
+      source.close();
+    };
+  }, [sessionId, loadSessionDetail]);
 
-  function openSource(href: string) {
-    if (!/^https?:\/\//i.test(href)) return;
-    if (isTauri()) {
-      void invoke("open_public_link", { href }).catch((reason) => setError(String(reason)));
+  const messages = useMemo(() => {
+    const base = detail?.messages ?? [];
+    if (detail?.inFlight && !base.some((m) => m.id === detail.inFlight?.id)) {
+      return [...base, detail.inFlight];
+    }
+    return base;
+  }, [detail]);
+
+  useEffect(() => {
+    if (followBottom) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [messages.length, followBottom, working]);
+
+  const filteredMentions = useMemo(() => {
+    if (mentionQuery === null || teammates.length === 0) return [];
+    const q = mentionQuery.toLowerCase();
+    return teammates.filter((t) => !q || t.name.toLowerCase().includes(q) || t.role.toLowerCase().includes(q));
+  }, [mentionQuery, teammates]);
+
+  function updateDraft(next: string, cursorPos?: number) {
+    setDraft(next);
+    const pos = cursorPos ?? next.length;
+    const slice = next.slice(0, pos);
+    const match = slice.match(/(?:^|\s)@([A-Za-z0-9_.-]*)$/);
+    if (match && teammates.length > 0) {
+      setMentionQuery(match[1]);
+      setMentionIdx(0);
     } else {
-      window.open(href, "_blank", "noopener,noreferrer");
+      setMentionQuery(null);
     }
   }
 
-  const appearance = botAppearance(bot);
-  const runStatus = detail?.swarm?.state === "done" ? "Brief ready" : status.label;
-  const inspectorTitle = panel === "activity" ? "Activity" : panel === "watch" ? "Watch a source" : "Profile";
-  const workerProgress = workers.length && `${workers.filter((worker) => worker.state === "done").length} of ${workers.length} finished`;
+  function insertMention(name: string) {
+    const el = composerRef.current;
+    const pos = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, pos);
+    const after = draft.slice(pos);
+    const replacedBefore = before.replace(/(^|\s)@[A-Za-z0-9_.-]*$/, `$1@${name} `);
+    const updated = replacedBefore + after;
+    setDraft(updated);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(replacedBefore.length, replacedBefore.length);
+      }
+    });
+  }
+
+  async function patchBot(patch: BotPatchPayload) {
+    if (onPatch) {
+      await onPatch(bot.id, patch);
+      return;
+    }
+    await api.patchBot(bot.id, patch);
+  }
+
+  async function sendMessage(text?: string) {
+    const content = (text ?? draft).trim();
+    if (!content || sending) return;
+    if (content === "/routine" || content.startsWith("/routine ")) {
+      const stripped = content.replace(/^\/routine\s*/, "").trim();
+      setRoutineDraft(stripped || undefined);
+      setInspector("routines");
+      if (!text) setDraft("");
+      return;
+    }
+    setSending(true);
+    setSendError(undefined);
+    setFollowBottom(true);
+    if (!text) {
+      setDraft("");
+      setMentionQuery(null);
+    }
+    try {
+      const result = await api.runBot(bot.id, { message: content, mode: runMode });
+      onRunResult(bot.id, result.sessionId);
+      await loadSessionDetail();
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not send message to bot");
+      if (!text) setDraft(content);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function stopRun() {
+    if (!sessionId) return;
+    try {
+      await api.abort(sessionId);
+      await loadSessionDetail();
+    } catch { /* ignore */ }
+  }
+
+  async function handleCopy(id: string, text: string) {
+    if (await copyText(text)) {
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1400);
+    }
+  }
+
+  function openRoutineFromPrompt(prompt?: string) {
+    setRoutineDraft(prompt?.trim() || undefined);
+    setInspector("routines");
+  }
+
+  function retryLastPrompt(beforeMessageId: string) {
+    const idx = messages.findIndex((m) => m.id === beforeMessageId);
+    const prevUser = [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
+    if (!prevUser) return;
+    const text = messageText(prevUser);
+    if (text) void sendMessage(text);
+  }
+
+  function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (filteredMentions.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionIdx((idx) => (idx + 1) % filteredMentions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionIdx((idx) => (idx - 1 + filteredMentions.length) % filteredMentions.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        insertMention(filteredMentions[mentionIdx].name);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void sendMessage();
+    }
+  }
+
+  async function saveProfile(event: React.FormEvent) {
+    event.preventDefault();
+    setSavingProfile(true);
+    setSavedNotice(false);
+    try {
+      if (onPatch) {
+        await onPatch(bot.id, {
+          name: pName.trim() || bot.name,
+          role: pRole,
+          cwd: pCwd.trim() || null,
+          capabilities: pIsolated ? pCaps.filter((c) => c !== "delegate") : pCaps,
+          isolated: pIsolated,
+          isChief: Boolean(pChief && !pIsolated),
+          notes: pNotes,
+        });
+      } else {
+        await onSave(bot.id, pNotes);
+      }
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 1800);
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  function toggleInspector(tab: InspectorTab) {
+    setInspector((cur) => (cur === tab ? null : tab));
+  }
+
+  const workers = detail?.swarm?.workers ?? [];
+  const activeRoutineCount = routines.filter((r) => r.enabled).length;
+  const enabledProactiveCount = activeRoutineCount + (watch?.enabled ? 1 : 0);
+  const suggestions = (!working && detail?.suggestions?.length) ? detail.suggestions : [];
+  const activeTool = detail?.activeTools?.[0];
+  const latestUserPrompt = [...messages].reverse().find((m) => m.role === "user");
+
+  const profileDirty =
+    pName.trim() !== bot.name
+    || pRole !== bot.role
+    || pNotes !== (bot.notes ?? "")
+    || pCwd.trim() !== (bot.cwd ?? "")
+    || pIsolated !== Boolean(bot.isolated)
+    || pChief !== Boolean(bot.isChief)
+    || JSON.stringify([...pCaps].sort()) !== JSON.stringify([...botCapabilities].sort());
+
   return (
-    <>
-      <header className="bot-room-head">
-        <BotFace appearance={appearance} size={38} working={running} />
-        <div className="bot-room-identity">
-          <h1>{bot.name}</h1>
-          <span><i className={classNames("bot-presence", status.tone)} />{submitting ? "Starting…" : status.label}</span>
+    <div className="bot-room" style={portraitColor(appearance)}>
+      {compactRoster}
+
+      <header className="bot-head">
+        <div className="bot-head-left">
+          {onShowSidebar && (
+            <button type="button" className="icon-btn" onClick={onShowSidebar} aria-label="Show sidebar">
+              <PanelLeft size={16} />
+            </button>
+          )}
+          <div className="bot-head-orb">
+            <BotFace appearance={appearance} working={working} size={38} />
+          </div>
+          <div className="bot-head-identity">
+            <div className="bot-head-title-row">
+              <h2>{bot.name}</h2>
+              <span className="bot-role-badge">{template.label}</span>
+              {bot.isChief && (
+                <span className="bot-flag-badge chief" title="Chief coordinator">
+                  <Crown size={10} /> Chief
+                </span>
+              )}
+              {bot.isolated && (
+                <span className="bot-flag-badge private" title="Private isolated bot">
+                  <Lock size={10} /> Private
+                </span>
+              )}
+              {watch?.enabled && (
+                <button
+                  type="button"
+                  className="bot-flag-badge watch"
+                  onClick={() => setInspector("routines")}
+                  title="Page watch active — click to inspect"
+                >
+                  <Radar size={10} /> Watching
+                </button>
+              )}
+            </div>
+            <div className="bot-head-sub">
+              <span>{template.tagline}</span>
+              {bot.cwd && (
+                <>
+                  <span>·</span>
+                  <span className="bot-cwd-chip" title={bot.cwd}><FolderOpen size={11} /> {baseName(bot.cwd)}</span>
+                </>
+              )}
+            </div>
+          </div>
         </div>
-        <div className="bot-room-actions" role="group" aria-label="Bot tools">
-          <button type="button" className="bot-head-action" title="Activity" aria-label="Activity"
-            aria-pressed={panel === "activity"} aria-controls={panel === "activity" ? inspectorId : undefined}
-            onClick={(event) => togglePanel("activity", event.currentTarget)}>
-            <Activity size={15} /><span>Activity</span>
-          </button>
-          <button type="button" className="bot-head-action" title="Watch a source" aria-label="Watch a source"
-            aria-pressed={panel === "watch"} aria-controls={panel === "watch" ? inspectorId : undefined}
-            onClick={(event) => togglePanel("watch", event.currentTarget)}>
-            <Radar size={15} /><span>Watch</span>
-          </button>
-          <button type="button" className="bot-head-action" aria-label="Bot profile" title="Bot profile"
-            aria-pressed={panel === "profile"} aria-controls={panel === "profile" ? inspectorId : undefined}
-            onClick={(event) => togglePanel("profile", event.currentTarget)}><Settings2 size={16} /></button>
+
+        <div className="bot-head-actions">
+          <BotModelPicker
+            config={config}
+            providerId={bot.providerId}
+            model={bot.model}
+            effort={bot.effort ?? "auto"}
+            openSignal={modelSignal}
+            onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
+            onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
+            onResetDefault={() => void patchBot({ providerId: null, model: null })}
+            onOpenSettings={onOpenSettings}
+          />
+
+          <div className="bot-segmented" role="tablist" aria-label="Bot inspector panels">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "activity"}
+              className={classNames("bot-seg-btn", inspector === "activity" && "active")}
+              onClick={() => toggleInspector("activity")}
+            >
+              <Activity size={13} />
+              <span>Activity</span>
+              {workers.length > 0 && <em className="bot-seg-count">{workers.length}</em>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "routines"}
+              className={classNames("bot-seg-btn", inspector === "routines" && "active")}
+              onClick={() => toggleInspector("routines")}
+            >
+              <CalendarClock size={13} />
+              <span>Routines</span>
+              {enabledProactiveCount > 0 && <em className="bot-seg-count pulse">{enabledProactiveCount}</em>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "profile"}
+              className={classNames("bot-seg-btn", inspector === "profile" && "active")}
+              onClick={() => toggleInspector("profile")}
+            >
+              <BookOpen size={13} />
+              <span>Profile</span>
+            </button>
+          </div>
+
+          {sessionId && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => onOpenChat(sessionId)}
+              title="Open full workspace thread"
+              aria-label="Open full thread"
+            >
+              <ArrowRight size={15} />
+            </button>
+          )}
         </div>
       </header>
 
-      <div className="bot-workspace">
-        <div className={classNames("bot-chat", isEmpty && "empty")}>
-          <div className="bot-timeline" ref={timeline} onScroll={(event) => {
-            const element = event.currentTarget;
-            const next = element.scrollHeight - element.scrollTop - element.clientHeight < 70;
-            stickToEnd.current = next;
-            setAtBottom(next);
-          }}>
-            <div className="bot-thread">
-              {isEmpty && (
-                <div className="bot-intro" style={portraitColor(appearance)}>
-                  <div className="bot-intro-avatar"><BotFace appearance={appearance} size={80} /></div>
-                  <h2>What are we researching?</h2>
-                  <p>Ask a question or paste a link anywhere in your message.</p>
-                </div>
-              )}
-              {loadPending && <p className="bot-load-status" role="status">Loading conversation…</p>}
-              {loadError && <div className="bot-load-status" role="alert">
-                <span>{loadError}</span><button className="bot-text-action" onClick={() => setReload((value) => value + 1)}>Retry</button>
-              </div>}
-              {detail?.before && sessionId && <button type="button" className="bot-older" onClick={() => onOpenChat(sessionId)}>
-                Open full conversation
-              </button>}
-              {messages.map((message) => (
-                <article key={message.id} className={classNames("bot-message", message.role)}>
-                  <header>
-                    {message.role === "assistant" && <BotFace appearance={appearance} size={28} />}
-                    <strong>{message.role === "user" ? "You" : bot.name}</strong>
-                    <time dateTime={new Date(message.createdAt).toISOString()}>{timeAgo(message.createdAt)}</time>
-                  </header>
-                  <Markdown text={message.text} onLink={openSource} />
-                </article>
-              ))}
-              {running && <button type="button" className="bot-live" aria-pressed={panel === "activity"}
-                aria-controls={panel === "activity" ? inspectorId : undefined} onClick={(event) => togglePanel("activity", event.currentTarget)}>
-                <LoaderCircle size={15} />{submitting ? "Starting research…" : "Research in progress"}<ChevronDown size={14} />
-              </button>}
-            </div>
-          </div>
-          <div className="bot-composer-wrap">
-            {!isEmpty && !atBottom && <button type="button" className="bot-to-end" aria-label="Jump to latest"
-              onClick={() => timeline.current?.scrollTo({ top: timeline.current.scrollHeight })}><ArrowDown size={16} /></button>}
-            <form className="bot-composer" onSubmit={(event) => { event.preventDefault(); void run(); }}>
-              <textarea ref={messageInput} aria-label={`Message ${bot.name}`} placeholder={`Message ${bot.name}…`}
-                value={draft} maxLength={4000} rows={1} onChange={(event) => setDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
-                    event.currentTarget.form?.requestSubmit();
-                  }
-                }} />
-              {running && !submitting && sessionId ? (
-                <button type="button" className="bot-send" aria-label="Stop run" title="Stop run"
-                  disabled={stopping} onClick={() => void stop()}><Square size={14} fill="currentColor" /></button>
-              ) : (
-                <button type="submit" className="bot-send" aria-label="Send message" title="Send message (Enter)"
-                  disabled={running || !draft.trim()}>
-                  {submitting ? <LoaderCircle className="bot-send-loading" size={16} /> : <ArrowUp size={19} strokeWidth={2.4} />}
-                </button>
-              )}
-            </form>
-            {error && <p className="bot-error" role="alert">{error}</p>}
-            {isEmpty && (
-              <div className="bot-starters">
-                {STARTERS.map(({ label, prompt, Icon }) => (
-                  <button type="button" key={label} onClick={() => {
-                    if (!draft.trim()) setDraft(prompt);
-                    messageInput.current?.focus();
-                  }}><Icon size={15} />{label}<ArrowRight className="bot-starter-arrow" size={13} /></button>
-                ))}
-                <button type="button" aria-pressed={panel === "watch"} aria-controls={panel === "watch" ? inspectorId : undefined}
-                  onClick={(event) => togglePanel("watch", event.currentTarget)}>
-                  <Radar size={15} />Watch a source<ArrowRight className="bot-starter-arrow" size={13} />
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+      <div className="bot-main">
+        <section className="bot-chat">
+          <div className="bot-stage-backdrop" aria-hidden="true" />
 
-        {panel && (
-          <aside className="bot-inspector" id={inspectorId} aria-labelledby={`${inspectorId}-title`} onKeyDown={(event) => {
-            if (event.key !== "Escape" || event.defaultPrevented) return;
-            event.preventDefault();
-            closePanel();
-          }}>
-            <header><h2 id={`${inspectorId}-title`}>{inspectorTitle}</h2>
-              <button ref={panelClose} className="bot-icon" type="button" aria-label="Close panel" title="Close panel" onClick={closePanel}>
-                <X size={16} />
-              </button>
-            </header>
-            {panel === "activity" ? (
-              <div className="bot-inspector-content">
-                <div className="bot-inspector-status">
-                  <span className={classNames("bot-presence", status.tone)} />{runStatus}
-                  {workerProgress ? <small>{workerProgress}</small> : null}
+          {messages.length === 0 ? (
+            <div className="bot-empty">
+              <div className="bot-empty-stage">
+                <div className="bot-empty-halo">
+                  <BotFace appearance={appearance} working={working} size={74} />
                 </div>
-                {detail?.swarm?.error && status.label !== "Stopped" && <p className="bot-error">{detail.swarm.error}</p>}
-                {workers.length ? <ul className="bot-workers">{workers.map((worker) => <WorkerRow key={worker.id} worker={worker} onOpen={onOpenChat} />)}</ul>
-                  : <p className="bot-panel-empty">{running ? "Waiting for the research agents…" : "Research runs will appear here."}</p>}
-                {sessionId && <button type="button" className="bot-text-action" onClick={() => onOpenChat(sessionId)}>Open full conversation <ArrowRight size={13} /></button>}
-              </div>
-            ) : panel === "watch" ? <BotWatchPanel botId={bot.id} /> : (
-              <div className="bot-inspector-content">
-                <div className="bot-profile-role"><span>Role</span><strong>{botRoleLabel(bot.role)}</strong></div>
-                {bot.model && <div className="bot-profile-role"><span>Model</span><strong>{bot.model}</strong></div>}
-                <label className="bot-notes">Notes<textarea rows={5} maxLength={2000}
-                  value={notes ?? bot.notes ?? ""} placeholder="What should this bot remember?"
-                  onChange={(event) => setNotes(event.target.value)} /></label>
-                {notes !== null && <div className="bot-profile-actions">
-                  <button className="bot-button" type="button" onClick={() => void save()} disabled={saving}>Save notes</button>
-                  <button className="bot-text-action" type="button" onClick={() => setNotes(null)} disabled={saving}>Cancel</button>
-                </div>}
-                {profileError && <p className="bot-error" role="alert">{profileError}</p>}
-                {bot.role !== "research" && (
-                  <div className="bot-profile-remove">
-                    {confirmRemove ? <>
-                      <p>Remove this bot profile?</p>
-                      <button className="bot-danger" type="button" onClick={() => void remove()} disabled={saving || running}>Remove</button>
-                      <button className="bot-text-action" type="button" onClick={() => setConfirmRemove(false)} disabled={saving}>Cancel</button>
-                    </> : <button type="button" className="bot-danger" onClick={() => setConfirmRemove(true)} disabled={running}>Remove bot</button>}
+                <h3>{bot.name} is ready</h3>
+                <p>{template.description}</p>
+
+                <div className="bot-stage-pills">
+                  {CAPABILITY_META.filter((c) => botCapabilities.includes(c.id)).map((cap) => {
+                    const Icon = cap.icon;
+                    return (
+                      <span key={cap.id} className="bot-stage-pill" title={cap.description}>
+                        <Icon size={11} /> {cap.short}
+                      </span>
+                    );
+                  })}
+                  {bot.isolated && (
+                    <span className="bot-stage-pill private">
+                      <Lock size={11} /> Isolated memory
+                    </span>
+                  )}
+                </div>
+
+                {teammates.length > 0 && (
+                  <div className="bot-team-line">
+                    <Users size={12} />
+                    <span>Can delegate to</span>
+                    {teammates.slice(0, 4).map((mate) => (
+                      <button
+                        key={mate.id}
+                        type="button"
+                        className="bot-team-pill"
+                        onClick={() => updateDraft(`${draft ? `${draft.trimEnd()} ` : ""}@${mate.name} `)}
+                      >
+                        @{mate.name}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
+
+              <div className="bot-starter-grid">
+                {template.starters.map((starter) => (
+                  <button
+                    key={starter.title}
+                    type="button"
+                    className="bot-starter-card"
+                    onClick={() => {
+                      if (starter.kind === "routine") {
+                        openRoutineFromPrompt(starter.prompt);
+                      } else {
+                        setDraft(starter.prompt);
+                        composerRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <div className="bot-starter-head">
+                      <strong>{starter.title}</strong>
+                      {starter.kind === "routine"
+                        ? <span className="bot-starter-tag routine">Routine</span>
+                        : <ArrowRight size={13} className="bot-starter-arrow" />}
+                    </div>
+                    <span>{starter.prompt}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div
+              className="bot-thread"
+              ref={threadRef}
+              onScroll={(event) => {
+                const el = event.currentTarget;
+                setFollowBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 72);
+              }}
+            >
+              {messages.map((message, index) => {
+                const text = messageText(message);
+                const tools = messageTools(message);
+                const isUser = message.role === "user";
+                const failure = !isUser ? detectProviderFailure(text) : null;
+                const isLast = index === messages.length - 1;
+                if (!text && !tools.length && !isUser) return null;
+
+                return (
+                  <article
+                    key={message.id}
+                    className={classNames("bot-msg", isUser ? "user" : "assistant", isLast && "latest")}
+                  >
+                    {isUser ? (
+                      <div className="bot-user-bubble">
+                        <div className="bot-user-text">{formatMentionParts(text)}</div>
+                        <div className="bot-msg-actions">
+                          <button type="button" onClick={() => void handleCopy(message.id, text)} title="Copy prompt">
+                            {copiedId === message.id ? <Check size={11} /> : <Copy size={11} />}
+                          </button>
+                          <button type="button" onClick={() => openRoutineFromPrompt(text)} title="Make recurring routine">
+                            <CalendarClock size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bot-assistant-block">
+                        <div className="bot-assistant-meta">
+                          <BotFace appearance={appearance} size={18} />
+                          <strong>{bot.name}</strong>
+                          <span>{timeAgo(message.createdAt)}</span>
+                        </div>
+
+                        {tools.length > 0 && <MessageToolTrail tools={tools} />}
+
+                        {text && (
+                          <div className="bot-assistant-body">
+                            <Markdown
+                              text={text}
+                              onLink={openExternalLink}
+                              onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
+                            />
+                          </div>
+                        )}
+
+                        {failure && (
+                          <div className="bot-recovery-card" role="alert">
+                            <div className="bot-recovery-copy">
+                              <CircleAlert size={14} />
+                              <span>{failure}</span>
+                            </div>
+                            <div className="bot-recovery-actions">
+                              <button
+                                type="button"
+                                className="bot-recovery-btn"
+                                onClick={() => setModelSignal((n) => n + 1)}
+                              >
+                                <Cpu size={12} /> Switch model
+                              </button>
+                              {latestUserPrompt && (
+                                <button
+                                  type="button"
+                                  className="bot-recovery-btn primary"
+                                  onClick={() => retryLastPrompt(message.id)}
+                                >
+                                  <RotateCcw size={12} /> Retry
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {text && (
+                          <div className="bot-msg-actions assistant">
+                            <button type="button" onClick={() => void handleCopy(message.id, text)}>
+                              {copiedId === message.id ? <><Check size={11} /> Copied</> : <><Copy size={11} /> Copy</>}
+                            </button>
+                            <button type="button" onClick={() => openRoutineFromPrompt(`Continue & track: ${text.slice(0, 220)}`)}>
+                              <CalendarClock size={11} /> Automate follow-up
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+
+              {suggestions.length > 0 && (
+                <div className="bot-suggestions" aria-label="Suggested next actions">
+                  {suggestions.map((suggestion: Suggestion) => (
+                    <button
+                      key={suggestion.id}
+                      type="button"
+                      className="bot-suggestion-chip"
+                      onClick={() => void sendMessage(suggestion.prompt)}
+                    >
+                      <Sparkles size={12} />
+                      <span>{suggestion.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {working && (
+                <div className="bot-thinking" role="status">
+                  <LoaderCircle size={13} className="spin" />
+                  <span>
+                    {activeTool
+                      ? (() => {
+                          const subj = toolSubject(activeTool.name, activeTool.input);
+                          return `${toolVerb(activeTool.name, true)}${subj ? ` · ${subj}` : ""}…`;
+                        })()
+                      : workers.some((w) => w.state === "running")
+                        ? `Crew active (${workers.filter((w) => w.state === "running").map((w) => w.label).join(", ")})…`
+                        : `${PHASE_LABELS[detail?.progress?.phase ?? ""] ?? `${bot.name} is thinking`}…`}
+                  </span>
+                </div>
+              )}
+
+              <div ref={bottomRef} />
+            </div>
+          )}
+
+          {!followBottom && messages.length > 0 && (
+            <button
+              type="button"
+              className="bot-jump-bottom"
+              onClick={() => { setFollowBottom(true); bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }}
+              aria-label="Jump to latest"
+            >
+              <ArrowDown size={14} />
+            </button>
+          )}
+
+          <div className="bot-composer-wrap">
+            {filteredMentions.length > 0 && (
+              <div className="bot-mention-menu" role="listbox" aria-label="Mention teammate bot">
+                {filteredMentions.map((mate, idx) => (
+                  <button
+                    key={mate.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === mentionIdx}
+                    className={classNames("bot-mention-item", idx === mentionIdx && "active")}
+                    onMouseDown={(event) => { event.preventDefault(); insertMention(mate.name); }}
+                  >
+                    <BotFace appearance={botAppearance(mate)} size={18} />
+                    <strong>@{mate.name}</strong>
+                    <span>{templateForRole(mate.role).label}</span>
+                    {mate.model && <em>{shortModelName(mate.model, config?.connections)}</em>}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {sendError && <p className="bot-error composer-err" role="alert">{sendError}</p>}
+
+            <form
+              className="bot-composer"
+              onSubmit={(event) => { event.preventDefault(); void sendMessage(); }}
+            >
+              <textarea
+                ref={composerRef}
+                rows={2}
+                value={draft}
+                onChange={(event) => updateDraft(event.target.value, event.target.selectionStart)}
+                onKeyDown={onComposerKeyDown}
+                placeholder={
+                  teammates.length > 0
+                    ? `Message ${bot.name}… Type @ to involve teammates, or /routine to automate`
+                    : `Message ${bot.name}… Paste a question, task, or type /routine to schedule`
+                }
+                aria-label="Message bot"
+              />
+
+              <div className="bot-composer-bar">
+                <div className="bot-composer-tools">
+                  <BotModelPicker
+                    config={config}
+                    providerId={bot.providerId}
+                    model={bot.model}
+                    effort={bot.effort ?? "auto"}
+                    align="top"
+                    compact
+                    onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
+                    onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
+                    onResetDefault={() => void patchBot({ providerId: null, model: null })}
+                    onOpenSettings={onOpenSettings}
+                  />
+
+                  <div className="bot-mode-group" role="group" aria-label="Execution mode">
+                    {([
+                      ["auto", "Auto"],
+                      ["research", "Crew"],
+                      ["agent", "Agent"],
+                    ] as const).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={classNames("bot-mode-btn", runMode === value && "active")}
+                        onClick={() => setRunMode(value)}
+                        title={
+                          value === "auto"
+                            ? "Smart routing based on role & prompt"
+                            : value === "research"
+                              ? "Parallel live web search & citation crew"
+                              : "Full agent turn with browser, workspace files & shell"
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {teammates.length > 0 && (
+                    <button
+                      type="button"
+                      className="bot-tool-btn"
+                      onClick={() => updateDraft(`${draft}${draft && !draft.endsWith(" ") ? " " : ""}@`)}
+                      title="Delegate to teammate bot"
+                    >
+                      <AtSign size={12} /> <span>Team</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="bot-tool-btn"
+                    onClick={() => openRoutineFromPrompt(draft)}
+                    title="Turn into scheduled routine or watch"
+                  >
+                    <CalendarClock size={12} /> <span>Routine</span>
+                  </button>
+                </div>
+
+                <div className="bot-composer-send">
+                  {working ? (
+                    <button
+                      type="button"
+                      className="bot-stop-btn"
+                      onClick={() => void stopRun()}
+                      aria-label="Stop run"
+                      title="Stop current run"
+                    >
+                      <Square size={12} /> <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="bot-send-btn"
+                      disabled={!draft.trim() || sending}
+                      aria-label="Send message"
+                    >
+                      <ArrowUp size={15} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        {inspector && (
+          <aside className="bot-inspector" aria-label="Bot inspector">
+            <div className="bot-inspector-head">
+              <strong>
+                {inspector === "activity" && "Live telemetry & crew"}
+                {inspector === "routines" && "Proactive Watch & Routines"}
+                {inspector === "profile" && "Bot Identity & Access"}
+              </strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setInspector(null)}
+                aria-label="Close panel"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {inspector === "activity" && (
+              <div className="bot-inspector-content">
+                <div className="bot-telemetry-card">
+                  <div className="bot-telemetry-row">
+                    <span>Model</span>
+                    <strong>{binding.providerLabel} · {binding.modelLabel}</strong>
+                  </div>
+                  <div className="bot-telemetry-row">
+                    <span>Reasoning</span>
+                    <strong>{EFFORT_INFO[bot.effort ?? "auto"]?.label ?? "Auto"}</strong>
+                  </div>
+                  <div className="bot-telemetry-row">
+                    <span>Workspace</span>
+                    <strong title={bot.cwd || config?.defaultCwd}>
+                      {bot.cwd ? baseName(bot.cwd) : "Default workspace"}
+                    </strong>
+                  </div>
+                  {detail?.usage && (detail.usage.tokensIn > 0 || detail.usage.tokensOut > 0) && (
+                    <div className="bot-telemetry-row">
+                      <span>Session tokens</span>
+                      <strong>{(detail.usage.tokensIn + detail.usage.tokensOut).toLocaleString()}</strong>
+                    </div>
+                  )}
+                </div>
+
+                <div className="bot-proactive-summary">
+                  <div className="bot-proactive-head">
+                    <span>Proactive monitors</span>
+                    <button type="button" className="bot-text-action" onClick={() => setInspector("routines")}>
+                      Configure
+                    </button>
+                  </div>
+                  <div className="bot-proactive-stats">
+                    <span>
+                      <Radar size={12} /> {watch?.enabled ? `Watch every ${watch.intervalMinutes}m` : "No page watch"}
+                    </span>
+                    <span>
+                      <Clock3 size={12} /> {activeRoutineCount} active {activeRoutineCount === 1 ? "routine" : "routines"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bot-section-head">
+                  <span>Crew & subagent activity</span>
+                  {workers.length > 0 && <em>{workers.length}</em>}
+                </div>
+                {workers.length === 0 ? (
+                  <p className="bot-panel-empty">
+                    No parallel crew runs yet. Ask {bot.name} to research a topic or mention a @teammate.
+                  </p>
+                ) : (
+                  <ul className="bot-workers">
+                    {workers.map((worker) => (
+                      <li key={worker.id} className="bot-worker">
+                        <button
+                          type="button"
+                          disabled={!worker.sessionId}
+                          onClick={() => worker.sessionId && onOpenChat(worker.sessionId)}
+                          aria-label={`Open ${worker.label} · ${worker.state}`}
+                        >
+                          {workerIcon(worker.state)}
+                          <span className="bot-worker-copy">
+                            <strong>{worker.label}</strong>
+                            <span>{worker.progress || worker.role || worker.state}</span>
+                          </span>
+                          <ArrowRight size={13} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {inspector === "routines" && (
+              <BotWatchPanel
+                botId={bot.id}
+                initialPrompt={routineDraft}
+                onChanged={() => void loadMonitorMeta()}
+              />
+            )}
+
+            {inspector === "profile" && (
+              <form className="bot-inspector-content bot-profile-form" onSubmit={(event) => void saveProfile(event)}>
+                <label>
+                  <span>Display name</span>
+                  <input value={pName} onChange={(event) => setPName(event.target.value)} />
+                </label>
+
+                <label>
+                  <span>Role specialization</span>
+                  <span className="bot-watch-field bot-watch-select">
+                    <select value={pRole} onChange={(event) => setPRole(event.target.value)}>
+                      {TEMPLATES.map((t) => (
+                        <option key={t.role} value={t.role}>{t.label} — {t.tagline}</option>
+                      ))}
+                    </select>
+                    <ChevronDown size={13} />
+                  </span>
+                </label>
+
+                <div className="bot-profile-field">
+                  <span className="bot-field-label">Model & effort</span>
+                  <BotModelPicker
+                    config={config}
+                    providerId={bot.providerId}
+                    model={bot.model}
+                    effort={bot.effort ?? "auto"}
+                    onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
+                    onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
+                    onResetDefault={() => void patchBot({ providerId: null, model: null })}
+                    onOpenSettings={onOpenSettings}
+                  />
+                </div>
+
+                <div className="bot-profile-field">
+                  <span className="bot-field-label">Allowed capabilities</span>
+                  <div className="bot-cap-grid compact">
+                    {CAPABILITY_META.map((cap) => {
+                      const Icon = cap.icon;
+                      const disabled = cap.id === "delegate" && pIsolated;
+                      const active = !disabled && pCaps.includes(cap.id);
+                      return (
+                        <button
+                          key={cap.id}
+                          type="button"
+                          disabled={disabled}
+                          className={classNames("bot-cap-chip", active && "active")}
+                          onClick={() =>
+                            setPCaps((cur) => cur.includes(cap.id) ? cur.filter((x) => x !== cap.id) : [...cur, cap.id])
+                          }
+                          title={cap.description}
+                        >
+                          <Icon size={12} /> <span>{cap.short}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="bot-profile-field">
+                  <span className="bot-field-label">Workspace folder</span>
+                  <div className="bot-folder-row">
+                    <button
+                      type="button"
+                      className="bot-folder-btn"
+                      onClick={async () => {
+                        const picked = await chooseWorkspaceFolder("Choose bot workspace folder");
+                        if (picked) setPCwd(picked);
+                      }}
+                    >
+                      <FolderOpen size={13} />
+                      <span>{pCwd ? baseName(pCwd) : "Workspace default"}</span>
+                    </button>
+                    {pCwd && (
+                      <button type="button" className="icon-btn" onClick={() => setPCwd("")} aria-label="Clear workspace folder">
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="bot-profile-toggles">
+                  <label className="bot-toggle-row">
+                    <span><Crown size={12} /> Chief coordinator</span>
+                    <input
+                      type="checkbox"
+                      checked={pChief}
+                      disabled={pIsolated}
+                      onChange={(event) => setPChief(event.target.checked)}
+                    />
+                  </label>
+                  <label className="bot-toggle-row">
+                    <span><ShieldCheck size={12} /> Private (isolated from @team)</span>
+                    <input
+                      type="checkbox"
+                      checked={pIsolated}
+                      onChange={(event) => {
+                        setPIsolated(event.target.checked);
+                        if (event.target.checked) setPChief(false);
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <label>
+                  <span>Memory & instructions</span>
+                  <textarea
+                    rows={5}
+                    value={pNotes}
+                    onChange={(event) => setPNotes(event.target.value)}
+                    placeholder="Instructions, formatting rules, memory facts, preferred output style…"
+                  />
+                </label>
+
+                <div className="bot-profile-actions">
+                  <button
+                    type="submit"
+                    className="bot-button"
+                    disabled={savingProfile || !profileDirty}
+                    aria-label="Save notes"
+                  >
+                    {savingProfile ? "Saving…" : savedNotice ? "Saved" : "Save profile"}
+                  </button>
+                  {!confirmRemove ? (
+                    <button type="button" className="bot-danger" onClick={() => setConfirmRemove(true)}>
+                      Remove bot
+                    </button>
+                  ) : (
+                    <span className="bot-confirm-delete">
+                      <button type="button" className="bot-danger solid" onClick={() => void onRemove(bot.id)}>
+                        <Trash2 size={11} /> Confirm delete
+                      </button>
+                      <button type="button" className="bot-text-action" onClick={() => setConfirmRemove(false)}>
+                        Cancel
+                      </button>
+                    </span>
+                  )}
+                </div>
+              </form>
             )}
           </aside>
         )}
       </div>
-    </>
+    </div>
   );
 }
 
 export function BotsShell(props: Props) {
   return (
-    <section className="bots-shell" aria-label="Bots workspace">
-      {props.onShowSidebar && <div className="bot-compact-bar">
-        <button type="button" className="bot-icon" title="Show sidebar" aria-label="Show sidebar"
-          onClick={props.onShowSidebar}><PanelLeft size={16} /></button>{props.compactRoster}
-      </div>}
-      {props.bot && <div className="bot-conversation" hidden={props.creating}>
-        <BotConversation key={props.bot.id} {...props} bot={props.bot} />
-      </div>}
-      {props.creating && <CreateBot bots={props.bots} onCreate={props.onCreate} onClose={props.onCloseCreate} />}
-    </section>
+    <div className={classNames("bots", props.onShowSidebar && "no-sidebar")}>
+      {props.creating ? (
+        <CreateBot
+          bots={props.bots}
+          config={props.config}
+          onCreate={props.onCreate}
+          onCancel={props.onCloseCreate}
+          onOpenSettings={props.onOpenSettings}
+          canCancel={props.bots.length > 0}
+        />
+      ) : props.bot ? (
+        <BotConversation
+          bot={props.bot}
+          bots={props.bots}
+          config={props.config}
+          session={props.session}
+          compactRoster={props.compactRoster}
+          onSave={props.onSave}
+          onPatch={props.onPatch}
+          onRemove={props.onRemove}
+          onShowSidebar={props.onShowSidebar}
+          onOpenChat={props.onOpenChat}
+          onOpenSettings={props.onOpenSettings}
+          onRunResult={props.onRunResult}
+        />
+      ) : (
+        <div className="bot-room-empty">
+          <p>Select or create a bot from the roster to get started.</p>
+          {props.onShowSidebar && (
+            <button type="button" className="bot-button" onClick={props.onShowSidebar}>
+              Show roster
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

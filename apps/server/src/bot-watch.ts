@@ -1,6 +1,6 @@
 import { assertPublicHostname, parsePublicTarget } from "./public-bot-source";
 
-export const BOT_WATCH_INTERVALS = [15, 60, 360, 1440] as const;
+export const BOT_WATCH_INTERVALS = [5, 15, 60, 360, 1440] as const;
 export type BotWatchInterval = typeof BOT_WATCH_INTERVALS[number];
 type WatchOutcome = "baseline" | "unchanged" | "changed" | "error";
 
@@ -9,6 +9,8 @@ export interface BotWatch {
   url: string;
   intervalMinutes: BotWatchInterval;
   enabled: boolean;
+  instruction?: string;
+  autoAnalyze?: boolean;
   revision: number;
   nextCheckAt: number;
   lastCheckedAt?: number;
@@ -17,21 +19,34 @@ export interface BotWatch {
   baseline?: string;
 }
 
+export interface WatchChangeContext {
+  url: string;
+  details: string;
+  instruction?: string;
+  autoAnalyze: boolean;
+}
+
 export function configureBotWatch(botId: string, value: unknown, previous?: BotWatch, now = Date.now()): BotWatch {
   if (!value || typeof value !== "object") throw new Error("Enter a source and an interval.");
-  const input = value as { url?: unknown; intervalMinutes?: unknown; enabled?: unknown };
+  const input = value as { url?: unknown; intervalMinutes?: unknown; enabled?: unknown; instruction?: unknown; autoAnalyze?: unknown };
   const parsed = parsePublicTarget(input.url);
   assertPublicHostname(parsed.hostname);
   parsed.hash = "";
   const url = parsed.href;
   const interval = BOT_WATCH_INTERVALS.find((candidate) => candidate === input.intervalMinutes);
   if (!interval || typeof input.enabled !== "boolean") throw new Error("Choose a valid check interval.");
+  const instruction = typeof input.instruction === "string"
+    ? (input.instruction.trim().slice(0, 500) || undefined)
+    : previous?.instruction;
+  const autoAnalyze = typeof input.autoAnalyze === "boolean" ? input.autoAnalyze : (previous?.autoAnalyze ?? true);
   const sameSource = url === previous?.url;
   const keepSchedule = sameSource && interval === previous.intervalMinutes && input.enabled === previous.enabled;
   const retained = sameSource ? previous : undefined;
   return {
     ...retained,
     botId, url, intervalMinutes: interval, enabled: input.enabled,
+    ...(instruction ? { instruction } : { instruction: undefined }),
+    autoAnalyze,
     revision: (previous?.revision ?? 0) + 1,
     nextCheckAt: keepSchedule ? previous.nextCheckAt : now,
   };
@@ -61,7 +76,7 @@ function visibleChanges(previous: string, current: string) {
 
 interface WatchDeps {
   get: (botId: string) => BotWatch | undefined;
-  commit: (watch: BotWatch, report?: string) => void;
+  commit: (watch: BotWatch, report?: string, change?: WatchChangeContext) => void;
   fetchSource: (url: string) => Promise<{ url: string; text: string }>;
   now?: () => number;
 }
@@ -78,6 +93,7 @@ export class BotWatchRunner {
     try {
       let update: Pick<BotWatch, "outcome" | "baseline" | "error">;
       let report: string | undefined;
+      let change: WatchChangeContext | undefined;
       try {
         const result = await this.deps.fetchSource(watch.url);
         const baseline = normalizedText(result.text);
@@ -92,6 +108,12 @@ export class BotWatchRunner {
             "Source: " + result.url,
             details || "The order or repetition of text on the page changed.",
           ].join("\n\n");
+          change = {
+            url: result.url,
+            details: details || "Text order or repetition changed.",
+            instruction: watch.instruction,
+            autoAnalyze: watch.autoAnalyze !== false,
+          };
         }
       } catch (err) {
         const error = String(err instanceof Error ? err.message : err).slice(0, 400);
@@ -109,7 +131,7 @@ export class BotWatchRunner {
         ...current, ...update, lastCheckedAt: checkedAt,
         nextCheckAt: checkedAt + current.intervalMinutes * 60_000,
       };
-      this.deps.commit(updated, report);
+      this.deps.commit(updated, report, change);
       return updated;
     } finally {
       this.busy.delete(botId);

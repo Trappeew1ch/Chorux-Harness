@@ -1288,8 +1288,20 @@ export default function App() {
   }
 
   async function saveBotNotes(id: string, notes: string) {
-    const updated = await api.patchBot(id, { notes: notes || null });
-    setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, notes: updated.notes } : bot) ?? previous);
+    await patchBotProfile(id, { notes: notes || null });
+  }
+
+  async function patchBotProfile(
+    id: string,
+    patch: {
+      name?: string; role?: string; model?: string | null; providerId?: string | null; effort?: string | null;
+      cwd?: string | null; capabilities?: import("./types").BotCapability[]; isolated?: boolean; isChief?: boolean;
+      notes?: string | null;
+    },
+  ) {
+    const updated = await api.patchBot(id, patch);
+    setBots((previous) => previous?.map((bot) => bot.id === id ? updated : bot) ?? previous);
+    void refreshSessions();
   }
 
   async function removeBotProfile(id: string) {
@@ -1299,6 +1311,7 @@ export default function App() {
 
   const botRosterProps = {
     bots, activeId: creatingBot ? undefined : selectedBot?.id, sessions, loadError: botLoadError,
+    defaultModel: config?.model,
     onSelect: selectBot, onCreate: openCreateBot, onRetry: () => void refreshBots(),
   };
 
@@ -2241,6 +2254,7 @@ export default function App() {
             <BotsShell
               bot={selectedBot}
               bots={bots ?? []}
+              config={config}
               session={selectedBot ? sessions.find((session) => session.id === selectedBot.sessionId)
                 ?? sessions.find((session) => session.meta.kind === "bot" && session.meta.botId === selectedBot.id) : undefined}
               compactRoster={<BotsRoster {...botRosterProps} compact />}
@@ -2248,9 +2262,11 @@ export default function App() {
               onCreate={createBotProfile}
               onCloseCreate={() => setCreatingBot(false)}
               onSave={saveBotNotes}
+              onPatch={patchBotProfile}
               onRemove={removeBotProfile}
               onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
               onOpenChat={openBotChat}
+              onOpenSettings={() => openSettings("providers")}
               onRunResult={(id, sessionId) => {
                 setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, sessionId } : bot) ?? previous);
                 void refreshSessions();
