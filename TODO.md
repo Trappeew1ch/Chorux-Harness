@@ -3,7 +3,7 @@
 > §0 is the order of attack; §1–§13 hold the details. §4–§11 come out of the
 > Orca (orca.dev) teardown — each one says what we take and what we skip, so
 > nothing gets copied wholesale. §14 is the list of things we deliberately do
-> **not** build.
+> **not** build. §15 tracks UI references worth borrowing from.
 
 ## 0. Order of attack
 
@@ -163,3 +163,7 @@ worker process.
 - **Split panes and a per-worktree Chromium.** Our single resizable canvas is a deliberate design decision; revisit only if multi-agent work becomes visual.
 - **Per-bot Slack apps and a cloud relay.** The webhook trigger covers "Slack starts a run" without us operating a relay.
 - **RRULE schedules and a run/task/dispatch DAG.** Cron presets + our swarm + ask gates are enough at our scale; Orca itself keeps its DAG behind an Experimental flag.
+
+## 15. UI references worth borrowing from
+
+- [ ] **[chat-on-steroids](https://github.com/totec448-spec/chat-on-steroids)** — a very polished chat UI to mine for ideas. Take the look (composer, message layout, motion), not the code: audit what fits Chorux's single-canvas harness, adapt it to our theme variables (`--agent-accent`, graphite/midnight), and keep our own interaction model.
