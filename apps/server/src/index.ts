@@ -39,7 +39,12 @@ import {
 } from "@chorux/ingest";
 import { UltracodeRuntime, WorktreeManager, settleUnfinishedWorkers, type UltracodeAgentOptions, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
-import { browserSmoke, closeBrowsers, createToolRegistry, findSkill, probeBrowser, projectToolDenial, readBrowserSmoke, readSkill, SHIP_WORKFLOW, VERIFY_WORKFLOW, DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, shellExecutable, type ToolRegistry } from "@chorux/tools";
+import {
+  browserSmoke, closeBrowsers, createToolRegistry, findSkill, getSessionBrowser, getSessionBrowserState,
+  openSessionBrowser, probeBrowser, projectToolDenial, readBrowserSmoke, readSkill, SHIP_WORKFLOW, VERIFY_WORKFLOW,
+  DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, shellExecutable,
+  type BrowserInputCommand, type BrowserViewerEvent, type ToolRegistry,
+} from "@chorux/tools";
 import { defaultCwd, ensureDirs, dataDir, attachmentsDir } from "./paths";
 import { ProviderManager, unavailableChatGpt, unavailableProvider } from "./providers";
 import { isChatGptConnection } from "./chatgpt-auth";
@@ -3284,6 +3289,7 @@ app.get("/api/sessions/:sessionId", async (c) => {
     children,
     suggestions: storage.getKV(`suggestions:${session.id}`, []),
     previewUrl,
+    browser: getSessionBrowserState(session.id),
     running: sessionRunning(session.id),
     // Reconstruct the in-flight turn when the user walks into a session that
     // is already running: the tool calls it missed arrive as live rows.
@@ -3313,8 +3319,92 @@ app.get("/api/sessions/:sessionId/live", (c) => {
     ask: engine.pendingAsk(session.id) ?? null,
     approval: engine.pendingApproval(session.id) ?? null,
     background: engine.backgroundTasks(session.id),
+    browser: getSessionBrowserState(session.id),
     swarm: swarmRunId ? swarmRuntimes.get(session.id)?.getRun(swarmRunId) : undefined,
   });
+});
+
+app.get("/api/sessions/:sessionId/browser/stream", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const browser = getSessionBrowser(session.id);
+  return streamSSE(c, async (stream) => {
+    if (!browser) {
+      await stream.writeSSE({ data: JSON.stringify({ type: "state", open: false }) }).catch(() => undefined);
+      return;
+    }
+    let closed = false;
+    let pendingFrame: Extract<BrowserViewerEvent, { type: "frame" }> | undefined;
+    let frameTimer: ReturnType<typeof setTimeout> | undefined;
+    const flushFrame = () => {
+      frameTimer = undefined;
+      if (closed || !pendingFrame) return;
+      const frame = pendingFrame;
+      pendingFrame = undefined;
+      void stream.writeSSE({ data: JSON.stringify(frame) }).catch(() => { closed = true; });
+    };
+    const unsubscribe = browser.subscribe((event) => {
+      if (closed) return;
+      if (event.type === "frame") {
+        pendingFrame = event;
+        if (!frameTimer) frameTimer = setTimeout(flushFrame, 45);
+        return;
+      }
+      void stream.writeSSE({ data: JSON.stringify(event) }).catch(() => { closed = true; });
+      if (!event.open) closed = true;
+    });
+    const ping = setInterval(() => {
+      if (!closed) void stream.writeSSE({ event: "ping", data: "" }).catch(() => { closed = true; });
+    }, 20_000);
+    await new Promise<void>((resolve) => {
+      const done = () => { closed = true; resolve(); };
+      c.req.raw.signal.addEventListener("abort", done, { once: true });
+      const checkClosed = setInterval(() => {
+        if (closed) { clearInterval(checkClosed); resolve(); }
+      }, 250);
+    });
+    clearInterval(ping);
+    if (frameTimer) clearTimeout(frameTimer);
+    unsubscribe();
+  });
+});
+
+app.post("/api/sessions/:sessionId/browser/open", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { url?: string };
+  if (!body.url?.trim()) return c.json({ error: "url required" }, 400);
+  try {
+    const profiles = typeof session.meta?.botId === "string"
+      ? botConnectors.browserProfilesForBot(session.meta.botId)
+      : undefined;
+    const state = await openSessionBrowser(session.id, session.cwd, body.url.trim(), {
+      browserProfiles: profiles,
+      emit: broadcast,
+    });
+    return c.json({ state });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/browser/input", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as BrowserInputCommand | { type: "close" };
+  if (body?.type === "close") {
+    closeBrowsers(session.id);
+    broadcast({ type: "browser.state", sessionId: session.id, open: false });
+    return c.json({ ok: true, state: { open: false } });
+  }
+  const browser = getSessionBrowser(session.id);
+  if (!browser) return c.json({ error: "Browser session is not active" }, 404);
+  try {
+    const result = await browser.dispatchInput(body as BrowserInputCommand, join(attachmentsDir(), session.id));
+    return c.json(result);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
 });
 
 app.patch("/api/sessions/:sessionId", async (c) => {

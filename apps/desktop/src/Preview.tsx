@@ -51,6 +51,7 @@ interface Props {
   onSendErrors: () => void;
   onNavigate?: (url: string) => void;
   onSendToChat?: (payload: PreviewSnapPayload) => Promise<void> | void;
+  onOpenInBrowser?: (url: string) => void;
 }
 
 const VIEWPORT_PRESETS: Array<{
@@ -518,6 +519,16 @@ export function Preview(props: Props) {
               <TerminalSquare size={13} />
               {totalIssues > 0 && <span className="err-badge">{totalIssues}</span>}
             </button>
+            {!isLocal && currentUrl && props.onOpenInBrowser && (
+              <button
+                type="button"
+                className="ghost-mini"
+                title="Open in Chorux Built-in Browser (bypasses iframe blocks & keeps login state)"
+                onClick={() => props.onOpenInBrowser!(currentUrl)}
+              >
+                <Globe size={12} /> <span>Live Browser</span>
+              </button>
+            )}
             {currentUrl && (
               <a className="icon-btn" href={currentUrl} target="_blank" rel="noreferrer" title="Open externally">
                 <ExternalLink size={13} />
@@ -553,7 +564,18 @@ export function Preview(props: Props) {
                 <b>Link unavailable</b>
                 <span>{currentUrl}</span>
                 <span>The page did not load — the server may be down or the site refuses embedding.</span>
-                {currentUrl && <a className="ghost-mini" href={currentUrl} target="_blank" rel="noreferrer">Open in browser</a>}
+                <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                  {currentUrl && props.onOpenInBrowser && (
+                    <button
+                      type="button"
+                      className="primary-mini"
+                      onClick={() => props.onOpenInBrowser!(currentUrl)}
+                    >
+                      Open in Chorux Browser
+                    </button>
+                  )}
+                  {currentUrl && <a className="ghost-mini" href={currentUrl} target="_blank" rel="noreferrer">Open externally</a>}
+                </div>
               </div>
             )}
           </div>

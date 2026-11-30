@@ -14,7 +14,7 @@ import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { IntegrationsPanel } from "./Integrations";
 import { Markdown } from "./Markdown";
 import { ArtifactLink } from "./ArtifactLink";
-import { api } from "./api";
+import { api, attachmentUrl, fileRawUrl } from "./api";
 import { ToolCard } from "./ToolCard";
 import { PixelMark } from "./PixelMark";
 import { WorkProgress } from "./WorkProgress";
@@ -191,6 +191,7 @@ function CasualActivityGroup(props: {
   onOpenFile: (path: string, mediaType?: string) => void;
   sessionId?: string;
   onRestore: (c: Checkpoint) => void;
+  hasTrailingReply?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [expandedStep, setExpandedStep] = useState<string | null>(null);
@@ -210,6 +211,16 @@ function CasualActivityGroup(props: {
   const elapsedLabel = elapsedMs >= 1000 ? fmtDuration(elapsedMs) : props.live ? "0s" : "";
   const title = summarizeSteps(props.steps, Boolean(props.live), props.progress);
   const checkpoint = [...props.checkpoints].sort((a, b) => b.createdAt - a.createdAt)[0];
+  const stepScreenshots = useMemo(() => {
+    const map = new Map<string, AttachmentRef>();
+    for (const step of props.steps) {
+      const list = step.toolResult?.attachments ?? step.liveTool?.result?.attachments ?? [];
+      for (const item of list) {
+        if (isImageArtifact(item) && item.path && !map.has(item.path)) map.set(item.path, item);
+      }
+    }
+    return [...map.values()];
+  }, [props.steps]);
   const viewShots = (images: LightboxImage[], index: number) => {
     if (images.length) setShots({ images, index: Math.min(Math.max(index, 0), images.length - 1) });
   };
@@ -226,6 +237,16 @@ function CasualActivityGroup(props: {
         {elapsedLabel && <span className="casual-activity-time">{elapsedLabel}</span>}
         <ChevronRight size={13} className="casual-activity-chev" />
       </button>
+
+      {stepScreenshots.length > 0 && !props.hasTrailingReply && (
+        <div className="casual-activity-screenshots">
+          <ChatScreenshotStrip
+            images={stepScreenshots}
+            sessionId={props.sessionId}
+            onView={(idx) => viewShots(toLightboxImages(stepScreenshots), idx)}
+          />
+        </div>
+      )}
 
       {open && (
         <div className="casual-activity-body">
@@ -303,6 +324,71 @@ function Thinking({ text }: { text: string }) {
         <span className="thinking-peek">{open ? "Hide" : "Show"}</span>
       </button>
       {open && <pre className="thinking-body">{text}</pre>}
+    </div>
+  );
+}
+
+function isImageArtifact(file: { kind?: string; path?: string; mediaType?: string }): boolean {
+  if (!file.path) return false;
+  if (file.kind === "image" || file.mediaType?.startsWith("image/")) return true;
+  const clean = file.path.split(/[?#]/, 1)[0];
+  return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(clean);
+}
+
+function resolveChatImageUrl(path: string): string {
+  if (/^https?:\/\//i.test(path) || path.startsWith("data:")) return path;
+  return attachmentUrl(path);
+}
+
+function toLightboxImages(files: Array<{ path: string; label?: string; mediaType?: string }>): LightboxImage[] {
+  return files.map((file) => ({
+    src: resolveChatImageUrl(file.path),
+    label: file.label ?? file.path.split("/").at(-1) ?? "Screenshot",
+    path: file.path,
+    mediaType: file.mediaType,
+  }));
+}
+
+function ChatScreenshotStrip({
+  images,
+  sessionId,
+  onView,
+}: {
+  images: Array<{ path: string; label?: string; mediaType?: string }>;
+  sessionId?: string;
+  onView: (index: number) => void;
+}) {
+  if (!images.length) return null;
+  return (
+    <div className="chat-screenshot-grid" aria-label="Screenshots">
+      {images.map((image, idx) => {
+        const label = image.label ?? image.path.split("/").at(-1) ?? "Screenshot";
+        return (
+          <button
+            key={image.path}
+            type="button"
+            className="chat-screenshot-card"
+            onClick={() => onView(idx)}
+            title={`${label} · click to inspect`}
+          >
+            <img
+              src={resolveChatImageUrl(image.path)}
+              alt={label}
+              loading="lazy"
+              onError={(event) => {
+                const node = event.currentTarget;
+                if (node.dataset.fallback || /^https?:\/\//i.test(image.path)) return;
+                node.dataset.fallback = "1";
+                node.src = fileRawUrl(image.path, sessionId);
+              }}
+            />
+            <span className="chat-screenshot-label">
+              <ImageIcon size={11} />
+              <span>{label}</span>
+            </span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -536,7 +622,7 @@ type ViewItem =
 
 type CasualViewItem =
   | { kind: "message"; message: ChatMessage; index: number; isLastUser?: boolean }
-  | { kind: "activity"; key: string; steps: CasualStep[]; checkpoints: Checkpoint[]; startAt: number; endAt?: number; live?: boolean };
+  | { kind: "activity"; key: string; steps: CasualStep[]; checkpoints: Checkpoint[]; startAt: number; endAt?: number; live?: boolean; hasTrailingReply?: boolean };
 
 export function Chat(props: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -545,6 +631,7 @@ export function Chat(props: Props) {
   const hasComposer = Boolean(props.composer);
   const stick = useRef(true);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [msgLightbox, setMsgLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
   const casual = props.transcript === "casual";
 
   const restored = useRef(false);
@@ -867,6 +954,7 @@ export function Chat(props: Props) {
           startAt: bucket.startAt ?? props.progress?.startedAt ?? Date.now(),
           endAt: live ? undefined : bucket.endAt ?? bucket.startAt,
           live,
+          hasTrailingReply: Boolean(bucket.trailingAssistant),
         });
       }
       if (bucket.trailingAssistant) {
@@ -985,8 +1073,11 @@ export function Chat(props: Props) {
         lastReply = message.id;
       }
       for (const part of message.parts) {
-        if (part.type === "tool_result" && part.name !== "Read" && !part.isError) {
-          for (const file of part.attachments ?? []) if (!files.has(file.path)) files.set(file.path, file);
+        if (part.type === "tool_result") {
+          for (const file of part.attachments ?? []) {
+            if (!isImageArtifact(file) && (part.name === "Read" || part.isError)) continue;
+            if (!files.has(file.path)) files.set(file.path, file);
+          }
         }
       }
     }
@@ -1106,13 +1197,29 @@ export function Chat(props: Props) {
               </div>
             ) : (
               <>
+                {attachments.length > 0 && (() => {
+                  const userImages = attachments
+                    .filter((item): item is typeof item & { attachment: { path: string } } =>
+                      Boolean(item.attachment.path && isImageArtifact({ kind: item.attachment.kind, path: item.attachment.path })))
+                    .map((item) => ({ path: item.attachment.path, label: item.attachment.name }));
+                  const userFiles = attachments.filter((item) => !item.attachment.path || !isImageArtifact({ kind: item.attachment.kind, path: item.attachment.path }));
+                  return (
+                    <>
+                      <ChatScreenshotStrip
+                        images={userImages}
+                        sessionId={props.sessionId}
+                        onView={(idx) => setMsgLightbox({ images: toLightboxImages(userImages), index: idx })}
+                      />
+                      {userFiles.length > 0 && (
+                        <div className="msg-attachments">
+                          {userFiles.map(({ attachment }) => <AttachmentChip key={attachment.id} name={attachment.name} kind={attachment.kind}
+                            onOpen={attachment.path && attachment.kind !== "folder" ? () => props.onOpenFile(attachment.path!) : undefined} />)}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
                 {text && <div className="user-text">{text}</div>}
-                {attachments.length > 0 && (
-                  <div className="msg-attachments">
-                    {attachments.map(({ attachment }) => <AttachmentChip key={attachment.id} name={attachment.name} kind={attachment.kind}
-                      onOpen={attachment.path && attachment.kind !== "folder" ? () => props.onOpenFile(attachment.path!) : undefined} />)}
-                  </div>
-                )}
               </>
             )}
             </div>
@@ -1155,9 +1262,25 @@ export function Chat(props: Props) {
           <div className="bubble assistant-bubble">
           {!casual && thinking && <Thinking text={thinking} />}
           {text && <Markdown text={text} linkFiles onLink={files.size ? openReplyLink : props.onOpenLink} />}
-          {files.size > 0 && <div className="msg-attachments" aria-label="Agent files">
-            {[...files.values()].map((file) => <ArtifactLink key={file.path} {...file} onOpen={props.onOpenFile} />)}
-          </div>}
+          {files.size > 0 && (() => {
+            const all = [...files.values()];
+            const imageFiles = all.filter((file) => isImageArtifact(file));
+            const otherFiles = all.filter((file) => !isImageArtifact(file));
+            return (
+              <>
+                <ChatScreenshotStrip
+                  images={imageFiles}
+                  sessionId={props.sessionId}
+                  onView={(idx) => setMsgLightbox({ images: toLightboxImages(imageFiles), index: idx })}
+                />
+                {otherFiles.length > 0 && (
+                  <div className="msg-attachments" aria-label="Agent files">
+                    {otherFiles.map((file) => <ArtifactLink key={file.path} {...file} onOpen={props.onOpenFile} />)}
+                  </div>
+                )}
+              </>
+            );
+          })()}
           {props.sessionId && ["all", "fal", "supabase", "cli-hub"].includes(String(message.meta?.integrationPanel)) &&
             <IntegrationsPanel compact sessionId={props.sessionId} only={message.meta?.integrationPanel === "all" ? undefined : message.meta?.integrationPanel as import("@chorux/core").IntegrationId} />}
           {index === lastAssistantIndex && props.suggestions.length > 0 && !props.running && (
@@ -1214,6 +1337,7 @@ export function Chat(props: Props) {
                   onOpenFile={props.onOpenFile}
                   sessionId={props.sessionId}
                   onRestore={props.onRestore}
+                  hasTrailingReply={item.hasTrailingReply}
                 />
               );
             }
@@ -1328,6 +1452,14 @@ export function Chat(props: Props) {
           />
         ))}
       {props.ask && <AskCard ask={props.ask} agentName={props.agentName} onSubmit={(answers) => props.onAnswer(props.ask!, answers)} />}
+      {msgLightbox && (
+        <ImageLightbox
+          images={msgLightbox.images}
+          index={msgLightbox.index}
+          onClose={() => setMsgLightbox(null)}
+          onOpenFile={props.onOpenFile}
+        />
+      )}
     </>,
   );
 }

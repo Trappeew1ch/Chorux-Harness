@@ -410,6 +410,7 @@ export type ChoruxEvent =
   | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html"; live?: false }
   | { type: "preview.close"; sessionId: string; url?: string }
   | { type: "preview.file"; sessionId: string; path: string }
+  | { type: "browser.state"; sessionId: string; open: boolean; url?: string; title?: string; profileLabel?: string }
   | { type: "background.changed"; sessionId: string }
   | { type: "preview.console"; sessionId: string; level: "error" | "warn" | "log"; text: string; url?: string }
   | { type: "provider.retry"; sessionId: string; attempt: number; attempts: number; waitMs: number; status?: number; reason?: string }

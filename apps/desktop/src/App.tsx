@@ -24,6 +24,7 @@ import { ChatViews, rememberChat, rememberedChat } from "./chat-view";
 import { Settings, NAV_ITEMS, type SettingsSection } from "./Settings";
 import { Preview, type PreviewEntry, type PreviewSnapPayload } from "./Preview";
 import { PreviewWorkspace } from "./PreviewWorkspace";
+import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { CanvasHome } from "./CanvasHome";
 import { closePreviewTab, openPreviewTab, remoteMediaType, websiteTab, type CanvasPreviewTab, type PreviewTabs } from "./canvas-tabs";
@@ -40,13 +41,13 @@ import { PixelMark } from "./PixelMark";
 import { failureLabel } from "./failures";
 import { baseName, classNames, isBotSession, timeAgo } from "./util";
 
-type RightTab = "home" | "run" | "preview" | "files" | "terminal" | "swarm" | "agents" | "diff" | "background" | "overview";
+type RightTab = "home" | "run" | "preview" | "browser" | "files" | "terminal" | "swarm" | "agents" | "diff" | "background" | "overview";
 
 const TAB_TITLES: Record<RightTab, string> = {
-  home: "New Tab", run: "Run", preview: "Preview", files: "Files", terminal: "Terminal",
+  home: "New Tab", run: "Run", preview: "Preview", browser: "Browser", files: "Files", terminal: "Terminal",
   swarm: "Swarm", agents: "Agents", diff: "Review", background: "Background", overview: "New Tab",
 };
-const CANVAS_TABS: RightTab[] = ["home", "run", "preview", "files", "terminal", "swarm", "agents", "diff", "background"];
+const CANVAS_TABS: RightTab[] = ["home", "run", "preview", "browser", "files", "terminal", "swarm", "agents", "diff", "background"];
 
 function previewTabTitle(tab: CanvasPreviewTab): string {
   if (tab.kind === "site") {
@@ -95,6 +96,7 @@ interface CachedChat {
   goal: Goal | null;
   swarm: SwarmRun | null;
   previewUrl?: string;
+  browser?: BrowserLiveState;
   running: boolean;
   asks: AskRequest[];
   approval: ApprovalRequest | null;
@@ -227,6 +229,7 @@ export default function App() {
   const [goal, setGoal] = useState<Goal | null>(null);
   const [swarm, setSwarm] = useState<SwarmRun | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | undefined>();
+  const [browserState, setBrowserState] = useState<BrowserLiveState | undefined>();
   const [previews, setPreviews] = useState<PreviewTabs>({ tabs: [] });
   const [previewConsoles, setPreviewConsoles] = useState<Record<string, PreviewEntry[]>>({});
   const activePreview = previews.tabs.find((tab) => tab.id === previews.activeId);
@@ -684,6 +687,7 @@ export default function App() {
     setGoal(cached?.goal ?? null);
     setSwarm(cached?.swarm ?? null);
     setPreviewUrl(cached?.previewUrl);
+    setBrowserState(cached?.browser);
     previewRef.current = canvas ? cached?.previewUrl : undefined;
     setPreviews(canvas?.previews ?? { tabs: [] });
     setPreviewConsoles({});
@@ -724,11 +728,11 @@ export default function App() {
     const cache = chatCache.current;
     cache.delete(activeId);
     cache.set(activeId, {
-      detail, messages, before: olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl,
+      detail, messages, before: olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browser: browserState,
       running, asks: askQueue, approval, background, related, progress, summary,
     });
     if (cache.size > 8) cache.delete(cache.keys().next().value!);
-  }, [activeId, detail, messages, olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, running, askQueue, approval, background, related, progress, summary, historical]);
+  }, [activeId, detail, messages, olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browserState, running, askQueue, approval, background, related, progress, summary, historical]);
 
   useEffect(() => {
     const measurement = navigationMeasurement.current;
@@ -856,6 +860,11 @@ export default function App() {
           setRightOpen(true);
         }
         previewRef.current = next.previewUrl;
+        setBrowserState(next.browser);
+        if (next.browser?.open && !restoredCanvas.current) {
+          setRightTab("browser");
+          setRightOpen(true);
+        }
         restoredCanvas.current = false;
         setRunning(next.running);
         setProgress(next.progress ?? null);
@@ -1118,6 +1127,20 @@ export default function App() {
       case "preview.file":
         openFileInCanvas(event.path);
         break;
+      case "browser.state": {
+        const nextBrowser: BrowserLiveState = {
+          open: event.open,
+          url: event.url,
+          title: event.title,
+          profileLabel: event.profileLabel,
+        };
+        setBrowserState(nextBrowser);
+        if (event.open) {
+          setRightTab("browser");
+          setRightOpen(true);
+        }
+        break;
+      }
       case "preview.console":
         addConsole(event.level, event.text, false, event.url);
         break;
@@ -1851,6 +1874,7 @@ export default function App() {
       case "home": return true;
       case "run": return Boolean(work || summary);
       case "preview": return previews.tabs.length > 0;
+      case "browser": return Boolean(activeId);
       case "files": return Boolean(activeId);
       case "terminal": return Boolean(activeId);
       case "swarm": return Boolean(swarm);
@@ -1959,7 +1983,44 @@ export default function App() {
                 if (!activeId) return;
                 void send({ text: snap.summary, attachments: [], effort: composerEffort });
               }}
+              onOpenInBrowser={(targetUrl) => {
+                if (!activeId) return;
+                setRightTab("browser");
+                setRightOpen(true);
+                void api.openBrowser(activeId, targetUrl)
+                  .then((res) => setBrowserState(res.state))
+                  .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+              }}
             />} />;
+      case "browser":
+        return (
+          <LiveBrowserPanel
+            key={activeId}
+            sessionId={activeId}
+            state={browserState}
+            running={running}
+            onStateChange={setBrowserState}
+            onContinueInChat={() => {
+              if (!activeId || running) return;
+              void send({
+                text: browserState?.url
+                  ? `I signed in / updated the page (${browserState.url}) in the built-in browser — inspect the current tab and continue.`
+                  : "I'm ready in the built-in browser — inspect the current tab and continue.",
+                attachments: [],
+                effort: composerEffort,
+              });
+            }}
+            onSnapToChat={(screenshotPath, snapUrl) => {
+              if (!activeId) return;
+              const name = baseName(screenshotPath);
+              void send({
+                text: snapUrl ? `Current browser view (${snapUrl}):` : "Current browser view:",
+                attachments: [{ id: `snap-${Date.now()}`, kind: "image", name, path: screenshotPath }],
+                effort: composerEffort,
+              });
+            }}
+          />
+        );
       case "files":
         return (
           <FilesPanel
@@ -2564,6 +2625,18 @@ export default function App() {
                 >
                   <Terminal size={13} />
                   <span>Terminal</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={classNames("canvas-strip-tab", effectiveTab === "browser" && "active")}
+                  aria-pressed={effectiveTab === "browser"}
+                  onClick={() => selectTab("browser")}
+                  title={browserState?.url ? `Built-in Browser · ${browserState.url}` : "Built-in Live Browser"}
+                >
+                  <Globe2 size={13} />
+                  <span>Browser</span>
+                  {browserState?.open && <span className="browser-live-dot" aria-label="Browser active" />}
                 </button>
 
                 {previews.tabs.map((tab) => {

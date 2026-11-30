@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import type { ToolResult } from "@chorux/core";
+import type { BrowserVaultProfile, ChoruxEvent, ToolResult } from "@chorux/core";
 import type { ToolContext, ToolDefinition } from "./index";
 import { screenshotBrowser } from "./screenshots";
 
@@ -92,9 +92,37 @@ interface ProtocolResult {
     request?: { url?: string; method?: string };
     response?: { status?: number; statusText?: string; mimeType?: string };
     errorText?: string;
+    data?: string;
+    sessionId?: number;
+    metadata?: { deviceWidth?: number; deviceHeight?: number; offsetTop?: number };
+    frame?: { id?: string; parentId?: string; url?: string };
+    url?: string;
   };
   sessionId?: string;
 }
+
+export interface BrowserLiveState {
+  open: boolean;
+  url?: string;
+  title?: string;
+  profileLabel?: string;
+}
+
+export type BrowserViewerEvent =
+  | { type: "frame"; data: string; width: number; height: number }
+  | ({ type: "state" } & BrowserLiveState);
+
+export type BrowserInputCommand =
+  | { type: "mouse"; eventType: "mouseMoved" | "mousePressed" | "mouseReleased"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: number }
+  | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "key"; eventType: "keyDown" | "keyUp"; key: string; modifiers?: number }
+  | { type: "text"; text: string }
+  | { type: "navigate"; url: string }
+  | { type: "history"; delta: -1 | 1 }
+  | { type: "reload" }
+  | { type: "snap" };
+
+const BROWSER_IDLE_TIMEOUT_MS = 15 * 60_000;
 
 type Pending = (message: ProtocolResult) => void;
 const browsers = new Map<string, BrowserSession>();
@@ -125,6 +153,12 @@ class BrowserSession {
   private consoleLogs: ConsoleEntry[] = [];
   private networkOrder: string[] = [];
   private networkById = new Map<string, NetworkEntry>();
+  private currentUrl?: string;
+  private currentTitle?: string;
+  private viewers = new Set<(event: BrowserViewerEvent) => void>();
+  private lastFrame?: { data: string; width: number; height: number };
+  private screencastActive = false;
+  private inputQueue: Promise<unknown> = Promise.resolve();
   readonly headed: boolean;
   readonly profileAccess?: "read" | "act";
   readonly profileLabel?: string;
@@ -152,6 +186,159 @@ class BrowserSession {
         void rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
       }
     });
+  }
+
+  getState(): BrowserLiveState {
+    return {
+      open: !this.closed,
+      url: this.currentUrl,
+      title: this.currentTitle,
+      profileLabel: this.profileLabel,
+    };
+  }
+
+  setLocation(url?: string, title?: string) {
+    const cleanUrl = url && /^https?:/.test(url) ? url : this.currentUrl;
+    const cleanTitle = title !== undefined ? title.slice(0, 200) : this.currentTitle;
+    if (cleanUrl === this.currentUrl && cleanTitle === this.currentTitle) return;
+    this.currentUrl = cleanUrl;
+    this.currentTitle = cleanTitle;
+    this.emitViewer({ type: "state", ...this.getState() });
+  }
+
+  private emitViewer(event: BrowserViewerEvent) {
+    for (const viewer of this.viewers) {
+      try { viewer(event); } catch { /* viewer closed */ }
+    }
+  }
+
+  private scheduleIdle() {
+    clearTimeout(this.idle);
+    if (this.closed || this.viewers.size > 0) return;
+    this.idle = setTimeout(() => this.close(), BROWSER_IDLE_TIMEOUT_MS);
+    this.idle.unref?.();
+  }
+
+  subscribe(listener: (event: BrowserViewerEvent) => void): () => void {
+    this.viewers.add(listener);
+    clearTimeout(this.idle);
+    try { listener({ type: "state", ...this.getState() }); } catch { /* ignore */ }
+    if (this.lastFrame) {
+      try { listener({ type: "frame", ...this.lastFrame }); } catch { /* ignore */ }
+    }
+    if (!this.screencastActive && !this.closed) {
+      this.screencastActive = true;
+      void this.startViewerFeed();
+    }
+    return () => {
+      this.viewers.delete(listener);
+      if (this.viewers.size === 0 && this.screencastActive) {
+        this.screencastActive = false;
+        if (this.tab && !this.closed) {
+          void this.send("Page.stopScreencast", {}, AbortSignal.timeout(2_000), this.tab).catch(() => undefined);
+        }
+        if (!this.active) this.scheduleIdle();
+      }
+    };
+  }
+
+  private async startViewerFeed() {
+    try {
+      const signal = AbortSignal.timeout(5_000);
+      await this.page("Page.startScreencast", { format: "jpeg", quality: 82, maxWidth: 1440, maxHeight: 1000 }, signal).catch(() => undefined);
+      const shot = await this.page("Page.captureScreenshot", { format: "jpeg", quality: 82 }, signal).catch(() => undefined);
+      if (shot && typeof shot.data === "string") {
+        this.lastFrame = { data: shot.data, width: 1440, height: 1000 };
+        this.emitViewer({ type: "frame", ...this.lastFrame });
+      }
+      await this.refreshLocation(signal).catch(() => undefined);
+    } catch { /* closed */ }
+  }
+
+  private async refreshLocation(signal: AbortSignal) {
+    const info = await this.evaluate<{ url?: string; title?: string }>(
+      '({ url: location.protocol.startsWith("http") ? location.href : undefined, title: document.title })',
+      signal,
+    ).catch(() => undefined);
+    if (info) this.setLocation(info.url, info.title);
+  }
+
+  dispatchInput(command: BrowserInputCommand, outputDir?: string): Promise<{ ok: true; state: BrowserLiveState; screenshotPath?: string }> {
+    const task = this.inputQueue.then(async () => {
+      if (this.closed) throw new Error("Browser closed.");
+      const signal = AbortSignal.timeout(10_000);
+      if (command.type === "mouse") {
+        await this.page("Input.dispatchMouseEvent", {
+          type: command.eventType,
+          x: Math.max(0, Math.min(1440, Math.round(command.x))),
+          y: Math.max(0, Math.min(1000, Math.round(command.y))),
+          button: command.button ?? (command.eventType === "mouseMoved" ? "none" : "left"),
+          clickCount: command.clickCount ?? (command.eventType === "mouseMoved" ? 0 : 1),
+          modifiers: command.modifiers ?? 0,
+        }, signal);
+        if (command.eventType === "mouseReleased") {
+          setTimeout(() => { void this.refreshLocation(AbortSignal.timeout(3_000)); }, 150);
+        }
+      } else if (command.type === "wheel") {
+        await this.page("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: Math.max(0, Math.min(1440, Math.round(command.x))),
+          y: Math.max(0, Math.min(1000, Math.round(command.y))),
+          deltaX: command.deltaX,
+          deltaY: command.deltaY,
+        }, signal);
+      } else if (command.type === "text") {
+        await this.page("Input.insertText", { text: command.text }, signal);
+      } else if (command.type === "key") {
+        const k = resolveCdpKey(command.key);
+        const mod = command.modifiers ?? 0;
+        const commands = (mod & (2 | 4)) && command.key.toLowerCase() === "a" ? ["selectAll"] : undefined;
+        await this.page("Input.dispatchKeyEvent", {
+          type: command.eventType === "keyDown" ? (k.text && !mod ? "keyDown" : "rawKeyDown") : "keyUp",
+          key: k.key,
+          code: k.code,
+          ...(command.eventType === "keyDown" && k.text && !mod ? { text: k.text, unmodifiedText: k.text } : {}),
+          modifiers: mod,
+          windowsVirtualKeyCode: k.keyCode,
+          nativeVirtualKeyCode: k.keyCode,
+          ...(commands ? { commands } : {}),
+        }, signal);
+        if (command.key === "Enter" && command.eventType === "keyUp") {
+          setTimeout(() => { void this.refreshLocation(AbortSignal.timeout(3_000)); }, 250);
+        }
+      } else if (command.type === "navigate") {
+        const target = httpUrl(command.url);
+        const { errorText } = await this.page("Page.navigate", { url: target.href }, signal);
+        if (typeof errorText === "string") throw new Error(errorText);
+        await this.refreshLocation(signal);
+      } else if (command.type === "reload") {
+        await this.page("Page.reload", {}, signal);
+        await this.refreshLocation(signal);
+      } else if (command.type === "history") {
+        const hist = await this.page("Page.getNavigationHistory", {}, signal) as {
+          currentIndex?: number;
+          entries?: Array<{ id: number; url: string }>;
+        };
+        const entries = hist.entries ?? [];
+        const nextIdx = (hist.currentIndex ?? 0) + command.delta;
+        const entry = entries[nextIdx];
+        if (entry) {
+          await this.page("Page.navigateToHistoryEntry", { entryId: entry.id }, signal);
+          await this.refreshLocation(signal);
+        }
+      } else if (command.type === "snap") {
+        const { data } = await this.page("Page.captureScreenshot", { format: "png" }, signal);
+        if (typeof data !== "string") throw new Error("Screenshot failed.");
+        const dir = join(outputDir ?? tmpdir(), "screenshots");
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const screenshotPath = join(dir, `browser-${randomUUID()}.png`);
+        await writeFile(screenshotPath, Buffer.from(data, "base64"), { mode: 0o600 });
+        return { ok: true as const, state: this.getState(), screenshotPath };
+      }
+      return { ok: true as const, state: this.getState() };
+    });
+    this.inputQueue = task.catch(() => undefined);
+    return task;
   }
 
   private recordTelemetry(event: ProtocolResult) {
@@ -248,6 +435,23 @@ class BrowserSession {
         const data = JSON.parse(frame) as ProtocolResult;
         if (typeof data.id === "number") this.pending.get(data.id)?.(data);
         else {
+          if (data.method === "Page.screencastFrame" && data.params?.data && typeof data.params.sessionId === "number") {
+            const ackId = data.params.sessionId;
+            if (this.tab && !this.closed) {
+              void this.send("Page.screencastFrameAck", { sessionId: ackId }, AbortSignal.timeout(2_000), this.tab).catch(() => undefined);
+            }
+            const meta = data.params.metadata;
+            this.lastFrame = {
+              data: data.params.data,
+              width: meta?.deviceWidth ?? 1440,
+              height: meta?.deviceHeight ?? 1000,
+            };
+            this.emitViewer({ type: "frame", ...this.lastFrame });
+          } else if (data.method === "Page.frameNavigated" && data.params?.frame && !data.params.frame.parentId) {
+            this.setLocation(data.params.frame.url);
+          } else if (data.method === "Page.navigatedWithinDocument" && data.params?.url) {
+            this.setLocation(data.params.url);
+          }
           this.recordTelemetry(data);
           this.observe?.(data);
         }
@@ -261,9 +465,12 @@ class BrowserSession {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.screencastActive = false;
     clearTimeout(this.idle);
     this.active?.abort();
     for (const resolve of this.pending.values()) resolve({ error: { message: "The browser closed." } });
+    this.emitViewer({ type: "state", open: false });
+    this.viewers.clear();
     this.child.kill();
     this.child.unref();
   }
@@ -277,10 +484,7 @@ class BrowserSession {
     finally {
       this.active = undefined;
       if (signal.aborted) this.close();
-      if (!this.closed) {
-        this.idle = setTimeout(() => this.close(), 3 * 60_000);
-        this.idle.unref?.();
-      }
+      if (!this.closed) this.scheduleIdle();
     }
   }
 
@@ -581,6 +785,37 @@ function resolveCdpKey(rawKey: string): { key: string; code: string; keyCode: nu
   return { key: rawKey, code: rawKey, keyCode: 0 };
 }
 
+export function getSessionBrowser(sessionId: string): BrowserSession | undefined {
+  const activeKey = activeBrowserKeys.get(sessionId) ?? sessionId;
+  const current = browsers.get(activeKey);
+  return current && !current.closed ? current : undefined;
+}
+
+export function getSessionBrowserState(sessionId: string): BrowserLiveState | undefined {
+  const browser = getSessionBrowser(sessionId);
+  return browser ? browser.getState() : undefined;
+}
+
+export async function openSessionBrowser(
+  sessionId: string,
+  cwd: string,
+  rawUrl: string,
+  opts?: { browserProfiles?: BrowserVaultProfile[]; emit?: (event: ChoruxEvent) => void },
+): Promise<BrowserLiveState> {
+  const target = httpUrl(rawUrl);
+  const profiles = opts?.browserProfiles ?? [];
+  const host = target.hostname.toLowerCase();
+  const profile = profiles.find((p) => p.domains.some((d) => {
+    const clean = d.toLowerCase();
+    return host === clean || host.endsWith(`.${clean}`);
+  }));
+  const browser = await browserFor(sessionId, cwd, undefined, profile);
+  await browser.dispatchInput({ type: "navigate", url: target.href });
+  const state = browser.getState();
+  opts?.emit?.({ type: "browser.state", sessionId, ...state });
+  return state;
+}
+
 export function closeBrowsers(sessionId?: string) {
   if (sessionId) {
     for (const [key, browser] of [...browsers.entries()]) {
@@ -601,7 +836,7 @@ const INTERACTIVE_ACTIONS = new Set(["click", "fill", "press_key", "select", "ho
 
 export const BrowserTool: ToolDefinition<typeof inputSchema> = {
   name: "Browser",
-  description: "Use a browser in this chat to open HTTP pages (headless or headed), inspect links and controls, click, fill, scroll, hover, select, press_key, wait_for, read console_logs and network_requests, extract data with CSS selectors, or capture screenshots. Use smoke with a local URL and expected selector for isolated checks.",
+  description: "Use a browser in this chat to open HTTP pages (headless or headed), inspect links and controls, click, fill, scroll, hover, select, press_key, wait_for, read console_logs and network_requests, extract data with CSS selectors, or capture screenshots. When you open a page or pause for the user to log in, Chorux streams the live browser tab inside the right Canvas panel so the user can view or sign in directly.",
   schema: inputSchema,
   risk: "read-only",
   riskFor(input) {
@@ -613,6 +848,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
     if (input.action === "smoke") return browserSmoke(input, ctx.attachmentsDir ?? ctx.tmpDir, ctx.signal);
     if (input.action === "close") {
       closeBrowsers(ctx.sessionId);
+      ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, open: false });
       return { content: "Browser closed." };
     }
     if (ctx.planMode.active && INTERACTIVE_ACTIONS.has(input.action)) {
@@ -631,7 +867,17 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
       );
     }
     return browser.use(ctx.signal, async (signal) => {
+      const syncBrowserState = async () => {
+        const meta = await browser.evaluate<{ url?: string; title?: string }>(
+          '({ url: location.protocol.startsWith("http") ? location.href : undefined, title: document.title })',
+          signal,
+        ).catch(() => undefined);
+        browser.setLocation(meta?.url, meta?.title);
+        ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...browser.getState() });
+      };
       if (url) {
+        browser.setLocation(url.href);
+        ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...browser.getState() });
         const { errorText } = await browser.page("Page.navigate", { url: url.href }, signal);
         if (typeof errorText === "string") throw new Error(errorText);
       }
@@ -754,6 +1000,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         await mkdir(directory, { recursive: true, mode: 0o700 });
         const path = join(directory, `browser-${randomUUID()}.png`);
         await writeFile(path, Buffer.from(data, "base64"), { mode: 0o600 });
+        await syncBrowserState();
         return { content: "Captured the current browser tab.", attachments: [{ kind: "image", path, mediaType: "image/png", label: "Browser tab" }] };
       }
       // Wait briefly for a new document after navigation or a click.
@@ -766,6 +1013,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         }
         await Bun.sleep(100);
       }
+      await syncBrowserState();
       return { content: JSON.stringify(await browser.evaluate(inspectPage, signal), null, 2) };
     });
   },

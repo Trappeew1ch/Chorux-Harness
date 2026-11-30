@@ -374,6 +374,94 @@ code, pre { font-family: var(--mono); }
 .tool-screenshot:hover { border-color: var(--dim); }
 .tool-screenshot img { display: block; width: 104px; height: 72px; object-fit: cover; }
 
+.chat-screenshot-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.user-bubble .chat-screenshot-grid {
+  margin-top: 0;
+  margin-bottom: 6px;
+}
+
+.casual-activity-screenshots {
+  padding: 2px 0 6px;
+}
+
+.casual-activity-screenshots .chat-screenshot-grid {
+  margin-top: 4px;
+}
+
+.chat-screenshot-card {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  max-width: 240px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  background: var(--bg);
+  cursor: zoom-in;
+  text-align: left;
+  transition: border-color .14s ease, transform .14s ease;
+}
+
+.chat-screenshot-card:hover {
+  border-color: var(--muted);
+  transform: translateY(-1px);
+}
+
+.chat-screenshot-card img {
+  display: block;
+  width: 220px;
+  max-width: 100%;
+  height: 138px;
+  object-fit: cover;
+  background: #0d0e11;
+}
+
+.chat-screenshot-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel-2);
+  border-top: 1px solid var(--line);
+}
+
+.chat-screenshot-label span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-inline-image {
+  display: inline-flex;
+  padding: 0;
+  margin: 6px 6px 6px 0;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  background: var(--bg);
+  cursor: zoom-in;
+  vertical-align: middle;
+}
+
+.md-inline-image:hover {
+  border-color: var(--muted);
+}
+
+.md-inline-image img {
+  display: block;
+  max-width: 260px;
+  max-height: 170px;
+  object-fit: cover;
+}
+
 /* Fullscreen image viewer for agent screenshots (outside the Canvas pane) */
 .lightbox-backdrop {
   position: fixed; inset: 0; z-index: 140; display: flex; flex-direction: column;
@@ -4316,4 +4404,246 @@ pre.has-lines { padding-left: 0; }
 .diff-hunk {
   background: rgba(255, 255, 255, 0.02);
   color: #828b99;
+}
+
+/* ==================== Live Built-in Browser (Canvas) ==================== */
+
+.browser-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #4ade80;
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.7);
+}
+
+.live-browser {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.live-browser.compact {
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  overflow: hidden;
+  height: 250px;
+}
+
+.live-browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+
+.live-browser-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.live-browser-url {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  color: var(--dim);
+}
+
+.live-browser-url:focus-within {
+  border-color: var(--line-soft);
+  color: var(--ink);
+}
+
+.live-browser-url input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-family: var(--mono);
+}
+
+.live-browser-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.live-browser-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-browser-continue {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.live-browser-error {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: #f89b9b;
+  background: rgba(248, 81, 73, 0.12);
+  border-bottom: 1px solid rgba(248, 81, 73, 0.28);
+}
+
+.live-browser-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  background: #0c0d10;
+  outline: none;
+}
+
+.live-browser.compact .live-browser-stage {
+  padding: 0;
+}
+
+.live-browser-stage.focused {
+  box-shadow: inset 0 0 0 1.5px rgba(130, 188, 247, 0.55);
+}
+
+.live-browser-stage img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1440 / 1000;
+  object-fit: fill;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  cursor: pointer;
+  user-select: none;
+}
+
+.live-browser.compact .live-browser-stage img {
+  border: 0;
+  border-radius: 0;
+}
+
+.live-browser-loading,
+.live-browser-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  max-width: 340px;
+  padding: 20px;
+  color: var(--muted);
+}
+
+.live-browser-empty strong {
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.live-browser-empty span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.live-browser-quick {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.live-browser-quick input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.live-browser-quick button {
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: #141518;
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.live-browser-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 11px;
+  color: var(--dim);
+  flex-shrink: 0;
+}
+
+.live-browser-foot span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-browser-foot em {
+  font-style: normal;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.bot-live-screen {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bot-screen-expand {
+  align-self: flex-end;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.bot-screen-expand:hover {
+  color: var(--ink);
+  border-color: var(--line-soft);
 }

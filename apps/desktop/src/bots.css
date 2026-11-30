@@ -1922,6 +1922,16 @@ button.bot-msg-doc-card:hover {
   cursor: wait;
 }
 
+.bot-browser-modal {
+  width: min(92vw, 1080px);
+  height: min(86vh, 760px);
+}
+
+.bot-browser-modal .live-browser {
+  flex: 1;
+  min-height: 0;
+}
+
 .bot-send-btn {
   width: 30px;
   height: 30px;

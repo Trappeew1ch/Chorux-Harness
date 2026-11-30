@@ -388,6 +388,14 @@ export const api = {
     fetch(`/api/sessions/${id}/steer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, attachments }) }).then((r) => json<{ queued: boolean }>(r)),
   resumeWork: (id: string) =>
     fetch(`/api/sessions/${id}/resume-work`, { method: "POST" }).then((r) => json<{ started: boolean }>(r)),
+  openBrowser: (sessionId: string, url: string) =>
+    fetch(`/api/sessions/${sessionId}/browser/open`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url }),
+    }).then((r) => json<{ state: { open: boolean; url?: string; title?: string; profileLabel?: string } }>(r)),
+  browserInput: (sessionId: string, command: Record<string, unknown>) =>
+    fetch(`/api/sessions/${sessionId}/browser/input`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(command),
+    }).then((r) => json<{ ok: boolean; state?: { open: boolean; url?: string; title?: string; profileLabel?: string }; screenshotPath?: string }>(r)),
   abort: (id: string) => fetch(`/api/sessions/${id}/abort`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
   answer: (id: string, request: AskRequest, answers: string[]) =>
     fetch(`/api/sessions/${id}/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: request.requestId, answers }) }).then((r) => json<{ ok: boolean }>(r)),
@@ -468,6 +476,10 @@ export const api = {
 
 export function eventSource(sessionId: string): EventSource {
   return new EventSource(`/api/sessions/${sessionId}/events`);
+}
+
+export function browserStreamUrl(sessionId: string): string {
+  return `/api/sessions/${sessionId}/browser/stream`;
 }
 
 export function attachmentUrl(path: string): string {

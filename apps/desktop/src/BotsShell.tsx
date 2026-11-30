@@ -12,6 +12,7 @@ import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
 import type {
   Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotProfile,
@@ -1157,6 +1158,8 @@ function BotConversation({
   const [attachOpen, setAttachOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
+  const [browserExpanded, setBrowserExpanded] = useState(false);
+  const [liveBrowser, setLiveBrowser] = useState<BrowserLiveState | undefined>(undefined);
   const [runMode, setRunMode] = useState<BotRunMode>("auto");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
@@ -1289,6 +1292,8 @@ function BotConversation({
     botHistoryRequestedRef.current = undefined;
     botOlderExhaustedRef.current = false;
     botUserBrowsedUpRef.current = false;
+    setBrowserExpanded(false);
+    setLiveBrowser(undefined);
     setFollowBottom(true);
   }, [sessionId]);
 
@@ -1301,6 +1306,7 @@ function BotConversation({
       const next = await api.session(sessionId, "recent", signal);
       if (!signal?.aborted) {
         setDetail(next);
+        if (next.browser) setLiveBrowser(next.browser);
         if (!botOlderExhaustedRef.current) {
           setOlderCursor((prev) => prev ?? next.before);
         }
@@ -1349,7 +1355,21 @@ function BotConversation({
         void loadSessionDetail(controller.signal);
       }, 280);
     };
-    source.onmessage = () => scheduleRefresh();
+    source.onmessage = (raw) => {
+      try {
+        const parsed = JSON.parse(raw.data) as { type?: string; open?: boolean; url?: string; title?: string; profileLabel?: string };
+        if (parsed.type === "browser.state") {
+          setLiveBrowser({
+            open: Boolean(parsed.open),
+            url: parsed.url,
+            title: parsed.title,
+            profileLabel: parsed.profileLabel,
+          });
+          if (parsed.open) setInspector((cur) => cur ?? "activity");
+        }
+      } catch { /* ignore */ }
+      scheduleRefresh();
+    };
     const poll = setInterval(() => {
       void loadSessionDetail(controller.signal);
     }, 3000);
@@ -1371,6 +1391,40 @@ function BotConversation({
     }
     return base;
   }, [detail, olderMessages]);
+
+  const toolAttachmentsByReply = useMemo(() => {
+    const byReply = new Map<string, Attachment[]>();
+    let lastReplyId: string | undefined;
+    let bucket: Attachment[] = [];
+    const flush = () => {
+      if (lastReplyId && bucket.length) byReply.set(lastReplyId, bucket.slice(0, 16));
+      lastReplyId = undefined;
+      bucket = [];
+    };
+    for (const msg of messages) {
+      if (msg.role === "user" && msg.meta?.kind !== "tool_results" && !msg.meta?.hidden) flush();
+      if (msg.role === "assistant" && !msg.meta?.hidden
+        && msg.parts.some((p) => (p.type === "text" && p.text.trim()) || p.type === "attachment")) {
+        lastReplyId = msg.id;
+      }
+      for (const part of msg.parts) {
+        if (part.type !== "tool_result") continue;
+        for (const ref of part.attachments ?? []) {
+          if (ref.kind !== "image" && (part.name === "Read" || part.isError)) continue;
+          if (!bucket.some((item) => item.path === ref.path)) {
+            bucket.push({
+              id: `tool-${part.id}-${bucket.length}`,
+              kind: ref.kind === "image" || ref.kind === "video" || ref.kind === "audio" || ref.kind === "pdf" ? ref.kind : "text",
+              name: ref.label ?? baseName(ref.path),
+              path: ref.path,
+            });
+          }
+        }
+      }
+    }
+    flush();
+    return byReply;
+  }, [messages]);
 
   useLayoutEffect(() => {
     const el = threadRef.current;
@@ -1886,6 +1940,7 @@ function BotConversation({
                 </button>
               )}
               {messages.map((message, index) => {
+                if (message.meta?.kind === "tool_results" || message.meta?.hidden) return null;
                 const text = messageText(message);
                 const msgAttachments = messageAttachments(message);
                 const tools = messageTools(message);
@@ -1894,7 +1949,9 @@ function BotConversation({
                 const isLast = index === messages.length - 1;
                 const prev = index > 0 ? messages[index - 1] : undefined;
                 const showStamp = !prev || (message.createdAt - prev.createdAt) > 5 * 60_000;
-                if (!text && !tools.length && !msgAttachments.length && !isUser) return null;
+                const turnToolShots = !isUser ? (toolAttachmentsByReply.get(message.id) ?? []) : [];
+                const combinedAttachments = [...msgAttachments, ...turnToolShots.filter((s) => !msgAttachments.some((m) => m.path === s.path))];
+                if (!text && !tools.length && !combinedAttachments.length && !isUser) return null;
 
                 return (
                   <article
@@ -1934,9 +1991,9 @@ function BotConversation({
                     ) : (
                       <div className="bot-assistant-block">
                         {tools.length > 0 && <MessageToolTrail tools={tools} />}
-                        {msgAttachments.length > 0 && (
+                        {combinedAttachments.length > 0 && (
                           <BotMessageAttachments
-                            attachments={msgAttachments}
+                            attachments={combinedAttachments}
                             onOpenUrl={openExternalLink}
                             onInspectImage={setLightbox}
                           />
@@ -2286,6 +2343,36 @@ function BotConversation({
               />
             </form>
           </div>
+          {browserExpanded && sessionId && (
+            <div
+              className="bot-lightbox"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`${bot.name} live browser`}
+              onClick={() => setBrowserExpanded(false)}
+            >
+              <div className="bot-lightbox-inner bot-browser-modal" onClick={(event) => event.stopPropagation()}>
+                <div className="bot-lightbox-head">
+                  <span>{bot.name} · Built-in Live Browser</span>
+                  <div className="bot-lightbox-actions">
+                    <button type="button" onClick={() => setBrowserExpanded(false)} aria-label="Close expanded browser">
+                      <X size={15} />
+                    </button>
+                  </div>
+                </div>
+                <LiveBrowserPanel
+                  sessionId={sessionId}
+                  state={liveBrowser ?? detail?.browser}
+                  running={working}
+                  onStateChange={setLiveBrowser}
+                  onContinueInChat={() => {
+                    setBrowserExpanded(false);
+                    if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                  }}
+                />
+              </div>
+            </div>
+          )}
           {lightbox?.path && (
             <div
               className="bot-lightbox"
@@ -2337,53 +2424,75 @@ function BotConversation({
             {inspector === "activity" && (
               <div className="bot-inspector-content">
                 <div className="bot-screen-wrap">
-                  <button
-                    type="button"
-                    className={classNames("bot-screen-card", working && "live", watch?.outcome === "error" && "error")}
-                    onClick={() => setInspector(watch?.url ? "routines" : grantedConnectors.length ? "accounts" : "profile")}
-                    title="Inspect watch source, workspace & accounts"
-                  >
-                    <div className="bot-screen-bar">
-                      <span className="bot-screen-dots"><i /><i /><i /></span>
-                      <span className="bot-screen-url">
-                        {activeTool
-                          ? `${toolVerb(activeTool.name, true)}`
-                          : watch?.url
-                            ? watch.url.replace(/^https?:\/\//, "")
-                            : bot.cwd ? baseName(bot.cwd) : "Shared computer"}
-                      </span>
-                      <span className={classNames("bot-screen-pill", working && "live", watch?.outcome === "error" && "error")}>
-                        {working ? "Live" : watch?.outcome === "error" ? "Blocked" : bot.isolated ? "Isolated" : "Ready"}
-                      </span>
+                  {(liveBrowser?.open || detail?.browser?.open) && sessionId ? (
+                    <div className="bot-live-screen">
+                      <LiveBrowserPanel
+                        compact
+                        sessionId={sessionId}
+                        state={liveBrowser ?? detail?.browser}
+                        running={working}
+                        onStateChange={setLiveBrowser}
+                        onContinueInChat={() => {
+                          if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="bot-screen-expand"
+                        onClick={() => setBrowserExpanded(true)}
+                      >
+                        Expand live browser
+                      </button>
                     </div>
-                    <div className="bot-screen-body">
-                      <div className="bot-screen-grid">
-                        <div className="bot-screen-tile main">
-                          <strong>
-                            {activeTool
-                              ? (toolSubject(activeTool.name, activeTool.input) || activeTool.name)
-                              : watch?.url
-                                ? (watch.outcome === "error" ? (watch.error || "Sign-in or source failure") : "Monitoring page diff (0 tok)")
-                                : grantedConnectors.length > 0
-                                  ? `${grantedConnectors.map((c) => c.label).join(" · ")}`
-                                  : "Workspace & Chrome Vault"}
-                          </strong>
-                          <span>
-                            {bot.isolated
-                              ? "Isolated sandbox · separate @mentions"
-                              : `Shared computer · ${baseName(bot.cwd || config?.defaultCwd || "Workspace")}`}
-                          </span>
-                        </div>
-                        <div className="bot-screen-mini-row">
-                          <span>{summary?.completedTurns7d ?? messages.filter((m) => m.role === "assistant").length} replies (7d)</span>
-                          <span>{APPROVAL_META.find((a) => a.id === (bot.approvalPolicy ?? "auto"))?.label ?? "Auto Review"}</span>
-                        </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className={classNames("bot-screen-card", working && "live", watch?.outcome === "error" && "error")}
+                      onClick={() => setInspector(watch?.url ? "routines" : grantedConnectors.length ? "accounts" : "profile")}
+                      title="Inspect watch source, workspace & accounts"
+                    >
+                      <div className="bot-screen-bar">
+                        <span className="bot-screen-dots"><i /><i /><i /></span>
+                        <span className="bot-screen-url">
+                          {activeTool
+                            ? `${toolVerb(activeTool.name, true)}`
+                            : watch?.url
+                              ? watch.url.replace(/^https?:\/\//, "")
+                              : bot.cwd ? baseName(bot.cwd) : "Shared computer"}
+                        </span>
+                        <span className={classNames("bot-screen-pill", working && "live", watch?.outcome === "error" && "error")}>
+                          {working ? "Live" : watch?.outcome === "error" ? "Blocked" : bot.isolated ? "Isolated" : "Ready"}
+                        </span>
                       </div>
-                      <svg className="bot-screen-cursor" width="14" height="16" viewBox="0 0 14 16" aria-hidden="true">
-                        <path d="M1 1l11 6.5-4.7 1.4-2.1 4.6z" fill="#f5f5f5" stroke="#111" strokeWidth="1.2" />
-                      </svg>
-                    </div>
-                  </button>
+                      <div className="bot-screen-body">
+                        <div className="bot-screen-grid">
+                          <div className="bot-screen-tile main">
+                            <strong>
+                              {activeTool
+                                ? (toolSubject(activeTool.name, activeTool.input) || activeTool.name)
+                                : watch?.url
+                                  ? (watch.outcome === "error" ? (watch.error || "Sign-in or source failure") : "Monitoring page diff (0 tok)")
+                                  : grantedConnectors.length > 0
+                                    ? `${grantedConnectors.map((c) => c.label).join(" · ")}`
+                                    : "Workspace & Chrome Vault"}
+                            </strong>
+                            <span>
+                              {bot.isolated
+                                ? "Isolated sandbox · separate @mentions"
+                                : `Shared computer · ${baseName(bot.cwd || config?.defaultCwd || "Workspace")}`}
+                            </span>
+                          </div>
+                          <div className="bot-screen-mini-row">
+                            <span>{summary?.completedTurns7d ?? messages.filter((m) => m.role === "assistant").length} replies (7d)</span>
+                            <span>{APPROVAL_META.find((a) => a.id === (bot.approvalPolicy ?? "auto"))?.label ?? "Auto Review"}</span>
+                          </div>
+                        </div>
+                        <svg className="bot-screen-cursor" width="14" height="16" viewBox="0 0 14 16" aria-hidden="true">
+                          <path d="M1 1l11 6.5-4.7 1.4-2.1 4.6z" fill="#f5f5f5" stroke="#111" strokeWidth="1.2" />
+                        </svg>
+                      </div>
+                    </button>
+                  )}
                   <div className="bot-screen-caption">{bot.name}'s screen</div>
                 </div>
 

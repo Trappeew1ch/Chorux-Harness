@@ -812,7 +812,18 @@ export * from "./tasks";
 export * from "./plan";
 export * from "./collab";
 export * from "./skills";
-export { browserSmoke, closeBrowsers, probeBrowser, readBrowserSmoke } from "./browser";
+export {
+  browserSmoke,
+  closeBrowsers,
+  getSessionBrowser,
+  getSessionBrowserState,
+  openSessionBrowser,
+  probeBrowser,
+  readBrowserSmoke,
+  type BrowserInputCommand,
+  type BrowserLiveState,
+  type BrowserViewerEvent,
+} from "./browser";
 export { ConnectorTool } from "./connectors";
 export * from "./search";
 export * from "./frames";

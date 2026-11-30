@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Check, Copy, Hash } from "lucide-react";
 import { ArtifactLink, isArtifactPath, splitNamedFiles } from "./ArtifactLink";
+import { attachmentUrl, fileRawUrl } from "./api";
 import { normalizeSyntaxLanguage, renderHighlightedLine } from "./syntax";
 import { classNames, copyText } from "./util";
 
@@ -71,7 +72,7 @@ function inline(
       ? splitNamedFiles(value).map((part, index) => (part.path ? fileLink(part.path, `${key}-${index}`) : part.text))
       : value;
   const out: ReactNode[] = [];
-  const re = /(\*\*[^*]+\*\*|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>)\]"]+|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|[^)\s]+)\))/gi;
+  const re = /(!\[[^\]]*\]\((?:<[^>\n]+>|[^)\s]+)\)|\*\*[^*]+\*\*|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>)\]"]+|`[^`\n]+`|\[[^\]]+\]\((?:<[^>\n]+>|[^)\s]+)\))/gi;
   let last = 0;
   let match: RegExpExecArray | null;
   let i = 0;
@@ -79,7 +80,38 @@ function inline(
     if (match.index > last) out.push(linkedText(text.slice(last, match.index), `${keyPrefix}-text-${i}`));
     const token = match[0];
     const key = `${keyPrefix}-${i++}`;
-    if (token.startsWith("**")) {
+    if (token.startsWith("![")) {
+      const imgMatch = token.match(/^!\[([^\]]*)\]\((?:<([^>]+)>|([^)]+))\)$/);
+      const rawPath = imgMatch && (imgMatch[2] ?? imgMatch[3]);
+      if (rawPath && imgMatch) {
+        const alt = imgMatch[1] || rawPath.split("/").at(-1) || "Image";
+        const localPath = rawPath.startsWith("file://") ? decodeURIComponent(rawPath.replace(/^file:\/\//i, "")) : rawPath;
+        const src = /^https?:\/\//i.test(localPath) ? localPath : attachmentUrl(localPath);
+        out.push(
+          <button
+            key={key}
+            type="button"
+            className="md-inline-image"
+            title={alt}
+            onClick={() => openFile?.(rawPath)}
+          >
+            <img
+              src={src}
+              alt={alt}
+              loading="lazy"
+              onError={(event) => {
+                const node = event.currentTarget;
+                if (node.dataset.fallback || /^https?:\/\//i.test(localPath)) return;
+                node.dataset.fallback = "1";
+                node.src = fileRawUrl(localPath);
+              }}
+            />
+          </button>,
+        );
+      } else {
+        out.push(token);
+      }
+    } else if (token.startsWith("**")) {
       const inner = token.slice(2, -2).trim();
       out.push(
         /^https?:\/\/[^\s<>]+$/i.test(inner)
