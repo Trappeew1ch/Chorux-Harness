@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import {
   Bookmark, Check, ChevronDown, ChevronRight, Copy, FileAudio, FileText, Film, FlaskConical, FolderTree,
   Activity, AlertTriangle, EyeOff,
-  GitBranch, Image as ImageIcon, MessageCircleQuestion, PencilLine, Rocket, RotateCcw,
+  GitBranch, History, Image as ImageIcon, MessageCircleQuestion, PencilLine, Rocket, RotateCcw,
   ShieldCheck, Smartphone, Terminal, X,
 } from "lucide-react";
 import type {
@@ -78,6 +78,7 @@ interface Props {
   onEditUserMessage: (messageId: string, text: string) => void;
   onForkAt: (messageId: string) => void;
   onPin: (messageId: string, pinned: boolean) => void;
+  onOpenSessionImport?: () => void;
 }
 
 type ToolResultPart = Extract<ChatMessage["parts"][number], { type: "tool_result" }>;
@@ -989,6 +990,13 @@ export function Chat(props: Props) {
             <div><b>{props.stats?.cachedTokens ? fmtTokens(props.stats.cachedTokens) : "0"}</b><span>cached</span></div>
           </div>
         </div>
+        {props.onOpenSessionImport && (
+          <button type="button" className="welcome-import-pill" onClick={props.onOpenSessionImport}>
+            <History size={13} aria-hidden="true" />
+            <span>Continue a Codex, Claude Code, or OpenCode chat</span>
+            <ChevronRight size={13} className="welcome-import-arrow" aria-hidden="true" />
+          </button>
+        )}
       </div>,
       true,
     );

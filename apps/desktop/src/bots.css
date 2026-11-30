@@ -38,14 +38,20 @@
 }
 .sidebar-top .side-hide { width: 33px; height: 39px; flex-basis: 33px; }
 .sidebar-actions .sidebar-new-session {
-  height: 39px;
-  margin: 3px 0 4px;
-  border: 1px solid var(--line-soft);
-  background: var(--panel);
+  height: 38px;
+  margin: 3px 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: linear-gradient(180deg, var(--panel-2) 0%, var(--panel) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 4px 12px -8px rgba(0, 0, 0, 0.6);
   color: var(--ink);
-  font-weight: 570;
+  font-weight: 560;
+  transition: border-color .14s ease, background .14s ease, box-shadow .16s ease;
 }
-.sidebar-actions .sidebar-new-session:hover { background: var(--panel-2); }
+.sidebar-actions .sidebar-new-session:hover {
+  background: var(--panel-2);
+  border-color: color-mix(in srgb, var(--agent-accent, var(--attention)) 35%, var(--line-soft));
+}
 .sidebar-new-session svg { color: var(--agent-accent, var(--attention)); }
 .bot-workspace-host { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .bot-workspace-host[hidden], .bot-conversation[hidden] { display: none; }
@@ -220,18 +226,26 @@
 .bot-starters button {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-height: 34px;
-  padding: 5px 9px;
+  gap: 8px;
+  min-height: 35px;
+  padding: 6px 11px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bot-raised) 82%, transparent), transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   color: var(--muted);
   font-size: 12px;
-  transition: background .15s ease, border-color .15s ease;
+  transition: background .15s ease, border-color .15s ease, color .15s ease, transform .15s var(--bot-ease);
 }
-.bot-starters button:hover, .bot-starters button[aria-pressed="true"] { background: var(--bot-raised); border-color: var(--line-soft); color: var(--ink); }
+.bot-starters button:hover, .bot-starters button[aria-pressed="true"] {
+  background: var(--bot-raised);
+  border-color: color-mix(in srgb, var(--bot-accent) 42%, var(--line-soft));
+  color: var(--ink);
+  transform: translateY(-1px);
+}
 .bot-starters svg { color: var(--bot-accent); }
-.bot-starters .bot-starter-arrow { color: var(--dim); }
+.bot-starters .bot-starter-arrow { color: var(--dim); transition: transform .15s var(--bot-ease), color .15s ease; }
+.bot-starters button:hover .bot-starter-arrow { color: var(--ink); transform: translateX(2px); }
 .bot-load-status { margin: auto; color: var(--muted); font-size: 12px; text-align: center; }
 .bot-older { align-self: center; margin: 0 0 15px; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; font-size: 12px; }
 .bot-message { min-width: 0; margin-bottom: 22px; overflow-wrap: anywhere; }
@@ -491,31 +505,45 @@ button.bot-worker:hover { background: var(--bot-raised); }
   .bot-template, .bot-composer, .bot-send { transition: none; }
 }
 
-.bot-watch-intro { color: var(--muted); font-size: 12px; margin: 0 0 8px; overflow-wrap: anywhere; }
-.bot-watch-form { display: grid; gap: 11px; margin-block: 16px 12px; }
-.bot-watch-form label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+.bot-watch-intro { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 0 0 8px; overflow-wrap: anywhere; }
+.bot-watch-form { display: grid; gap: 12px; margin-block: 16px 14px; }
+.bot-watch-form label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 500; }
 .bot-watch-field { position: relative; display: block; }
-.bot-watch-field svg { position: absolute; left: 10px; top: 50%; translate: 0 -50%; color: var(--dim); pointer-events: none; }
+.bot-watch-field svg { position: absolute; left: 10px; top: 50%; translate: 0 -50%; color: var(--dim); pointer-events: none; transition: color .14s ease; }
+.bot-watch-field:focus-within svg { color: var(--bot-accent); }
 .bot-watch-form :is(input, select) {
   width: 100%;
   min-width: 0;
-  min-height: 35px;
-  padding: 7px 9px;
+  min-height: 37px;
+  padding: 7px 10px;
   border: 1px solid var(--line-soft);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--inset);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
   font: inherit;
   color: var(--ink);
+  transition: border-color .14s ease, box-shadow .14s ease;
 }
-.bot-watch-field input { padding-left: 30px; }
+.bot-watch-form :is(input, select):focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--bot-accent) 60%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bot-accent) 16%, transparent);
+}
+.bot-watch-field input { padding-left: 31px; }
 .bot-watch-select select { appearance: none; padding-right: 28px; }
 .bot-watch-select svg { left: auto; right: 10px; }
-.bot-watch-form .bot-button { justify-self: start; min-height: 32px; }
-.bot-watch-status { border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: var(--bot-raised); }
-.bot-watch-status strong { display: flex; align-items: center; gap: 7px; }
-.bot-watch-status dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 8px; row-gap: 4px; margin: 9px 0 0; font-size: 11px; }
+.bot-watch-form .bot-button { justify-self: start; min-height: 35px; padding: 0 13px; border-radius: 9px; }
+.bot-watch-status {
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  padding: 12px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bot-raised) 90%, transparent), var(--bg-soft));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.bot-watch-status strong { display: flex; align-items: center; gap: 7px; font-size: 12.5px; }
+.bot-watch-status dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 8px; row-gap: 5px; margin: 10px 0 0; font-size: 11px; }
 .bot-watch-status dl:empty { display: none; }
 .bot-watch-status dt { color: var(--muted); }
-.bot-watch-status dd { margin: 0; color: var(--ink); text-align: right; overflow-wrap: anywhere; }
+.bot-watch-status dd { margin: 0; color: var(--ink); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .bot-watch-status .bot-error { color: var(--red); }
-.bot-watch-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+.bot-watch-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }

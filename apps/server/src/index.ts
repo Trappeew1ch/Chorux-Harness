@@ -50,6 +50,7 @@ import {
 } from "./bots";
 import { fetchPublicBotSource } from "./public-bot-source";
 import { BotWatchRunner, configureBotWatch, publicBotWatch, type BotWatch } from "./bot-watch";
+import { createExternalChatRoutes } from "./external-chats";
 import {
   COMMANDS, EFFORT_COMMAND_VALUES, parseCommand, parseGoalArgs, parseLoopArgs, parseRouteArgs, helpText, type LoopRequest, type ParsedCommand,
 } from "./commands";
@@ -442,7 +443,10 @@ async function runWorkerAgent(
     model: provider.model,
     meta: {
       hidden: true, parentSessionId: opts.sessionId, workerRole: spec.role, modelRouteSlot: slot, connection,
-      permissions: parent.meta?.permissions,
+      // Bot workers are scoped by their tool list (source readers get no
+      // tools, the web researcher only WebSearch), not by the parent's
+      // read-only gate — which would block the internet outright.
+      permissions: parent.meta?.kind === "bot" ? "auto" : parent.meta?.permissions,
       ...(typeof parent.meta?.botId === "string" ? { botId: parent.meta.botId } : {}),
       ...(providerId ? { providerId } : {}),
     },
@@ -2598,28 +2602,50 @@ app.post("/api/workspaces", async (c) => {
   }
 });
 
-app.post("/api/sessions", async (c) => {
-  const body = await c.req.json().catch(() => ({})) as { cwd?: string; title?: string; effort?: Effort };
+function newSessionDefaults(requestedEffort?: Effort) {
   const permissions = storage.getKV<{ default: string } | null>("chorux:permissions:v1", null);
   const mode = permissions && ["readonly", "ask", "auto", "yolo"].includes(permissions.default)
     ? permissions.default : "auto";
   // A new session inherits the workspace, model and reasoning level of the
   // session the user was last in, so restarts and new chats feel continuous.
   const last = [...storage.listSessions(50)].find((x) => !x.meta?.hidden && !x.meta?.archived);
-  const cwd = body.cwd
-    ? resolve(body.cwd.replace(/^~/, homedir()))
-    : last?.cwd && existsSync(last.cwd) ? last.cwd : defaultCwd();
-  if (!existsSync(cwd)) return c.json({ error: `Directory does not exist: ${cwd}` }, 400);
   const inheritedEffort = last?.effort === "ultracode" ? "high" : last?.effort;
-  const requestedEffort = body.effort && body.effort !== "ultracode" && EFFORTS.includes(body.effort) ? body.effort : undefined;
+  const validEffort = requestedEffort && requestedEffort !== "ultracode" && EFFORTS.includes(requestedEffort)
+    ? requestedEffort : undefined;
   const provider = providerManager.currentProviderSettings();
   const chatGptReasoning = last?.meta?.providerId === provider?.id && last?.model === provider?.model
     && isReasoningLevel(last?.meta?.chatGptReasoning) ? last.meta.chatGptReasoning : undefined;
+  return {
+    lastCwd: last?.cwd,
+    model: provider?.model,
+    effort: validEffort ?? inheritedEffort ?? providerManager.get().defaultEffort,
+    meta: { permissions: mode, providerId: provider?.id, chatGptReasoning },
+  };
+}
+
+app.route("/api/session-imports", createExternalChatRoutes({
+  storage,
+  defaultCwd,
+  sessionView,
+  defaults: () => {
+    const { model, effort, meta } = newSessionDefaults();
+    return { model, effort, meta };
+  },
+  onImported: (session) => broadcast({ type: "session.updated", session: sessionView(session) }),
+}));
+
+app.post("/api/sessions", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string; title?: string; effort?: Effort };
+  const { lastCwd, model, effort, meta } = newSessionDefaults(body.effort);
+  const cwd = body.cwd
+    ? resolve(body.cwd.replace(/^~/, homedir()))
+    : lastCwd && existsSync(lastCwd) ? lastCwd : defaultCwd();
+  if (!existsSync(cwd)) return c.json({ error: `Directory does not exist: ${cwd}` }, 400);
   const session = storage.createSession({
     cwd, title: body.title ?? "New session",
-    model: provider?.model,
-    effort: requestedEffort ?? inheritedEffort ?? providerManager.get().defaultEffort,
-    meta: { permissions: mode, providerId: provider?.id, chatGptReasoning },
+    model,
+    effort,
+    meta,
   });
   return c.json(sessionView(session), 201);
 });

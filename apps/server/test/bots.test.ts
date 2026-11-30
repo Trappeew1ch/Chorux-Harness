@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "@chorux/storage";
 import {
-  BOTS_KV_KEY, botRunPrompt, botSystemContext, cleanBotInput, createBotProfile, listFromKv,
+  BOTS_KV_KEY, botConversationHistory, botRunPrompt, botSystemContext, cleanBotInput, createBotProfile, listFromKv,
   parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
 } from "../src/bots";
 
@@ -161,5 +161,19 @@ describe("bot runs", () => {
     expect(botRunPrompt(bot, { url: "https://example.com" })).toContain("Research");
     expect(botRunPrompt(bot, { url: "https://example.com", question: "pricing?" })).toContain("Question: pricing?");
     expect(botSystemContext(bot)).toContain('"Research"');
+  });
+
+  test("conversation history carries prior turns while skipping raw error dumps", () => {
+    const history = botConversationHistory([
+      { role: "user", parts: [{ type: "text", text: "Check Grok Bot repo" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Found Grok Bot on GitHub." }] },
+      { role: "assistant", parts: [{ type: "text", text: "**Provider error**\n\nModel endpoint returned HTTP 429" }] },
+      { role: "assistant", parts: [{ type: "text", text: "## Orchestrator error: Ultracode script timed out" }] },
+      { role: "user", parts: [{ type: "text", text: "Continue the research" }] },
+    ]);
+    expect(history).toContain("Operator: Check Grok Bot repo");
+    expect(history).toContain("Bot: Found Grok Bot on GitHub.");
+    expect(history).not.toContain("HTTP 429");
+    expect(history).not.toContain("Orchestrator error");
   });
 });

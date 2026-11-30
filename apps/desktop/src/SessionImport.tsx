@@ -22,7 +22,11 @@ function dateIsKnown(timestamp: number) {
 
 function SourceIcon({ provider }: { provider: ExternalChatProvider }) {
   const Icon = SOURCE_ICONS[provider] ?? History;
-  return <span className="session-import-source-icon" aria-hidden="true"><Icon size={16} strokeWidth={1.7} /></span>;
+  return (
+    <span className="session-import-source-icon" data-provider={provider} aria-hidden="true">
+      <Icon size={16} strokeWidth={1.7} />
+    </span>
+  );
 }
 
 interface Props {
@@ -58,14 +62,26 @@ export function SessionImport({ onBack, onImported, defaultWorkspace }: Props) {
     return () => controller.abort();
   }, [refresh]);
 
+  const allConversations = catalog?.conversations ?? [];
   const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const visible = (catalog?.conversations ?? []).filter((conversation) => {
+  const visible = allConversations.filter((conversation) => {
     if (provider && conversation.provider !== provider) return false;
     const content = [conversation.title, conversation.cwd, labelFor(conversation.provider, catalog)].join(" ").toLocaleLowerCase();
     return words.every((word) => content.includes(word));
   });
   const selected = visible.find((conversation) => conversation.id === selectedId);
   const folder = destination ?? selected?.cwd;
+  const countsByProvider = allConversations.reduce<Record<string, number>>((acc, item) => {
+    acc[item.provider] = (acc[item.provider] ?? 0) + 1;
+    return acc;
+  }, {});
+
+  function moveSelection(delta: 1 | -1) {
+    if (!visible.length || busy) return;
+    const idx = visible.findIndex((item) => item.id === selectedId);
+    const nextIdx = idx < 0 ? (delta > 0 ? 0 : visible.length - 1) : (idx + delta + visible.length) % visible.length;
+    select(visible[nextIdx]);
+  }
 
   function select(conversation: ExternalConversation) {
     if (selectedId !== conversation.id) {
@@ -114,7 +130,15 @@ export function SessionImport({ onBack, onImported, defaultWorkspace }: Props) {
           </div>
         </header>
         <div className="session-import-grid">
-          <section className="session-import-browser" aria-label="Local agent conversations">
+          <section className="session-import-browser" aria-label="Local agent conversations"
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown") { event.preventDefault(); moveSelection(1); }
+              else if (event.key === "ArrowUp") { event.preventDefault(); moveSelection(-1); }
+              else if (event.key === "Enter" && selected && document.activeElement?.closest(".session-import-list")) {
+                event.preventDefault();
+                void importSelected();
+              }
+            }}>
             <div className="session-import-toolbar">
               <label className="session-import-search">
                 <Search size={16} aria-hidden="true" />
@@ -127,13 +151,20 @@ export function SessionImport({ onBack, onImported, defaultWorkspace }: Props) {
               </button>
             </div>
             <div className="session-import-sources" role="group" aria-label="Agent source">
-              <button type="button" aria-pressed={!provider} disabled={Boolean(busy)} onClick={() => setProvider(undefined)}>All</button>
-              {catalog?.sources.map((source) => (
-                <button key={source.provider} type="button" aria-pressed={source.provider === provider}
-                  disabled={Boolean(busy)} onClick={() => setProvider(source.provider)}>
-                  {source.label}
-                </button>
-              ))}
+              <button type="button" aria-pressed={!provider} disabled={Boolean(busy)} onClick={() => setProvider(undefined)}>
+                <span>All</span>
+                {allConversations.length > 0 && <span className="session-import-count">{allConversations.length}</span>}
+              </button>
+              {catalog?.sources.map((source) => {
+                const count = countsByProvider[source.provider] ?? 0;
+                return (
+                  <button key={source.provider} type="button" aria-pressed={source.provider === provider}
+                    disabled={Boolean(busy)} onClick={() => setProvider(source.provider)}>
+                    <span>{source.label}</span>
+                    {count > 0 && <span className="session-import-count">{count}</span>}
+                  </button>
+                );
+              })}
             </div>
 
             {catalogError && <div className="session-import-error" role="alert">{catalogError}</div>}

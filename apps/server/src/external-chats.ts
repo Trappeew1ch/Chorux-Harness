@@ -192,14 +192,37 @@ function historicalNote(kind: string, value = "") {
   return "[Historical " + kind + label + "]";
 }
 
+function foldHistoricalNote(previous: string, incoming: string): string | undefined {
+  if (!/^\[Historical [^\]]+\]$/.test(incoming)) return undefined;
+  const match = previous.match(/^(\[Historical [^\]]+?)(?: ×(\d+))?\]$/);
+  if (!match || `${match[1]}]` !== incoming) return undefined;
+  return `${match[1]} ×${Number(match[2] ?? 1) + 1}]`;
+}
+
+function compactHistoricalParts(parts: string[]) {
+  const out: string[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    const folded = out.length ? foldHistoricalNote(out[out.length - 1], part) : undefined;
+    if (folded) out[out.length - 1] = folded;
+    else out.push(part);
+  }
+  return out;
+}
+
 function contentText(value: unknown, source: "codex" | "claude" | "opencode", notes: boolean) {
   if (typeof value === "string") return value;
   if (!Array.isArray(value)) return "";
-  return value.flatMap((item) => {
+  const parts = value.flatMap((item) => {
     const block = object(item);
     const kind = string(block.type);
     if (kind === "text" || kind === "input_text" || kind === "output_text") {
-      return block.synthetic !== true && block.ignored !== true ? [string(block.text)] : [];
+      if (block.synthetic === true || block.ignored === true) return [];
+      const text = string(block.text);
+      if (source === "codex" && (/^<\/?(?:image\b[^>]*|attached_files)>$/i.test(text.trim()) || codexInjected(text))) {
+        return [];
+      }
+      return [text];
     }
     if (!notes) return [];
     if (kind === "tool_use") return [historicalNote("tool used", string(block.name))];
@@ -211,11 +234,12 @@ function contentText(value: unknown, source: "codex" | "claude" | "opencode", no
     }
     if (source === "opencode" && kind === "subtask") return [historicalNote("delegated work not copied")];
     return [];
-  }).filter(Boolean).join("\n");
+  });
+  return (notes ? compactHistoricalParts(parts) : parts.filter(Boolean)).join("\n");
 }
 
 function codexInjected(text: string) {
-  return /^(?:# AGENTS\.md instructions\b|<(?:environment_context|user_instructions|system-reminder)>)/i.test(text.trimStart());
+  return /^(?:# AGENTS\.md instructions\b|<(?:environment_context|user_instructions|system-reminder|permissions instructions|collaboration_mode|skills_instructions|app-context|external_codex_apps_open_page|in-app-browser-context|external_browser_tabs|turn_aborted)\b)/i.test(text.trimStart());
 }
 
 function codexTalk(record: Json, notes: boolean): { role: "user" | "assistant"; text: string; mirror?: true } | undefined {
@@ -363,8 +387,13 @@ class Transcript {
       throw new Error("The conversation exceeds the supported import size.");
     }
     const previous = this.messages.at(-1);
-    if (merge && previous?.role === role) previous.text += "\n" + text;
-    else this.messages.push({ role, text, createdAt });
+    if (merge && previous?.role === role) {
+      const lastNewline = previous.text.lastIndexOf("\n");
+      const tail = lastNewline >= 0 ? previous.text.slice(lastNewline + 1) : previous.text;
+      const folded = foldHistoricalNote(tail, text);
+      if (folded) previous.text = (lastNewline >= 0 ? previous.text.slice(0, lastNewline + 1) : "") + folded;
+      else previous.text += "\n" + text;
+    } else this.messages.push({ role, text, createdAt });
   }
 }
 

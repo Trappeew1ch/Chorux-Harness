@@ -193,4 +193,36 @@ describe("external chat imports", () => {
       expect(override.session.id).not.toBe(fallback.session.id);
     } finally { storage.close(); f.cleanup(); }
   });
+
+  test("collapses consecutive duplicate historical notes, strips image tags, and filters Codex scaffolding", async () => {
+    const f = fixtures();
+    try {
+      const extraRollout = join(f.roots.codex, "sessions", "2026", "02", "rollout-extra.jsonl");
+      mkdirSync(dirname(extraRollout), { recursive: true });
+      writeFileSync(extraRollout, [
+        { type: "session_meta", payload: { id: "codex-extra", cwd: f.workspace, timestamp: "2026-02-02T10:00:00Z" } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [
+          { type: "input_text", text: "<permissions instructions>hidden</permissions instructions>" },
+          { type: "input_text", text: "<image name=[Image #1] path=\"/tmp/shot.png\">" },
+          { type: "input_image", image_url: "data:image/png;base64,AAA" },
+          { type: "input_text", text: "</image>" },
+          { type: "input_text", text: "Check the screenshot above." },
+        ] } },
+        { type: "response_item", payload: { type: "function_call", name: "exec" } },
+        { type: "response_item", payload: { type: "function_call", name: "exec" } },
+        { type: "response_item", payload: { type: "function_call", name: "exec" } },
+        { type: "response_item", payload: { type: "message", role: "assistant", content: [
+          { type: "output_text", text: "Done checking." },
+        ] } },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+      const index = new ExternalChatIndex(f.roots);
+      const { conversations } = await index.list();
+      const target = conversations.find((c) => c.title.includes("Check the screenshot above."));
+      expect(target).toBeDefined();
+      const transcript = await index.read(target!.id);
+      expect(transcript?.messages[0]?.text).toBe("[Historical attachment not copied]\nCheck the screenshot above.");
+      expect(transcript?.messages[1]?.text).toBe("[Historical tool used: exec ×3]");
+      expect(transcript?.messages[2]?.text).toBe("Done checking.");
+    } finally { f.cleanup(); }
+  });
 });

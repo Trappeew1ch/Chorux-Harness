@@ -18,6 +18,7 @@ import { Sidebar, type WorkspaceMode } from "./Sidebar";
 import { BotsRoster, BotsShell } from "./BotsShell";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
+import { SessionImport } from "./SessionImport";
 import { QueueTray, type QueuedMessage } from "./QueueTray";
 import { ChatViews, rememberChat, rememberedChat } from "./chat-view";
 import { Settings, NAV_ITEMS, type SettingsSection } from "./Settings";
@@ -284,6 +285,7 @@ export default function App() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sessionImportOpen, setSessionImportOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [rewindOpen, setRewindOpen] = useState(false);
@@ -1222,6 +1224,7 @@ export default function App() {
   }
 
   function selectSession(id: string) {
+    setSessionImportOpen(false);
     if (id !== activeIdRef.current) navigationMeasurement.current = { id, start: performance.now(), measured: false };
     setJumpTarget(undefined);
     setAttentionSession(undefined);
@@ -1241,6 +1244,7 @@ export default function App() {
   /** Switch between the ordinary harness chat and the bot crew, keeping the harness chat restorable. */
   function changeWorkspaceMode(mode: WorkspaceMode) {
     if (mode === workspaceMode) return;
+    setSessionImportOpen(false);
     if (mode === "bots") {
       setHarnessId(activeIdRef.current);
     } else {
@@ -1335,7 +1339,7 @@ export default function App() {
       const [list, activity] = await Promise.all([api.sessions(), api.stats()]);
       setSessions(list);
       setStats(activity);
-      setActiveId(session.id);
+      selectSession(session.id);
           } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
       throw err;
@@ -1379,6 +1383,24 @@ export default function App() {
 
   async function newSessionInFolder(cwd: string) {
     await createSession(cwd);
+  }
+
+  function openSessionImport() {
+    setSettingsOpen(false);
+    setCreatingBot(false);
+    setShowBotChat(false);
+    setSessionImportOpen(true);
+  }
+
+  function openImportedSession(session: Session, importedMessages: number) {
+    setSessions((previous) => [session, ...previous.filter((item) => item.id !== session.id)]);
+    setHarnessId(undefined);
+    setShowBotChat(false);
+    setCreatingBot(false);
+    setWorkspaceMode("harness");
+    selectSession(session.id);
+    void loadStats();
+    toast(`${importedMessages} message${importedMessages === 1 ? "" : "s"} imported`, "success");
   }
 
   async function forkAtMessage(messageId: string) {
@@ -1729,6 +1751,7 @@ export default function App() {
   }
 
   function openSettings(section: SettingsSection = "general") {
+    setSessionImportOpen(false);
     setSettingsSection(section);
     setSettingsOpen(true);
   }
@@ -1928,16 +1951,20 @@ export default function App() {
     else if (activeId) void api.abort(activeId).catch((error) => toast(String(error), "error"));
   }
 
+  const workspaceSessions = sessions.filter((session) => isBotSession(session) === (workspaceMode === "bots"));
+
   const paletteActions: PaletteAction[] = searchOpen ? [
     { id: "new", title: "New chat", description: "Start a new session", kind: "action", run: () => {
       setSettingsOpen(false); void createSession();
     } },
+    ...(workspaceMode === "harness" ? [{ id: "session-import", title: "Import a conversation",
+      description: "Continue a Codex, Claude Code or OpenCode chat", kind: "action" as const, run: openSessionImport }] : []),
     { id: "preview", title: "Open Canvas", description: "Launcher & preview", kind: "action", run: () => openCanvas("home") },
     { id: "diff", title: "Open changes", description: "Canvas diff", kind: "action", run: () => openCanvas("diff") },
     ...(running ? [{ id: "stop", title: "Stop agent", description: "Stop the active run", kind: "action" as const, run: stopActiveRun }] : []),
     ...(work && !running && !workCompleted(work.state) ? [{ id: "resume", title: "Resume work", description: "Continue the saved plan",
       kind: "action" as const, run: () => { setSettingsOpen(false); void resumeWork(); } }] : []),
-    ...[...new Map([...sessions].sort((a, b) => a.updatedAt - b.updatedAt).map((session) => [session.cwd, session])).values()]
+    ...[...new Map([...workspaceSessions].sort((a, b) => a.updatedAt - b.updatedAt).map((session) => [session.cwd, session])).values()]
       .map((session): PaletteAction => ({
         id: "project-" + session.cwd, title: baseName(session.cwd), description: "Open project", kind: "action",
         run: () => { setSettingsOpen(false); selectSession(session.id); },
@@ -2095,7 +2122,7 @@ export default function App() {
         providerLabel={connection?.label ?? (connectionId ? "Connection unavailable" : config?.providerLabel)}
         maxWorkers={config?.maxConcurrent}
         onNewSessionInFolder={newSessionInFolder}
-        onOpenSessionImport={() => toast("Conversation import lands in the next build — the server side is still being written.", "info")}
+        onOpenSessionImport={openSessionImport}
         onModel={(model) => void updateModelChoice({ model, ...(connection ? { providerId: connection.id } : {}) })}
         onRefreshModels={() => void refreshModels()}
         onEffort={(next) => {
@@ -2115,8 +2142,6 @@ export default function App() {
       />
     </div>
   );
-
-  const workspaceSessions = sessions.filter((session) => isBotSession(session) === (workspaceMode === "bots"));
 
   return (
     <div className={classNames(
@@ -2234,6 +2259,13 @@ export default function App() {
           </div>
         )}
         {(workspaceMode === "harness" || showBotChat) && (
+          sessionImportOpen && workspaceMode === "harness" && !showBotChat ? (
+            <SessionImport
+              onBack={() => setSessionImportOpen(false)}
+              onImported={openImportedSession}
+              defaultWorkspace={detail?.session.cwd ?? stats?.lastProject ?? config?.defaultCwd}
+            />
+          ) : (
         <main className={classNames("chat-pane", showStarters && "new-chat")}>
           <>
           <div className="chat-head" title={detail?.session.cwd}>
@@ -2393,14 +2425,16 @@ export default function App() {
             onEditUserMessage={(messageId, text) => void editUserMessage(messageId, text)}
             onForkAt={(messageId) => void forkAtMessage(messageId)}
             onPin={(messageId, pinned) => void pinMessage(messageId, pinned)}
+            onOpenSessionImport={workspaceMode === "harness" ? openSessionImport : undefined}
             transcriptEnd={transcriptEnd}
             composer={chatComposer}
           />
           </>
         </main>
+          )
         )}
 
-        {rightOpen && workspaceMode === "harness" && (
+        {rightOpen && workspaceMode === "harness" && !sessionImportOpen && (
           <aside
             className="canvas"
             style={{ width: canvasWidth, flex: `0 0 ${canvasWidth}px` }}
