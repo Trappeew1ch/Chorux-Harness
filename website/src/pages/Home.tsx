@@ -28,7 +28,7 @@ const shots = [
   { file: "chorux-workspace.png", width: 1360, height: 890 },
 ];
 
-const initialWindowsUrl = `${REPOSITORY_URL}/releases/download/windows-preview-0.1.1/Chorux_0.1.1_x64-setup.exe`;
+const initialWindowsUrl = `${REPOSITORY_URL}/releases/download/bots-beta-0.2.0/Chorux_0.2.0_x64-setup.exe`;
 
 export function Home() {
   const { lang, href } = useI18n();

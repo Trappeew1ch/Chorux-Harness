@@ -48,8 +48,8 @@ export const landing = {
     runtimeIntro: "Локальный движок на Bun выполняет задачи и хранит историю в SQLite. За окно отвечает Tauri, на macOS оно использует системный WebKit. На графике отдельно показаны замеры окна и движка на Apple M5.",
     installTitle: "Открой свой проект в Chorux",
     installIntro: "Выбери папку проекта, подключи модель и дай агенту первую задачу. Исходный код открыт под MIT.",
-    windowsNote: "Публичный preview · Windows x64",
-    macNote: "Сборка из исходников · Apple Silicon и Intel",
+    windowsNote: "Bots Beta · Windows x64",
+    macNote: "DMG Bots Beta · Apple Silicon (M1–M5) и Intel",
     questions: [
       ["Нужна ли подписка на Chorux?", "Chorux открыт под MIT. Модели подключаются через твои аккаунты или локальный Ollama. Оплата облачных запросов зависит от провайдера."],
       ["Что означает «проверено»?", "В записи видно, какие команды прошли и что сказал проверяющий. Если файлы изменятся, прежний результат проверки помечается устаревшим."],
@@ -106,8 +106,8 @@ export const landing = {
     runtimeIntro: "The Bun engine runs tasks and keeps local history in SQLite. Tauri hosts the window using the system WebKit on macOS. The chart measures the window and engine separately on an Apple M5.",
     installTitle: "Open your project in Chorux",
     installIntro: "Choose your project folder, connect a model, and give the agent its first task. The source is MIT-licensed.",
-    windowsNote: "Public preview · Windows x64",
-    macNote: "Build from source · Apple Silicon and Intel",
+    windowsNote: "Bots Beta · Windows x64",
+    macNote: "DMG Bots Beta · Apple Silicon (M1–M5) & Intel",
     questions: [
       ["Do I need a Chorux subscription?", "Chorux is MIT-licensed. Use your own provider accounts or local Ollama. Cloud inference is billed by your provider."],
       ["What does “verified” mean?", "You can see the commands that passed and the review verdict. A new edit marks earlier verification as stale."],
@@ -164,8 +164,8 @@ export const landing = {
     runtimeIntro: "Bun 引擎执行任务，并在本地 SQLite 中保存历史。桌面窗口采用 Tauri，macOS 版使用系统 WebKit。图表分别展示在 Apple M5 上测得的窗口和引擎内存。",
     installTitle: "在 Chorux 中打开你的项目",
     installIntro: "选择项目文件夹、连接模型，然后交给智能体第一个任务。源代码采用 MIT 许可。",
-    windowsNote: "公开预览版 · Windows x64",
-    macNote: "从源码构建 · Apple Silicon 与 Intel",
+    windowsNote: "Bots Beta · Windows x64",
+    macNote: "DMG Bots Beta · Apple Silicon (M1–M5) 与 Intel",
     questions: [
       ["需要订阅 Chorux 吗？", "Chorux 采用 MIT 许可。可连接自己的模型账户或本地 Ollama。云端推理由服务商计费。"],
       ["“已验证”是什么意思？", "你可以查看通过的命令和独立审查结论。编辑文件后，旧验证结果将标记为过期。"],

@@ -2,8 +2,8 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.1.0",
-  channel: "beta",
+  version: "0.2.0",
+  channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
   repoUrl: REPOSITORY_URL,
@@ -230,7 +230,7 @@ export const FAQ = [
   },
   {
     q: "Windows and Linux?",
-    a: "The macOS app is built and smoke-tested. The Rust shell and the Bun sidecar are cross-platform, but Windows and Linux bundles are not shipped yet; today the server runs on all three with bun run dev.",
+    a: "macOS Apple Silicon (M1–M5), Intel Mac, and Windows x64 installers ship in GitHub Releases. Linux packages are on the global roadmap; today Linux runs from source with bun run dev.",
   },
   {
     q: "When does it go open source?",
@@ -250,6 +250,19 @@ export const HONEST = [
 ];
 
 export const CHANGELOG = [
+  {
+    version: "0.2.0",
+    date: "2026-11-30",
+    tag: "bots beta",
+    items: [
+      "Standalone Chorux | Bots workspace with Auto, Crew, and Agent modes, persistent bot memory, proactive watches, routines, and skills export.",
+      "Zero-cost local Connectors (GitHub via gh CLI, Apple Mail, Gmail Web, X, LinkedIn, Reddit, custom sites via Chromium Vault, and Telegram) with per-bot access scopes.",
+      "Bundled LobeHub and authentic brand SVG icons across Connectors, Bots model pickers, stage pills, and Settings Integrations.",
+      "Full media, document, file, and folder attachments for Bots plus inline screenshot thumbnails in chat and markdown.",
+      "Interactive Live Canvas Browser tab with live screencast and in-app sign-in controls, turn-aware history loading with scroll auto-load, resizable sidebar, and native macOS/Windows notifications.",
+      "Bots Beta installers for Apple Silicon (M1–M5), Intel Mac, and Windows x64.",
+    ],
+  },
   {
     version: "0.1.1",
     date: "2026-11-28",
@@ -301,24 +314,45 @@ export const ROADMAP = [
     ],
   },
   {
-    state: "next",
-    title: "Release and compatibility work",
+    state: "shipped",
+    title: "Bots Beta & local connectors",
     items: [
-      "Signed macOS installers and repeatable release verification",
-      "Desktop packaging and permission checks on more platforms",
-      "Provider compatibility tests across model capabilities",
-      "Shared workspace policies and clearer team handoffs",
+      "Standalone Chorux | Bots mode with Auto / Crew / Agent flows, memory, and routines",
+      "Zero-cost local Connectors (GitHub, Apple Mail, Chromium Vault for X / Gmail / LinkedIn / Reddit, Telegram)",
+      "LobeHub and brand icon system across connectors, models, and integrations",
+      "Interactive Live Canvas Browser, media/folder attachments, turn-aware history, and native OS notifications",
+      "Desktop installers for Apple Silicon (M1–M5), Intel Mac, and Windows x64",
+    ],
+  },
+  {
+    state: "next",
+    title: "Global roadmap · Autonomous bots & ecosystem",
+    items: [
+      "Cross-bot orchestration: specialist bots collaborating and handing off tasks across connectors",
+      "Expanded local connector library: Calendar, Notion, Linear, Slack, Discord, and inbox triage with zero cloud fees",
+      "Trainable multi-step browser and desktop routines with parameterized schedules and human checkpoints",
+      "Multimodal workflows: long-horizon research digests, voice notes, and automated asset pipelines",
+    ],
+  },
+  {
+    state: "next",
+    title: "Global roadmap · Platform, security & SDK",
+    items: [
+      "Developer ID notarized macOS builds, in-app auto-updater, and Linux AppImage/DEB/RPM desktop bundles",
+      "Granular per-bot and per-connector OS sandboxing (Seatbelt, Landlock, AppContainer)",
+      "Encrypted portable snapshots for bots, routines, skills, and Vault sessions across machines",
+      "Open Connector SDK and visual plugin API for community integrations and custom Canvas panels",
     ],
   },
   {
     state: "never",
     title: "Deliberately not building",
     items: [
-      "Adapters for every third-party CLI agent. Ours is the engine.",
-      "A mobile app and a remote SSH fleet. Local-first, on purpose.",
-      "Computer use over the accessibility tree, and emulator bridges.",
-      "Split panes and a Chromium per worktree. One canvas is the design.",
-      "A cloud relay for chat integrations. A webhook trigger is enough.",
+      "Mandatory cloud subscriptions or hosted agent seats — local-first, zero SaaS tax",
+      "A cloud relay for private credentials. Tokens and Browser Vault sessions stay on your device",
+      "Telemetry, usage tracking, or dark-pattern engagement loops",
+      "Adapters for every third-party CLI harness. Our engine owns context, safety, and verification",
+      "Split panes and a Chromium per worktree. One clean live Canvas is the design",
     ],
   },
 ];

@@ -14,8 +14,8 @@ const SECTIONS = {
   },
   "/providers": { en: ["Model providers", "Connect cloud and local models to Chorux."], ru: ["Провайдеры моделей", "Подключение облачных и локальных моделей в Chorux."], zh: ["模型服务", "在 Chorux 中连接云端模型与本地模型。"] },
   "/ultracode": { en: ["Ultracode", "Coordinate planning, parallel implementation and verification."], ru: ["Ultracode", "Планирование, параллельная работа и проверка результата."], zh: ["Ultracode", "协调规划、并行实现和验证。"] },
-  "/roadmap": { en: ["Roadmap", "Upcoming work for the Chorux open-source beta."], ru: ["Планы проекта", "Предстоящая работа над открытой бетой Chorux."], zh: ["路线图", "Chorux 开源测试版的后续工作。"] },
-  "/changelog": { en: ["Changelog", "Chorux changes and published releases."], ru: ["История изменений", "Изменения Chorux и опубликованные релизы."], zh: ["更新记录", "Chorux 的变更与发布记录。"] },
+  "/roadmap": { en: ["Roadmap", "Global roadmap for Chorux, Bots Beta, local connectors, and desktop platforms."], ru: ["Планы проекта", "Глобальный роудмап Chorux: Боты Beta, локальные коннекторы и десктопные сборки."], zh: ["路线图", "Chorux 全球路线图：Bots Beta、本地连接器与多平台安装包。"] },
+  "/changelog": { en: ["Changelog", "Chorux changes, Bots Beta updates, and published releases."], ru: ["История изменений", "Изменения Chorux, обновления Боты Beta и опубликованные релизы."], zh: ["更新记录", "Chorux 更新日志、Bots Beta 与公开发布记录。"] },
   "/about": { en: ["About Chorux", "Project principles and architecture."], ru: ["О проекте", "Принципы и устройство Chorux."], zh: ["关于 Chorux", "项目原则和架构。"] },
 };
 

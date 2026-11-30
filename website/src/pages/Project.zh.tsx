@@ -22,21 +22,21 @@ const PAGES = {
     ],
   },
   roadmap: {
-    title: "Chorux 路线图",
-    description: "开源测试版的后续工作。欢迎在 GitHub 提交可复现的问题和建议。",
+    title: "Chorux 全球路线图",
+    description: "Bots Beta 之后的长期规划。欢迎在 GitHub 提交问题和建议。",
     sections: [
-      ["发布与安装", "完善 macOS 签名和发布流程，并验证更多桌面平台。"],
-      ["模型兼容性", "扩大连接测试覆盖范围，清晰展示供应商能力、模型限制和失败原因。"],
-      ["团队工作流", "继续完善可审查的任务记录、项目权限和协作体验。"],
+      ["多智能体与本地连接器", "支持多机器人协同分工，扩展本地日历、Notion、Linear、Slack 与收件箱零订阅工作流。"],
+      ["跨平台与系统沙箱", "提供 Apple Silicon (M1–M5)、Intel Mac、Windows 与 Linux 安装包，以及更细粒度的系统级权限隔离。"],
+      ["开放生态与便携快照", "推出开放的连接器 SDK、插件 API 与加密本地配置/记忆迁移快照。"],
     ],
   },
   changelog: {
     title: "更新记录",
-    description: "当前源码版本及公开发布记录。",
+    description: "当前源码版本及 Bots Beta 公开发布记录。",
     sections: [
+      ["0.2.0 · Bots Beta", "推出独立的 Chorux | Bots 工作台（Auto / Crew / Agent 模式）、零费用本地连接器、LobeHub 品牌图标、多格式附件、Canvas 内置实时浏览器，以及 Apple Silicon (M1–M5)、Intel Mac 与 Windows x64 安装包。"],
       ["0.1.1 · 桌面预览版", "修复了 Windows 与 Linux 上的聊天内终端命令，并在 Windows 安装测试中验证命令执行。"],
       ["0.1.0 · 开源测试版", "桌面界面与 Bun 执行引擎一起打包。支持模型路由、任务进度、独立验证、检查点回退，以及 Canvas 中的文件预览和终端。"],
-      ["网站和文档", "发布英语、俄语和简体中文页面，提供从源码安装的步骤与 GitHub 星标。"],
     ],
   },
   about: {

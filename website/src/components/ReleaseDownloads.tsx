@@ -5,7 +5,7 @@ import { useI18n } from "../i18n/I18n";
 
 const releasesUrl = `${REPOSITORY_URL}/releases`;
 const installers = [
-  { id: "silicon", suffix: "_aarch64.dmg", platform: "macOS · Apple Silicon", extension: ".dmg" },
+  { id: "silicon", suffix: "_aarch64.dmg", platform: "macOS · Apple Silicon (M1–M5)", extension: ".dmg" },
   { id: "intel", suffix: "_x86_64.dmg", platform: "macOS · Intel", extension: ".dmg" },
   { id: "windows", suffix: "_x64-setup.exe", platform: "Windows · x64", extension: ".exe" },
 ];
