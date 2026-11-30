@@ -209,6 +209,14 @@ describe("bot runs", () => {
       expect(cleared.model).toBeUndefined();
       expect(cleared.providerId).toBeUndefined();
       expect(cleared.effort).toBeUndefined();
+
+      const guarded = createBotProfile(store, { name: "Guard", role: "ops", approvalPolicy: "ask_external" });
+      if ("error" in guarded) throw new Error("unexpected guard create error");
+      expect(guarded.approvalPolicy).toBe("ask_external");
+      expect(botSystemContext(guarded)).toContain("Human approval required before outbound messages");
+      const patchedPolicy = patchBotProfile(store, guarded.id, { approvalPolicy: "readonly" });
+      if ("error" in patchedPolicy) throw new Error("unexpected policy patch error");
+      expect(botSystemContext(patchedPolicy)).toContain("Strict read-only policy");
     } finally { storage.close(); rmSync(folder, { recursive: true, force: true }); }
   });
 });

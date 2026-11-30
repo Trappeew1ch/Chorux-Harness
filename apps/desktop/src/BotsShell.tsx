@@ -2,18 +2,20 @@ import { availableBotAppearance, botAppearance, type BotAppearance } from "../..
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
-  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, CalendarClock,
-  Check, ChevronDown, CircleAlert, Clock3, Compass, Copy, Cpu, Crown, FolderOpen, Globe,
-  Link2, LoaderCircle, Lock, PanelLeft, Plug, Plus, Radar, RotateCcw, Settings2, ShieldCheck,
-  SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, X,
+  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
+  CalendarClock, Check, CheckCircle2, ChevronDown, CircleAlert, Clock3, Compass, Copy, Crown,
+  FolderOpen, Globe, Link2, LoaderCircle, Lock, Monitor, PanelLeft, PauseCircle, Plug, Plus,
+  Radar, RotateCcw, Search, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square,
+  Terminal, Trash2, Users, X,
 } from "lucide-react";
 import { api, eventSource } from "./api";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { Markdown } from "./Markdown";
 import type {
-  Automation, BotCapability, BotConnectorPublic, BotProfile, BotWatch, ChatMessage, Config, Effort,
-  ModelConnection, NewBotProfile, Part, Session, SessionDetail, Suggestion, SwarmWorker,
+  Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotProfile, BotWatch,
+  BotWeeklySummary, ChatMessage, Config, Effort, ModelConnection, NewBotProfile, Part, Session,
+  SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
@@ -29,10 +31,60 @@ export interface BotPatchPayload {
   effort?: Effort | null;
   cwd?: string | null;
   capabilities?: BotCapability[];
+  approvalPolicy?: BotApprovalPolicy | null;
   isolated?: boolean;
   isChief?: boolean;
   notes?: string | null;
   sessionId?: string | null;
+}
+
+const APPROVAL_META: Array<{ id: BotApprovalPolicy; label: string; hint: string }> = [
+  { id: "ask_external", label: "Ask before external act", hint: "Confirm emails, outbound messages, edits, or site changes" },
+  { id: "auto", label: "Auto Review", hint: "Execute autonomously with cited evidence & boundary checks" },
+  { id: "readonly", label: "Read-only", hint: "Inspect sources & prepare drafts only — never modify files or send" },
+];
+
+const MODE_TOOLTIPS: Record<BotRunMode, { title: string; desc: string }> = {
+  auto: {
+    title: "Auto",
+    desc: "Smart routing: chooses direct answer, web crew, or full tool agent automatically.",
+  },
+  research: {
+    title: "Crew",
+    desc: "Parallel multi-source web research & @teammate delegation with cited verification.",
+  },
+  agent: {
+    title: "Agent",
+    desc: "Direct bot run with workspace files, terminal, browser & connected accounts.",
+  },
+};
+
+function formatRosterTime(ts?: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const nowDate = new Date();
+  const sameDay = d.toDateString() === nowDate.toDateString();
+  if (sameDay) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const yesterday = new Date(nowDate.getTime() - 86_400_000);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function formatThreadTime(ts: number): string {
+  const d = new Date(ts);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  const clock = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return sameDay ? clock : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} · ${clock}`;
+}
+
+function formatRoutineSchedule(r: Automation): string {
+  if (!r.enabled) return "Paused";
+  if (r.lastOutcome === "failed") return r.lastError ? `Blocked · ${r.lastError.slice(0, 48)}` : "Last run failed";
+  if (r.scheduleKind === "hourly") return "Every hour";
+  if (r.scheduleKind === "daily") return `Every day at ${r.scheduleTime}`;
+  if (r.scheduleKind === "weekdays") return `Weekdays at ${r.scheduleTime}`;
+  if (r.scheduleKind === "weekly") return `Weekly at ${r.scheduleTime}`;
+  return r.cron || "Scheduled";
 }
 
 interface RosterProps {
@@ -251,9 +303,9 @@ function messageTools(message: ChatMessage): Array<{ id: string; name: string; i
 
 function detectProviderFailure(text: string): string | null {
   if (!text) return null;
-  if (/^\*\*Provider error\*\*|usage limit reached|HTTP 429|Rate limit|Incomplete research|Orchestrator error/i.test(text)) {
+  if (/^\s*(?:\*\*Provider error\*\*|##?\s*(?:Incomplete research|Orchestrator error)|(?:usage limit reached|HTTP 429|Rate limit))/i.test(text)) {
     const line = text.split("\n").find((entry) => entry.trim()) ?? text;
-    return line.replace(/\*\*/g, "").trim();
+    return line.replace(/^[#*>\s]+|\*\*/g, "").trim();
   }
   return null;
 }
@@ -446,14 +498,11 @@ function BotModelPicker({
         className={classNames("bot-model-pill", compact && "compact", open && "open", binding.isOverride && "custom")}
         onClick={() => setOpen((was) => !was)}
         aria-expanded={open}
-        title={`${binding.providerLabel} · ${binding.modelId} (${EFFORT_INFO[activeEffort]?.label ?? activeEffort})`}
+        title={`${binding.modelId} · ${EFFORT_INFO[activeEffort]?.label ?? activeEffort}`}
       >
-        <Cpu size={compact ? 12 : 13} />
-        <span className="bot-model-pill-provider">{binding.providerLabel}</span>
-        <span className="bot-model-pill-sep">·</span>
         <span className="bot-model-pill-name">{binding.modelLabel}</span>
-        {!compact && <span className="bot-model-pill-effort">{effortLabel}</span>}
-        <ChevronDown size={12} className="bot-model-pill-caret" />
+        <span className="bot-model-pill-effort">{effortLabel}</span>
+        <ChevronDown size={11} className="bot-model-pill-caret" />
       </button>
 
       {open && (
@@ -548,7 +597,8 @@ function BotModelPicker({
   );
 }
 
-export function BotsRoster({ bots, activeId, sessions, loadError, defaultModel, onSelect, onCreate, onRetry, compact = false }: RosterProps) {
+export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCreate, onRetry, compact = false }: RosterProps) {
+  const [search, setSearch] = useState("");
   const statusByBot = new Map<string, Session["status"]>();
   const sessionByBot = new Map<string, Session>();
   for (const session of sessions) {
@@ -557,18 +607,40 @@ export function BotsRoster({ bots, activeId, sessions, loadError, defaultModel, 
       sessionByBot.set(session.meta.botId, session);
     }
   }
+  const filteredBots = useMemo(() => {
+    if (!bots) return null;
+    const q = search.trim().toLowerCase();
+    if (!q) return bots;
+    return bots.filter((b) =>
+      b.name.toLowerCase().includes(q) || templateForRole(b.role).label.toLowerCase().includes(q),
+    );
+  }, [bots, search]);
 
   return (
     <div className={classNames("bot-roster", compact && "compact")}>
       {!compact && (
-        <div className="bot-roster-head">
-          <div className="bot-roster-title">
-            <span>Bots</span>
-            {bots && <em className="bot-roster-count">{bots.length}</em>}
+        <div className="bot-roster-controls">
+          <div className="bot-roster-head">
+            <div className="bot-roster-title">
+              <span>Bots</span>
+              {bots && <em className="bot-roster-count">{bots.length}</em>}
+            </div>
+            <button className="bot-new-btn" onClick={onCreate} aria-label="New bot" title="Create bot">
+              <Plus size={14} />
+            </button>
           </div>
-          <button className="bot-new-btn" onClick={onCreate} aria-label="New bot" title="Create bot">
-            <Plus size={14} />
-          </button>
+          {bots && (
+            <label className="bot-roster-search">
+              <Search size={12} aria-hidden="true" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search bots"
+                aria-label="Search bots"
+              />
+            </label>
+          )}
         </div>
       )}
       {bots === null && loadError ? (
@@ -576,24 +648,27 @@ export function BotsRoster({ bots, activeId, sessions, loadError, defaultModel, 
           <p>{loadError}</p>
           <button className="bot-retry" onClick={onRetry}>Retry</button>
         </div>
-      ) : bots === null ? (
+      ) : filteredBots === null ? (
         <div className="bot-roster-empty" role="status">Loading bots…</div>
+      ) : filteredBots.length === 0 ? (
+        <div className="bot-roster-empty">No matching bots.</div>
       ) : (
         <div className="bot-roster-list" role="list">
-          {bots.map((bot) => {
+          {filteredBots.map((bot) => {
             const appearance = botAppearance(bot);
             const session = sessionByBot.get(bot.id);
             const status = statusByBot.get(bot.id);
             const unread = Boolean(session?.unread);
             const active = bot.id === activeId;
-            const dotClass = status === "working"
-              ? "working"
-              : unread
-                ? "unread"
-                : status === "done"
-                  ? "done"
-                  : "";
-            const shownModel = bot.model ? shortModelName(bot.model) : defaultModel ? shortModelName(defaultModel) : undefined;
+            const roleMeta = templateForRole(bot.role);
+            const stamp = formatRosterTime(session?.updatedAt);
+            const subtitle = status === "working"
+              ? "Working now…"
+              : status === "attention"
+                ? "Needs your approval"
+                : unread
+                  ? "New update ready"
+                  : roleMeta.tagline;
             return (
               <button
                 key={bot.id}
@@ -605,19 +680,20 @@ export function BotsRoster({ bots, activeId, sessions, loadError, defaultModel, 
                 onClick={() => onSelect(bot.id)}
               >
                 <span className="bot-card-orb-wrap">
-                  <BotFace appearance={appearance} working={status === "working"} size={compact ? 26 : 34} />
-                  {dotClass && <span className={classNames("bot-card-dot", dotClass)} aria-hidden="true" />}
+                  <BotFace appearance={appearance} working={status === "working"} size={compact ? 26 : 36} />
+                  {status === "working" && <span className="bot-card-dot working" aria-hidden="true" />}
                 </span>
                 <span className="bot-card-body">
                   <span className="bot-card-top">
                     <strong>{bot.name}</strong>
                     {bot.isChief && <Crown size={11} className="bot-badge-icon chief" aria-label="Chief" />}
                     {bot.isolated && <Lock size={11} className="bot-badge-icon private" aria-label="Private" />}
+                    {!compact && stamp && <time className="bot-card-time">{stamp}</time>}
                   </span>
                   {!compact && (
                     <span className="bot-card-meta">
-                      <span className="bot-card-role">{templateForRole(bot.role).label}</span>
-                      {shownModel && <span className="bot-card-model">{shownModel}</span>}
+                      <span className="bot-card-snippet">{subtitle}</span>
+                      {unread && <span className="bot-unread-pill" aria-label="Unread update" />}
                     </span>
                   )}
                 </span>
@@ -660,6 +736,7 @@ function CreateBot({
   const [capabilities, setCapabilities] = useState<BotCapability[]>(TEMPLATES[0].capabilities);
   const [cwd, setCwd] = useState<string>("");
   const [isolated, setIsolated] = useState(false);
+  const [approvalPolicy, setApprovalPolicy] = useState<BotApprovalPolicy>("auto");
   const [hueOffset, setHueOffset] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
@@ -707,6 +784,7 @@ function CreateBot({
         effort,
         cwd: cwd.trim() || undefined,
         capabilities: cleanedCaps,
+        approvalPolicy,
         isolated,
         isChief: Boolean(template.isChief && !isolated),
         notes: notes.trim() || undefined,
@@ -835,6 +913,23 @@ function CreateBot({
             </div>
           </div>
 
+          <div className="bot-field">
+            <span>Approvals & boundaries</span>
+            <div className="bot-policy-grid">
+              {APPROVAL_META.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={classNames("bot-cap-chip", approvalPolicy === item.id && "active")}
+                  onClick={() => setApprovalPolicy(item.id)}
+                  title={item.hint}
+                >
+                  <ShieldCheck size={12} /> <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <label className="bot-toggle-card">
             <span className="bot-toggle-copy">
               <strong><Lock size={13} /> Private (isolated) bot</strong>
@@ -954,7 +1049,9 @@ function BotConversation({
   const [watch, setWatch] = useState<BotWatch | null>(null);
   const [routines, setRoutines] = useState<Automation[]>([]);
   const [connectors, setConnectors] = useState<BotConnectorPublic[]>([]);
+  const [summary, setSummary] = useState<BotWeeklySummary | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [savedSkillMsgId, setSavedSkillMsgId] = useState<string | null>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
 
@@ -963,6 +1060,7 @@ function BotConversation({
   const [pRole, setPRole] = useState(bot.role);
   const [pNotes, setPNotes] = useState(bot.notes ?? "");
   const [pCaps, setPCaps] = useState<BotCapability[]>(botCapabilities);
+  const [pApproval, setPApproval] = useState<BotApprovalPolicy>(bot.approvalPolicy ?? "auto");
   const [pCwd, setPCwd] = useState(bot.cwd ?? "");
   const [pIsolated, setPIsolated] = useState(Boolean(bot.isolated));
   const [pChief, setPChief] = useState(Boolean(bot.isChief));
@@ -984,25 +1082,29 @@ function BotConversation({
     setPRole(bot.role);
     setPNotes(bot.notes ?? "");
     setPCaps(bot.capabilities ?? defaultCapsForRole(bot.role));
+    setPApproval(bot.approvalPolicy ?? "auto");
     setPCwd(bot.cwd ?? "");
     setPIsolated(Boolean(bot.isolated));
     setPChief(Boolean(bot.isChief));
     setConfirmRemove(false);
     setSavedNotice(false);
+    setSavedSkillMsgId(null);
     setSendError(undefined);
     setRoutineDraft(undefined);
-  }, [bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.cwd, bot.isolated, bot.isChief]);
+  }, [bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.approvalPolicy, bot.cwd, bot.isolated, bot.isChief]);
 
   const loadMonitorMeta = useCallback(async () => {
     try {
-      const [nextWatch, nextRoutines, nextConns] = await Promise.all([
+      const [nextWatch, nextRoutines, nextConns, nextSummary] = await Promise.all([
         api.botWatch(bot.id).catch(() => null),
         api.botRoutines(bot.id).catch(() => []),
         api.connectors().then((r) => r.connectors).catch(() => []),
+        api.botSummary(bot.id).catch(() => null),
       ]);
       setWatch(nextWatch);
       setRoutines(nextRoutines);
       setConnectors(nextConns);
+      setSummary(nextSummary);
     } catch { /* ignore */ }
   }, [bot.id]);
 
@@ -1163,6 +1265,23 @@ function BotConversation({
     setInspector("routines");
   }
 
+  async function saveMessageAsSkill(messageId: string, prompt: string) {
+    const firstLine = prompt.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").trim() || `${bot.name} workflow`;
+    const skillName = `${bot.name}-${firstLine.slice(0, 28)}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || `${bot.role}-playbook`;
+    try {
+      await api.saveBotSkill(bot.id, {
+        name: skillName,
+        description: `Reusable workflow saved from ${bot.name}: ${firstLine.slice(0, 120)}`,
+        prompt,
+      });
+      setSavedSkillMsgId(messageId);
+      void loadMonitorMeta();
+      setTimeout(() => setSavedSkillMsgId((cur) => (cur === messageId ? null : cur)), 2500);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not save workflow as skill");
+    }
+  }
+
   function retryLastPrompt(beforeMessageId: string) {
     const idx = messages.findIndex((m) => m.id === beforeMessageId);
     const prevUser = [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
@@ -1211,6 +1330,7 @@ function BotConversation({
           role: pRole,
           cwd: pCwd.trim() || null,
           capabilities: pIsolated ? pCaps.filter((c) => c !== "delegate") : pCaps,
+          approvalPolicy: pApproval,
           isolated: pIsolated,
           isChief: Boolean(pChief && !pIsolated),
           notes: pNotes,
@@ -1245,6 +1365,7 @@ function BotConversation({
     || pRole !== bot.role
     || pNotes !== (bot.notes ?? "")
     || pCwd.trim() !== (bot.cwd ?? "")
+    || pApproval !== (bot.approvalPolicy ?? "auto")
     || pIsolated !== Boolean(bot.isolated)
     || pChief !== Boolean(bot.isChief)
     || JSON.stringify([...pCaps].sort()) !== JSON.stringify([...botCapabilities].sort());
@@ -1260,69 +1381,35 @@ function BotConversation({
               <PanelLeft size={16} />
             </button>
           )}
-          <div className="bot-head-orb">
-            <BotFace appearance={appearance} working={working} size={38} />
-          </div>
-          <div className="bot-head-identity">
-            <div className="bot-head-title-row">
-              <h2>{bot.name}</h2>
-              <span className="bot-role-badge">{template.label}</span>
-              {bot.isChief && (
-                <span className="bot-flag-badge chief" title="Chief coordinator">
-                  <Crown size={10} /> Chief
-                </span>
-              )}
-              {bot.isolated && (
-                <span className="bot-flag-badge private" title="Private isolated bot">
-                  <Lock size={10} /> Private
-                </span>
-              )}
-              {watch?.enabled && (
-                <button
-                  type="button"
-                  className="bot-flag-badge watch"
-                  onClick={() => setInspector("routines")}
-                  title="Page watch active — click to inspect"
-                >
-                  <Radar size={10} /> Watching
-                </button>
-              )}
-            </div>
-            <div className="bot-head-sub">
-              <span>{template.tagline}</span>
-              {bot.cwd && (
-                <>
-                  <span>·</span>
-                  <span className="bot-cwd-chip" title={bot.cwd}><FolderOpen size={11} /> {baseName(bot.cwd)}</span>
-                </>
-              )}
-            </div>
-          </div>
+          <BotFace appearance={appearance} working={working} size={26} />
+          <h2 className="bot-head-title">{bot.name}</h2>
+          {bot.isChief && <Crown size={12} className="bot-head-flag chief" aria-label="Chief coordinator" />}
+          {bot.isolated && <Lock size={12} className="bot-head-flag private" aria-label="Private isolated bot" />}
+          {watch?.enabled && (
+            <button
+              type="button"
+              className={classNames("bot-head-watch", watch.outcome === "error" && "error")}
+              onClick={() => setInspector("routines")}
+              title={watch.outcome === "error" ? (watch.error || "Watch error — click to inspect") : "Page watch active"}
+            >
+              <Radar size={11} />
+              <span>{watch.outcome === "error" ? "Blocked" : "Watching"}</span>
+            </button>
+          )}
         </div>
 
         <div className="bot-head-actions">
-          <BotModelPicker
-            config={config}
-            providerId={bot.providerId}
-            model={bot.model}
-            effort={bot.effort ?? "auto"}
-            openSignal={modelSignal}
-            onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
-            onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
-            onResetDefault={() => void patchBot({ providerId: null, model: null })}
-            onOpenSettings={onOpenSettings}
-          />
-
           <div className="bot-segmented" role="tablist" aria-label="Bot inspector panels">
             <button
               type="button"
               role="tab"
               aria-selected={inspector === "activity"}
-              className={classNames("bot-seg-btn", inspector === "activity" && "active")}
+              className={classNames("bot-seg-btn icon-only", inspector === "activity" && "active")}
               onClick={() => toggleInspector("activity")}
+              title={`${bot.name}'s screen & telemetry`}
+              aria-label="Screen and telemetry"
             >
-              <Activity size={13} />
-              <span>Activity</span>
+              <Monitor size={14} />
               {workers.length > 0 && <em className="bot-seg-count">{workers.length}</em>}
             </button>
             <button
@@ -1481,6 +1568,8 @@ function BotConversation({
                 const isUser = message.role === "user";
                 const failure = !isUser ? detectProviderFailure(text) : null;
                 const isLast = index === messages.length - 1;
+                const prev = index > 0 ? messages[index - 1] : undefined;
+                const showStamp = !prev || (message.createdAt - prev.createdAt) > 5 * 60_000;
                 if (!text && !tools.length && !isUser) return null;
 
                 return (
@@ -1488,35 +1577,38 @@ function BotConversation({
                     key={message.id}
                     className={classNames("bot-msg", isUser ? "user" : "assistant", isLast && "latest")}
                   >
+                    {showStamp && (
+                      <div className="bot-thread-stamp">
+                        <span>{formatThreadTime(message.createdAt)}</span>
+                      </div>
+                    )}
                     {isUser ? (
-                      <div className="bot-user-bubble">
-                        <div className="bot-user-text">{formatMentionParts(text)}</div>
-                        <div className="bot-msg-actions">
+                      <div className="bot-user-wrap">
+                        <div className="bot-user-bubble">
+                          <div className="bot-user-text">{formatMentionParts(text)}</div>
+                        </div>
+                        <div className="bot-msg-actions user">
                           <button type="button" onClick={() => void handleCopy(message.id, text)} title="Copy prompt">
                             {copiedId === message.id ? <Check size={11} /> : <Copy size={11} />}
                           </button>
-                          <button type="button" onClick={() => openRoutineFromPrompt(text)} title="Make recurring routine">
+                          <button type="button" onClick={() => openRoutineFromPrompt(text)} title="Turn into routine">
                             <CalendarClock size={11} />
                           </button>
                         </div>
                       </div>
                     ) : (
                       <div className="bot-assistant-block">
-                        <div className="bot-assistant-meta">
-                          <BotFace appearance={appearance} size={18} />
-                          <strong>{bot.name}</strong>
-                          <span>{timeAgo(message.createdAt)}</span>
-                        </div>
-
                         {tools.length > 0 && <MessageToolTrail tools={tools} />}
 
                         {text && (
-                          <div className="bot-assistant-body">
-                            <Markdown
-                              text={text}
-                              onLink={openExternalLink}
-                              onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
-                            />
+                          <div className="bot-assistant-bubble">
+                            <div className="bot-assistant-body">
+                              <Markdown
+                                text={text}
+                                onLink={openExternalLink}
+                                onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
+                              />
+                            </div>
                           </div>
                         )}
 
@@ -1532,7 +1624,7 @@ function BotConversation({
                                 className="bot-recovery-btn"
                                 onClick={() => setModelSignal((n) => n + 1)}
                               >
-                                <Cpu size={12} /> Switch model
+                                Switch model
                               </button>
                               {latestUserPrompt && (
                                 <button
@@ -1553,7 +1645,15 @@ function BotConversation({
                               {copiedId === message.id ? <><Check size={11} /> Copied</> : <><Copy size={11} /> Copy</>}
                             </button>
                             <button type="button" onClick={() => openRoutineFromPrompt(`Continue & track: ${text.slice(0, 220)}`)}>
-                              <CalendarClock size={11} /> Automate follow-up
+                              <CalendarClock size={11} /> Routine
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void saveMessageAsSkill(message.id, latestUserPrompt ? `${messageText(latestUserPrompt)}\n\nExpected workflow & format:\n${text}` : text)}
+                            >
+                              {savedSkillMsgId === message.id
+                                ? <><BookmarkCheck size={11} /> Saved skill</>
+                                : <><BookmarkPlus size={11} /> Save skill</>}
                             </button>
                           </div>
                         )}
@@ -1660,6 +1760,7 @@ function BotConversation({
                     effort={bot.effort ?? "auto"}
                     align="top"
                     compact
+                    openSignal={modelSignal}
                     onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
                     onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
                     onResetDefault={() => void patchBot({ providerId: null, model: null })}
@@ -1671,23 +1772,25 @@ function BotConversation({
                       ["auto", "Auto"],
                       ["research", "Crew"],
                       ["agent", "Agent"],
-                    ] as const).map(([value, label]) => (
-                      <button
-                        key={value}
-                        type="button"
-                        className={classNames("bot-mode-btn", runMode === value && "active")}
-                        onClick={() => setRunMode(value)}
-                        title={
-                          value === "auto"
-                            ? "Smart routing based on role & prompt"
-                            : value === "research"
-                              ? "Parallel live web search & citation crew"
-                              : "Full agent turn with browser, workspace files & shell"
-                        }
-                      >
-                        {label}
-                      </button>
-                    ))}
+                    ] as const).map(([value, label]) => {
+                      const tip = MODE_TOOLTIPS[value];
+                      return (
+                        <div key={value} className="bot-mode-item">
+                          <button
+                            type="button"
+                            className={classNames("bot-mode-btn", runMode === value && "active")}
+                            onClick={() => setRunMode(value)}
+                            aria-label={`${tip.title}: ${tip.desc}`}
+                          >
+                            {label}
+                          </button>
+                          <div className="bot-tooltip" role="tooltip">
+                            <strong>{tip.title}</strong>
+                            <span>{tip.desc}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
 
                   {teammates.length > 0 && (
@@ -1742,9 +1845,9 @@ function BotConversation({
           <aside className="bot-inspector" aria-label="Bot inspector">
             <div className="bot-inspector-head">
               <strong>
-                {inspector === "activity" && "Live telemetry & crew"}
-                {inspector === "routines" && "Proactive Watch & Routines"}
-                {inspector === "accounts" && "Local Accounts & Vault"}
+                {inspector === "activity" && `${bot.name}'s workspace`}
+                {inspector === "routines" && "Routines & Skills"}
+                {inspector === "accounts" && "Accounts & Vault"}
                 {inspector === "profile" && "Bot Identity & Access"}
               </strong>
               <button
@@ -1759,49 +1862,117 @@ function BotConversation({
 
             {inspector === "activity" && (
               <div className="bot-inspector-content">
-                <div className="bot-telemetry-card">
-                  <div className="bot-telemetry-row">
-                    <span>Model</span>
-                    <strong>{binding.providerLabel} · {binding.modelLabel}</strong>
-                  </div>
-                  <div className="bot-telemetry-row">
-                    <span>Reasoning</span>
-                    <strong>{EFFORT_INFO[bot.effort ?? "auto"]?.label ?? "Auto"}</strong>
-                  </div>
-                  <div className="bot-telemetry-row">
-                    <span>Workspace</span>
-                    <strong title={bot.cwd || config?.defaultCwd}>
-                      {bot.cwd ? baseName(bot.cwd) : "Default workspace"}
-                    </strong>
-                  </div>
-                  {detail?.usage && (detail.usage.tokensIn > 0 || detail.usage.tokensOut > 0) && (
-                    <div className="bot-telemetry-row">
-                      <span>Session tokens</span>
-                      <strong>{(detail.usage.tokensIn + detail.usage.tokensOut).toLocaleString()}</strong>
+                <div className="bot-screen-wrap">
+                  <button
+                    type="button"
+                    className={classNames("bot-screen-card", working && "live", watch?.outcome === "error" && "error")}
+                    onClick={() => setInspector(watch?.url ? "routines" : grantedConnectors.length ? "accounts" : "profile")}
+                    title="Inspect watch source, workspace & accounts"
+                  >
+                    <div className="bot-screen-bar">
+                      <span className="bot-screen-dots"><i /><i /><i /></span>
+                      <span className="bot-screen-url">
+                        {activeTool
+                          ? `${toolVerb(activeTool.name, true)}`
+                          : watch?.url
+                            ? watch.url.replace(/^https?:\/\//, "")
+                            : bot.cwd ? baseName(bot.cwd) : "Shared computer"}
+                      </span>
+                      <span className={classNames("bot-screen-pill", working && "live", watch?.outcome === "error" && "error")}>
+                        {working ? "Live" : watch?.outcome === "error" ? "Blocked" : bot.isolated ? "Isolated" : "Ready"}
+                      </span>
                     </div>
+                    <div className="bot-screen-body">
+                      <div className="bot-screen-grid">
+                        <div className="bot-screen-tile main">
+                          <strong>
+                            {activeTool
+                              ? (toolSubject(activeTool.name, activeTool.input) || activeTool.name)
+                              : watch?.url
+                                ? (watch.outcome === "error" ? (watch.error || "Sign-in or source failure") : "Monitoring page diff (0 tok)")
+                                : grantedConnectors.length > 0
+                                  ? `${grantedConnectors.map((c) => c.label).join(" · ")}`
+                                  : "Workspace & Chrome Vault"}
+                          </strong>
+                          <span>
+                            {bot.isolated
+                              ? "Isolated sandbox · separate @mentions"
+                              : `Shared computer · ${baseName(bot.cwd || config?.defaultCwd || "Workspace")}`}
+                          </span>
+                        </div>
+                        <div className="bot-screen-mini-row">
+                          <span>{summary?.completedTurns7d ?? messages.filter((m) => m.role === "assistant").length} replies (7d)</span>
+                          <span>{APPROVAL_META.find((a) => a.id === (bot.approvalPolicy ?? "auto"))?.label ?? "Auto Review"}</span>
+                        </div>
+                      </div>
+                      <svg className="bot-screen-cursor" width="14" height="16" viewBox="0 0 14 16" aria-hidden="true">
+                        <path d="M1 1l11 6.5-4.7 1.4-2.1 4.6z" fill="#f5f5f5" stroke="#111" strokeWidth="1.2" />
+                      </svg>
+                    </div>
+                  </button>
+                  <div className="bot-screen-caption">{bot.name}'s screen</div>
+                </div>
+
+                <div className="bot-screen-routines">
+                  <div className="bot-section-head">
+                    <span>Routines</span>
+                    <button type="button" className="bot-text-action" onClick={() => setInspector("routines")}>
+                      {routines.length > 0 ? "Manage" : "+ Add"}
+                    </button>
+                  </div>
+                  {routines.length === 0 ? (
+                    <button type="button" className="bot-routine-empty-cta" onClick={() => setInspector("routines")}>
+                      <CalendarClock size={13} />
+                      <span>Schedule a daily brief or page watch</span>
+                    </button>
+                  ) : (
+                    <ul className="bot-routine-flat-list">
+                      {routines.slice(0, 5).map((r) => (
+                        <li key={r.id}>
+                          <button type="button" className="bot-routine-flat" onClick={() => setInspector("routines")}>
+                            {!r.enabled ? (
+                              <PauseCircle size={15} className="bot-r-icon paused" />
+                            ) : r.lastOutcome === "failed" ? (
+                              <CircleAlert size={15} className="bot-r-icon failed" />
+                            ) : (
+                              <CheckCircle2 size={15} className="bot-r-icon ok" />
+                            )}
+                            <span className="bot-r-copy">
+                              <strong>{r.name}</strong>
+                              <span>{formatRoutineSchedule(r)}</span>
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
                   )}
                 </div>
 
-                <div className="bot-proactive-summary">
-                  <div className="bot-proactive-head">
-                    <span>Proactive monitors</span>
-                    <button type="button" className="bot-text-action" onClick={() => setInspector("routines")}>
-                      Configure
-                    </button>
+                <div className="bot-telemetry-card compact">
+                  <div className="bot-telemetry-row">
+                    <span>Boundary</span>
+                    <strong>{bot.isolated ? "Private isolated" : "Shared workspace & browser"}</strong>
                   </div>
-                  <div className="bot-proactive-stats">
-                    <span>
-                      <Radar size={12} /> {watch?.enabled ? `Watch every ${watch.intervalMinutes}m` : "No page watch"}
-                    </span>
-                    <span>
-                      <Clock3 size={12} /> {activeRoutineCount} active {activeRoutineCount === 1 ? "routine" : "routines"}
-                    </span>
-                    <span>
-                      <Plug size={12} /> {grantedConnectors.length > 0
-                        ? `Connected: ${grantedConnectors.map((c) => c.label).join(", ")}`
-                        : "No accounts connected yet"}
-                    </span>
+                  <div className="bot-telemetry-row">
+                    <span>Approval rule</span>
+                    <strong>{APPROVAL_META.find((a) => a.id === (bot.approvalPolicy ?? "auto"))?.label ?? "Auto Review"}</strong>
                   </div>
+                  <div className="bot-telemetry-row">
+                    <span>Weekly outcomes</span>
+                    <strong>
+                      {summary
+                        ? `${summary.completedTurns7d} ok · ${summary.routineRuns7d} routines · ${summary.failedRuns7d} err`
+                        : `${messages.filter((m) => m.role === "assistant").length} replies`}
+                    </strong>
+                  </div>
+                  {(detail?.usage && (detail.usage.tokensIn > 0 || detail.usage.tokensOut > 0)) || (summary && (summary.tokensIn + summary.tokensOut) > 0) ? (
+                    <div className="bot-telemetry-row">
+                      <span>Tokens used</span>
+                      <strong>
+                        {(detail?.usage ? detail.usage.tokensIn + detail.usage.tokensOut : (summary ? summary.tokensIn + summary.tokensOut : 0)).toLocaleString()}
+                      </strong>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="bot-section-head">
@@ -1840,6 +2011,10 @@ function BotConversation({
               <BotWatchPanel
                 botId={bot.id}
                 initialPrompt={routineDraft}
+                onRunSkill={(skillName) => {
+                  setDraft((cur) => cur ? `${cur.trimEnd()} /skill ${skillName} ` : `/skill ${skillName} `);
+                  composerRef.current?.focus();
+                }}
                 onChanged={() => void loadMonitorMeta()}
               />
             )}
@@ -1908,6 +2083,23 @@ function BotConversation({
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                <div className="bot-profile-field">
+                  <span className="bot-field-label">Approvals & Auto Review</span>
+                  <div className="bot-policy-grid">
+                    {APPROVAL_META.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={classNames("bot-cap-chip", pApproval === item.id && "active")}
+                        onClick={() => setPApproval(item.id)}
+                        title={item.hint}
+                      >
+                        <ShieldCheck size={12} /> <span>{item.label}</span>
+                      </button>
+                    ))}
                   </div>
                 </div>
 

@@ -81,6 +81,21 @@ interface WatchDeps {
   now?: () => number;
 }
 
+function detectBlockedOrAuthGate(finalUrl: string, targetUrl: string, text: string): string | undefined {
+  try {
+    const finalPath = new URL(finalUrl).pathname.toLowerCase();
+    const targetPath = new URL(targetUrl).pathname.toLowerCase();
+    if (/\/(login|signin|sign-in|auth|sso|challenge)(?:\/|$)/.test(finalPath) && finalPath !== targetPath) {
+      return `Source redirected to a sign-in or auth gate (${finalPath}). Refresh sign-in before relying on updates.`;
+    }
+  } catch { /* ignore invalid URL */ }
+  const clean = text.trim();
+  if (clean.length < 480 && /\b(sign in|log in|enable javascript and cookies|verify you are human|access denied|attention required)\b/i.test(clean)) {
+    return "Source returned an authentication wall or anti-bot block instead of page content; retaining previous snapshot.";
+  }
+  return undefined;
+}
+
 export class BotWatchRunner {
   private busy = new Set<string>();
   constructor(private deps: WatchDeps) {}
@@ -98,6 +113,8 @@ export class BotWatchRunner {
         const result = await this.deps.fetchSource(watch.url);
         const baseline = normalizedText(result.text);
         if (!baseline) throw new Error("The page returned no readable text.");
+        const gateError = detectBlockedOrAuthGate(result.url, watch.url, baseline);
+        if (gateError) throw new Error(gateError);
         const outcome = watch.baseline === undefined ? "baseline"
           : baseline === watch.baseline ? "unchanged" : "changed";
         update = { baseline, outcome, error: undefined };

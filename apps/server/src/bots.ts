@@ -23,6 +23,8 @@ import {
 export const BOTS_KV_KEY = "chorux:bots:v1";
 export const BOT_CAPABILITIES = ["web", "browser", "files", "terminal", "delegate"] as const;
 export type BotCapability = typeof BOT_CAPABILITIES[number];
+export const BOT_APPROVAL_POLICIES = ["ask_external", "auto", "readonly"] as const;
+export type BotApprovalPolicy = typeof BOT_APPROVAL_POLICIES[number];
 
 export interface BotProfile {
   id: string;
@@ -33,6 +35,7 @@ export interface BotProfile {
   effort?: Effort;
   cwd?: string;
   capabilities?: BotCapability[];
+  approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
   notes?: string;
@@ -123,6 +126,15 @@ function readBotCwd(value: unknown): string | undefined | null | { error: string
   return expanded;
 }
 
+function readApprovalPolicy(value: unknown): BotApprovalPolicy | undefined | null | { error: string } {
+  if (value === undefined) return undefined;
+  if (value === null || value === "") return null;
+  if (typeof value !== "string" || !(BOT_APPROVAL_POLICIES as readonly string[]).includes(value)) {
+    return { error: "Choose a valid approval policy (ask_external, auto, or readonly)." };
+  }
+  return value as BotApprovalPolicy;
+}
+
 export type CleanBotInput = {
   name: string;
   role: string;
@@ -131,6 +143,7 @@ export type CleanBotInput = {
   effort?: Effort;
   cwd?: string;
   capabilities?: BotCapability[];
+  approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
   notes?: string;
@@ -140,7 +153,7 @@ export type CleanBotResult = { error: string } | CleanBotInput;
 
 export function cleanBotInput(input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
-  capabilities?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
 }): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
   if (!name) return { error: "Name is required." };
@@ -153,6 +166,8 @@ export function cleanBotInput(input: {
   if (cwd && typeof cwd === "object") return cwd;
   const capabilities = readCapabilities(input.capabilities);
   if (capabilities && !Array.isArray(capabilities)) return capabilities;
+  const approvalPolicy = readApprovalPolicy(input.approvalPolicy);
+  if (approvalPolicy && typeof approvalPolicy === "object") return approvalPolicy;
   const notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
   const sessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim().slice(0, 60) : undefined;
   return {
@@ -160,6 +175,7 @@ export function cleanBotInput(input: {
     ...(effort ? { effort } : {}),
     ...(cwd ? { cwd } : {}),
     capabilities: capabilities ?? defaultCapabilitiesForRole(role),
+    ...(approvalPolicy ? { approvalPolicy } : {}),
     ...(input.isolated === true ? { isolated: true } : {}),
     ...(input.isChief === true || role === "chief" ? { isChief: true } : {}),
     notes, sessionId,
@@ -178,7 +194,7 @@ function readAppearance(value: unknown): BotAppearance | undefined {
 
 export function createBotProfile(store: BotStore, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
-  capabilities?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
+  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
 }): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
   if ("error" in cleaned) return { error: cleaned.error };
@@ -189,6 +205,7 @@ export function createBotProfile(store: BotStore, input: {
     ...(cleaned.effort ? { effort: cleaned.effort } : {}),
     ...(cleaned.cwd ? { cwd: cleaned.cwd } : {}),
     ...(cleaned.capabilities ? { capabilities: cleaned.capabilities } : {}),
+    ...(cleaned.approvalPolicy ? { approvalPolicy: cleaned.approvalPolicy } : {}),
     ...(cleaned.isolated ? { isolated: true } : {}),
     ...(cleaned.isChief ? { isChief: true } : {}),
     ...(cleaned.notes ? { notes: cleaned.notes } : {}),
@@ -202,7 +219,7 @@ export function createBotProfile(store: BotStore, input: {
 
 export function patchBotProfile(store: BotStore, botId: string, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
-  capabilities?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
 }): BotProfile | { error: string } {
   const bot = store.getBot(botId);
   if (!bot) return { error: "Bot not found." };
@@ -227,6 +244,9 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
   const capabilities = readCapabilities(input.capabilities);
   if (capabilities && !Array.isArray(capabilities)) return capabilities;
   if (capabilities !== undefined) bot.capabilities = capabilities;
+  const approvalPolicy = readApprovalPolicy(input.approvalPolicy);
+  if (approvalPolicy && typeof approvalPolicy === "object") return approvalPolicy;
+  if (approvalPolicy !== undefined) bot.approvalPolicy = approvalPolicy ?? undefined;
   if (typeof input.isolated === "boolean") bot.isolated = input.isolated || undefined;
   if (typeof input.isChief === "boolean") bot.isChief = input.isChief || undefined;
   if (input.notes !== undefined) bot.notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
@@ -250,12 +270,22 @@ export function botSystemContext(
   connectors: GrantedBotConnector[] = [],
 ): string {
   const caps = botCapabilities(bot);
+  const boundaryNote = bot.isolated
+    ? "Private isolated bot (separate @team scope; still verify account grants before sharing sensitive outputs)."
+    : "Shared workspace computer: files, local tools, and browser sessions can be shared across non-isolated crew bots.";
+  const approvalNote = bot.approvalPolicy === "readonly"
+    ? "Strict read-only policy: never mutate files, send external messages, or post online; prepare recommendations only."
+    : bot.approvalPolicy === "ask_external"
+      ? "Human approval required before outbound messages, site/price changes, commits, or destructive writes."
+      : "Auto Review policy: read and inspect autonomously, cite primary evidence, and confirm irreversible external side effects.";
   const lines = [
     "## Bot identity (trusted)",
     `You are operating as the bot "${bot.name}" (role: ${bot.role}${bot.isChief ? ", Chief of Staff" : ""}${bot.isolated ? ", Private isolated mode" : ""}).`,
     "Keep the persona consistent across the conversation; the operator addresses you by name.",
     `Enabled capabilities: ${caps.join(", ")}.`,
-    "Proactive standard: verify primary evidence before concluding, surface concrete next steps you can run next (Offer-First), and explicitly list any uncertainty or blockers.",
+    `Environment & boundary: ${boundaryNote}`,
+    `Approval & safety policy: ${approvalNote}`,
+    "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps (Offer-First), and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
   ];
   if (connectors.length > 0) {
     lines.push("## Connected personal accounts (authorized for this bot)");

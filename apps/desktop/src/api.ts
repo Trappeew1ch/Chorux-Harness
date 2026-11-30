@@ -97,6 +97,19 @@ export const api = {
   checkBotWatch: (id: string) =>
     fetch(`/api/bots/${encodeURIComponent(id)}/watch/check`, { method: "POST" })
       .then((r) => json<{ watch: import("./types").BotWatch | null }>(r)).then(({ watch }) => watch),
+  botSummary: (id: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/${encodeURIComponent(id)}/summary`, { signal })
+      .then((r) => json<import("./types").BotWeeklySummary>(r)),
+  botSkills: (id: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/${encodeURIComponent(id)}/skills`, { signal })
+      .then((r) => json<{ skills: Array<{ name: string; description: string; path: string; pluginId?: string }> }>(r))
+      .then((res) => res.skills),
+  saveBotSkill: (id: string, input: { name: string; description?: string; prompt: string }) =>
+    fetch(`/api/bots/${encodeURIComponent(id)}/skills`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }).then((r) => json<{ skill: { name: string; description: string; path: string } }>(r)).then((res) => res.skill),
   botRoutines: (botId: string, signal?: AbortSignal) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/routines`, { signal })
       .then((r) => json<{ routines: import("./types").Automation[] }>(r)).then(({ routines }) => routines),

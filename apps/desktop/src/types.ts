@@ -258,6 +258,7 @@ export interface PermissionsInfo {
 }
 
 export type BotCapability = "web" | "browser" | "files" | "terminal" | "delegate";
+export type BotApprovalPolicy = "ask_external" | "auto" | "readonly";
 
 export interface BotProfile {
   id: string;
@@ -268,6 +269,7 @@ export interface BotProfile {
   effort?: Effort;
   cwd?: string;
   capabilities?: BotCapability[];
+  approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
   notes?: string;
@@ -275,6 +277,20 @@ export interface BotProfile {
   appearance?: BotAppearance;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface BotWeeklySummary {
+  completedTurns7d: number;
+  routineRuns7d: number;
+  failedRuns7d: number;
+  toolCallsTotal: number;
+  tokensIn: number;
+  tokensOut: number;
+  sharedComputer: boolean;
+  approvalPolicy: BotApprovalPolicy;
+  watchOutcome: BotWatch["outcome"] | null;
+  watchError: string | null;
+  skillsCount: number;
 }
 
 export interface BotWatch {
@@ -291,7 +307,7 @@ export interface BotWatch {
 
 export type NewBotProfile = Pick<
   BotProfile,
-  "name" | "role" | "notes" | "model" | "providerId" | "effort" | "cwd" | "capabilities" | "isolated" | "isChief" | "appearance"
+  "name" | "role" | "notes" | "model" | "providerId" | "effort" | "cwd" | "capabilities" | "approvalPolicy" | "isolated" | "isChief" | "appearance"
 >;
 
 

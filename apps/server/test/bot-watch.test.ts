@@ -103,4 +103,29 @@ describe("public source watch", () => {
     expect(lastChange?.autoAnalyze).toBe(true);
     expect(lastChange?.details).toContain("v1.1 release");
   });
+
+  test("retains baseline and surfaces error when a watched page redirects to a sign-in wall", async () => {
+    let clock = 100_000;
+    let watch: BotWatch | undefined = configureBotWatch("bot_auth", {
+      url: "https://example.com/dashboard", intervalMinutes: 15, enabled: true,
+    }, undefined, clock);
+    let resp = { url: "https://example.com/dashboard", text: "Active metrics: 42 customers onboarded cleanly." };
+    const reports: string[] = [];
+    const runner = new BotWatchRunner({
+      get: () => watch,
+      commit: (next, report) => { watch = next; if (report) reports.push(report); },
+      fetchSource: async () => resp,
+      now: () => clock,
+    });
+    await runner.check("bot_auth");
+    expect(watch?.baseline).toContain("42 customers");
+
+    resp = { url: "https://example.com/login", text: "Sign in to continue" };
+    clock += 15 * 60_000;
+    await runner.check("bot_auth");
+    expect(watch?.outcome).toBe("error");
+    expect(watch?.error).toContain("sign-in or auth gate");
+    expect(watch?.baseline).toContain("42 customers");
+    expect(reports.at(-1)).toContain("Could not check the watched source");
+  });
 });

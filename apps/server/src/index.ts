@@ -2346,7 +2346,10 @@ app.get("/api/sessions/archived", (c) => c.json(archivedSessions()));
 
 /* -------------------------------- bots -------------------------------- */
 
-function botPermissions(bot: BotProfile): "auto" | "readonly" {
+function botPermissions(bot: BotProfile): "auto" | "ask" | "readonly" {
+  if (bot.approvalPolicy === "readonly") return "readonly";
+  if (bot.approvalPolicy === "ask_external") return "ask";
+  if (bot.approvalPolicy === "auto") return "auto";
   const caps = botCapabilities(bot);
   return caps.includes("files") || caps.includes("terminal") || caps.includes("delegate") ? "auto" : "readonly";
 }
@@ -2438,6 +2441,77 @@ app.delete("/api/bots/:botId", (c) => {
   for (const routine of routines) storage.deleteAutomation(routine.id);
   storage.setKV(botRoutinesKey(botId), []);
   return c.json({ ok: true });
+});
+
+app.get("/api/bots/:botId/summary", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const weekAgo = now() - 7 * 24 * 60 * 60 * 1000;
+  const session = ownedBotSession(bot);
+  const routines = botRoutineAutomations(bot.id);
+  const watch = botWatchState(bot.id);
+  const msgs = session ? storage.listMessages(session.id) : [];
+  const toolCalls = session ? storage.listToolCalls(session.id) : [];
+  const completedTurns7d = msgs.filter((m) => m.role === "assistant" && m.createdAt >= weekAgo).length;
+  const routineRuns7d = routines.filter((r) => r.lastRunAt >= weekAgo).length;
+  const failedRuns7d = routines.filter((r) => r.lastRunAt >= weekAgo && r.lastOutcome === "failed").length
+    + (watch?.outcome === "error" && (watch.lastCheckedAt ?? 0) >= weekAgo ? 1 : 0);
+  const usage = session ? storage.sessionUsage(session.id) : { tokensIn: 0, tokensOut: 0 };
+  const skillsDirCwd = bot.cwd && existsSync(bot.cwd) ? bot.cwd : defaultCwd();
+  const skills = (await skillsFor(skillsDirCwd)).map(publicSkill);
+  return c.json({
+    completedTurns7d,
+    routineRuns7d,
+    failedRuns7d,
+    toolCallsTotal: toolCalls.length,
+    tokensIn: usage.tokensIn,
+    tokensOut: usage.tokensOut,
+    sharedComputer: !bot.isolated,
+    approvalPolicy: bot.approvalPolicy ?? (botPermissions(bot) === "readonly" ? "readonly" : "auto"),
+    watchOutcome: watch?.outcome ?? null,
+    watchError: watch?.error ?? null,
+    skillsCount: skills.length,
+  });
+});
+
+app.get("/api/bots/:botId/skills", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const cwd = bot.cwd && existsSync(bot.cwd) ? bot.cwd : defaultCwd();
+  const skills = (await skillsFor(cwd)).map(publicSkill);
+  return c.json({ skills });
+});
+
+app.post("/api/bots/:botId/skills", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const body = await c.req.json().catch(() => null) as { name?: unknown; description?: unknown; prompt?: unknown } | null;
+  const rawPrompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+  if (!rawPrompt) return c.json({ error: "Provide workflow instructions to save as a skill." }, 400);
+  const rawName = typeof body?.name === "string" && body.name.trim() ? body.name.trim() : `${bot.name}-workflow`;
+  const slug = rawName.toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "bot-workflow";
+  const desc = typeof body?.description === "string" && body.description.trim()
+    ? body.description.trim().slice(0, 240).replace(/[\r\n]+/g, " ")
+    : `Reusable workflow saved from ${bot.name}.`;
+  const cwd = bot.cwd && existsSync(bot.cwd) ? bot.cwd : defaultCwd();
+  const content = [
+    "---",
+    `name: ${slug}`,
+    `description: ${JSON.stringify(desc)}`,
+    "---",
+    "",
+    `# ${rawName.slice(0, 80)}`,
+    "",
+    rawPrompt.slice(0, 12_000),
+    "",
+  ].join("\n");
+  try {
+    const skill = importSkill(cwd, { content, filename: "SKILL.md" });
+    extensionsChanged(cwd);
+    return c.json({ skill: publicSkill(skill) }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
 });
 
 app.get("/api/connectors", localIntegrationRequest, async (c) => {

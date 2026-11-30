@@ -75,10 +75,11 @@ const ROUTINE_PRESETS = [
 interface Props {
   botId: string;
   initialPrompt?: string;
+  onRunSkill?: (skillName: string) => void;
   onChanged?: () => void;
 }
 
-export function BotWatchPanel({ botId, initialPrompt, onChanged }: Props) {
+export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: Props) {
   const [tab, setTab] = useState<"watch" | "routines">(initialPrompt ? "routines" : "watch");
   const [watch, setWatch] = useState<BotWatch | null>();
   const [draft, setDraft] = useState<{
@@ -93,6 +94,7 @@ export function BotWatchPanel({ botId, initialPrompt, onChanged }: Props) {
   const requestVersion = useRef(0);
 
   const [routines, setRoutines] = useState<Automation[]>([]);
+  const [skills, setSkills] = useState<Array<{ name: string; description: string }>>([]);
   const [routinesLoading, setRoutinesLoading] = useState(true);
   const [routineError, setRoutineError] = useState("");
   const [creatingRoutine, setCreatingRoutine] = useState(Boolean(initialPrompt));
@@ -129,13 +131,15 @@ export function BotWatchPanel({ botId, initialPrompt, onChanged }: Props) {
     const load = async () => {
       const version = requestVersion.current;
       try {
-        const [watchRes, routinesRes] = await Promise.all([
+        const [watchRes, routinesRes, skillsRes] = await Promise.all([
           api.botWatch(botId, controller.signal),
           api.botRoutines(botId, controller.signal),
+          api.botSkills(botId, controller.signal).catch(() => []),
         ]);
         if (controller.signal.aborted || version !== requestVersion.current) return;
         setWatch(watchRes);
         setRoutines(routinesRes);
+        setSkills(skillsRes);
         setLoadError("");
         setRoutinesLoading(false);
       } catch (err) {
@@ -419,6 +423,30 @@ export function BotWatchPanel({ botId, initialPrompt, onChanged }: Props) {
             </ul>
           ) : !creatingRoutine && (
             <p className="bot-panel-empty">No scheduled routines yet. Add a morning brief or silent monitor above.</p>
+          )}
+
+          {skills.length > 0 && (
+            <div className="bot-skills-section">
+              <div className="bot-section-head">
+                <span>Saved Skills & Playbooks</span>
+                <em>{skills.length}</em>
+              </div>
+              <ul className="bot-skill-list">
+                {skills.slice(0, 8).map((skill) => (
+                  <li key={skill.name} className="bot-skill-item">
+                    <div>
+                      <strong>/{skill.name}</strong>
+                      <span>{skill.description}</span>
+                    </div>
+                    {onRunSkill && (
+                      <button type="button" className="bot-text-action" onClick={() => onRunSkill(skill.name)}>
+                        Use
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </div>
       )}
