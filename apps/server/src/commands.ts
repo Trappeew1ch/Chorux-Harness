@@ -19,7 +19,7 @@ export const COMMANDS: CommandInfo[] = [
   { name: "harness", usage: "/harness", description: "Show a local audit of recent work and checks" },
   { name: "review", usage: "/review [focus]", description: "Review the current local diff without editing" },
   { name: "ship", usage: "/ship [focus]", description: "Review local changes, fix blockers, and verify readiness" },
-  { name: "loop", usage: "/loop [5m] [--runs 3] <task>", description: "Repeat a task in this chat while Chorux is open" },
+  { name: "loop", usage: "/loop [5m] [--runs 3|--forever] <task>", description: "Repeat a task continuously or N times in this chat while Chorux runs" },
   { name: "loop stop", usage: "/loop status|stop", description: "Inspect or stop the local loop" },
   { name: "goal", usage: "/goal <end state> [--verify \"cmd\"] [--turns 30] [--budget 5]", description: "Autonomous loop until an independent evaluator + verification pass" },
   { name: "goal pause", usage: "/goal pause|resume|stop", description: "Control the active goal without leaving the chat" },
@@ -139,23 +139,24 @@ export function parseRouteArgs(args: string): RouteArgs {
   return { action: "set", slot, model };
 }
 
-export type LoopRequest = { task: string; intervalMs: number; runs: number };
+export type LoopRequest = { task: string; intervalMs: number; runs: number; forever?: boolean };
 
 export function parseLoopArgs(args: string): LoopRequest | { action: "status" | "stop" } | { error: string } {
   const raw = args.trim();
   const action = raw.toLowerCase();
   if (action === "status" || action === "stop") return { action };
-  const match = /^(?:(\d+)(s|m|h)\s+)?(?:--runs(?:=|\s+)(\d+)\s+)?([\s\S]+)$/i.exec(raw);
-  if (!match || /^--/.test(match[4]) || /^\d+(?:s|m|h)$/i.test(match[4])) {
-    return { error: "Usage: /loop [5m] [--runs 3] <task>, /loop status, or /loop stop." };
+  const match = /^(?:(\d+)(s|m|h)\s+)?(?:--(?:(forever)|runs(?:=|\s+)(\d+))\s+)?([\s\S]+)$/i.exec(raw);
+  if (!match || /^--/.test(match[5]) || /^\d+(?:s|m|h)$/i.test(match[5])) {
+    return { error: "Usage: /loop [5m] [--runs 3 | --forever] <task>, /loop status, or /loop stop." };
   }
   const units = { s: 1000, m: 60_000, h: 3_600_000 };
   const unit = match[2]?.toLowerCase() as keyof typeof units | undefined;
   const intervalMs = unit ? Number(match[1]) * units[unit] : 300_000;
-  const runs = match[3] ? Number(match[3]) : 3;
-  const task = match[4].trim();
-  if (intervalMs < 15_000 || intervalMs > 3_600_000 || runs < 1 || runs > 10) {
-    return { error: "Use an interval from 15s to 1h and 1 to 10 runs." };
+  const forever = Boolean(match[3]);
+  const runs = forever ? 1 : (match[4] ? Number(match[4]) : 3);
+  const task = match[5].trim();
+  if (intervalMs < 15_000 || intervalMs > 86_400_000 || (!forever && (runs < 1 || runs > 1000))) {
+    return { error: "Use an interval from 15s to 24h and 1 to 1000 runs (or --forever)." };
   }
-  return { task, intervalMs, runs };
+  return { task, intervalMs, runs, ...(forever ? { forever: true } : {}) };
 }

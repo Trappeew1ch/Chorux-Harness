@@ -14,11 +14,12 @@ import { BotWatchPanel } from "./BotWatchPanel";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
+import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
 import type {
   Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotProfile,
-  BotWatch, BotWeeklySummary, ChatMessage, Config, Effort, ModelConnection, NewBotProfile, Part,
-  Session, SessionDetail, Suggestion, SwarmWorker,
+  BotWatch, BotWeeklySummary, ChatMessage, Config, Effort, LiveRunUsage, ModelConnection, NewBotProfile, Part,
+  RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
@@ -486,6 +487,7 @@ const PHASE_LABELS: Record<string, string> = {
   thinking: "Thinking",
   responding: "Writing response",
   retrying: "Retrying provider",
+  waiting: "Waiting (0 tokens)",
   tools: "Running tools",
   checkpoint: "Saving checkpoint",
 };
@@ -1157,6 +1159,8 @@ function BotConversation({
   );
 
   const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
+  const [liveProgress, setLiveProgress] = useState<RunProgress | null>(null);
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -1299,6 +1303,8 @@ function BotConversation({
     botUserBrowsedUpRef.current = false;
     setBrowserExpanded(false);
     setLiveBrowser(undefined);
+    setLiveUsage(null);
+    setLiveProgress(null);
     setFollowBottom(true);
   }, [sessionId]);
 
@@ -1311,6 +1317,8 @@ function BotConversation({
       const next = await api.session(sessionId, "recent", signal);
       if (!signal?.aborted) {
         setDetail(next);
+        setLiveUsage(next.liveUsage ?? null);
+        setLiveProgress(next.progress ?? null);
         if (next.browser) setLiveBrowser(next.browser);
         if (!botOlderExhaustedRef.current) {
           setOlderCursor((prev) => prev ?? next.before);
@@ -1362,8 +1370,23 @@ function BotConversation({
     };
     source.onmessage = (raw) => {
       try {
-        const parsed = JSON.parse(raw.data) as { type?: string; open?: boolean; url?: string; title?: string; profileLabel?: string };
-        if (parsed.type === "browser.state") {
+        const parsed = JSON.parse(raw.data) as {
+          type?: string;
+          open?: boolean;
+          url?: string;
+          title?: string;
+          profileLabel?: string;
+          usage?: LiveRunUsage;
+          progress?: RunProgress;
+        };
+        if (parsed.type === "run.usage" && parsed.usage) {
+          setLiveUsage(parsed.usage);
+        } else if (parsed.type === "run.progress" && parsed.progress) {
+          setLiveProgress(parsed.progress);
+        } else if (parsed.type === "turn.end") {
+          setLiveUsage(null);
+          setLiveProgress(null);
+        } else if (parsed.type === "browser.state") {
           setLiveBrowser({
             open: Boolean(parsed.open),
             url: parsed.url,
@@ -1717,6 +1740,7 @@ function BotConversation({
               <span>{watch.outcome === "error" ? "Blocked" : "Watching"}</span>
             </button>
           )}
+          <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />
         </div>
 
         <div className="bot-head-actions">
@@ -2083,21 +2107,30 @@ function BotConversation({
                 </div>
               )}
 
-              {working && (
-                <div className="bot-thinking" role="status">
-                  <LoaderCircle size={13} className="spin" />
-                  <span>
-                    {activeTool
-                      ? (() => {
-                          const subj = toolSubject(activeTool.name, activeTool.input);
-                          return `${toolVerb(activeTool.name, true)}${subj ? ` · ${subj}` : ""}…`;
-                        })()
-                      : workers.some((w) => w.state === "running")
-                        ? `Crew active (${workers.filter((w) => w.state === "running").map((w) => w.label).join(", ")})…`
-                        : `${PHASE_LABELS[detail?.progress?.phase ?? ""] ?? `${bot.name} is thinking`}…`}
-                  </span>
-                </div>
-              )}
+              {working && (() => {
+                const progressNow = liveProgress ?? detail?.progress;
+                const isIdleWait = progressNow?.phase === "waiting";
+                return (
+                  <div className={classNames("bot-thinking", isIdleWait && "idle-wait")} role="status">
+                    <div className="bot-thinking-status">
+                      {isIdleWait ? <Clock3 size={13} /> : <LoaderCircle size={13} className="spin" />}
+                      <span>
+                        {isIdleWait
+                          ? (progressNow?.detail || `${PHASE_LABELS.waiting}…`)
+                          : activeTool
+                            ? (() => {
+                                const subj = toolSubject(activeTool.name, activeTool.input);
+                                return `${toolVerb(activeTool.name, true)}${subj ? ` · ${subj}` : ""}…`;
+                              })()
+                            : workers.some((w) => w.state === "running")
+                              ? `Crew active (${workers.filter((w) => w.state === "running").map((w) => w.label).join(", ")})…`
+                              : `${PHASE_LABELS[progressNow?.phase ?? ""] ?? `${bot.name} is thinking`}…`}
+                      </span>
+                    </div>
+                    <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} compact />
+                  </div>
+                );
+              })()}
 
               <div ref={bottomRef} />
             </div>

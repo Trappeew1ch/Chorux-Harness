@@ -397,11 +397,44 @@ export interface AgentRunResult {
 /* Events (SSE contract)                                               */
 /* ------------------------------------------------------------------ */
 
-export type RunPhase = "preparing" | "provider" | "thinking" | "responding" | "retrying" | "tools" | "checkpoint";
+export type RunPhase = "preparing" | "provider" | "thinking" | "responding" | "retrying" | "waiting" | "tools" | "checkpoint";
 export interface RunProgress {
   phase: RunPhase;
   since: number;
   startedAt: number;
+  detail?: string;
+}
+
+export interface UsageCounter {
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+export interface LiveRunUsage {
+  /** Token and cost usage for the active run (since turn start). */
+  run: UsageCounter & {
+    totalTokens: number;
+    turns: number;
+    missingReceipts: number;
+    pricing: "estimated" | "subscription" | "offline" | "unavailable";
+    tokenLimit?: number;
+    costBudgetUsd?: number;
+  };
+  /** Cumulative token and cost usage across the entire session thread. */
+  session: UsageCounter & {
+    totalTokens: number;
+  };
+  /** Usage delta from the most recent model response. */
+  lastTurn?: {
+    tokensIn: number;
+    tokensOut: number;
+    cachedTokens: number;
+    contextTokens: number;
+    costUsd?: number;
+  };
+  model?: string;
 }
 export interface ModelRouteUse {
   role: RouteSlotName | "main" | "triage" | "recovery" | "vision";
@@ -432,7 +465,18 @@ export interface RunSummary {
   hooks?: RunHookResult[];
   toolRepairCount?: number;
   failure?: RuntimeFailure;
-  usage?: { tokens: number; tokenLimit?: number; missingReceipts?: number; reservedTokens?: number; pricing: "estimated" | "subscription" | "offline" | "unavailable" };
+  usage?: {
+    tokens: number;
+    tokensIn?: number;
+    tokensOut?: number;
+    cachedTokens?: number;
+    costUsd?: number;
+    model?: string;
+    tokenLimit?: number;
+    missingReceipts?: number;
+    reservedTokens?: number;
+    pricing: "estimated" | "subscription" | "offline" | "unavailable";
+  };
   kind?: "swarm";
   reason: "done" | "max_turns" | "aborted" | "error";
   finishedAt: number;
@@ -456,6 +500,7 @@ export type ChoruxEvent =
   | { type: "work.updated"; sessionId: string; work: WorkRun }
   | { type: "run.routes"; sessionId: string; routes: ModelRouteUse[] }
   | { type: "run.progress"; sessionId: string; progress: RunProgress }
+  | { type: "run.usage"; sessionId: string; usage: LiveRunUsage }
   | { type: "run.summary"; sessionId: string; summary: RunSummary }
   | { type: "session.updated"; session: Session }
   | { type: "turn.start"; sessionId: string; turn: number }

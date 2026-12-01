@@ -2,6 +2,13 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.4
+
+### True 24/7 Agents, Zero-Token Idle Waiting & Live Token/Cost Telemetry
+- Removed artificial step ceilings for long-running 24/7 agents and bots: unbounded runs in `QueryEngine` extend past 500 steps unless explicit `maxTurns`, `tokenBudget`/`costBudget`, loop guards (`repeatStreak >= 4`), or operator abort intervene; lifted fixed `24`/`40` step limits on Bot Agent runs and scheduled routines; and added `/loop ... --forever` (`15s`–`24h`, restart-safe `deadline: null`).
+- Added the built-in zero-token `Wait` tool for autonomous sleeping (`seconds`), file creation/modification watching (`file_path`, `watch_change`), HTTP/HTTPS readiness and page-change polling (`url`), and local shell condition checks (`check_command`, `poll_seconds`) at 0 LLM tokens, showing calm `Waiting (0 tokens)` status and waking immediately on operator steering.
+- Added live `run.usage` streaming telemetry and expanded `estimateModelCost` coverage across DeepSeek (`deepseek-chat`, `deepseek-reasoner`, `deepseek-r1`, `deepseek-v3*`, `deepseek-v4*`), Moonshot/Kimi (`kimi-k2*`, `moonshot-v1*`), Anthropic Claude (`3.5`–`5`), OpenAI (`gpt-4o`, `gpt-4.1`, `gpt-5`, `o1`/`o3`/`o4`), Gemini (`2.5`–`3`), Qwen, and GLM (including cloud OpenAI-compatible providers), with clickable live token & cost breakdown pills (`tokensIn`, `cachedTokens`, `tokensOut`, `lastTurn`, `$costUsd`, and thread total) in both Chat and Bots UIs.
+
 ## 0.2.3
 
 ### Bots Completion Fix, Kimi / OpenAI Schema Compatibility & Workspace File Creation

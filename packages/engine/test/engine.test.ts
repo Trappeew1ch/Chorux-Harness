@@ -1455,4 +1455,57 @@ describe("Engine completion status", () => {
       expect(reply?.parts.map((p) => (p as { text?: string }).text).join("")).toContain("Final evidence-backed summary");
     } finally { engine.dispose(); }
   });
+
+  test("unbounded autonomous runs auto-extend past 500 turns and emit live run.usage events with compatible-wire cost", async () => {
+    const fileA = join(dir, "a.txt");
+    const fileB = join(dir, "b.txt");
+    writeFileSync(fileA, "alpha\n");
+    writeFileSync(fileB, "beta\n");
+    let turn = 0;
+    const provider: LlmProvider = {
+      id: "kimi-compat",
+      model: "kimi-k2-0905-preview",
+      supportsVision: false,
+      profile: modelProfile({ protocol: "openai", model: "kimi-k2-0905-preview", baseUrl: "https://api.moonshot.ai/v1" }),
+      async *stream(): AsyncGenerator<LlmStreamEvent> {
+        turn++;
+        if (turn <= 505) {
+          yield {
+            type: "tool_call",
+            id: `tc_${turn}`,
+            name: "Read",
+            input: { file_path: turn % 2 === 0 ? fileA : fileB },
+          };
+          yield { type: "usage", inputTokens: 1000, outputTokens: 200, cachedTokens: 400 };
+          yield { type: "done", stopReason: "tool_use" };
+          return;
+        }
+        yield { type: "text_delta", text: "Finished 506 autonomous turns without hitting a step cap." };
+        yield { type: "usage", inputTokens: 1200, outputTokens: 100, cachedTokens: 500 };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const usageEvents: Array<Extract<ChoruxEvent, { type: "run.usage" }>["usage"]> = [];
+    const engine = new QueryEngine({ storage, provider });
+    const unsub = engine.onEvent((ev) => {
+      if (ev.type === "run.usage") usageEvents.push(ev.usage);
+    });
+    try {
+      const outcome = await engine.run(sessionId, "Monitor continuously until done");
+      expect(outcome.reason).toBe("done");
+      expect(turn).toBe(506);
+      expect(usageEvents.length).toBeGreaterThan(100);
+      const last = usageEvents.at(-1)!;
+      expect(last.run.turns).toBe(506);
+      expect(last.run.tokensIn).toBe(505 * 1000 + 1200);
+      expect(last.run.tokensOut).toBe(505 * 200 + 100);
+      expect(last.run.cachedTokens).toBe(505 * 400 + 500);
+      expect(last.run.pricing).toBe("estimated");
+      expect(last.run.costUsd).toBeGreaterThan(0);
+      expect(last.session.totalTokens).toBe(last.run.totalTokens);
+    } finally {
+      unsub();
+      engine.dispose();
+    }
+  });
 });

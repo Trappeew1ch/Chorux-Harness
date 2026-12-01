@@ -258,6 +258,8 @@ export const api = {
   live: (id: string) => fetch(`/api/sessions/${id}/live`).then((r) => json<{
     sequence: number;
     progress?: import("./types").RunProgress;
+    liveUsage?: import("./types").LiveRunUsage | null;
+    usage?: import("./types").SessionUsage;
     running: boolean;
     activeTools: import("./types").LiveTool[];
     ask: import("./types").AskRequest | null;

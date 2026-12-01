@@ -12,14 +12,23 @@ export interface SteeringItem {
  */
 export class SteeringQueue {
   private items: SteeringItem[] = [];
+  private listeners = new Set<() => void>();
 
   enqueue(text: string, attachments?: Attachment[]): number {
     const trimmed = text.trim();
     const validAttachments = attachments?.length ? attachments : undefined;
     if (trimmed || validAttachments) {
       this.items.push({ text: trimmed, attachments: validAttachments });
+      for (const listener of this.listeners) {
+        try { listener(); } catch { /* ignore listener error */ }
+      }
     }
     return this.items.length;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
   }
 
   drain(): SteeringItem[] {

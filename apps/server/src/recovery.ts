@@ -43,8 +43,9 @@ export interface InFlightLoopRecord {
   task: string;
   intervalMs: number;
   remaining: number;
+  forever?: boolean;
   nextAt: number;
-  deadline: number;
+  deadline: number | null;
 }
 
 export function inFlightRunKey(sessionId: string): string {
@@ -209,11 +210,11 @@ export function recoverInterruptedRuns(deps: RecoveryDeps): RecoveryReport {
   // 3. Recover scheduled /loop jobs.
   for (const loop of listInFlightLoops(deps.storage)) {
     const session = deps.storage.getSession(loop.sessionId);
-    if (!session || session.meta?.archived || loop.remaining <= 0) {
+    if (!session || session.meta?.archived || (!loop.forever && loop.remaining <= 0)) {
       clearInFlightLoop(deps.storage, loop.sessionId);
       continue;
     }
-    if (currentTime >= loop.deadline) {
+    if (loop.deadline !== null && currentTime >= loop.deadline) {
       clearInFlightLoop(deps.storage, loop.sessionId);
       deps.emitNote?.(session.id, "The scheduled loop expired while Chorux was closed.");
       report.abandoned++;

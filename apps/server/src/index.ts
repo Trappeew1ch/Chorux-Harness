@@ -252,7 +252,10 @@ const engine: QueryEngine = new QueryEngine({
     });
   },
   reviewChanges: reviewCurrentChanges,
-  scheduleLoop: ephemeralRunner ? undefined : (session, task, intervalMs, runs) => startLoop(session.id, { task, intervalMs, runs }),
+  scheduleLoop: ephemeralRunner ? undefined : (session, task, intervalMs, runs) => startLoop(
+    session.id,
+    { task, intervalMs, runs: runs <= 0 ? 1 : runs, ...(runs <= 0 ? { forever: true } : {}) },
+  ),
   runAutomation: ephemeralRunner ? undefined : (automationId: string) => automationRunner.runOnce(automationId).then(({ ok, error }) => ({ ok, error })),
   listSkills: (session) => skillsFor(session.cwd),
   installSkill: async (session, input, signal) => {
@@ -303,7 +306,7 @@ const triageRuns = new Map<string, AbortController>();
 const loops = new Map<string, LoopRequest & {
   remaining: number;
   nextAt: number;
-  deadline: number;
+  deadline: number | null;
   timer?: ReturnType<typeof setTimeout>;
   running?: AbortController;
 }>();
@@ -869,7 +872,7 @@ function stopLoop(sessionId: string): boolean {
 function startLoop(
   sessionId: string,
   request: LoopRequest,
-  opts?: { initialDelayMs?: number; deadline?: number; remaining?: number },
+  opts?: { initialDelayMs?: number; deadline?: number | null; remaining?: number },
 ): ToolResult {
   if (loops.has(sessionId)) return { content: "This chat already has a loop. Use /loop status or /loop stop.", isError: true };
   if (loops.size >= 5) return { content: "Five chat loops are active. Stop one before starting another.", isError: true };
@@ -877,7 +880,7 @@ function startLoop(
     ...request,
     remaining: opts?.remaining ?? request.runs,
     nextAt: 0,
-    deadline: opts?.deadline ?? (now() + 24 * 60 * 60_000),
+    deadline: opts?.deadline !== undefined ? opts.deadline : (request.forever ? null : (now() + 7 * 24 * 60 * 60_000)),
   };
   loops.set(sessionId, loop);
   const schedule = (delay: number) => {
@@ -888,6 +891,7 @@ function startLoop(
         task: request.task,
         intervalMs: request.intervalMs,
         remaining: loop.remaining,
+        ...(request.forever ? { forever: true } : {}),
         nextAt: loop.nextAt,
         deadline: loop.deadline,
       });
@@ -899,28 +903,28 @@ function startLoop(
     if (loops.get(sessionId) !== loop || shuttingDown) return;
     const session = storage.getSession(sessionId);
     if (!session || session.meta?.archived) { stopLoop(sessionId); return; }
-    if (now() >= loop.deadline) {
+    if (loop.deadline !== null && now() >= loop.deadline) {
       stopLoop(sessionId);
-      emitAssistant(sessionId, "The loop expired after 24 hours.");
+      emitAssistant(sessionId, "The scheduled loop reached its time window.");
       return;
     }
     if (sessionRunning(sessionId) || storage.activeGoal(sessionId)?.state === "pursuing") {
       schedule(request.intervalMs);
       return;
     }
-    loop.remaining--;
+    if (!loop.forever) loop.remaining--;
     const cancellation = new AbortController();
     loop.running = cancellation;
     writeModelRoutes(sessionId, []);
     try {
       const outcome = await engine.run(sessionId, request.task, {
-        effort: "standard", hiddenPrompt: true, suppressSuggestions: true, maxTurns: 8, workKind: "loop",
+        effort: "standard", hiddenPrompt: true, suppressSuggestions: true, maxTurns: 12, workKind: "loop",
         systemContext: "Run this iteration of the user’s periodic task once. Focus on what changed since the previous check. Do not schedule another loop.",
         signal: cancellation.signal,
       });
       if (loops.get(sessionId) !== loop || shuttingDown) return;
       loop.running = undefined;
-      if (outcome.reason !== "done" || loop.remaining === 0) {
+      if (outcome.reason !== "done" || (!loop.forever && loop.remaining === 0)) {
         stopLoop(sessionId);
         emitAssistant(sessionId, outcome.reason === "done" ? "Loop complete." : "Loop stopped after an incomplete iteration.");
       } else {
@@ -933,7 +937,11 @@ function startLoop(
     }
   };
   schedule(opts?.initialDelayMs ?? request.intervalMs);
-  return { content: "Loop scheduled in this chat every " + request.intervalMs / 1000 + "s for " + request.runs + " runs. Use /loop status or /loop stop." };
+  return {
+    content: request.forever
+      ? `Loop scheduled in this chat every ${request.intervalMs / 1000}s continuously (24/7 until /loop stop).`
+      : `Loop scheduled in this chat every ${request.intervalMs / 1000}s for ${request.runs} runs. Use /loop status or /loop stop.`,
+  };
 }
 
 async function handleCommand(
@@ -1095,7 +1103,7 @@ async function handleCommand(
       const loop = loops.get(session.id);
       if (!loop) return reply("No loop is scheduled.");
       return reply((loop.running ? "Iteration running" : "Next iteration in " + Math.max(0, Math.ceil((loop.nextAt - now()) / 1000)) + "s")
-        + " · " + loop.remaining + " runs left.\n\n" + loop.task);
+        + " · " + (loop.forever ? "continuous (24/7)" : `${loop.remaining} runs left`) + ".\n\n" + loop.task);
     }
     return reply(startLoop(session.id, request).content);
   }
@@ -2838,8 +2846,8 @@ async function runWatchProactiveAnalysis(bot: BotProfile, session: Session, chan
       systemContext: botSystemContext(bot, botStore.listBots()),
       provider: sessionProvider(fresh),
       effort: fresh.effort === "standard" || fresh.effort === "high" || fresh.effort === "xhigh" ? fresh.effort : "standard",
-      allowedTools: allowedToolsForBot(bot),
-      maxTurns: 8,
+      allowedTools: [...new Set([...allowedToolsForBot(bot), "Wait"])],
+      maxTurns: 12,
     });
     markFinished(session.id, "watch_update");
   } catch {
@@ -2972,9 +2980,11 @@ app.post("/api/bots/:botId/runs", async (c) => {
     const resolvedEffort = latest.effort && latest.effort !== "ultracode" ? latest.effort
       : session.effort && session.effort !== "ultracode" ? session.effort : "high";
     const systemContext = botSystemContext(latest, allBots, botConns);
-    const allowedTools = hasAttachments
-      ? [...new Set([...allowedToolsForBot(latest, botConns), "Read"])]
-      : allowedToolsForBot(latest, botConns);
+    const allowedTools = [...new Set([
+      ...allowedToolsForBot(latest, botConns),
+      "Wait",
+      ...(hasAttachments ? ["Read"] : []),
+    ])];
     launchTrackedEngineRun(
       session.id,
       requestText,
@@ -2983,7 +2993,6 @@ app.post("/api/bots/:botId/runs", async (c) => {
         provider: sessionProvider(session),
         effort: resolvedEffort,
         allowedTools,
-        maxTurns: 24,
         finalizeOnBudget: true,
         ...(hasAttachments ? { attachments } : {}),
       },
@@ -2992,7 +3001,6 @@ app.post("/api/bots/:botId/runs", async (c) => {
         prompt: requestText,
         effort: resolvedEffort,
         allowedTools,
-        maxTurns: 24,
         systemContext,
         botId: latest.id,
         sourceUrl: source?.url,
@@ -3430,6 +3438,7 @@ app.get("/api/sessions/:sessionId", async (c) => {
     checkpoints: storage.listCheckpoints(session.id),
     goal: storage.activeGoal(session.id) ?? storage.latestGoal(session.id),
     usage,
+    liveUsage: engine.liveUsage(session.id) ?? null,
     context: mode === "recent" && !report ? undefined : {
       tokens: contextTokens, window: contextWindow,
       percent: Math.min(100, Math.round((contextTokens / Math.max(1, contextWindow)) * 100)),
@@ -3466,6 +3475,8 @@ app.get("/api/sessions/:sessionId/live", (c) => {
   return c.json({
     sequence: eventFeed.sequence,
     progress: engine.runProgress(session.id),
+    liveUsage: engine.liveUsage(session.id) ?? null,
+    usage: storage.sessionUsage(session.id),
     running: sessionRunning(session.id),
     activeTools: (sessionRunning(session.id) ? storage.runningToolCalls(session.id) : [])
       .map((call) => ({ id: call.id, name: call.name, input: call.input ?? {}, risk: call.risk, startedAt: call.startedAt })),
@@ -5380,9 +5391,9 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         ...(ownerBot ? {
           systemContext: botSystemContext(ownerBot, botStore.listBots(), ownerConns)
             + "\nYou are executing a scheduled proactive routine. Lead with concrete findings or a ready draft, never take destructive side effects unasked, and suggest 1-2 concrete next steps.",
-          allowedTools: allowedToolsForBot(ownerBot, ownerConns),
+          allowedTools: [...new Set([...allowedToolsForBot(ownerBot, ownerConns), "Wait"])],
         } : {}),
-        maxTurns: 40,
+        finalizeOnBudget: true,
         suppressSuggestions: !ownerBot,
       });
       if (outcome.reason === "error") return { ok: false, error: outcome.error ?? "run failed" };
@@ -5680,7 +5691,7 @@ if (!ephemeralRunner && process.env.CHORUX_DISABLE_AUTO_RESUME !== "1") {
         resumeLoopRun: (session, loop, initialDelayMs) => {
           startLoop(
             session.id,
-            { task: loop.task, intervalMs: loop.intervalMs, runs: loop.remaining },
+            { task: loop.task, intervalMs: loop.intervalMs, runs: loop.remaining, ...(loop.forever ? { forever: true } : {}) },
             { initialDelayMs, deadline: loop.deadline, remaining: loop.remaining },
           );
         },

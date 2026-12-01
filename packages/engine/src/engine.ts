@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import {
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ApprovalMetadata, type ApprovalResponsePayload, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
-  type Effort, type EvidenceBasis, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type SessionMode, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
+  type Effort, type EvidenceBasis, type LiveRunUsage, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type SessionMode, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
   EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, isQuestionPrompt, now, normalizeSessionMode, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
 } from "@chorux/core";
 import { beginWork, changeWork, readWork, OperationJournal, type Storage } from "@chorux/storage";
@@ -159,6 +159,7 @@ interface Runtime {
   shadow: ShadowGit;
   checkpointCount: number;
   progress?: RunProgress;
+  usageSnapshot?: LiveRunUsage;
   metrics?: Omit<RunSummary, "reason" | "finishedAt" | "durationMs">;
   checks?: Map<string, RunCheck>;
   reviewedRevisions?: Set<number>;
@@ -291,9 +292,13 @@ export class QueryEngine {
     return this.runtimes.get(sessionId)?.progress;
   }
 
+  liveUsage(sessionId: string): LiveRunUsage | undefined {
+    return this.runtimes.get(sessionId)?.usageSnapshot;
+  }
+
   private phase(sessionId: string, rt: Runtime, phase: RunPhase): void {
     if (!rt.progress || rt.progress.phase === phase) return;
-    rt.progress = { ...rt.progress, phase, since: now() };
+    rt.progress = { startedAt: rt.progress.startedAt, phase, since: now() };
     this.emit({ type: "run.progress", sessionId, progress: rt.progress });
   }
 
@@ -493,7 +498,7 @@ export class QueryEngine {
       planMode: { active: false },
       steering: new SteeringQueue(),
       abort: null,
-      activeTools: new Set([...CORE_NAMES, "ToolSearch", "WebSearch", "WebFetch"]),
+      activeTools: new Set([...CORE_NAMES, "ToolSearch", "WebSearch", "WebFetch", "Wait"]),
       previewUrl: this.storage.getKV<string | null>(`preview:${session.id}`, null) ?? undefined,
       compactor: new Compactor(),
       compacted: boundary ?? undefined,
@@ -563,11 +568,12 @@ export class QueryEngine {
     rt.repeatStreak = 0;
     rt.lastCallKey = undefined;
     const turn = this.storage.assistantMessageCount(sessionId) + 1;
-    // Main-agent runs extend their own budget: a long task must never die at
-    // an arbitrary step count. Explicit budgets (subagents, goals) stay fixed.
+    // Main-agent runs extend their budget indefinitely: a true 24/7 autonomous
+    // task stops when done, steered/aborted, budget-exhausted, or stuck in a repeat loop.
     const explicitBudget = opts.maxTurns;
     let maxTurns = explicitBudget ?? this.deps.maxTurns ?? 120;
-    const hardMaxTurns = explicitBudget ?? 500;
+    const envMaxSteps = Number(process.env.CHORUX_MAX_STEPS);
+    const hardMaxTurns = explicitBudget ?? (Number.isFinite(envMaxSteps) && envMaxSteps > 0 ? envMaxSteps : Number.POSITIVE_INFINITY);
     const toolNamesUsed = new Set<string>();
     let reason: EngineRunResult["reason"] = "done";
     let runError: string | undefined;
@@ -939,6 +945,9 @@ export class QueryEngine {
                 case "usage": {
                   const providerId = usedConnectionId ?? (typeof session.meta?.providerId === "string" ? session.meta.providerId : activeProvider.id);
                   accounting.receipt(usedProvider, providerId, ev);
+                  const snapshot = accounting.liveSnapshot();
+                  rt.usageSnapshot = snapshot;
+                  this.emit({ type: "run.usage", sessionId, usage: snapshot });
                   hasUsage = true;
                   const realContext = ev.contextTokens ?? (ev.inputTokens + (ev.cachedTokens ?? 0));
                   rt.contextTokens = realContext;
@@ -1305,6 +1314,7 @@ export class QueryEngine {
       rt.abort = null;
       rt.readOnlyRun = undefined;
       rt.progress = undefined;
+      rt.usageSnapshot = undefined;
       rt.metrics = undefined;
       rt.checks = undefined;
       rt.failedChecks = undefined;
@@ -1480,7 +1490,14 @@ export class QueryEngine {
       cwd: session.cwd,
       signal,
       storage: this.storage,
-      emit: (e) => this.emit(e),
+      emit: (e) => {
+        if (e.type === "run.progress" && e.sessionId === session.id) {
+          rt.progress = e.progress;
+        }
+        this.emit(e);
+      },
+      onSteering: (cb) => rt.steering.subscribe(cb),
+      hasSteering: () => rt.steering.size > 0,
       fileState: rt.fileState,
       permissions: rt.permissions,
       projectPolicy: this.deps.projectPolicy ? () => this.deps.projectPolicy!(session) : undefined,

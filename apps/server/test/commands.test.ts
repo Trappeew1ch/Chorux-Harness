@@ -56,14 +56,16 @@ describe("help", () => {
 });
 
 describe("loop args", () => {
-  test("has finite defaults and accepts an explicit interval and run count", () => {
+  test("has finite defaults, supports --forever, and validates interval and run bounds", () => {
     expect(parseLoopArgs("check deploy")).toEqual({ task: "check deploy", intervalMs: 300_000, runs: 3 });
     expect(parseLoopArgs("30s --runs 2 check deploy")).toEqual({ task: "check deploy", intervalMs: 30_000, runs: 2 });
+    expect(parseLoopArgs("15m --forever monitor logs")).toEqual({ task: "monitor logs", intervalMs: 900_000, runs: 1, forever: true });
+    expect(parseLoopArgs("24h --runs 500 nightly check")).toEqual({ task: "nightly check", intervalMs: 86_400_000, runs: 500 });
     expect(parseLoopArgs("stop")).toEqual({ action: "stop" });
   });
 
-  test("rejects unbounded, invalid, or task-less loops", () => {
-    for (const input of ["", "5m", "1s deploy", "2h deploy", "--runs 11 deploy", "5m --runs 3"]) {
+  test("rejects invalid intervals, out-of-range run counts, or task-less loops", () => {
+    for (const input of ["", "5m", "1s deploy", "25h deploy", "--runs 0 deploy", "--runs 1001 deploy", "5m --runs 3"]) {
       expect(parseLoopArgs(input)).toHaveProperty("error");
     }
   });

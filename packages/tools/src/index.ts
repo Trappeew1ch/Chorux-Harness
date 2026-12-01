@@ -121,6 +121,9 @@ export interface ToolContext {
   readOnlyRun?: boolean;
   /** Trigger a persistent scheduled automation immediately from chat. */
   runAutomation?: (automationId: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Subscribe to operator steering messages so Wait/long tools can wake immediately. */
+  onSteering?: (cb: () => void) => () => void;
+  hasSteering?: () => boolean;
 }
 
 /* ------------------------------------------------------------------ */
@@ -846,6 +849,7 @@ export { ConnectorTool } from "./connectors";
 export * from "./search";
 export * from "./frames";
 export * from "./automations";
+export * from "./wait";
 export * from "./registry";
 
 export { screenshotBrowser, screenCaptureAllowed } from "./screenshots";

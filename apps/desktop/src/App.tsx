@@ -9,7 +9,7 @@ import {
 import type {
   ChoruxEvent, ApprovalRequest, AskRequest, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
   Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, SessionMode, Stats,
-  Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, ModelRouteUse, RunProgress, RunSummary,
+  Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, LiveRunUsage, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
 import { api, eventSource, attachmentUrl } from "./api";
 import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
@@ -103,6 +103,7 @@ interface CachedChat {
   background: BackgroundTask[];
   related: RelatedSession[];
   progress: RunProgress | null;
+  liveUsage?: LiveRunUsage | null;
   summary: RunSummary | null;
 }
 
@@ -236,6 +237,7 @@ export default function App() {
   const consoleEntries = activePreview?.kind === "site" ? previewConsoles[activePreview.url] ?? [] : [];
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunProgress | null>(null);
+  const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
   const [summary, setSummary] = useState<RunSummary | null>(null);
   const [attentionSession, setAttentionSession] = useState<string>();
   const [loadingSession, setLoadingSession] = useState(true);
@@ -548,6 +550,7 @@ export default function App() {
         setApproval(live.approval);
         setBackground(live.background);
         setProgress(live.progress ?? null);
+        if (live.liveUsage !== undefined) setLiveUsage(live.liveUsage ?? null);
         setSwarm((prev) => live.swarm ?? prev);
         setLiveTools(Object.fromEntries(live.activeTools.map((tool) => [tool.id, tool])));
         if (!live.running) refreshTranscript.current();
@@ -703,6 +706,7 @@ export default function App() {
     setApproval(null);
     setRunning(cached?.running ?? false);
     setProgress(cached?.progress ?? null);
+    setLiveUsage(cached?.liveUsage ?? null);
     setSummary(cached?.summary ?? null);
     setModelRoutes(cached?.detail.modelRoutes ?? []);
     setWork(cached?.detail.work ?? null);
@@ -735,10 +739,10 @@ export default function App() {
     cache.delete(activeId);
     cache.set(activeId, {
       detail, messages, before: olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browser: browserState,
-      running, asks: askQueue, approval, background, related, progress, summary,
+      running, asks: askQueue, approval, background, related, progress, liveUsage, summary,
     });
     if (cache.size > 8) cache.delete(cache.keys().next().value!);
-  }, [activeId, detail, messages, olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browserState, running, askQueue, approval, background, related, progress, summary, historical]);
+  }, [activeId, detail, messages, olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browserState, running, askQueue, approval, background, related, progress, liveUsage, summary, historical]);
 
   useEffect(() => {
     const measurement = navigationMeasurement.current;
@@ -875,6 +879,7 @@ export default function App() {
         restoredCanvas.current = false;
         setRunning(next.running);
         setProgress(next.progress ?? null);
+        setLiveUsage(next.liveUsage ?? null);
         setSummary(next.summary ?? null);
         setModelRoutes(next.modelRoutes ?? []);
         setWork(next.work ?? null);
@@ -997,6 +1002,9 @@ export default function App() {
         setProgress(event.progress);
         if (event.progress.phase !== "retrying") setProviderWait(null);
         break;
+      case "run.usage":
+        setLiveUsage(event.usage);
+        break;
       case "work.updated":
         setWork(event.work);
         setDetail((previous) => previous?.session.id === event.sessionId ? { ...previous, work: event.work } : previous);
@@ -1041,6 +1049,7 @@ export default function App() {
       case "turn.end":
         setRunning(false);
         setProgress(null);
+        setLiveUsage(null);
         setProviderWait(null);
         setProviderDegraded(null);
         setStalledIdleMs(null);
@@ -2556,8 +2565,15 @@ export default function App() {
           {worktreeProgress && (
             <div className="worktree-live-progress"><GitBranch size={13} /><span>{worktreeProgress.message}</span><em>{worktreeProgress.jobId}</em></div>
           )}
-          {running && (prefs.transcript !== "casual" || Boolean(ask || approval) || swarm?.state === "running") && (
-            <AgentStatus progress={progress} tools={Object.values(liveTools)} waiting={Boolean(ask || approval)} swarm={swarm?.state === "running"} />
+          {running && (prefs.transcript !== "casual" || Boolean(ask || approval) || swarm?.state === "running" || Boolean(liveUsage && liveUsage.run.totalTokens > 0) || progress?.phase === "waiting") && (
+            <AgentStatus
+              progress={progress}
+              tools={Object.values(liveTools)}
+              waiting={Boolean(ask || approval)}
+              swarm={swarm?.state === "running"}
+              liveUsage={liveUsage}
+              sessionUsage={detail?.usage}
+            />
           )}
           <Chat
             key={activeId}

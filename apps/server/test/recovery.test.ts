@@ -177,5 +177,23 @@ describe("restart recovery", () => {
     clearInFlightRun(storage, active.id);
     clearInFlightLoop(storage, loopChat.id);
     expect(listInFlightRuns(storage)).toEqual([]);
+
+    const endlessChat = storage.createSession({ cwd: dir, title: "24/7 loop" });
+    saveInFlightLoop(storage, { sessionId: endlessChat.id, task: "monitor", intervalMs: 60_000, remaining: 1, forever: true, nextAt: 100, deadline: null });
+    const resumedLoops: string[] = [];
+    const endlessReport = recoverInterruptedRuns({
+      storage,
+      isRunning: () => false,
+      resumeEngineRun: () => {},
+      resumeSwarmRun: () => {},
+      resumeGoalRun: () => {},
+      resumeLoopRun: (session, loop) => {
+        if (loop.forever) resumedLoops.push(session.id);
+      },
+      nowMs: () => 10 * 86_400_000,
+    });
+    expect(endlessReport.loops).toBe(1);
+    expect(resumedLoops).toEqual([endlessChat.id]);
+    clearInFlightLoop(storage, endlessChat.id);
   });
 });

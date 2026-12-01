@@ -1,4 +1,4 @@
-import type { RunSummary } from "@chorux/core";
+import type { LiveRunUsage, RunSummary } from "@chorux/core";
 import { estimateModelCost, ProviderFailure, type LlmProvider, type LlmStreamEvent } from "@chorux/llm";
 import type { Storage } from "@chorux/storage";
 
@@ -6,6 +6,11 @@ type UsageEvent = Extract<LlmStreamEvent, { type: "usage" }>;
 type Pricing = NonNullable<RunSummary["usage"]>["pricing"];
 interface Account {
   tokens: number;
+  tokensIn?: number;
+  tokensOut?: number;
+  cachedTokens?: number;
+  turns?: number;
+  model?: string;
   costUsd?: number;
   missingReceipts: number;
   reservedTokens?: number;
@@ -15,6 +20,7 @@ interface Account {
 export class RunAccounting {
   private totals: Account;
   private readonly key?: string;
+  private lastTurn?: LiveRunUsage["lastTurn"];
 
   constructor(
     private readonly storage: Storage,
@@ -24,7 +30,9 @@ export class RunAccounting {
     private readonly readCostLimit?: () => number | null | undefined,
   ) {
     this.key = workId ? "run-accounting:" + workId : undefined;
-    const initial: Account = { tokens: 0, costUsd: 0, missingReceipts: 0, pricing: null };
+    const initial: Account = {
+      tokens: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0, turns: 0, costUsd: 0, missingReceipts: 0, pricing: null,
+    };
     this.totals = this.key ? storage.getKV(this.key, initial) : initial;
   }
 
@@ -55,13 +63,20 @@ export class RunAccounting {
     const output = Math.max(0, usage.outputTokens);
     const cached = Math.max(0, usage.cachedTokens ?? 0);
     const context = Math.max(input, usage.contextTokens ?? input);
-    const compatible = provider.profile?.wire === "compatible";
-    const cost = !compatible && provider.id !== "chatgpt" && provider.id !== "mock"
+    const localRuntime = provider.profile?.wire === "compatible" && provider.profile?.toolProfile === "compact";
+    const cost = !localRuntime && provider.id !== "chatgpt" && provider.id !== "mock"
       ? estimateModelCost(provider.model, context, output, cached) : undefined;
-    const price = provider.id === "chatgpt" ? "subscription" : provider.id === "mock" ? "offline"
+    const price = provider.id === "chatgpt" ? "subscription"
+      : (provider.id === "mock" || localRuntime) ? "offline"
       : cost === undefined ? "unavailable" : "estimated";
     this.totals.tokens += context + output;
+    this.totals.tokensIn = (this.totals.tokensIn ?? 0) + input;
+    this.totals.tokensOut = (this.totals.tokensOut ?? 0) + output;
+    this.totals.cachedTokens = (this.totals.cachedTokens ?? 0) + cached;
+    this.totals.turns = (this.totals.turns ?? 0) + 1;
+    this.totals.model = provider.model;
     this.totals.costUsd = (this.totals.costUsd ?? 0) + (cost ?? 0);
+    this.lastTurn = { tokensIn: input, tokensOut: output, cachedTokens: cached, contextTokens: context, costUsd: cost };
     if (this.totals.pricing !== price) {
       this.totals.pricing = this.totals.pricing === null ? price : "unavailable";
     }
@@ -83,10 +98,47 @@ export class RunAccounting {
     if (this.key) this.storage.setKV(this.key, this.totals);
   }
 
+  /** Live breakdown of current-run and cumulative session tokens & cost for active telemetry UI. */
+  liveSnapshot(): LiveRunUsage {
+    const session = this.storage.sessionUsage(this.sessionId);
+    const tokensIn = this.totals.tokensIn ?? 0;
+    const tokensOut = this.totals.tokensOut ?? 0;
+    const cachedTokens = this.totals.cachedTokens ?? 0;
+    return {
+      run: {
+        tokensIn,
+        tokensOut,
+        cachedTokens,
+        totalTokens: tokensIn + tokensOut || this.totals.tokens,
+        costUsd: this.totals.costUsd ?? 0,
+        turns: this.totals.turns ?? 0,
+        missingReceipts: this.totals.missingReceipts,
+        pricing: this.totals.pricing ?? "unavailable",
+        tokenLimit: this.readLimit() ?? undefined,
+        costBudgetUsd: this.readCostLimit?.() ?? undefined,
+      },
+      session: {
+        tokensIn: session.tokensIn,
+        tokensOut: session.tokensOut,
+        cachedTokens: session.cachedTokens,
+        totalTokens: session.tokensIn + session.tokensOut,
+        costUsd: session.costUsd,
+      },
+      ...(this.lastTurn ? { lastTurn: this.lastTurn } : {}),
+      ...(this.totals.model ? { model: this.totals.model } : {}),
+    };
+  }
+
   summary(): RunSummary["usage"] {
     if (!this.totals.tokens && !this.totals.missingReceipts && this.readLimit() == null) return undefined;
     return {
-      tokens: this.totals.tokens, tokenLimit: this.readLimit() ?? undefined,
+      tokens: this.totals.tokens,
+      ...(this.totals.tokensIn !== undefined ? { tokensIn: this.totals.tokensIn } : {}),
+      ...(this.totals.tokensOut !== undefined ? { tokensOut: this.totals.tokensOut } : {}),
+      ...(this.totals.cachedTokens !== undefined ? { cachedTokens: this.totals.cachedTokens } : {}),
+      ...(this.totals.costUsd !== undefined ? { costUsd: this.totals.costUsd } : {}),
+      ...(this.totals.model ? { model: this.totals.model } : {}),
+      tokenLimit: this.readLimit() ?? undefined,
       missingReceipts: this.totals.missingReceipts || undefined,
       reservedTokens: this.totals.reservedTokens || undefined,
       pricing: this.totals.pricing ?? "unavailable",

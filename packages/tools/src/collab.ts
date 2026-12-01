@@ -235,8 +235,8 @@ export const DIAGNOSE_WORKFLOW = [
 const WorkflowInput = z.object({
   name: z.enum(["review", "ship", "loop", "verify", "diagnose"]),
   task: z.string().max(4000).optional().describe("Review focus, or the repeated task explicitly requested by the user for loop"),
-  interval_seconds: z.number().int().min(15).max(3600).optional(),
-  runs: z.number().int().min(1).max(10).optional(),
+  interval_seconds: z.number().int().min(15).max(86_400).optional(),
+  runs: z.number().int().min(0).max(1_000).optional().describe("Number of iterations (1..1000), or 0 for continuous 24/7 loop until /loop stop"),
 });
 
 export const WorkflowTool: ToolDefinition<typeof WorkflowInput> = {

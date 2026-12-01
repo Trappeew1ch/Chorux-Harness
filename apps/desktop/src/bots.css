@@ -1226,15 +1226,44 @@
   width: 100%;
   max-width: 780px;
   margin: 0 auto;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px;
   padding: 8px 12px;
   border-radius: 9px;
   border: 1px solid var(--line);
   background: var(--bg-soft);
   color: var(--muted);
   font-size: 12px;
+}
+
+.bot-thinking.idle-wait {
+  border-color: color-mix(in oklab, #5cc28c 35%, var(--line));
+  color: var(--ink);
+}
+
+.bot-thinking-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bot-thinking-status span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-thinking .live-usage-popover {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.bot-head-left .live-usage-popover {
+  left: 0;
+  right: auto;
 }
 
 .bot-jump-bottom {

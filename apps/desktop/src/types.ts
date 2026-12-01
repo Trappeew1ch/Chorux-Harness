@@ -1,12 +1,12 @@
 import type {
   BotAppearance, BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic,
-  BotConnectorStatus, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
+  BotConnectorStatus, LiveRunUsage, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
 } from "@chorux/core";
 import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type {
   BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic, BotConnectorStatus,
-  ModelRouteUse, RunProgress, RunSummary, WorkRun,
+  LiveRunUsage, ModelRouteUse, RunProgress, RunSummary, WorkRun,
 } from "@chorux/core";
 
 export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";
@@ -190,6 +190,7 @@ export interface SessionDetail {
   inFlight?: ChatMessage;
   pinned?: Array<{ id: string; role: ChatMessage["role"]; title: string | null }>;
   progress?: RunProgress;
+  liveUsage?: LiveRunUsage | null;
   summary?: RunSummary | null;
   modelRoutes?: ModelRouteUse[];
   work?: WorkRun | null;
@@ -493,6 +494,7 @@ export type ChoruxEvent =
   | { type: "run.progress"; sessionId: string; progress: RunProgress }
   | { type: "work.updated"; sessionId: string; work: WorkRun }
   | { type: "run.routes"; sessionId: string; routes: ModelRouteUse[] }
+  | { type: "run.usage"; sessionId: string; usage: LiveRunUsage }
   | { type: "run.summary"; sessionId: string; summary: RunSummary }
   | { type: "session.updated"; session: Session }
   | { type: "turn.start"; sessionId: string; turn: number }

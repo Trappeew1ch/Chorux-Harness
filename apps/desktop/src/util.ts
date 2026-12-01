@@ -27,6 +27,19 @@ export function fmtTokens(n: number): string {
   return String(n);
 }
 
+/** Format an estimated USD spend or plan/offline cost status for live usage UI. */
+export function fmtCostUsd(costUsd?: number, pricing?: "estimated" | "subscription" | "offline" | "unavailable"): string {
+  if (pricing === "subscription") return "Plan quota";
+  if (pricing === "offline") return "$0.00 (local)";
+  if (costUsd !== undefined && costUsd > 0) {
+    if (costUsd >= 1) return `$${costUsd.toFixed(2)}`;
+    if (costUsd >= 0.01) return `$${costUsd.toFixed(3)}`;
+    return `$${costUsd.toFixed(4)}`;
+  }
+  if (pricing === "unavailable") return "Price n/a";
+  return "$0.00";
+}
+
 export function fmtDuration(ms?: number): string {
   if (ms === undefined) return "";
   if (ms < 1000) return `${ms}ms`;
@@ -93,6 +106,7 @@ const TOOL_VERBS: Record<string, [string, string]> = {
   InspectVideoFrames: ["Inspected video", "Inspecting video"],
   EnterPlanMode: ["Entered plan mode", "Entering plan mode"],
   ExitPlanMode: ["Proposed plan", "Proposing"],
+  Wait: ["Waited (0 tok)", "Waiting (0 tok)"],
 };
 
 export function toolVerb(name: string, live = false): string {
@@ -112,6 +126,7 @@ export function toolSubject(name: string, input: unknown): string {
   if (typeof i.url === "string") return i.url;
   if (typeof i.path === "string") return i.path;
   if (typeof i.description === "string") return i.description;
+  if (typeof i.reason === "string") return i.reason;
   if (typeof i.question === "string") return i.question.slice(0, 120);
   return "";
 }

@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.3",
+  version: "0.2.4",
   channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -250,6 +250,16 @@ export const HONEST = [
 ];
 
 export const CHANGELOG = [
+  {
+    version: "0.2.4",
+    date: "2026-12-01",
+    tag: "bots beta",
+    items: [
+      "True 24/7 execution: removed the 500-step ceiling for unbounded runs in `QueryEngine`, lifted step caps (`24`/`40`) on Bot Agent and routine runs (relying on repeat-loop guards, user stops, and optional budgets instead), and added `/loop ... --forever` with restart-safe `deadline: null` persistence.",
+      "Zero-token intelligent idle waiting: added the built-in `Wait` tool for local timers, file existence/changes, HTTP readiness/body checks, and local shell guards at 0 LLM tokens while emitting a calm `Waiting (0 tokens)` status and waking instantaneously if the operator sends a message.",
+      "Live transparent token & cost telemetry: added per-turn `run.usage` streaming, expanded `estimateModelCost` pricing (DeepSeek R1/V3/chat, Kimi/Moonshot, Claude 3.5–5, GPT-4o/4.1/5/o3/o4, Gemini 2.5–3, Qwen, GLM including cloud OpenAI-compatible gateways), and added clickable spend pills with in/cached/out & session totals directly inside Chat and Bots.",
+    ],
+  },
   {
     version: "0.2.3",
     date: "2026-12-01",

@@ -285,6 +285,7 @@ export function botSystemContext(
     `Enabled capabilities: ${caps.join(", ")}.`,
     `Environment & boundary: ${boundaryNote}`,
     `Approval & safety policy: ${approvalNote}`,
+    "24/7 zero-token waiting: whenever you need to wait on a timer, deploy, URL/file update, or local check condition, call the Wait tool — never burn LLM tokens polling in a tight loop or sleeping in Bash.",
     "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps (Offer-First), and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
   ];
   if (connectors.length > 0) {
