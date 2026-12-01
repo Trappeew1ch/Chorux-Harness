@@ -11,7 +11,7 @@ import {
   type AskUserPayload, type InstallSkillRequest, type McpRegistry, type PlanModeState, type SkillInfo, type ToolContext, type ToolRegistry,
   BackgroundProcesses, FileStateTracker, PermissionGate, PersistentShell, canConnect, createToolRegistry, invalidateSearchIndex, operationRisk, projectToolDenial,
 } from "@chorux/tools";
-import { CHATGPT_REASONING_SIGNATURE, MalformedToolArguments, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
+import { CHATGPT_REASONING_SIGNATURE, isContextLengthFailure, MalformedToolArguments, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
 import { autoCompactAt, COMPACTION_PROMPT, Compactor, contextTextTokens, totalTokens, type CompactContext, type LayerResult, type Summarize } from "./compaction";
 
 import { SteeringQueue } from "./h2a";
@@ -589,6 +589,11 @@ export class QueryEngine {
       ? ["Read", "Glob", "Grep", "RepoMap", "Bash", "Browser", "Workflow", "ToolSearch", "UpdatePlan"]
       : chatMode ? [...CHAT_TOOL_NAMES] : undefined);
     const allowedTools = runTools ? new Set(runTools) : undefined;
+    if (opts.allowedTools?.length && opts.allowedTools.length <= 16) {
+      for (const toolName of opts.allowedTools) {
+        if (this.registry.get(toolName)) rt.activeTools.add(toolName);
+      }
+    }
     const recipeNeeds = (value: WorkRun | null) => {
       if (!recipe || !value) return undefined;
       if (recipe.evidence === "project_check") return currentCheckEvidence(value).some((entry) => entry.status === "passed")
@@ -774,8 +779,12 @@ export class QueryEngine {
         const systemStatic = compactTools ? COMPACT_SYSTEM_PROMPT
           : chatMode ? CHAT_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")
           : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
-        const systemDynamic = dynamic + (recoveryReason
-          ? "\n\nA check is repeating the same failure. Try a different diagnosis using the latest observed evidence." : "");
+        const systemDynamic = dynamic
+          + (toolDefs.length === 0
+            ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
+            : "")
+          + (recoveryReason
+            ? "\n\nA check is repeating the same failure. Try a different diagnosis using the latest observed evidence." : "");
         const overhead = contextTextTokens(systemStatic) + contextTextTokens(systemDynamic) + contextTextTokens(JSON.stringify(toolDefs));
         const compacted = await rt.compactor.prepare(history, this.compactContext(session, rt),
           this.summarizer(session, activeProvider, abort.signal, undefined, accounting),
@@ -807,14 +816,24 @@ export class QueryEngine {
         this.emit({ type: "message.start", sessionId, message: assistantMessage });
         const envRetryBase = Number(process.env.CHORUX_RETRY_BASE_MS);
         const retryBaseMs = this.deps.retryBaseMs ?? (Number.isFinite(envRetryBase) && envRetryBase >= 0 ? envRetryBase : 15_000);
-        const maxTurnRetries = 5;
+        const envMaxRetries = Number(process.env.CHORUX_MAX_TURN_RETRIES);
+        const maxTurnRetries = retryBaseMs === 0
+          ? 5
+          : Number.isFinite(envMaxRetries) && envMaxRetries > 0 ? envMaxRetries : 60;
+        const envMaxRetryWait = Number(process.env.CHORUX_RETRY_MAX_WAIT_MS);
+        const maxTotalRetryWaitMs = retryBaseMs === 0
+          ? 0
+          : Number.isFinite(envMaxRetryWait) && envMaxRetryWait >= 0 ? envMaxRetryWait : 4 * 60 * 60_000;
         let turnRetries = 0;
         let repairHint = "";
         let retriedWithoutImages = false;
+        let retriedWithCompaction = false;
         let strippedImagesForProvider: LlmProvider | undefined;
+        let latestRateLimit: ProviderRateLimitInfo | undefined;
+        let latestRateLimitAt = 0;
 
         while (true) {
-          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 300_000))]);
+          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 1_800_000))]);
           const providerStarted = performance.now();
           let hasUsage = false;
           let usageChecked = false;
@@ -852,8 +871,10 @@ export class QueryEngine {
                 this.emit({ type: "provider.retry", sessionId, ...info });
               },
               onRateLimit: (info: ProviderRateLimitInfo) => {
+                latestRateLimit = info;
+                latestRateLimitAt = now();
                 const providerId = usedConnectionId ?? (typeof session.meta?.providerId === "string" ? session.meta.providerId : activeProvider.id);
-                this.storage.setKV(`ratelimit:${providerId}`, { info, receivedAt: now() });
+                this.storage.setKV(`ratelimit:${providerId}`, { info, receivedAt: latestRateLimitAt });
                 this.emit({ type: "provider.rateLimit", sessionId, providerId, info });
               },
               onProviderAttempt: (provider, label, connectionId) => {
@@ -952,7 +973,7 @@ export class QueryEngine {
             }
             const failure = normalizeProviderFailure(err, signal);
             if (!abort.signal.aborted && !sawAnything && !retriedWithoutImages && hasLlmImages(preparedMessages)
-                && err instanceof ProviderFailure && err.status === 400) {
+                && failure.status === 400 && !isContextLengthFailure(failure)) {
               retriedWithoutImages = true;
               strippedImagesForProvider = usedProvider;
               const fallbackAnalyses = await this.analyzeImagesForSession(session, compacted.messages, usedProvider, abort.signal);
@@ -977,17 +998,73 @@ export class QueryEngine {
               this.emit({ type: "message.start", sessionId, message: assistantMessage });
               continue;
             }
+            if (!abort.signal.aborted && !sawAnything && !retriedWithCompaction && isContextLengthFailure(failure)) {
+              retriedWithCompaction = true;
+              try {
+                const compact = await rt.compactor.full(
+                  compacted.messages,
+                  this.compactContext(session, rt),
+                  this.summarizer(session, usedProvider, abort.signal, undefined, accounting),
+                  Math.max(4096, Math.floor((Number.isFinite(window) ? window : 64_000) * 0.7)),
+                );
+                if (compact.messages.length < compacted.messages.length || compact.after < compacted.after) {
+                  compacted.messages = compact.messages;
+                  compacted.after = compact.after;
+                  rt.contextTokens = compact.after;
+                  rt.contextAt = now();
+                  this.saveContext(sessionId, { tokens: compact.after, at: rt.contextAt, window, autoAt, through });
+                  if (through) this.saveCompaction(sessionId, rt, compact, "full", through);
+                  preparedMessages = this.toLlmMessages(compacted.messages, {
+                    supportsImages: !retriedWithoutImages && this.providerSupportsImages(usedProvider),
+                    model: usedProvider.model,
+                    visionAnalyses,
+                  });
+                  metrics.retryCount++;
+                  this.phase(sessionId, rt, "retrying");
+                  this.emit({
+                    type: "provider.retry",
+                    sessionId,
+                    attempt: turnRetries + 1,
+                    attempts: maxTurnRetries,
+                    waitMs: 0,
+                    status: failure.status,
+                    reason: "Context window exceeded; compacted conversation history and retrying.",
+                  });
+                  assistantMessage.parts = [];
+                  this.emit({ type: "message.start", sessionId, message: assistantMessage });
+                  continue;
+                }
+              } catch {
+                // Fall through if emergency compaction fails or produces no reduction.
+              }
+            }
+            const isRetryableFailure = failure instanceof ProviderFailure && (
+              failure.code === "rate_limit"
+              || failure.code === "unavailable"
+              || failure.code === "timeout"
+              || (failure.code === "partial_response" && (!terminal || terminal === "incomplete"))
+            );
+            const rateResetHint = failure.code === "rate_limit" && latestRateLimit
+              ? Math.max(
+                latestRateLimit.retryAfterMs ?? 0,
+                latestRateLimit.requests?.resetAfterMs ?? 0,
+                latestRateLimit.tokens?.resetAfterMs ?? 0,
+              )
+              : 0;
+            const remainingResetMs = rateResetHint > 0
+              ? Math.max(0, (latestRateLimitAt + rateResetHint) - now()) + 1_000
+              : 0;
+            const expWait = retryBaseMs === 0 ? 0 : Math.min(180_000, retryBaseMs * 2 ** Math.min(turnRetries, 5));
+            const waitMs = retryBaseMs === 0
+              ? 0
+              : remainingResetMs > expWait
+                ? Math.min(15 * 60_000, remainingResetMs)
+                : expWait;
             const canRetryStream = !abort.signal.aborted
               && turnRetries < maxTurnRetries
-              && err instanceof ProviderFailure
-              && (
-                failure.code === "rate_limit"
-                || failure.code === "unavailable"
-                || failure.code === "timeout"
-                || (failure.code === "partial_response" && (!terminal || terminal === "incomplete"))
-              );
+              && isRetryableFailure
+              && (retryBaseMs === 0 || metrics.retryWaitMs + waitMs <= maxTotalRetryWaitMs);
             if (canRetryStream) {
-              const waitMs = Math.min(240_000, retryBaseMs * 2 ** turnRetries);
               turnRetries++;
               metrics.retryCount++;
               metrics.retryWaitMs += waitMs;
@@ -995,11 +1072,19 @@ export class QueryEngine {
               this.emit({ type: "provider.retry", sessionId, attempt: turnRetries, attempts: maxTurnRetries, waitMs, status: failure.status, reason: failure.message });
               if (waitMs > 0) {
                 await new Promise<void>((resolveWait) => {
+                  const heartbeat = waitMs > 15_000
+                    ? setInterval(() => this.phase(sessionId, rt, "retrying"), 15_000)
+                    : undefined;
                   const timer = setTimeout(() => {
+                    if (heartbeat) clearInterval(heartbeat);
                     abort.signal.removeEventListener("abort", onAbort);
                     resolveWait();
                   }, waitMs);
-                  const onAbort = () => { clearTimeout(timer); resolveWait(); };
+                  const onAbort = () => {
+                    if (heartbeat) clearInterval(heartbeat);
+                    clearTimeout(timer);
+                    resolveWait();
+                  };
                   abort.signal.addEventListener("abort", onAbort, { once: true });
                 });
               }
@@ -2070,7 +2155,7 @@ export class QueryEngine {
     let timeout: AbortSignal | undefined;
     return async (request) => {
       if (provider.id === "mock") throw new Error("Intelligent compaction requires a connected model. This chat is using Offline demo.");
-      timeout ??= AbortSignal.any([signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 300_000))]);
+      timeout ??= AbortSignal.any([signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 1_800_000))]);
       timeout.throwIfAborted();
       const context = JSON.stringify(request.context);
       let usedProvider = provider;

@@ -214,7 +214,7 @@ export class GeminiProvider implements LlmProvider {
     const batch = randomUUID();
     let calls = 0;
     const wireIds = new Set<string>();
-    for await (const event of sseEvents(res)) {
+    for await (const event of sseEvents(res, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal })) {
       let chunk: GeminiChunk;
       try { chunk = JSON.parse(event.data); }
       catch { throw new ProviderFailure("invalid_response", "Gemini returned invalid streaming data."); }

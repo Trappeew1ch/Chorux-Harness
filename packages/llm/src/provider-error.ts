@@ -123,12 +123,29 @@ export function httpFailure(provider: string, status: number, detail?: string): 
 
 const streamCodes: Partial<Record<string, ProviderFailureCode>> = {
   rate_limit_exceeded: "rate_limit", rate_limit_error: "rate_limit",
-  overloaded_error: "unavailable", server_error: "unavailable", api_error: "unavailable",
+  overloaded_error: "unavailable", overloaded: "unavailable",
+  server_error: "unavailable", api_error: "unavailable",
+  service_unavailable: "unavailable", internal_error: "unavailable", bad_gateway: "unavailable",
+  timeout: "timeout", timed_out: "timeout", request_timeout: "timeout", gateway_timeout: "timeout",
   authentication_error: "authorization", invalid_api_key: "authorization",
   token_expired: "authorization_expired", permission_error: "authorization",
   invalid_request_error: "invalid_request", context_length_exceeded: "invalid_request",
   content_filter: "rejected", content_policy_violation: "rejected",
 };
+
+const CONTEXT_LENGTH_RE =
+  /(context[_\s-]?length(?:[_\s-]?exceeded)?|maximum context length|context window(?: exceeds)?|prompt is too long|too many tokens|exceeds? the maximum (?:number of )?tokens|request too large|input is too long|exceeds.*token limit|reduce your prompt|please reduce the length)/i;
+
+export function isContextLengthMessage(message: string): boolean {
+  return CONTEXT_LENGTH_RE.test(message);
+}
+
+export function isContextLengthFailure(error: unknown): boolean {
+  if (!(error instanceof ProviderFailure)) return false;
+  if (error.code !== "invalid_request" && error.code !== "unknown") return false;
+  if (error.status !== undefined && error.status !== 400 && error.status !== 413) return false;
+  return isContextLengthMessage(error.message);
+}
 
 export function streamingFailure(detail: unknown, message: string): ProviderFailure {
   const error = detail as { code?: unknown; type?: unknown } | null;
@@ -141,6 +158,18 @@ export function streamingFailure(detail: unknown, message: string): ProviderFail
   return new ProviderFailure(code ?? "unknown", fullMessage);
 }
 
+const NETWORK_TIMEOUT_CODES = new Set([
+  "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "ERR_HTTP2_PING_TIMEOUT",
+]);
+
+const NETWORK_UNAVAILABLE_CODES = new Set([
+  "ECONNRESET", "EPIPE", "EAI_AGAIN", "ENOTFOUND", "ENETUNREACH", "EHOSTUNREACH",
+  "ECONNABORTED", "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_SOCKET", "UND_ERR_CLOSED",
+]);
+
+const TRANSIENT_NETWORK_RE =
+  /\b(ECONNRESET|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ECONNABORTED|ERR_STREAM_PREMATURE_CLOSE|UND_ERR_[A-Z_]+|socket hang up|fetch failed|premature close|broken pipe|connection reset|network connection lost|temporarily unavailable|unexpected eof)\b/i;
+
 export function normalizeProviderFailure(error: unknown, signal?: AbortSignal): ProviderFailure {
   if (error instanceof ProviderFailure) return error;
   const name = error instanceof Error ? error.name : undefined;
@@ -150,9 +179,19 @@ export function normalizeProviderFailure(error: unknown, signal?: AbortSignal): 
   }
   if (signal?.aborted || name === "AbortError") return new ProviderFailure("cancelled", "The model request was cancelled.");
   const failure = error as { code?: string; message?: string; cause?: { code?: string; message?: string } } | null;
-  if (failure?.code === "ECONNREFUSED" || failure?.cause?.code === "ECONNREFUSED"
-    || /\bECONNREFUSED\b/.test(`${failure?.message ?? ""} ${failure?.cause?.message ?? ""}`)) {
+  const codes = [failure?.code, failure?.cause?.code].filter((code): code is string => typeof code === "string");
+  const combined = `${failure?.message ?? (error instanceof Error ? error.message : String(error))} ${failure?.cause?.message ?? ""}`;
+  if (codes.includes("ECONNREFUSED") || /\bECONNREFUSED\b/.test(combined)) {
     return new ProviderFailure("connection_refused", "Could not connect to the model. Check the provider endpoint or local proxy, then try again.");
+  }
+  if (codes.some((code) => NETWORK_TIMEOUT_CODES.has(code)) || /\bETIMEDOUT\b/.test(combined)) {
+    return new ProviderFailure("timeout", "The model connection timed out.");
+  }
+  if (codes.some((code) => NETWORK_UNAVAILABLE_CODES.has(code)) || TRANSIENT_NETWORK_RE.test(combined)) {
+    return new ProviderFailure(
+      "unavailable",
+      sanitizeProviderText(combined) || "Lost connection to the model provider.",
+    );
   }
   return new ProviderFailure("unknown", error instanceof Error ? error.message : String(error));
 }

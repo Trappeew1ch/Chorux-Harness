@@ -8,7 +8,7 @@ import {
   id, now,
 } from "@chorux/core";
 import type { Storage } from "@chorux/storage";
-import type { LlmProvider } from "@chorux/llm";
+import { retryTransient, type LlmProvider } from "@chorux/llm";
 import { ShadowGit } from "@chorux/engine";
 
 const exec = promisify(execFile);
@@ -110,7 +110,7 @@ export class GoalController {
           ? this.firstPrompt(goal)
           : this.continuePrompt(goal);
         const remainingUsd = goal.maxBudgetUsd > 0 ? Math.max(0.0001, goal.maxBudgetUsd - goal.spentUsd) : undefined;
-        await this.deps.engine.run(goal.sessionId, prompt, {
+        const outcome = await this.deps.engine.run(goal.sessionId, prompt, {
           effort: goal.turns === 0 ? "high" : "auto",
           hiddenPrompt: true,
           suppressSuggestions: true,
@@ -119,6 +119,7 @@ export class GoalController {
         });
         goal = this.deps.storage.getGoal(goalId) ?? goal;
         if (goal.state !== "pursuing") break;
+        if (outcome && typeof outcome === "object" && (outcome as { reason?: string }).reason === "aborted") break;
 
         const runDelta = Math.max(0, this.deps.storage.sessionUsage(goal.sessionId).costUsd - usage.costUsd);
         if (runDelta > 0) goal = this.deps.storage.updateGoal(goalId, { spentUsd: goal.spentUsd + runDelta })!;
@@ -293,17 +294,21 @@ Decide strictly whether the contract is achieved. Be skeptical: if evidence is m
 Return ONLY valid JSON with this shape:
 {"achieved": boolean, "reason": "one precise paragraph", "missing_requirements": ["..."]}`;
 
-    let text = "";
     const thinkingBudget = effort === "standard" ? 0 : EFFORT_BUDGETS[effort];
+    let text = "";
     try {
-      const stream = provider.stream({
-        systemStatic: "You output only strict JSON. No markdown fences, no commentary.",
-        systemDynamic: "",
-        messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
-        tools: [], effort, thinkingBudget, maxTokens: 1200 + (provider.id === "anthropic" ? thinkingBudget : 0),
-        signal: AbortSignal.timeout(60_000),
-      });
-      for await (const ev of stream) if (ev.type === "text_delta") text += ev.text;
+      text = await retryTransient(async () => {
+        let out = "";
+        const stream = provider.stream({
+          systemStatic: "You output only strict JSON. No markdown fences, no commentary.",
+          systemDynamic: "",
+          messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+          tools: [], effort, thinkingBudget, maxTokens: 1200 + (provider.id === "anthropic" ? thinkingBudget : 0),
+          signal: AbortSignal.timeout(180_000),
+        });
+        for await (const ev of stream) if (ev.type === "text_delta") out += ev.text;
+        return out;
+      }, { attempts: 5, maxDelayMs: 60_000 });
     } catch (err) {
       return {
         achieved: false,

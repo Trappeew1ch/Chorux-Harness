@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "@chorux/storage";
 import { GoalController, createLlmEvaluator } from "../src/index";
-import { MockProvider } from "@chorux/llm";
+import { MockProvider, ProviderFailure } from "@chorux/llm";
 import type { EvaluatorVerdict, GoalContract } from "@chorux/core";
 
 let dir = "";
@@ -134,5 +134,38 @@ describe("LLM evaluator", () => {
     const verdict = await evaluator(goal, "");
     expect(verdict.achieved).toBe(false);
     expect(verdict.missing_requirements.length).toBeGreaterThan(0);
+  });
+
+  test("retries transient rate-limit failures before returning evaluator verdict", async () => {
+    const prevBase = process.env.CHORUX_RETRY_BASE_MS;
+    process.env.CHORUX_RETRY_BASE_MS = "0";
+    try {
+      let attempts = 0;
+      const provider = {
+        id: "flaky-eval",
+        model: "eval-flaky",
+        supportsVision: false,
+        async *stream() {
+          attempts++;
+          if (attempts < 3) {
+            throw new ProviderFailure("rate_limit", "busy", 429);
+          }
+          yield { type: "text_delta" as const, text: '{"achieved": true, "reason": "Recovered after retry.", "missing_requirements": []}' };
+          yield { type: "done" as const, stopReason: "stop" };
+        },
+      };
+      const evaluator = createLlmEvaluator(provider);
+      const goal = {
+        id: "g", sessionId, condition: "x", maxTurns: 1, maxBudgetUsd: 1,
+        state: "pursuing" as const, turns: 0, spentUsd: 0, createdAt: 0, updatedAt: 0,
+      };
+      const verdict = await evaluator(goal, "assistant: all green");
+      expect(attempts).toBe(3);
+      expect(verdict.achieved).toBe(true);
+      expect(verdict.reason).toBe("Recovered after retry.");
+    } finally {
+      if (prevBase === undefined) delete process.env.CHORUX_RETRY_BASE_MS;
+      else process.env.CHORUX_RETRY_BASE_MS = prevBase;
+    }
   });
 });

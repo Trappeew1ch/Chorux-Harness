@@ -180,12 +180,14 @@ describe("bot runs", () => {
       { role: "assistant", parts: [{ type: "text", text: "Found Grok Bot on GitHub." }] },
       { role: "assistant", parts: [{ type: "text", text: "**Provider error**\n\nModel endpoint returned HTTP 429" }] },
       { role: "assistant", parts: [{ type: "text", text: "## Orchestrator error: Ultracode script timed out" }] },
+      { role: "assistant", parts: [{ type: "text", text: "<｜DSML｜ calls><｜DSML｜ invoke name=\"ToolSearch\">" }] },
       { role: "user", parts: [{ type: "text", text: "Continue the research" }] },
     ]);
     expect(history).toContain("Operator: Check Grok Bot repo");
     expect(history).toContain("Bot: Found Grok Bot on GitHub.");
     expect(history).not.toContain("HTTP 429");
     expect(history).not.toContain("Orchestrator error");
+    expect(history).not.toContain("DSML");
   });
 
   test("persists model, effort, cwd, capabilities, isolation and skips private bots in mentions", () => {

@@ -2,6 +2,14 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.2
+
+### Overnight Resilience, Bots Stability & Restart Recovery
+- Fixed zero-retry `TimeoutError` handling and classified socket/network drops (`ECONNRESET`, `ETIMEDOUT`, `EPIPE`, `UND_ERR_*`, premature closes) so provider disruptions wait and recover cleanly instead of dropping tasks.
+- Added patient rate-limit reset waits (up to 15 min per step, 4 hours total wait budget), per-chunk stream inactivity timeouts (`idleTimeoutMs` without aborting active slow generations), and emergency HTTP 400 context-overflow compaction retries.
+- Fixed Bots research/team instability: raised worker (`10m`) and swarm (`25m`) deadlines, pre-activated explicit `allowedTools`, blocked `<｜DSML｜>` hallucination markup when `tools: []`, scrubbed raw `<｜DSML｜` turns from bot history, and added transient retries to `BotWatchRunner` and Goal's LLM evaluator.
+- Added restart survival and sidecar supervision: Tauri now sends graceful `SIGTERM` before `SIGKILL` and respawns unexpected server exits; Chorux and Bots persist active runs (`engine`, `bot`, `swarm`, `goal`, `/loop`) in SQLite and resume them automatically on boot with crash-loop protection.
+
 ## 0.2.1
 
 ### Universal Agent & Fast Chat / Build

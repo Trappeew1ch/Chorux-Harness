@@ -19,6 +19,7 @@ function fixture() {
       return { url, text: body };
     },
     now: () => clock,
+    retryBaseMs: 0,
   });
   return {
     runner, reports, state: () => watch, fetches: () => fetches,
@@ -127,5 +128,30 @@ describe("public source watch", () => {
     expect(watch?.error).toContain("sign-in or auth gate");
     expect(watch?.baseline).toContain("42 customers");
     expect(reports.at(-1)).toContain("Could not check the watched source");
+  });
+
+  test("retries transient fetch timeouts/5xx before failing watch check", async () => {
+    let clock = 200_000;
+    let calls = 0;
+    let watch: BotWatch | undefined = configureBotWatch("bot_retry", {
+      url: "https://example.com/status", intervalMinutes: 5, enabled: true,
+    }, undefined, clock);
+    const runner = new BotWatchRunner({
+      get: () => watch,
+      commit: (next) => { watch = next; },
+      fetchSource: async (url) => {
+        calls++;
+        if (calls === 1) throw new Error("read ETIMEDOUT");
+        if (calls === 2) throw new Error("HTTP 503 Service Unavailable");
+        return { url, text: "All systems operational." };
+      },
+      now: () => clock,
+      retryBaseMs: 0,
+    });
+    await runner.check("bot_retry");
+    expect(calls).toBe(3);
+    expect(watch?.outcome).toBe("baseline");
+    expect(watch?.error).toBeUndefined();
+    expect(watch?.baseline).toContain("All systems operational");
   });
 });

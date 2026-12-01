@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.1",
+  version: "0.2.2",
   channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -251,7 +251,7 @@ export const HONEST = [
 
 export const CHANGELOG = [
   {
-    version: "0.2.1",
+    version: "0.2.2",
     date: "2026-12-01",
     tag: "bots beta",
     items: [

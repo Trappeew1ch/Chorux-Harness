@@ -456,7 +456,7 @@ export function botConversationHistory(
       text: message.parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n\n").trim(),
     }))
     .filter((turn) =>
-      turn.text && !(turn.role === "assistant" && /^(?:Run failed:|## Orchestrator error:|\*\*Provider error\*\*)/i.test(turn.text)));
+      turn.text && !(turn.role === "assistant" && /^(?:Run failed:|## Orchestrator error:|\*\*Provider error\*\*|<[｜|]DSML[｜|])/i.test(turn.text)));
   return turns.slice(-limit)
     .map((turn) => `${turn.role === "user" ? "Operator" : "Bot"}: ${turn.text.slice(0, 1500)}`)
     .join("\n\n")

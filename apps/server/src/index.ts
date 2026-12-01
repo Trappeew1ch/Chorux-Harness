@@ -13,12 +13,12 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type AgentRunResult, type AgentSpec, type ApprovalDecision, type ApprovalResponsePayload, type AutomationInput, type AutomationRow,
   type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
-  type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
+  type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunPhase, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
   consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, sha256, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
-import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets } from "@chorux/engine";
+import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
 import { PROVIDER_PRESETS, contextWindowFor, isReasoningLevel, ProviderFailure, REASONING_LEVELS, type LlmProvider } from "@chorux/llm";
 import { completeText } from "./llm-once";
 import { reviewHash, type RuntimeContributions } from "@chorux/plugins";
@@ -62,6 +62,10 @@ import { createExternalChatRoutes } from "./external-chats";
 import {
   COMMANDS, EFFORT_COMMAND_VALUES, parseCommand, parseGoalArgs, parseLoopArgs, parseRouteArgs, helpText, type LoopRequest, type ParsedCommand,
 } from "./commands";
+import {
+  GOAL_RESUME_PREFIX, clearInFlightLoop, clearInFlightRun, recoverInterruptedRuns, resetInFlightResumeCount,
+  saveInFlightLoop, saveInFlightRun, type InFlightRunRecord,
+} from "./recovery";
 
 /* ------------------------------------------------------------------ */
 /* Bootstrap                                                           */
@@ -310,6 +314,33 @@ const activeSwarmRuns = new Map<string, string>();
 const worktreeJobs = new Map<string, { id: string; sessionId: string; state: "running" | "done" | "failed"; progress?: string; result?: unknown; error?: string }>();
 const lastSessionActivity = new Map<string, number>();
 const stalledSessions = new Set<string>();
+const sessionPhases = new Map<string, RunPhase>();
+const retryDeadlines = new Map<string, number>();
+const resumedPendingHealth = new Set<string>();
+let shuttingDown = false;
+
+function launchTrackedEngineRun(
+  sessionId: string,
+  prompt: string,
+  engineOpts: EngineRunOptions,
+  durable: Omit<InFlightRunRecord, "version" | "updatedAt" | "resumeCount" | "startedAt" | "sessionId"> & { startedAt?: number; resumeCount?: number },
+): void {
+  saveInFlightRun(storage, {
+    sessionId,
+    startedAt: durable.startedAt ?? now(),
+    ...durable,
+  });
+  void engine.run(sessionId, prompt, engineOpts)
+    .catch((err) => {
+      if (!shuttingDown) broadcast({ type: "error", sessionId, message: err instanceof Error ? err.message : String(err) });
+    })
+    .finally(() => {
+      if (!shuttingDown) {
+        resumedPendingHealth.delete(sessionId);
+        clearInFlightRun(storage, sessionId);
+      }
+    });
+}
 
 type SessionStatus = "working" | "attention" | "done" | "idle";
 interface SessionView extends Session {
@@ -414,6 +445,14 @@ function markFinished(sessionId: string, reason: string): void {
 
 function finishSwarm(session: Session, startedAt: number, result?: UltracodeResult): void {
   activeSwarms.delete(session.id);
+  sessionPhases.delete(session.id);
+  retryDeadlines.delete(session.id);
+  if (!shuttingDown) {
+    resumedPendingHealth.delete(session.id);
+    clearInFlightRun(storage, session.id);
+  } else {
+    return;
+  }
   const finishedAt = now();
   const summary: RunSummary = {
     kind: "swarm", reason: result?.run.state === "done" ? "done"
@@ -438,7 +477,23 @@ engine.onEvent((event) => {
     performanceMetrics.record("provider_first_token", event.summary.firstTokenMs);
     performanceMetrics.record("run_first_visible", event.summary.firstVisibleMs);
   }
-  if (event.type === "turn.end") markFinished(event.sessionId, event.reason);
+  if (event.type === "run.progress") sessionPhases.set(event.sessionId, event.progress.phase);
+  if (event.type === "provider.retry") retryDeadlines.set(event.sessionId, Date.now() + Math.max(0, event.waitMs) + 15_000);
+  if (event.type === "provider.activity" || event.type === "message.delta" || event.type === "message.thinking") {
+    retryDeadlines.delete(event.sessionId);
+  }
+  if ((event.type === "tool.end" && !event.result.isError) && resumedPendingHealth.delete(event.sessionId)) {
+    resetInFlightResumeCount(storage, event.sessionId);
+  }
+  if (event.type === "turn.end") {
+    sessionPhases.delete(event.sessionId);
+    retryDeadlines.delete(event.sessionId);
+    if (!shuttingDown) {
+      resumedPendingHealth.delete(event.sessionId);
+      clearInFlightRun(storage, event.sessionId);
+    }
+    markFinished(event.sessionId, event.reason);
+  }
   broadcast(event);
 });
 engine.setProviderForSession(sessionProvider);
@@ -501,7 +556,10 @@ async function runWorkerAgent(
     // orchestrator set a limit. Short Task calls and read-only workers keep
     // their existing default.
     const worktreeWriter = spec.isolation === "worktree" && Boolean(spec.writeScope?.length);
-    const deadline = parent.meta?.kind === "bot" ? AbortSignal.timeout(105_000) : undefined;
+    const botWorkerTimeoutMs = Number(process.env.CHORUX_BOT_WORKER_TIMEOUT_MS ?? 10 * 60_000);
+    const deadline = parent.meta?.kind === "bot" && Number.isFinite(botWorkerTimeoutMs) && botWorkerTimeoutMs > 0
+      ? AbortSignal.timeout(botWorkerTimeoutMs)
+      : undefined;
     const signal = deadline && opts.signal ? AbortSignal.any([deadline, opts.signal]) : deadline ?? opts.signal;
     const outcome = await engine.run(sub.id, prompt, {
       effort,
@@ -526,7 +584,7 @@ async function runWorkerAgent(
     const ok = outcome.reason === "done" && !toolFailure && !providerFailure;
     const error = ok
       ? undefined
-      : (deadline?.aborted && !opts.signal?.aborted ? "Research worker exceeded 105 seconds." : undefined)
+      : (deadline?.aborted && !opts.signal?.aborted ? `Research worker exceeded ${Math.round(botWorkerTimeoutMs / 1000)} seconds.` : undefined)
         ?? outcome.error
         ?? (providerFailure ? summary.replace(/^\s*\*\*Provider error\*\*\s*/i, "").slice(0, 300) : undefined)
         ?? (outcome.reason === "aborted" ? "Aborted" : toolFailure ? "Worker hit a tool or model error" : `Worker stopped: ${outcome.reason}`);
@@ -737,7 +795,12 @@ function makeGoalController(session: Session): GoalController {
 
 function publishGoalEvent(event: ChoruxEvent): void {
   broadcast(event);
-  if (event.type !== "goal.updated" || event.goal.state === "pursuing") return;
+  if (event.type !== "goal.updated") return;
+  if (event.goal.state === "pursuing") {
+    if (event.goal.turns > 0) storage.setKV(`${GOAL_RESUME_PREFIX}${event.goal.id}`, 0);
+    return;
+  }
+  storage.deleteKV(`${GOAL_RESUME_PREFIX}${event.goal.id}`);
   const work = readWork(storage, event.goal.sessionId);
   if (work?.kind !== "goal" || work.objective !== event.goal.condition) return;
   const state = event.goal.state === "achieved" ? "done" : event.goal.state === "stopped" ? "stopped" : "needs_attention";
@@ -779,23 +842,41 @@ function stopLoop(sessionId: string): boolean {
   loops.delete(sessionId);
   clearTimeout(loop.timer);
   loop.running?.abort();
+  if (!shuttingDown) clearInFlightLoop(storage, sessionId);
   return true;
 }
 
-function startLoop(sessionId: string, request: LoopRequest): ToolResult {
+function startLoop(
+  sessionId: string,
+  request: LoopRequest,
+  opts?: { initialDelayMs?: number; deadline?: number; remaining?: number },
+): ToolResult {
   if (loops.has(sessionId)) return { content: "This chat already has a loop. Use /loop status or /loop stop.", isError: true };
   if (loops.size >= 5) return { content: "Five chat loops are active. Stop one before starting another.", isError: true };
   const loop: NonNullable<ReturnType<typeof loops.get>> = {
-    ...request, remaining: request.runs, nextAt: 0, deadline: now() + 24 * 60 * 60_000,
+    ...request,
+    remaining: opts?.remaining ?? request.runs,
+    nextAt: 0,
+    deadline: opts?.deadline ?? (now() + 24 * 60 * 60_000),
   };
   loops.set(sessionId, loop);
   const schedule = (delay: number) => {
     loop.nextAt = now() + delay;
+    if (!shuttingDown) {
+      saveInFlightLoop(storage, {
+        sessionId,
+        task: request.task,
+        intervalMs: request.intervalMs,
+        remaining: loop.remaining,
+        nextAt: loop.nextAt,
+        deadline: loop.deadline,
+      });
+    }
     loop.timer = setTimeout(() => void tick(), delay);
     loop.timer.unref();
   };
   const tick = async () => {
-    if (loops.get(sessionId) !== loop) return;
+    if (loops.get(sessionId) !== loop || shuttingDown) return;
     const session = storage.getSession(sessionId);
     if (!session || session.meta?.archived) { stopLoop(sessionId); return; }
     if (now() >= loop.deadline) {
@@ -817,7 +898,7 @@ function startLoop(sessionId: string, request: LoopRequest): ToolResult {
         systemContext: "Run this iteration of the user’s periodic task once. Focus on what changed since the previous check. Do not schedule another loop.",
         signal: cancellation.signal,
       });
-      if (loops.get(sessionId) !== loop) return;
+      if (loops.get(sessionId) !== loop || shuttingDown) return;
       loop.running = undefined;
       if (outcome.reason !== "done" || loop.remaining === 0) {
         stopLoop(sessionId);
@@ -826,12 +907,12 @@ function startLoop(sessionId: string, request: LoopRequest): ToolResult {
         schedule(request.intervalMs);
       }
     } catch (err) {
-      if (loops.get(sessionId) !== loop) return;
+      if (loops.get(sessionId) !== loop || shuttingDown) return;
       stopLoop(sessionId);
       emitAssistant(sessionId, "Loop stopped: " + (err instanceof Error ? err.message : String(err)));
     }
   };
-  schedule(request.intervalMs);
+  schedule(opts?.initialDelayMs ?? request.intervalMs);
   return { content: "Loop scheduled in this chat every " + request.intervalMs / 1000 + "s for " + request.runs + " runs. Use /loop status or /loop stop." };
 }
 
@@ -970,11 +1051,18 @@ async function handleCommand(
     const prompt = (verify ? "Verify the pending change in this project." : "Investigate the problem in this project.")
       + (command.args ? "\nFocus: " + command.args.slice(0, 4000) : "");
     const targets = verify ? verificationTargets(storage, session.cwd, readWork(storage, session.id)?.files ?? []) : "";
-    void engine.run(session.id, prompt, {
-      attachments, hiddenPrompt: true, systemContext: verify ? [VERIFY_WORKFLOW, targets].filter(Boolean).join("\n\n") : DIAGNOSE_WORKFLOW,
-      allowedTools: ["Read", "Glob", "Grep", "Bash", "Browser", "Screenshot", "ToolSearch", "UpdatePlan"],
-      maxTurns: 24, suppressSuggestions: true,
-    }).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+    const systemContext = verify ? [VERIFY_WORKFLOW, targets].filter(Boolean).join("\n\n") : DIAGNOSE_WORKFLOW;
+    const allowedTools = ["Read", "Glob", "Grep", "Bash", "Browser", "Screenshot", "ToolSearch", "UpdatePlan"];
+    launchTrackedEngineRun(
+      session.id,
+      prompt,
+      {
+        attachments, hiddenPrompt: true, systemContext, allowedTools, maxTurns: 24, suppressSuggestions: true,
+      },
+      {
+        kind: "engine", prompt, hiddenPrompt: true, systemContext, allowedTools, maxTurns: 24,
+      },
+    );
     return { status: 202, body: { handled: true, started: true } };
   }
 
@@ -2867,16 +2955,28 @@ app.post("/api/bots/:botId/runs", async (c) => {
     const allowedTools = hasAttachments
       ? [...new Set([...allowedToolsForBot(latest, botConns), "Read"])]
       : allowedToolsForBot(latest, botConns);
-    void engine.run(session.id, requestText, {
-      systemContext,
-      provider: sessionProvider(session),
-      effort: resolvedEffort,
-      allowedTools,
-      maxTurns: 24,
-      ...(hasAttachments ? { attachments } : {}),
-    }).catch((err) => {
-      broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
-    });
+    launchTrackedEngineRun(
+      session.id,
+      requestText,
+      {
+        systemContext,
+        provider: sessionProvider(session),
+        effort: resolvedEffort,
+        allowedTools,
+        maxTurns: 24,
+        ...(hasAttachments ? { attachments } : {}),
+      },
+      {
+        kind: "bot-agent",
+        prompt: requestText,
+        effort: resolvedEffort,
+        allowedTools,
+        maxTurns: 24,
+        systemContext,
+        botId: latest.id,
+        sourceUrl: source?.url,
+      },
+    );
     return c.json({ sessionId: session.id, url: source?.url, mode: "agent" }, 202);
   }
 
@@ -2942,7 +3042,7 @@ const brief = await spawnAgent({
 return { summary: brief.ok ? brief.summary : teamResults.map((r) => r.summary).join("\\n\\n"), answerOnly: true };
 `;
     const task = `${botRunPrompt(latest, input)}\nTeam delegation to: ${mentions.map((m) => `@${m.name}`).join(", ")}`;
-    startSwarm(session, task, { script: teamScript, name: "bot-run", requireVerification: false, timeoutMs: 210_000 });
+    startSwarm(session, task, { script: teamScript, name: "bot-run", requireVerification: false, timeoutMs: 25 * 60_000 });
     return c.json({ sessionId: session.id, url: source?.url, mode: "team" }, 202);
   }
 
@@ -2965,7 +3065,7 @@ const [a, b] = await runTeam([
   },
   {
     role: target ? "corroborator" : "public-researcher",
-    label: target ? "B: public corroboration" : "B: find public sources", tools: ${JSON.stringify(searchTools)}, maxTurns: 10,
+    label: target ? "B: public corroboration" : "B: find public sources", tools: ${JSON.stringify(searchTools)}, maxTurns: 16,
     prompt: [
       policy,
       target
@@ -3025,7 +3125,7 @@ return { summary, answerOnly: true };
       ? "Plan: A reads the fetched source, B independently corroborates it with web/browser tools, C writes a cited brief."
       : "Plan: A frames the question, B finds public sources with web/browser tools, C writes a cited brief.",
   ].join("\n");
-  startSwarm(session, task, { script, name: "bot-run", requireVerification: false, timeoutMs: 210_000 });
+  startSwarm(session, task, { script, name: "bot-run", requireVerification: false, timeoutMs: 25 * 60_000 });
   return c.json({ sessionId: session.id, url: source?.url, mode: "research" }, 202);
 });
 
@@ -3794,9 +3894,21 @@ app.post("/api/sessions/:sessionId/messages", async (c) => {
       }
     }
     if (!useSwarm) {
-      void engine.run(session.id, outgoing, {
-        attachments: body.attachments, effort: "high", allowedTools: pluginTools, verifyCompletion: true, workKind: "ultracode",
-      }).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+      launchTrackedEngineRun(
+        session.id,
+        outgoing,
+        {
+          attachments: body.attachments, effort: "high", allowedTools: pluginTools, verifyCompletion: true, workKind: "ultracode",
+        },
+        {
+          kind: "engine",
+          prompt: outgoing,
+          effort: "high",
+          allowedTools: pluginTools,
+          verifyCompletion: true,
+          workKind: "ultracode",
+        },
+      );
       return c.json({ started: true, ultracode: true, mode: "solo" }, 202);
     }
 
@@ -3813,9 +3925,12 @@ app.post("/api/sessions/:sessionId/messages", async (c) => {
     return c.json({ started: true, ultracode: true }, 202);
   }
 
-  void engine.run(session.id, outgoing, { attachments: body.attachments, effort, allowedTools: pluginTools, mode: runMode }).catch((err) => {
-    broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
-  });
+  launchTrackedEngineRun(
+    session.id,
+    outgoing,
+    { attachments: body.attachments, effort, allowedTools: pluginTools, mode: runMode },
+    { kind: "engine", prompt: outgoing, effort, mode: runMode, allowedTools: pluginTools },
+  );
   return c.json({ started: true }, 202);
 });
 
@@ -3840,11 +3955,26 @@ app.post("/api/sessions/:sessionId/resume-work", async (c) => {
     work.files.length ? "Known changed files: " + work.files.join(", ").slice(0, 2500) : "",
   ].filter(Boolean).join("\n\n");
   publishWork(changeWork(storage, session.id, work.id, { resumed: (work.resumed ?? 0) + 1 }));
-  void engine.run(session.id, notes, {
-    workId: work.id, workKind: work.kind, hiddenPrompt: true,
-    verifyCompletion: work.kind !== "review" && work.kind !== "loop",
-    allowedTools: work.kind === "review" ? ["Read", "Glob", "Grep", "UpdatePlan"] : undefined,
-  }).catch((err) => broadcast({ type: "error", sessionId: session.id, message: String(err) }));
+  const allowedTools = work.kind === "review" ? ["Read", "Glob", "Grep", "UpdatePlan"] : undefined;
+  const verifyCompletion = work.kind !== "review" && work.kind !== "loop";
+  launchTrackedEngineRun(
+    session.id,
+    notes,
+    {
+      workId: work.id, workKind: work.kind, hiddenPrompt: true,
+      verifyCompletion,
+      allowedTools,
+    },
+    {
+      kind: "engine",
+      prompt: work.objective,
+      workId: work.id,
+      workKind: work.kind,
+      hiddenPrompt: true,
+      verifyCompletion,
+      allowedTools,
+    },
+  );
   return c.json({ started: true }, 202);
 });
 
@@ -3868,6 +3998,8 @@ app.post("/api/sessions/:sessionId/steer", async (c) => {
 app.post("/api/sessions/:sessionId/abort", (c) => {
   const session = sessionOr404(c);
   if (!session) return c.json({ error: "Session not found" }, 404);
+  resumedPendingHealth.delete(session.id);
+  clearInFlightRun(storage, session.id);
   const swarm = swarmRuntimes.get(session.id);
   if (swarm) swarm.cancel(session.id);
   candidateChecks.get(session.id)?.abort();
@@ -4713,10 +4845,27 @@ function startSwarm(session: Session, task: string, options: UltracodeRunOptions
   publishWork(work);
   swarmRuntimes.set(session.id, swarm);
   const startedAt = now();
+  if (options.name !== "review") {
+    saveInFlightRun(storage, {
+      sessionId: session.id,
+      kind: options.name === "bot-run" ? "bot-swarm" : "swarm",
+      prompt: task,
+      startedAt,
+      botId: typeof session.meta?.botId === "string" ? session.meta.botId : undefined,
+      swarmName: options.name,
+      script: options.script,
+      requireVerification: options.requireVerification,
+      reviewChecks: options.reviewChecks,
+      repairVerification: options.repairVerification,
+      worktreeBaseRef: baseRef,
+      timeoutMs: options.timeoutMs,
+    });
+  }
   broadcast({ type: "turn.start", sessionId: session.id, turn: 1 });
   void (async () => {
     try {
       const result = await swarm.run(session.id, task, options);
+      if (shuttingDown) return;
       emitAssistant(session.id, result.summary, { kind: localReview ? options.name : "ultracode", runId: result.run.id });
       storage.db.transaction(() => {
         storage.setKV(`swarm:${result.run.id}`, { ...result.run, summary: result.summary, verified: result.verified, task });
@@ -4752,6 +4901,7 @@ function startSwarm(session: Session, task: string, options: UltracodeRunOptions
       }));
       finishSwarm(session, startedAt, result);
     } catch (err) {
+      if (shuttingDown) return;
       const message = err instanceof Error ? err.message : String(err);
       emitAssistant(session.id, "Run failed: " + message);
       broadcast({ type: "error", sessionId: session.id, message });
@@ -5460,9 +5610,11 @@ automationTimer.unref?.();
 
 const stallTimer = setInterval(() => {
   const threshold = Number(process.env.CHORUX_STALL_MS ?? 5 * 60_000);
+  const current = Date.now();
   for (const session of storage.listSessions(200)) {
     if (!engine.isRunning(session.id) || stalledSessions.has(session.id)) continue;
-    const idleMs = Date.now() - (lastSessionActivity.get(session.id) ?? session.updatedAt);
+    if (sessionPhases.get(session.id) === "retrying" || (retryDeadlines.get(session.id) ?? 0) > current) continue;
+    const idleMs = current - (lastSessionActivity.get(session.id) ?? session.updatedAt);
     if (idleMs < threshold) continue;
     stalledSessions.add(session.id);
     broadcast({ type: "session.stalled", sessionId: session.id, idleMs });
@@ -5470,12 +5622,101 @@ const stallTimer = setInterval(() => {
 }, 15_000);
 stallTimer.unref?.();
 
+if (!ephemeralRunner && process.env.CHORUX_DISABLE_AUTO_RESUME !== "1") {
+  const recoveryDelayMs = Number(process.env.CHORUX_RECOVERY_DELAY_MS ?? 1_200);
+  const bootRecoveryTimer = setTimeout(() => {
+    if (shuttingDown) return;
+    try {
+      const summary = recoverInterruptedRuns({
+        storage,
+        isRunning: sessionRunning,
+        hasBot: (botId) => Boolean(botStore.getBot(botId)),
+        markResumedSession: (sessionId) => resumedPendingHealth.add(sessionId),
+        pauseGoal: (goal, reason) => {
+          const updated = storage.updateGoal(goal.id, { state: "paused", lastReason: reason });
+          if (updated) publishGoalEvent({ type: "goal.updated", goal: updated });
+        },
+        emitNote: (sessionId, text) => emitAssistant(sessionId, text),
+        resumeGoalRun: (session, goal) => {
+          void makeGoalController(session).pursue(goal.id).catch((err) => {
+            if (!shuttingDown) broadcast({ type: "error", sessionId: session.id, message: `Goal loop failed: ${err instanceof Error ? err.message : String(err)}` });
+          });
+        },
+        resumeLoopRun: (session, loop, initialDelayMs) => {
+          startLoop(
+            session.id,
+            { task: loop.task, intervalMs: loop.intervalMs, runs: loop.remaining },
+            { initialDelayMs, deadline: loop.deadline, remaining: loop.remaining },
+          );
+        },
+        resumeSwarmRun: (session, record, resumeTask) => {
+          startSwarm(session, resumeTask, {
+            name: record.swarmName,
+            script: record.script,
+            requireVerification: record.requireVerification,
+            reviewChecks: record.reviewChecks,
+            repairVerification: record.repairVerification,
+            timeoutMs: record.timeoutMs,
+          }, record.worktreeBaseRef);
+        },
+        resumeEngineRun: (session, record, resumePrompt) => {
+          launchTrackedEngineRun(
+            session.id,
+            resumePrompt,
+            {
+              effort: record.effort,
+              mode: record.mode,
+              workId: record.workId,
+              workKind: record.workKind,
+              hiddenPrompt: true,
+              verifyCompletion: record.verifyCompletion,
+              allowedTools: record.allowedTools,
+              maxTurns: record.maxTurns,
+              systemContext: record.systemContext,
+              ...(record.kind === "bot-agent" ? { provider: sessionProvider(session) } : {}),
+            },
+            {
+              kind: record.kind,
+              prompt: record.prompt,
+              startedAt: record.startedAt,
+              resumeCount: record.resumeCount,
+              effort: record.effort,
+              mode: record.mode,
+              workId: record.workId,
+              workKind: record.workKind,
+              verifyCompletion: record.verifyCompletion,
+              allowedTools: record.allowedTools,
+              maxTurns: record.maxTurns,
+              systemContext: record.systemContext,
+              hiddenPrompt: true,
+              botId: record.botId,
+              sourceUrl: record.sourceUrl,
+            },
+          );
+        },
+      });
+      if (summary.goals || summary.engineRuns || summary.swarms || summary.loops || summary.abandoned) {
+        console.log(`[chorux] recovery: goals=${summary.goals} runs=${summary.engineRuns} swarms=${summary.swarms} loops=${summary.loops} abandoned=${summary.abandoned}`);
+      }
+    } catch (err) {
+      console.error("[chorux] recovery failed:", err instanceof Error ? err.stack ?? err.message : err);
+    }
+  }, Number.isFinite(recoveryDelayMs) && recoveryDelayMs >= 0 ? recoveryDelayMs : 1_200);
+  bootRecoveryTimer.unref?.();
+}
+
 console.log(`\n  Chorux server → http://localhost:${PORT}`);
 console.log(`  provider: ${activeProviderInfo().providerLabel} · model: ${activeProviderInfo().model}${activeProviderInfo().mock ? "  (offline demo — configure a provider in Settings)" : ""}`);
 console.log(`  data: ${dataDir()} · workspace: ${defaultCwd()}\n`);
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    shuttingDown = true;
+    for (const loop of loops.values()) {
+      clearTimeout(loop.timer);
+      loop.running?.abort();
+    }
+    for (const [sid, swarm] of swarmRuntimes) swarm.cancel(sid);
     providerManager.chatGpt.dispose();
     integrations.close();
     botConnectors.close();

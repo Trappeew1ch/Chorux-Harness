@@ -3,8 +3,11 @@ import {
   AnthropicProvider,
   MockProvider,
   OpenAICompatProvider,
+  ProviderFailure,
   fetchWithRetry,
+  normalizeProviderFailure,
   rateLimitInfoFromHeaders,
+  sseEvents,
   type LlmRequest,
   type LlmStreamEvent,
   type ProviderRateLimitInfo,
@@ -151,5 +154,36 @@ describe("rate-limit metadata", () => {
       { attempt: 2, attempts: 3, waitMs: 0, status: 429 },
     ]);
     expect(quotas.map((info) => info.requests?.remaining)).toEqual([0, 5]);
+  });
+
+  test("preserves multi-minute Retry-After values and classifies network/idle timeouts", async () => {
+    const longQuota = rateLimitInfoFromHeaders(new Headers({ "retry-after": "300" }), 1_000);
+    expect(longQuota?.retryAfterMs).toBe(300_000);
+
+    expect(normalizeProviderFailure(new DOMException("The operation timed out", "TimeoutError")).code).toBe("timeout");
+    expect(normalizeProviderFailure(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" })).code).toBe("unavailable");
+    expect(normalizeProviderFailure(new Error("plain unhandled error")).code).toBe("unknown");
+
+    // Hung stream aborts cleanly on per-chunk idleTimeoutMs.
+    const hung = new Response(new ReadableStream({ start() { /* never enqueues */ } }));
+    const collectHung = async () => {
+      for await (const _ev of sseEvents(hung, { idleTimeoutMs: 25 })) { /* noop */ }
+    };
+    await expect(collectHung()).rejects.toMatchObject({ code: "timeout" } satisfies Partial<ProviderFailure>);
+
+    // Slow active stream that sends chunks faster than idleTimeoutMs finishes cleanly.
+    const enc = new TextEncoder();
+    const slowActive = new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(enc.encode('data: {"ok":1}\n\n'));
+        await new Promise((r) => setTimeout(r, 15));
+        controller.enqueue(enc.encode('data: {"ok":2}\n\n'));
+        await new Promise((r) => setTimeout(r, 15));
+        controller.close();
+      },
+    }));
+    const chunks: string[] = [];
+    for await (const ev of sseEvents(slowActive, { idleTimeoutMs: 60 })) chunks.push(ev.data);
+    expect(chunks).toEqual(['{"ok":1}', '{"ok":2}']);
   });
 });

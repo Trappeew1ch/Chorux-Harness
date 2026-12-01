@@ -1,13 +1,36 @@
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 use tauri::{Manager, RunEvent};
 
 mod local_runtime;
 
-struct ServerProcess(Mutex<Option<Child>>);
+struct ServerProcess {
+    child: Mutex<Option<Child>>,
+    exiting: Arc<AtomicBool>,
+}
+
+fn graceful_stop_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 #[tauri::command]
 async fn open_github_link(href: String) -> Result<(), String> {
@@ -146,16 +169,20 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let exiting = Arc::new(AtomicBool::new(false));
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![open_github_link, open_public_link, focus_main_window])
-        .manage(ServerProcess(Mutex::new(None)))
+        .manage(ServerProcess {
+            child: Mutex::new(None),
+            exiting: Arc::clone(&exiting),
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             match spawn_server(&handle) {
                 Ok(child) => {
-                    *app.state::<ServerProcess>().0.lock().unwrap() = child;
+                    *app.state::<ServerProcess>().child.lock().unwrap() = child;
                 }
                 Err(err) => eprintln!("{err}"),
             }
@@ -174,17 +201,66 @@ pub fn run() {
                 );
                 let _ = window.set_focus();
             }
+
+            let watch_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut consecutive_failures = 0u32;
+                loop {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let state = watch_handle.state::<ServerProcess>();
+                    if state.exiting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let died = {
+                        let Ok(mut guard) = state.child.lock() else { continue };
+                        match guard.as_mut() {
+                            Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+                            None => false,
+                        }
+                    };
+                    if !died {
+                        consecutive_failures = 0;
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(600));
+                    if state.exiting.load(Ordering::SeqCst) || server_up() {
+                        continue;
+                    }
+                    match spawn_server(&watch_handle) {
+                        Ok(Some(new_child)) => {
+                            if let Ok(mut guard) = state.child.lock() {
+                                *guard = Some(new_child);
+                            }
+                            consecutive_failures = 0;
+                            let wait_deadline = Instant::now() + Duration::from_secs(10);
+                            while !server_up() && Instant::now() < wait_deadline && !state.exiting.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(120));
+                            }
+                        }
+                        Ok(None) => {
+                            consecutive_failures = 0;
+                        }
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            eprintln!("[chorux] sidecar watchdog respawn failed ({consecutive_failures}): {err}");
+                            let backoff_ms = 2_000u64.saturating_mul(1 << consecutive_failures.min(4));
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                        }
+                    }
+                }
+            });
+
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building Chorux");
 
-    app.run(|handle, event| {
+    app.run(move |handle, event| {
         if let RunEvent::Exit = event {
-            if let Ok(mut guard) = handle.state::<ServerProcess>().0.lock() {
+            exiting.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = handle.state::<ServerProcess>().child.lock() {
                 if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    graceful_stop_child(&mut child);
                 }
             }
         }

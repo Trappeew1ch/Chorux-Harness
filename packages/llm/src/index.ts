@@ -4,7 +4,7 @@ import { geminiAccountScope } from "./model-profile";
 import type { ChatGptModel, ChatGptReasoning } from "./chatgpt-models";
 import { createHash, randomUUID } from "node:crypto";
 import { modelProfile, reasoningLevel, type ModelProfile, type WireOverride } from "./model-profile";
-import { httpFailure, MalformedToolArguments, normalizeProviderFailure, ProviderFailure, readHttpFailure, streamingFailure } from "./provider-error";
+import { httpFailure, isContextLengthFailure, isContextLengthMessage, MalformedToolArguments, normalizeProviderFailure, ProviderFailure, readHttpFailure, streamingFailure } from "./provider-error";
 
 /* ------------------------------------------------------------------ */
 /* Shared wire types                                                   */
@@ -41,6 +41,7 @@ export interface LlmRequest {
   maxTokens?: number;
   temperature?: number;
   signal?: AbortSignal;
+  idleTimeoutMs?: number;
   sessionId?: string;
   promptCacheKey?: string;
   /** surfaced so the harness can show a quiet "waiting for provider" line */
@@ -122,18 +123,73 @@ function* parseSseBlock(raw: string): Generator<{ event?: string; data: string }
   if (data.length) yield { event, data: data.join("\n") };
 }
 
-export async function* sseEvents(res: Response): AsyncGenerator<{ event?: string; data: string }> {
+export interface SseOptions {
+  idleTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+function defaultStreamIdleMs(): number {
+  const envIdle = Number(process.env.CHORUX_STREAM_IDLE_MS);
+  return Number.isFinite(envIdle) && envIdle >= 0 ? envIdle : 240_000;
+}
+
+async function readStreamChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return reader.read();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(signal?.reason instanceof Error ? signal.reason : abortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new ProviderFailure("timeout", `The model stream stalled for ${Math.round(idleTimeoutMs / 1000)}s without receiving data.`));
+    }, idleTimeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (chunk) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(chunk);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+export async function* sseEvents(res: Response, opts: SseOptions = {}): AsyncGenerator<{ event?: string; data: string }> {
   if (!res.body) return;
   const reader = res.body.getReader();
   const dec = new TextDecoder();
+  const idleTimeoutMs = opts.idleTimeoutMs ?? defaultStreamIdleMs();
   let buf = "";
   let exhausted = false;
   try {
     while (true) {
-      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      let chunk: { done: boolean; value?: Uint8Array };
       try {
-        chunk = await reader.read();
+        chunk = await readStreamChunk(reader, idleTimeoutMs, opts.signal);
       } catch (err) {
+        if (err instanceof ProviderFailure) throw err;
         if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) throw err;
         throw new ProviderFailure("partial_response", err instanceof Error ? err.message : "The model stream dropped.");
       }
@@ -151,8 +207,8 @@ export async function* sseEvents(res: Response): AsyncGenerator<{ event?: string
     exhausted = true;
     if (buf) yield* parseSseBlock(buf);
   } finally {
-    if (!exhausted) await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    if (!exhausted) await Promise.race([reader.cancel().catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
+    try { reader.releaseLock(); } catch { /* noop */ }
   }
 }
 
@@ -161,7 +217,53 @@ export async function* sseEvents(res: Response): AsyncGenerator<{ event?: string
 /* ------------------------------------------------------------------ */
 
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 529]);
-const RETRYABLE_ERROR = /(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|fetch failed|network|temporarily unavailable)/i;
+const RETRYABLE_ERROR =
+  /(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ECONNABORTED|ERR_STREAM_PREMATURE_CLOSE|UND_ERR_|socket hang up|fetch failed|network|premature close|connection reset|broken pipe|temporarily unavailable|unexpected eof)/i;
+
+export function isTransientProviderFailure(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  const failure = normalizeProviderFailure(error, signal);
+  return failure.code === "rate_limit"
+    || failure.code === "unavailable"
+    || failure.code === "timeout"
+    || failure.code === "partial_response";
+}
+
+export async function retryTransient<T>(
+  fn: (attempt: number) => Promise<T>,
+  opts: {
+    attempts?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    signal?: AbortSignal;
+    isRetryable?: (err: unknown) => boolean;
+    onRetry?: (info: ProviderRetryInfo) => void;
+  } = {},
+): Promise<T> {
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const envBase = Number(process.env.CHORUX_RETRY_BASE_MS);
+  const baseDelayMs = opts.baseDelayMs ?? (Number.isFinite(envBase) && envBase >= 0 ? Math.min(envBase, 5_000) : 1_500);
+  const maxDelayMs = opts.maxDelayMs ?? 120_000;
+  const retryable = opts.isRetryable ?? ((err: unknown) => isTransientProviderFailure(err, opts.signal));
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (opts.signal?.aborted) throw opts.signal.reason instanceof Error ? opts.signal.reason : abortError();
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      if (isAbortError(err, opts.signal)) throw err;
+      if (attempt === attempts - 1 || !retryable(err)) throw err;
+      const waitMs = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+      opts.onRetry?.({
+        attempt: attempt + 1,
+        attempts,
+        waitMs,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      await sleep(waitMs, [opts.signal]);
+    }
+  }
+  throw new Error("retryTransient: attempts exhausted");
+}
 
 export interface FetchRetryOptions {
   attempts?: number;
@@ -244,22 +346,22 @@ export function rateLimitInfoFromHeaders(headers: Headers, receivedAt = Date.now
   if (windows.tokens) info.tokens = windows.tokens;
   if (windows.inputTokens) info.inputTokens = windows.inputTokens;
   if (windows.outputTokens) info.outputTokens = windows.outputTokens;
-  const retryAfter = retryAfterValue(rawHeaders["retry-after"], receivedAt);
+  const retryAfter = retryAfterValue(rawHeaders["retry-after"], receivedAt, 15 * 60_000);
   if (retryAfter !== undefined) info.retryAfterMs = retryAfter;
   return info;
 }
 
-function retryAfterValue(raw: string | undefined, now = Date.now()): number | undefined {
+function retryAfterValue(raw: string | undefined, now = Date.now(), capMs = 15 * 60_000): number | undefined {
   if (!raw) return undefined;
   const seconds = Number(raw);
-  if (Number.isFinite(seconds)) return Math.min(20_000, Math.max(0, seconds * 1000));
+  if (Number.isFinite(seconds)) return Math.min(capMs, Math.max(0, seconds * 1000));
   const at = Date.parse(raw);
-  if (!Number.isNaN(at)) return Math.min(20_000, Math.max(0, at - now));
+  if (!Number.isNaN(at)) return Math.min(capMs, Math.max(0, at - now));
   return undefined;
 }
 
-function retryAfterMs(res: Response): number | undefined {
-  return retryAfterValue(res.headers.get("retry-after") ?? undefined);
+function retryAfterMs(res: Response, capMs = 120_000): number | undefined {
+  return retryAfterValue(res.headers.get("retry-after") ?? undefined, Date.now(), capMs);
 }
 
 /** Abortable sleep; clears its timer and every listener on resolve or abort. */
@@ -293,7 +395,8 @@ export async function fetchWithRetry(
 
   const signals = [init.signal, opts.signal].filter((s): s is AbortSignal => Boolean(s));
   const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-  const requestInit = !signal || signal === init.signal ? init : { ...init, signal };
+  const envHeadersTimeout = Number(process.env.CHORUX_HEADERS_TIMEOUT_MS);
+  const headersTimeoutMs = Number.isFinite(envHeadersTimeout) && envHeadersTimeout >= 0 ? envHeadersTimeout : 300_000;
 
   const backoff = (attempt: number) =>
     Math.min(maxDelayMs, baseDelayMs * 2 ** attempt) + Math.random() * 400;
@@ -301,19 +404,36 @@ export async function fetchWithRetry(
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (signal?.aborted) throw abortError();
     let res: Response;
+    const attemptAc = headersTimeoutMs > 0 ? new AbortController() : undefined;
+    let headersTimer: ReturnType<typeof setTimeout> | undefined;
+    const onOuterAbort = () => attemptAc?.abort(signal?.reason ?? abortError());
+    if (attemptAc) {
+      if (signal?.aborted) onOuterAbort();
+      else signal?.addEventListener("abort", onOuterAbort, { once: true });
+      headersTimer = setTimeout(() => {
+        attemptAc.abort(new DOMException(`Model endpoint headers timed out after ${Math.round(headersTimeoutMs / 1000)}s.`, "TimeoutError"));
+      }, headersTimeoutMs);
+    }
+    const requestInit = attemptAc ? { ...init, signal: attemptAc.signal }
+      : (!signal || signal === init.signal ? init : { ...init, signal });
     try {
       res = await fetch(input, requestInit);
     } catch (err) {
       if (isAbortError(err, signal)) throw err;
-      const failure = normalizeProviderFailure(err, signal);
+      const failure = normalizeProviderFailure(err, attemptAc?.signal ?? signal);
       if (failure.code === "connection_refused") throw failure;
-      if (!isRetryableError(err)) throw err;
-      if (attempt === attempts - 1) throw new ProviderFailure("unavailable", "Could not reach the model endpoint.");
+      if (failure.code !== "timeout" && !isRetryableError(err)) throw err;
+      if (attempt === attempts - 1) {
+        throw failure.code === "timeout" ? failure : new ProviderFailure("unavailable", "Could not reach the model endpoint.");
+      }
       console.warn(`[llm] transient request failure, retrying (${attempt + 1}/${attempts}): ${err instanceof Error ? err.message : String(err)}`);
       const waitMs = backoff(attempt);
-      opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, reason: err instanceof Error ? err.message : String(err) });
+      opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, reason: failure.message });
       await sleep(waitMs, signals);
       continue;
+    } finally {
+      if (headersTimer) clearTimeout(headersTimer);
+      signal?.removeEventListener("abort", onOuterAbort);
     }
 
     // Capture quota state from every response, including failed and exhausted attempts.
@@ -393,7 +513,7 @@ export class AnthropicProvider implements LlmProvider {
     let inputTokens = 0, outputTokens = 0, cachedTokens = 0, contextTokens = 0;
     let stopReason: string | undefined;
 
-    for await (const ev of sseEvents(res)) {
+    for await (const ev of sseEvents(res, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal })) {
       let payload: any;
       try { payload = JSON.parse(ev.data); } catch { continue; }
       switch (payload.type) {
@@ -692,7 +812,7 @@ export class OpenAICompatProvider implements LlmProvider {
     }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
     if (!res.ok) throw await readHttpFailure("Model endpoint", res);
     if (apiMode === "responses") {
-      yield* streamOpenAIResponses(res);
+      yield* streamOpenAIResponses(res, false, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal });
       return;
     }
 
@@ -701,7 +821,7 @@ export class OpenAICompatProvider implements LlmProvider {
     let finish: string | undefined;
     let doneMarker = false;
 
-    for await (const ev of sseEvents(res)) {
+    for await (const ev of sseEvents(res, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal })) {
       if (ev.data === "[DONE]") { doneMarker = true; break; }
       let p: any;
       try { p = JSON.parse(ev.data); } catch { continue; }
@@ -842,13 +962,13 @@ export class ChatGptPlanProvider implements LlmProvider {
     }
     if (!response.ok) throw await chatGptRequestError(response);
 
-    for await (const event of streamOpenAIResponses(response, true)) {
+    for await (const event of streamOpenAIResponses(response, true, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal })) {
       yield event.type === "thinking_signature" ? { ...event, signature: signaturePrefix + event.signature } : event;
     }
   }
 }
 
-async function* streamOpenAIResponses(res: Response, strictCompletion = false): AsyncGenerator<LlmStreamEvent> {
+async function* streamOpenAIResponses(res: Response, strictCompletion = false, sseOpts?: SseOptions): AsyncGenerator<LlmStreamEvent> {
   type CallBuffer = { id: string; itemId?: string; name: string; args: string };
   const calls = new Map<number | string, CallBuffer>();
   const seenText = new Map<string, string>();
@@ -939,7 +1059,7 @@ async function* streamOpenAIResponses(res: Response, strictCompletion = false): 
     return [];
   };
 
-  for await (const ev of sseEvents(res)) {
+  for await (const ev of sseEvents(res, sseOpts)) {
     if (ev.data === "[DONE]") {
       sawDoneMarker = true;
       break;

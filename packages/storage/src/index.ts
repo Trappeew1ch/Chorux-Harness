@@ -556,6 +556,11 @@ export class Storage {
     return r ? this.rowToGoal(r) : null;
   }
 
+  listGoalsByState(state: GoalContract["state"]): GoalContract[] {
+    const rows = this.db.query(`SELECT * FROM goals WHERE state=? ORDER BY updated_at ASC`).all(state) as Row[];
+    return rows.map((r) => this.rowToGoal(r));
+  }
+
   private rowToGoal(r: Row): GoalContract {
     return {
       id: String(r.id), sessionId: String(r.session_id), condition: String(r.condition),
@@ -715,6 +720,21 @@ export class Storage {
   getKV<T>(key: string, fallback: T): T {
     const r = this.db.query(`SELECT value FROM kv WHERE key=?`).get(key) as Row | null;
     return r ? parse(String(r.value), fallback) : fallback;
+  }
+
+  deleteKV(key: string): void {
+    this.db.query(`DELETE FROM kv WHERE key=?`).run(key);
+  }
+
+  listKVByPrefix<T>(prefix: string): Array<{ key: string; value: T; updatedAt: number }> {
+    const escaped = prefix.replace(/[\\%_]/g, "\\$&");
+    const rows = this.db.query(`SELECT key,value,updated_at FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY updated_at ASC`)
+      .all(`${escaped}%`) as Row[];
+    return rows.map((r) => ({
+      key: String(r.key),
+      value: parse(String(r.value), undefined as unknown as T),
+      updatedAt: Number(r.updated_at),
+    }));
   }
 
   /* --------------------------------- usage -------------------------------- */

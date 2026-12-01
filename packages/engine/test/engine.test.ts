@@ -1310,4 +1310,107 @@ describe("Engine completion status", () => {
     expect(result.reason).toBe("aborted");
     expect(storage.listMessages(sessionId).some((m) => m.role === "assistant")).toBe(false);
   });
+
+  test("retries TimeoutError and survives more than 5 rate-limit retries when backoff is enabled", async () => {
+    let calls = 0;
+    const provider: LlmProvider = {
+      id: "timeout-retry-test",
+      model: "mock-resilient",
+      supportsVision: false,
+      async *stream(): AsyncGenerator<LlmStreamEvent> {
+        calls++;
+        if (calls === 1) throw new DOMException("Request timed out", "TimeoutError");
+        if (calls <= 7) throw new ProviderFailure("rate_limit", "429 too many requests", 429);
+        yield { type: "text_delta", text: "Recovered after patient waits." };
+        yield { type: "usage", inputTokens: 10, outputTokens: 5 };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const retries: number[] = [];
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 1 });
+    engine.onEvent((ev) => {
+      if (ev.type === "provider.retry") retries.push(ev.attempt);
+    });
+    try {
+      const result = await engine.run(sessionId, "Wait patiently until provider recovers", { verifyCompletion: false });
+      expect(result.reason).toBe("done");
+      expect(calls).toBe(8);
+      expect(retries.length).toBe(7);
+      const reply = storage.listMessages(sessionId).findLast((m) => m.role === "assistant");
+      expect(reply?.parts.map((p) => (p as { text?: string }).text).join("")).toContain("Recovered after patient waits");
+    } finally { engine.dispose(); }
+  });
+
+  test("auto-compacts and retries when provider rejects prompt with HTTP 400 context_length_exceeded", async () => {
+    for (let i = 0; i < 6; i++) {
+      storage.appendMessage(msg("user", `Earlier turn ${i} ` + "x".repeat(800)));
+      storage.appendMessage(msg("assistant", `Earlier reply ${i} ` + "y".repeat(800)));
+    }
+    let mainCalls = 0;
+    let compactCalls = 0;
+    const promptSizes: number[] = [];
+    const provider: LlmProvider = {
+      id: "overflow-test",
+      model: "mock-overflow",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        if (req.sessionId?.endsWith(":compact")) {
+          compactCalls++;
+          yield { type: "text_delta", text: "## Summary\nPreserved key context cleanly." };
+          yield { type: "done", stopReason: "stop" };
+          return;
+        }
+        mainCalls++;
+        promptSizes.push(req.messages.length);
+        if (mainCalls === 1) {
+          throw new ProviderFailure("invalid_request", "OpenAI returned HTTP 400: maximum context length exceeded (context_length_exceeded)", 400);
+        }
+        yield { type: "text_delta", text: "Completed after emergency compaction." };
+        yield { type: "usage", inputTokens: 100, outputTokens: 20 };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      const res = await engine.run(sessionId, "Finish task despite full window", { verifyCompletion: false });
+      expect(res.reason).toBe("done");
+      expect(compactCalls).toBe(1);
+      expect(mainCalls).toBe(2);
+      expect(promptSizes[1]).toBeLessThan(promptSizes[0]);
+    } finally { engine.dispose(); }
+  });
+
+  test("activates focused allowedTools on turn 1 and adds no-tools guard when tools is empty", async () => {
+    const seenTools: string[][] = [];
+    const seenDynamic: string[] = [];
+    const provider: LlmProvider = {
+      id: "tools-test",
+      model: "mock-tools",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        seenTools.push(req.tools.map((t) => t.name));
+        seenDynamic.push(req.systemDynamic);
+        yield { type: "text_delta", text: "Done." };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      await engine.run(sessionId, "Use Browser immediately", {
+        allowedTools: ["WebSearch", "WebFetch", "Browser"],
+        verifyCompletion: false,
+      });
+      expect(seenTools[0]).toContain("Browser");
+      expect(seenTools[0]).toContain("WebSearch");
+      expect(seenTools[0]).toContain("WebFetch");
+
+      const noToolsSession = storage.createSession({ cwd: dir, title: "synthesis" }).id;
+      await engine.run(noToolsSession, "Synthesize findings cleanly", {
+        allowedTools: [],
+        verifyCompletion: false,
+      });
+      expect(seenTools[1]).toEqual([]);
+      expect(seenDynamic[1]).toContain("[NO TOOLS MODE]");
+    } finally { engine.dispose(); }
+  });
 });

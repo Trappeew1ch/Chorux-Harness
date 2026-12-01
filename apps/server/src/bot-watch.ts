@@ -1,3 +1,4 @@
+import { retryTransient } from "@chorux/llm";
 import { assertPublicHostname, parsePublicTarget } from "./public-bot-source";
 
 export const BOT_WATCH_INTERVALS = [5, 15, 60, 360, 1440] as const;
@@ -79,7 +80,10 @@ interface WatchDeps {
   commit: (watch: BotWatch, report?: string, change?: WatchChangeContext) => void;
   fetchSource: (url: string) => Promise<{ url: string; text: string }>;
   now?: () => number;
+  retryBaseMs?: number;
 }
+
+const TRANSIENT_FETCH_RE = /(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|fetch failed|socket hang up|timed out|timeout|network|\bHTTP\s+(?:408|425|429|5\d\d)\b)/i;
 
 function detectBlockedOrAuthGate(finalUrl: string, targetUrl: string, text: string): string | undefined {
   try {
@@ -109,8 +113,18 @@ export class BotWatchRunner {
       let update: Pick<BotWatch, "outcome" | "baseline" | "error">;
       let report: string | undefined;
       let change: WatchChangeContext | undefined;
+      const envBase = Number(process.env.CHORUX_RETRY_BASE_MS);
+      const retryBaseMs = this.deps.retryBaseMs ?? (Number.isFinite(envBase) && envBase >= 0 ? Math.min(envBase, 1_500) : 1_500);
       try {
-        const result = await this.deps.fetchSource(watch.url);
+        const result = await retryTransient(
+          () => this.deps.fetchSource(watch.url),
+          {
+            attempts: 3,
+            baseDelayMs: retryBaseMs,
+            maxDelayMs: 15_000,
+            isRetryable: (err) => TRANSIENT_FETCH_RE.test(err instanceof Error ? err.message : String(err)),
+          },
+        );
         const baseline = normalizedText(result.text);
         if (!baseline) throw new Error("The page returned no readable text.");
         const gateError = detectBlockedOrAuthGate(result.url, watch.url, baseline);
