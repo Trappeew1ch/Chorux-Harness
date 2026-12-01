@@ -79,7 +79,12 @@ function prepareShellSpawn(
 
 function killShellProcess(proc: ChildProcess | null, signal: NodeJS.Signals): void {
   if (!proc) return;
-  if (process.platform !== "win32" && proc.pid) {
+  if (process.platform === "win32") {
+    try { proc.stdin?.end(); } catch { /* ignore closed stdin */ }
+    if (proc.pid) {
+      try { spawnSync("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore" }); return; } catch { /* fall back to direct child kill */ }
+    }
+  } else if (proc.pid) {
     try {
       process.kill(-proc.pid, signal);
       return;

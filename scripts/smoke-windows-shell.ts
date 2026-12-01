@@ -16,6 +16,7 @@ try {
   const second = await shell.run("(test -d ../child || exit 1; exit 7)");
   assert.equal(second.exitCode, 7, second.stdout);
 } finally {
+  try { await shell.run("cd /"); } catch { /* ignore cleanup chdir error */ }
   shell.dispose();
-  await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 });
+  await rm(directory, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
 }
