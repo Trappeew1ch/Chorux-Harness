@@ -53,9 +53,10 @@ import { PerformanceMetrics } from "./performance";
 import { SessionEventFeed } from "./session-feed";
 import {
   BOTS_KV_KEY, allowedToolsForBot, botCapabilities, botConversationHistory, botRunPrompt, botSystemContext,
-  createBotProfile, listFromKv, mentionedTeammates, patchBotProfile, parseBotRunInput, resolveRunWorkspace, seedBots,
+  createBotProfile, effectiveBotTools, listFromKv, mentionedTeammates, patchBotProfile, parseBotRunInput, resolveRunWorkspace, seedBots,
   type BotProfile,
 } from "./bots";
+import { BotTeamService } from "./bot-team-service";
 import { fetchPublicBotSource } from "./public-bot-source";
 import { BotWatchRunner, configureBotWatch, publicBotWatch, type BotWatch, type WatchChangeContext } from "./bot-watch";
 import { createExternalChatRoutes } from "./external-chats";
@@ -106,6 +107,7 @@ const botStore = {
   getSession: (sessionId: string) => storage.getSession(sessionId),
 };
 seedBots(botStore);
+let botTeamService!: BotTeamService;
 
 function sessionProviderSettings(session: Session) {
   const pinned = typeof session.meta?.providerId === "string" ? session.meta.providerId : undefined;
@@ -270,6 +272,7 @@ const engine: QueryEngine = new QueryEngine({
     ? botConnectors.bridgeForBot(session.meta.botId) : undefined,
   browserProfilesForSession: (session) => typeof session.meta?.botId === "string"
     ? botConnectors.browserProfilesForBot(session.meta.botId) : undefined,
+  botRuntimeForSession: (session, signal) => botTeamService?.toolRuntimeForSession(session, signal),
   lspForWorkspace: (cwd) => getLspManager(cwd),
   ptyInput: {
     write: (taskId, data) => ptyManager.write(taskId, data),
@@ -2564,7 +2567,197 @@ function findBotByAutomationId(automationId: string): BotProfile | undefined {
   return botStore.listBots().find((bot) => listBotRoutineIds(bot.id).includes(automationId));
 }
 
+botTeamService = new BotTeamService({
+  storage,
+  engine,
+  botStore,
+  botConnectors,
+  memoryDir: join(dataDir(), "bot-memory"),
+  defaultCwd,
+  sessionProvider,
+  botConversation,
+  syncBotSession,
+  sessionRunning,
+  listProvidersPublic: () => providerManager.get().providers.map((p) => ({
+    id: p.id,
+    label: p.label,
+    enabled: p.enabled,
+    model: p.model,
+    models: p.models,
+  })),
+  broadcast,
+  markFinished: (sessionId, status) => markFinished(sessionId, status ?? "done"),
+});
+botTeamService.ensureStarterGroup();
+
+const withGroupState = (g: ReturnType<BotTeamService["listGroups"]>[number]) => ({
+  ...g,
+  workingBotIds: botTeamService.groupWorkingBots(g.id),
+});
+
 app.get("/api/bots", (c) => c.json({ bots: botStore.listBots() }));
+
+app.post("/api/bots/ensure-chief", (c) => {
+  try {
+    const bot = botTeamService.ensureChief();
+    return c.json({ bot });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/bots/connectors/telegram/bridge", localIntegrationRequest, (c) => {
+  return c.json({ bridge: botTeamService.getTelegramConfig() });
+});
+
+app.post("/api/bots/connectors/telegram/bridge", localIntegrationRequest, async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    enabled?: boolean;
+    targetKind?: "bot" | "group";
+    targetId?: string;
+    chatId?: string;
+  };
+  const bridge = await botTeamService.configureTelegramBridge({
+    ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+    ...(body.targetKind === "bot" || body.targetKind === "group" ? { targetKind: body.targetKind } : {}),
+    ...(typeof body.targetId === "string" ? { targetId: body.targetId.trim() } : {}),
+    ...(typeof body.chatId === "string" ? { chatId: body.chatId.trim() || undefined } : {}),
+  });
+  return c.json({ bridge });
+});
+
+app.get("/api/bots/groups", (c) => {
+  return c.json({ groups: botTeamService.listGroups().map(withGroupState) });
+});
+
+app.post("/api/bots/groups", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    name?: string;
+    members?: string[];
+    adminId?: string;
+    notice?: string;
+    mode?: "admin" | "everyone";
+    cwd?: string;
+  };
+  if (!Array.isArray(body.members)) return c.json({ error: "Provide members array." }, 400);
+  const res = botTeamService.createGroup({
+    name: body.name,
+    members: body.members.filter((m): m is string => typeof m === "string"),
+    adminId: body.adminId,
+    notice: body.notice,
+    mode: body.mode,
+    cwd: body.cwd,
+  });
+  if ("error" in res) return c.json({ error: res.error }, 400);
+  return c.json({ group: withGroupState(res) }, 201);
+});
+
+app.patch("/api/bots/groups/:groupId", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const res = botTeamService.patchGroup(c.req.param("groupId"), {
+    ...(typeof body.name === "string" ? { name: body.name } : {}),
+    ...(body.notice === null || typeof body.notice === "string" ? { notice: body.notice as string | null } : {}),
+    ...(body.mode === "admin" || body.mode === "everyone" ? { mode: body.mode } : {}),
+    ...(Array.isArray(body.members) ? { members: body.members.filter((m): m is string => typeof m === "string") } : {}),
+    ...(Array.isArray(body.addMembers) ? { addMembers: body.addMembers.filter((m): m is string => typeof m === "string") } : {}),
+    ...(Array.isArray(body.removeMembers) ? { removeMembers: body.removeMembers.filter((m): m is string => typeof m === "string") } : {}),
+    ...(body.adminId === null || typeof body.adminId === "string" ? { adminId: body.adminId as string | null } : {}),
+    ...(body.cwd === null || typeof body.cwd === "string" ? { cwd: body.cwd as string | null } : {}),
+  });
+  if ("error" in res) return c.json({ error: res.error }, res.error === "Group not found." ? 404 : 400);
+  return c.json({ group: withGroupState(res) });
+});
+
+app.delete("/api/bots/groups/:groupId", (c) => {
+  if (!botTeamService.deleteGroup(c.req.param("groupId"))) return c.json({ error: "Group not found." }, 404);
+  return c.json({ ok: true });
+});
+
+app.post("/api/bots/groups/:groupId/session", (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  const sess = botTeamService.groupSession(group);
+  return c.json({ sessionId: sess.id, group: withGroupState(botTeamService.getGroup(group.id) ?? group) });
+});
+
+app.post("/api/bots/groups/:groupId/run", async (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  if (botTeamService.groupWorkingBots(group.id).length > 0) {
+    return c.json({ error: "This group already has bots replying. Stop or wait for completion." }, 409);
+  }
+  const input = parseBotRunInput(await c.req.json().catch(() => null));
+  if ("error" in input) return c.json({ error: input.error }, 400);
+  const text = input.message ?? input.question ?? input.url ?? "";
+  if (!text.trim() && !input.attachments?.length) return c.json({ error: "Provide a message." }, 400);
+  const sess = botTeamService.groupSession(group);
+  void botTeamService.runGroupTurn(group.id, text, { attachments: input.attachments }).catch((err) => {
+    console.error("[chorux] group run error:", err instanceof Error ? err.message : err);
+  });
+  return c.json({ started: true, sessionId: sess.id }, 202);
+});
+
+app.post("/api/bots/groups/:groupId/stop", (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  const stopped = botTeamService.stopGroupRun(group.id);
+  return c.json({ stopped });
+});
+
+app.get("/api/bots/groups/:groupId/todos", (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  return c.json({ todos: group.todos });
+});
+
+app.post("/api/bots/groups/:groupId/todos", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    action?: "list" | "add" | "check" | "remove" | "clear";
+    text?: string;
+    id?: string;
+    done?: boolean;
+  };
+  const action = body.action ?? "list";
+  const res = botTeamService.updateGroupTodos(c.req.param("groupId"), {
+    action,
+    text: body.text,
+    id: body.id,
+    done: body.done,
+  });
+  if ("error" in res) return c.json({ error: res.error }, res.error === "Group not found." ? 404 : 400);
+  return c.json({ todos: res.group.todos, group: withGroupState(res.group) });
+});
+
+app.get("/api/bots/groups/:groupId/memory", (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  const groupSnap = botTeamService.memory.readScope({ kind: "group", groupId: group.id });
+  const teamSnap = botTeamService.memory.readScope({ kind: "team" });
+  return c.json({ ...groupSnap, team: teamSnap });
+});
+
+app.post("/api/bots/groups/:groupId/memory", async (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { text?: string; topic?: string; scope?: "group" | "team"; pinned?: boolean };
+  if (typeof body.text !== "string" || !body.text.trim()) return c.json({ error: "Provide memory text." }, 400);
+  const targetScope = body.scope === "team" ? { kind: "team" as const } : { kind: "group" as const, groupId: group.id };
+  const res = botTeamService.memory.remember(targetScope, body.text, { topic: body.topic, by: "User", source: "user", pinned: body.pinned });
+  if (!res.ok) return c.json({ error: res.error }, 400);
+  return c.json(res, 201);
+});
+
+app.delete("/api/bots/groups/:groupId/memory", async (c) => {
+  const group = botTeamService.getGroup(c.req.param("groupId"));
+  if (!group) return c.json({ error: "Group not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { query?: string; topic?: string; scope?: "group" | "team" };
+  const q = typeof body.query === "string" ? body.query.trim() : (c.req.query("query") ?? "").trim();
+  if (!q) return c.json({ error: "Provide query or id to forget." }, 400);
+  const targetScope = body.scope === "team" ? { kind: "team" as const } : { kind: "group" as const, groupId: group.id };
+  const res = botTeamService.memory.forget(targetScope, q, { topic: body.topic });
+  if (!res.ok) return c.json({ error: res.error }, 404);
+  return c.json(res);
+});
 
 app.post("/api/bots", async (c) => {
   const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
@@ -2585,9 +2778,49 @@ app.delete("/api/bots/:botId", (c) => {
   const botId = c.req.param("botId");
   const routines = botRoutineAutomations(botId);
   if (!botStore.deleteBot(botId)) return c.json({ error: "Bot not found." }, 404);
+  botTeamService.onBotDeleted(botId);
   for (const routine of routines) storage.deleteAutomation(routine.id);
   storage.setKV(botRoutinesKey(botId), []);
   return c.json({ ok: true });
+});
+
+app.get("/api/bots/:botId/memory", (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const botSnap = botTeamService.memory.readScope({ kind: "bot", botId: bot.id });
+  const teamSnap = bot.isolated ? { scope: { kind: "team" as const }, main: "", entries: [], topics: [] } : botTeamService.memory.readScope({ kind: "team" });
+  return c.json({ ...botSnap, team: teamSnap });
+});
+
+app.post("/api/bots/:botId/memory", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { text?: string; topic?: string; scope?: "bot" | "team"; pinned?: boolean };
+  if (typeof body.text !== "string" || !body.text.trim()) return c.json({ error: "Provide memory text." }, 400);
+  const targetScope = body.scope === "team" ? { kind: "team" as const } : { kind: "bot" as const, botId: bot.id };
+  const res = botTeamService.memory.remember(targetScope, body.text, { topic: body.topic, by: "User", source: "user", isolated: bot.isolated, pinned: body.pinned });
+  if (!res.ok) return c.json({ error: res.error }, 400);
+  return c.json(res, 201);
+});
+
+app.delete("/api/bots/:botId/memory", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { query?: string; topic?: string; scope?: "bot" | "team" };
+  const q = typeof body.query === "string" ? body.query.trim() : (c.req.query("query") ?? "").trim();
+  if (!q) return c.json({ error: "Provide query or id to forget." }, 400);
+  const targetScope = body.scope === "team" ? { kind: "team" as const } : { kind: "bot" as const, botId: bot.id };
+  const res = botTeamService.memory.forget(targetScope, q, { topic: body.topic, isolated: bot.isolated });
+  if (!res.ok) return c.json({ error: res.error }, 404);
+  return c.json(res);
+});
+
+app.get("/api/bots/:botId/works", (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const works = botTeamService.coord.listWorks({ botId: bot.id, limit: 30 });
+  const notes = botTeamService.coord.peekUnreadNotes(bot.id);
+  return c.json({ works, notes });
 });
 
 app.post("/api/bots/:botId/session", (c) => {
@@ -2693,7 +2926,11 @@ app.post("/api/connectors/:id/connect", localIntegrationRequest, async (c) => {
     mode?: string; token?: string; botId?: string; access?: "read" | "act";
   };
   try {
-    const connector = await botConnectors.connect(c.req.param("id"), body, botStore.listBots());
+    const id = c.req.param("id");
+    const connector = await botConnectors.connect(id, body, botStore.listBots());
+    if (id === "telegram") {
+      await botTeamService.restartTelegramBridge().catch(() => undefined);
+    }
     return c.json({ connector });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Could not connect account." }, 400);
@@ -2723,7 +2960,11 @@ app.post("/api/connectors/:id/test", localIntegrationRequest, async (c) => {
 
 app.post("/api/connectors/:id/disconnect", localIntegrationRequest, async (c) => {
   try {
-    const connector = await botConnectors.disconnect(c.req.param("id"));
+    const id = c.req.param("id");
+    const connector = await botConnectors.disconnect(id);
+    if (id === "telegram") {
+      await botTeamService.restartTelegramBridge().catch(() => undefined);
+    }
     return c.json({ connector });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Could not disconnect." }, 400);
@@ -2843,10 +3084,10 @@ async function runWatchProactiveAnalysis(bot: BotProfile, session: Session, chan
   try {
     await engine.run(session.id, prompt, {
       hiddenPrompt: true,
-      systemContext: botSystemContext(bot, botStore.listBots()),
+      systemContext: botTeamService.systemContextForBot(bot, change.details),
       provider: sessionProvider(fresh),
       effort: fresh.effort === "standard" || fresh.effort === "high" || fresh.effort === "xhigh" ? fresh.effort : "standard",
-      allowedTools: [...new Set([...allowedToolsForBot(bot), "Wait"])],
+      allowedTools: effectiveBotTools(bot, botConnectors.grantedForBot(bot.id)),
       maxTurns: 12,
     });
     markFinished(session.id, "watch_update");
@@ -2964,27 +3205,23 @@ app.post("/api/bots/:botId/runs", async (c) => {
   const requestText = message ?? [`Run on ${url}`, ...(question ? [`Question: ${question}`] : [])].join("\n");
   const mentions = mentionedTeammates(requestText, allBots, latest.id);
   const hasAttachments = Boolean(attachments?.length);
-  const wantsAgentLoop = mentions.length === 0 && (
-    hasAttachments
+  const wantsAgentLoop = hasAttachments
     || input.mode === "agent"
-    || (input.mode !== "research" && !source && (
-      Boolean(latest.isChief)
+    || (input.mode !== "research" && (
+      mentions.length > 0
+      || !source
+      || Boolean(latest.isChief)
       || caps.includes("files")
       || caps.includes("terminal")
       || caps.includes("delegate")
       || botConns.length > 0
-    ))
-  );
+    ));
 
   if (wantsAgentLoop) {
     const resolvedEffort = latest.effort && latest.effort !== "ultracode" ? latest.effort
       : session.effort && session.effort !== "ultracode" ? session.effort : "high";
-    const systemContext = botSystemContext(latest, allBots, botConns);
-    const allowedTools = [...new Set([
-      ...allowedToolsForBot(latest, botConns),
-      "Wait",
-      ...(hasAttachments ? ["Read"] : []),
-    ])];
+    const systemContext = botTeamService.systemContextForBot(latest, requestText);
+    const allowedTools = effectiveBotTools(latest, botConns, { includeRead: hasAttachments });
     launchTrackedEngineRun(
       session.id,
       requestText,
@@ -5389,9 +5626,9 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         effort,
         ...(session ? { provider: sessionProvider(session) } : {}),
         ...(ownerBot ? {
-          systemContext: botSystemContext(ownerBot, botStore.listBots(), ownerConns)
+          systemContext: botTeamService.systemContextForBot(ownerBot, a.prompt)
             + "\nYou are executing a scheduled proactive routine. Lead with concrete findings or a ready draft, never take destructive side effects unasked, and suggest 1-2 concrete next steps.",
-          allowedTools: [...new Set([...allowedToolsForBot(ownerBot, ownerConns), "Wait"])],
+          allowedTools: effectiveBotTools(ownerBot, ownerConns),
         } : {}),
         finalizeOnBudget: true,
         suppressSuggestions: !ownerBot,
@@ -5630,6 +5867,11 @@ app.get("*", (c) => {
 /* ------------------------------- boot -------------------------------- */
 
 ensureDirs();
+if (!ephemeralRunner) {
+  void botTeamService.restartTelegramBridge().catch((err) => {
+    console.error("[chorux] telegram bridge startup failed:", err instanceof Error ? err.message : err);
+  });
+}
 if (!visibleSessions().some((session) => session.meta.kind !== "bot" && typeof session.meta.botId !== "string")) {
   storage.createSession({ cwd: defaultCwd(), title: "New session", meta: { mode: ephemeralRunner ? "build" : "chat" } });
 }
@@ -5766,6 +6008,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     providerManager.chatGpt.dispose();
     integrations.close();
     botConnectors.close();
+    void botTeamService.close();
     closeBrowsers();
     ptyManager.disposeAll();
     for (const lsp of lspManagers.values()) lsp.dispose();

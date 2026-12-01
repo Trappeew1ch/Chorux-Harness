@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { connectorBrandStyle, ConnectorBrandIcon } from "./BrandIcons";
-import type { BotConnectorAccess, BotConnectorPublic } from "./types";
+import type { BotConnectorAccess, BotConnectorPublic, BotGroup, BotProfile, TelegramBridgeConfig } from "./types";
 import { classNames } from "./util";
 
 interface Props {
@@ -21,6 +21,10 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string>();
   const [testResults, setTestResults] = useState<Record<string, string>>({});
+  const [tgBridge, setTgBridge] = useState<TelegramBridgeConfig | null>(null);
+  const [tgBots, setTgBots] = useState<BotProfile[]>([]);
+  const [tgGroups, setTgGroups] = useState<BotGroup[]>([]);
+  const [tgSaving, setTgSaving] = useState(false);
 
   const [tokenModeFor, setTokenModeFor] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState<Record<string, string>>({});
@@ -31,10 +35,18 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.connectors(signal);
+      const [res, bridge, allBots, allGroups] = await Promise.all([
+        api.connectors(signal),
+        api.telegramBridge(signal).catch(() => null),
+        api.bots().catch(() => []),
+        api.botGroups(signal).catch(() => []),
+      ]);
       if (!signal?.aborted) {
         setConnectors(res.connectors);
         setBrowserAvailable(res.browserAvailable);
+        setTgBridge(bridge);
+        setTgBots(allBots);
+        setTgGroups(allGroups);
         setError(undefined);
       }
     } catch (err) {
@@ -45,6 +57,19 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
       if (!signal?.aborted) setLoading(false);
     }
   }, []);
+
+  async function saveTelegramBridge(patch: Partial<TelegramBridgeConfig>) {
+    setTgSaving(true);
+    try {
+      const updated = await api.configureTelegramBridge(patch);
+      setTgBridge(updated);
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update Telegram bridge.");
+    } finally {
+      setTgSaving(false);
+    }
+  }
 
   useEffect(() => {
     setLoading(true);
@@ -269,6 +294,60 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
                         >
                           {busy ? "Checking…" : "Detect my chat"}
                         </button>
+                      </div>
+                    )}
+
+                    {c.id === "telegram" && (
+                      <div className="bot-conn-step bot-tg-bridge-box">
+                        <label className="bot-conn-enable">
+                          <input
+                            type="checkbox"
+                            disabled={tgSaving}
+                            checked={Boolean(tgBridge?.enabled)}
+                            onChange={(e) => void saveTelegramBridge({
+                              enabled: e.target.checked,
+                              targetKind: tgBridge?.targetKind ?? "bot",
+                              targetId: tgBridge?.targetId || botId || tgBots[0]?.id || "",
+                            })}
+                          />
+                          <span>Two-way Telegram bridge (DM a bot or group directly from Telegram)</span>
+                        </label>
+                        {tgBridge?.enabled && (
+                          <div className="bot-tg-bridge-row">
+                            <select
+                              aria-label="Telegram target"
+                              disabled={tgSaving}
+                              value={`${tgBridge.targetKind}:${tgBridge.targetId}`}
+                              onChange={(e) => {
+                                const [kind, ...rest] = e.target.value.split(":");
+                                const targetId = rest.join(":");
+                                if (!targetId) return;
+                                void saveTelegramBridge({
+                                  enabled: true,
+                                  targetKind: kind === "group" ? "group" : "bot",
+                                  targetId,
+                                });
+                              }}
+                            >
+                              {tgBots.filter((b) => !b.isolated).map((b) => (
+                                <option key={b.id} value={`bot:${b.id}`}>
+                                  Bot: {b.name}{b.isChief ? " (Chief)" : ""}
+                                </option>
+                              ))}
+                              {tgGroups.map((g) => (
+                                <option key={g.id} value={`group:${g.id}`}>
+                                  Group: {g.name} ({g.members.length})
+                                </option>
+                              ))}
+                            </select>
+                            <small>
+                              {tgBridge.chatId
+                                ? `Chat ${tgBridge.chatId} linked`
+                                : "Send any message to your bot in Telegram to start"}
+                            </small>
+                            {tgBridge.lastError && <p className="bot-error">{tgBridge.lastError}</p>}
+                          </div>
+                        )}
                       </div>
                     )}
 

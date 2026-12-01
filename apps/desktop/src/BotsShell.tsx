@@ -3,13 +3,14 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
-  CalendarClock, Check, CheckCircle2, ChevronDown, CircleAlert, Clock3, Compass, Copy, Crown,
+  Brain, CalendarClock, Check, CheckCircle2, ChevronDown, CircleAlert, Clock3, Compass, Copy, Crown,
   FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Image, Link2, Loader2, LoaderCircle,
   Lock, Monitor, PanelLeft, Paperclip, PauseCircle, Plug, Plus, Radar, RotateCcw, Search,
   Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, X,
 } from "lucide-react";
 import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
+import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
 import { ConnectorsPanel } from "./ConnectorsPanel";
@@ -17,15 +18,15 @@ import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
 import type {
-  Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotProfile,
-  BotWatch, BotWeeklySummary, ChatMessage, Config, Effort, LiveRunUsage, ModelConnection, NewBotProfile, Part,
+  Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotGroup, BotProfile,
+  BotWatch, BotWeeklySummary, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage, ModelConnection, NewBotProfile, Part,
   RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 export type BotRunMode = "auto" | "research" | "agent";
-type InspectorTab = "activity" | "routines" | "accounts" | "profile";
+type InspectorTab = "activity" | "memory" | "routines" | "accounts" | "profile";
 
 export interface BotPatchPayload {
   name?: string;
@@ -74,7 +75,7 @@ function formatRosterTime(ts?: number): string {
   return d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-function formatThreadTime(ts: number): string {
+export function formatThreadTime(ts: number): string {
   const d = new Date(ts);
   const sameDay = d.toDateString() === new Date().toDateString();
   const clock = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -93,12 +94,17 @@ function formatRoutineSchedule(r: Automation): string {
 
 interface RosterProps {
   bots: BotProfile[] | null;
+  groups?: BotGroup[];
   activeId?: string;
+  activeGroupId?: string;
   sessions: Session[];
   loadError?: string;
   defaultModel?: string;
   onSelect: (id: string) => void;
   onCreate: () => void;
+  onSelectGroup?: (id: string) => void;
+  onCreateGroup?: () => void;
+  onEnsureChief?: () => Promise<void> | void;
   onRetry: () => void;
   compact?: boolean;
 }
@@ -272,7 +278,7 @@ function defaultCapsForRole(role?: string): BotCapability[] {
   return [...templateForRole(role).capabilities];
 }
 
-function portraitColor(appearance: BotAppearance): CSSProperties {
+export function portraitColor(appearance: BotAppearance): CSSProperties {
   return { "--bot-portrait": `hsl(${appearance.hue.toFixed(1)} 74% 66%)` } as CSSProperties;
 }
 
@@ -284,7 +290,7 @@ function openExternalLink(url: string) {
   window.open(url, "_blank", "noopener");
 }
 
-function messageText(message: ChatMessage): string {
+export function messageText(message: ChatMessage): string {
   return message.parts
     .map((part) => (part.type === "text" ? part.text : ""))
     .filter(Boolean)
@@ -498,8 +504,8 @@ function workerIcon(state: SwarmWorker["state"]) {
   return <CircleAlert size={12} />;
 }
 
-function formatMentionParts(text: string): React.ReactNode {
-  const chunks = text.split(/(@[A-Za-z0-9_.-]+)/g);
+export function formatMentionParts(text: string): React.ReactNode {
+  const chunks = text.split(/(@(?:all|everyone|[\p{L}\p{N}_.-]+))/gu);
   if (chunks.length === 1) return text;
   return chunks.map((chunk, idx) =>
     chunk.startsWith("@") && chunk.length > 1
@@ -508,7 +514,7 @@ function formatMentionParts(text: string): React.ReactNode {
   );
 }
 
-function BotFace({ appearance, working = false, size = 36 }: { appearance: BotAppearance; working?: boolean; size?: number }) {
+export function BotFace({ appearance, working = false, size = 36 }: { appearance: BotAppearance; working?: boolean; size?: number }) {
   const gradient = useId();
   const shine = useId();
   const { hue, shape, gaze } = appearance;
@@ -717,8 +723,23 @@ function BotModelPicker({
   );
 }
 
-export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCreate, onRetry, compact = false }: RosterProps) {
+export function BotsRoster({
+  bots,
+  groups = [],
+  activeId,
+  activeGroupId,
+  sessions,
+  loadError,
+  onSelect,
+  onCreate,
+  onSelectGroup,
+  onCreateGroup,
+  onEnsureChief,
+  onRetry,
+  compact = false,
+}: RosterProps) {
   const [search, setSearch] = useState("");
+  const [addingChief, setAddingChief] = useState(false);
   const statusByBot = new Map<string, Session["status"]>();
   const sessionByBot = new Map<string, Session>();
   for (const session of sessions) {
@@ -727,14 +748,20 @@ export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCr
       sessionByBot.set(session.meta.botId, session);
     }
   }
+  const hasChief = Boolean(bots?.some((b) => b.isChief));
   const filteredBots = useMemo(() => {
     if (!bots) return null;
     const q = search.trim().toLowerCase();
-    if (!q) return bots;
-    return bots.filter((b) =>
-      b.name.toLowerCase().includes(q) || templateForRole(b.role).label.toLowerCase().includes(q),
-    );
+    const list = q
+      ? bots.filter((b) => b.name.toLowerCase().includes(q) || templateForRole(b.role).label.toLowerCase().includes(q))
+      : [...bots];
+    return list.sort((a, b) => Number(Boolean(b.isChief)) - Number(Boolean(a.isChief)));
   }, [bots, search]);
+  const filteredGroups = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return groups;
+    return groups.filter((g) => g.name.toLowerCase().includes(q));
+  }, [groups, search]);
 
   return (
     <div className={classNames("bot-roster", compact && "compact")}>
@@ -745,9 +772,26 @@ export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCr
               <span>Bots</span>
               {bots && <em className="bot-roster-count">{bots.length}</em>}
             </div>
-            <button className="bot-new-btn" onClick={onCreate} aria-label="New bot" title="Create bot">
-              <Plus size={14} />
-            </button>
+            <div className="bot-roster-head-actions">
+              {bots && !hasChief && onEnsureChief && (
+                <button
+                  type="button"
+                  className="bot-chief-cta"
+                  disabled={addingChief}
+                  onClick={() => {
+                    setAddingChief(true);
+                    void Promise.resolve(onEnsureChief()).finally(() => setAddingChief(false));
+                  }}
+                  title="Add Chief Coordinator bot (delegates across your team)"
+                >
+                  <Crown size={11} />
+                  <span>{addingChief ? "Adding…" : "+ Chief"}</span>
+                </button>
+              )}
+              <button className="bot-new-btn" onClick={onCreate} aria-label="New bot" title="Create bot">
+                <Plus size={14} />
+              </button>
+            </div>
           </div>
           {bots && (
             <label className="bot-roster-search">
@@ -756,8 +800,8 @@ export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCr
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search bots"
-                aria-label="Search bots"
+                placeholder="Search bots & groups"
+                aria-label="Search bots and groups"
               />
             </label>
           )}
@@ -770,56 +814,109 @@ export function BotsRoster({ bots, activeId, sessions, loadError, onSelect, onCr
         </div>
       ) : filteredBots === null ? (
         <div className="bot-roster-empty" role="status">Loading bots…</div>
-      ) : filteredBots.length === 0 ? (
-        <div className="bot-roster-empty">No matching bots.</div>
       ) : (
         <div className="bot-roster-list" role="list">
-          {filteredBots.map((bot) => {
-            const appearance = botAppearance(bot);
-            const session = sessionByBot.get(bot.id);
-            const status = statusByBot.get(bot.id);
-            const unread = Boolean(session?.unread);
-            const active = bot.id === activeId;
-            const roleMeta = templateForRole(bot.role);
-            const stamp = formatRosterTime(session?.updatedAt);
-            const subtitle = status === "working"
-              ? "Working now…"
-              : status === "attention"
-                ? "Needs your approval"
-                : unread
-                  ? "New update ready"
-                  : roleMeta.tagline;
-            return (
-              <button
-                key={bot.id}
-                role="listitem"
-                aria-label={`Open ${bot.name}`}
-                aria-current={active ? "true" : undefined}
-                className={classNames("bot-card", active && "active")}
-                style={portraitColor(appearance)}
-                onClick={() => onSelect(bot.id)}
-              >
-                <span className="bot-card-orb-wrap">
-                  <BotFace appearance={appearance} working={status === "working"} size={compact ? 26 : 36} />
-                  {status === "working" && <span className="bot-card-dot working" aria-hidden="true" />}
-                </span>
-                <span className="bot-card-body">
-                  <span className="bot-card-top">
-                    <strong>{bot.name}</strong>
-                    {bot.isChief && <Crown size={11} className="bot-badge-icon chief" aria-label="Chief" />}
-                    {bot.isolated && <Lock size={11} className="bot-badge-icon private" aria-label="Private" />}
-                    {!compact && stamp && <time className="bot-card-time">{stamp}</time>}
-                  </span>
-                  {!compact && (
-                    <span className="bot-card-meta">
-                      <span className="bot-card-snippet">{subtitle}</span>
-                      {unread && <span className="bot-unread-pill" aria-label="Unread update" />}
+          {filteredBots.length === 0 && filteredGroups.length === 0 ? (
+            <div className="bot-roster-empty">No matching bots or groups.</div>
+          ) : (
+            <>
+              {filteredBots.map((bot) => {
+                const appearance = botAppearance(bot);
+                const session = sessionByBot.get(bot.id);
+                const status = statusByBot.get(bot.id);
+                const unread = Boolean(session?.unread);
+                const active = !activeGroupId && bot.id === activeId;
+                const roleMeta = templateForRole(bot.role);
+                const stamp = formatRosterTime(session?.updatedAt);
+                const subtitle = status === "working"
+                  ? "Working now…"
+                  : status === "attention"
+                    ? "Needs your approval"
+                    : unread
+                      ? "New update ready"
+                      : roleMeta.tagline;
+                return (
+                  <button
+                    key={bot.id}
+                    role="listitem"
+                    aria-label={`Open ${bot.name}`}
+                    aria-current={active ? "true" : undefined}
+                    className={classNames("bot-card", active && "active")}
+                    style={portraitColor(appearance)}
+                    onClick={() => onSelect(bot.id)}
+                  >
+                    <span className="bot-card-orb-wrap">
+                      <BotFace appearance={appearance} working={status === "working"} size={compact ? 26 : 36} />
+                      {status === "working" && <span className="bot-card-dot working" aria-hidden="true" />}
                     </span>
-                  )}
-                </span>
-              </button>
-            );
-          })}
+                    <span className="bot-card-body">
+                      <span className="bot-card-top">
+                        <strong>{bot.name}</strong>
+                        {bot.isChief && <Crown size={11} className="bot-badge-icon chief" aria-label="Chief" />}
+                        {bot.isolated && <Lock size={11} className="bot-badge-icon private" aria-label="Private" />}
+                        {!compact && stamp && <time className="bot-card-time">{stamp}</time>}
+                      </span>
+                      {!compact && (
+                        <span className="bot-card-meta">
+                          <span className="bot-card-snippet">{subtitle}</span>
+                          {unread && <span className="bot-unread-pill" aria-label="Unread update" />}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {!compact && onSelectGroup && (
+                <div className="bot-roster-groups-section">
+                  <div className="bot-roster-subhead">
+                    <span>Groups {groups.length > 0 ? `· ${groups.length}` : ""}</span>
+                    {onCreateGroup && (
+                      <button
+                        type="button"
+                        className="bot-text-action"
+                        onClick={onCreateGroup}
+                        title="Create group chat"
+                      >
+                        <Plus size={11} /> New group
+                      </button>
+                    )}
+                  </div>
+                  {filteredGroups.map((group) => {
+                    const active = group.id === activeGroupId;
+                    const busy = Boolean(group.workingBotIds?.length);
+                    return (
+                      <button
+                        key={group.id}
+                        type="button"
+                        role="listitem"
+                        className={classNames("bot-card bot-group-card", active && "active")}
+                        onClick={() => onSelectGroup(group.id)}
+                      >
+                        <span className="bot-card-orb-wrap">
+                          <span className="bot-group-orb" aria-hidden="true">
+                            <Users size={15} />
+                          </span>
+                          {busy && <span className="bot-card-dot working" aria-hidden="true" />}
+                        </span>
+                        <span className="bot-card-body">
+                          <span className="bot-card-top">
+                            <strong>{group.name}</strong>
+                            <span className="bot-group-count-pill">{group.members.length}</span>
+                          </span>
+                          <span className="bot-card-meta">
+                            <span className="bot-card-snippet">
+                              {busy ? "Bots replying…" : `${group.mode === "admin" ? "Admin triage" : "Everyone"} · ${group.todos.filter((t) => !t.done).length} open todos`}
+                            </span>
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
           {compact && (
             <button className="bot-card add-compact" onClick={onCreate} aria-label="New bot">
               <Plus size={14} /><span>New bot</span>
@@ -1179,6 +1276,9 @@ function BotConversation({
   const [routines, setRoutines] = useState<Automation[]>([]);
   const [connectors, setConnectors] = useState<BotConnectorPublic[]>([]);
   const [summary, setSummary] = useState<BotWeeklySummary | null>(null);
+  const [works, setWorks] = useState<BotWorkItem[]>([]);
+  const [workNotes, setWorkNotes] = useState<Array<{ id: string; fromName: string; text: string; createdAt: number }>>([]);
+  const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedSkillMsgId, setSavedSkillMsgId] = useState<string | null>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -1270,16 +1370,19 @@ function BotConversation({
 
   const loadMonitorMeta = useCallback(async () => {
     try {
-      const [nextWatch, nextRoutines, nextConns, nextSummary] = await Promise.all([
+      const [nextWatch, nextRoutines, nextConns, nextSummary, nextWorks] = await Promise.all([
         api.botWatch(bot.id).catch(() => null),
         api.botRoutines(bot.id).catch(() => []),
         api.connectors().then((r) => r.connectors).catch(() => []),
         api.botSummary(bot.id).catch(() => null),
+        api.botWorks(bot.id).catch(() => ({ works: [], notes: [] })),
       ]);
       setWatch(nextWatch);
       setRoutines(nextRoutines);
       setConnectors(nextConns);
       setSummary(nextSummary);
+      setWorks(nextWorks.works);
+      setWorkNotes(nextWorks.notes);
     } catch { /* ignore */ }
   }, [bot.id]);
 
@@ -1386,6 +1489,8 @@ function BotConversation({
         } else if (parsed.type === "turn.end") {
           setLiveUsage(null);
           setLiveProgress(null);
+          setMemoryRefresh((n) => n + 1);
+          void loadMonitorMeta();
         } else if (parsed.type === "browser.state") {
           setLiveBrowser({
             open: Boolean(parsed.open),
@@ -1756,6 +1861,16 @@ function BotConversation({
             >
               <Monitor size={14} />
               {workers.length > 0 && <em className="bot-seg-count">{workers.length}</em>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "memory"}
+              className={classNames("bot-seg-btn", inspector === "memory" && "active")}
+              onClick={() => toggleInspector("memory")}
+            >
+              <Brain size={13} />
+              <span>Memory</span>
             </button>
             <button
               type="button"
@@ -2445,6 +2560,7 @@ function BotConversation({
             <div className="bot-inspector-head">
               <strong>
                 {inspector === "activity" && `${bot.name}'s workspace`}
+                {inspector === "memory" && "Structured Memory"}
                 {inspector === "routines" && "Routines & Skills"}
                 {inspector === "accounts" && "Accounts & Vault"}
                 {inspector === "profile" && "Bot Identity & Access"}
@@ -2625,7 +2741,50 @@ function BotConversation({
                     ))}
                   </ul>
                 )}
+
+                {(works.length > 0 || workNotes.length > 0) && (
+                  <div className="bot-works-section">
+                    <div className="bot-section-head">
+                      <span>Delegations (#W)</span>
+                      <em>{works.length}</em>
+                    </div>
+                    {workNotes.length > 0 && (
+                      <div className="bot-work-notes">
+                        {workNotes.map((n) => (
+                          <div key={n.id} className="bot-work-note">
+                            <strong>Note from @{n.fromName}:</strong> <span>{n.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <ul className="bot-works-list">
+                      {works.slice(0, 8).map((w) => {
+                        const callerName = w.callerBotId ? bots.find((b) => b.id === w.callerBotId)?.name : undefined;
+                        return (
+                          <li key={w.workId} className={classNames("bot-work-row", `status-${w.status}`)}>
+                            <div className="bot-work-row-top">
+                              <span className="bot-work-ref">#{w.workRef}</span>
+                              <span className={classNames("bot-work-status", w.status)}>{w.status}</span>
+                              {callerName && <span className="bot-work-caller">from @{callerName}</span>}
+                            </div>
+                            <p className="bot-work-goal">{w.goal}</p>
+                            {w.question && <p className="bot-work-question">Ask: {w.question}</p>}
+                            {w.resultSummary && <p className="bot-work-summary">{w.resultSummary}</p>}
+                            {w.error && <p className="bot-work-question">Error: {w.error}</p>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
               </div>
+            )}
+
+            {inspector === "memory" && (
+              <BotMemoryPanel
+                target={{ kind: "bot", botId: bot.id, botName: bot.name, isolated: bot.isolated }}
+                refreshToken={memoryRefresh}
+              />
             )}
 
             {inspector === "routines" && (

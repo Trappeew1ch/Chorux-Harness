@@ -295,6 +295,13 @@ export class BotConnectorsManager {
     return this.allRecords().find((rec) => rec.id === id);
   }
 
+  /** Return the decrypted Telegram Bot API token when Telegram is connected. */
+  async telegramBotToken(): Promise<string | undefined> {
+    const rec = this.getRecord("telegram");
+    if (!rec || rec.status !== "connected") return undefined;
+    return (await this.secrets.get(this.secretKey("telegram"))) ?? undefined;
+  }
+
   private saveRecord(rec: StoredConnectorRecord): void {
     const map = this.readStore();
     map[rec.id] = { ...rec, updatedAt: Date.now() };

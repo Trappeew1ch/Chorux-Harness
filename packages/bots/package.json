@@ -1,0 +1,11 @@
+{
+  "name": "@chorux/bots",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@chorux/core": "workspace:*",
+    "@chorux/storage": "workspace:*",
+    "zod": "^4.1.13"
+  }
+}

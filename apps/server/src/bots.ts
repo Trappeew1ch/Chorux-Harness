@@ -5,19 +5,18 @@ import {
   BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now,
   type Attachment, type BotAppearance, type BotConnectorAccess, type BotConnectorPublic, type Effort,
 } from "@chorux/core";
+import { mentionSpans, nameProblem } from "@chorux/bots";
+import { CHIEF_ONLY_BOT_TOOL_NAMES, DS_BOT_TOOL_NAMES } from "@chorux/tools";
 
 /* ------------------------------------------------------------------ */
-/* Bots: long-lived profiles that run inside ordinary Chorux sessions   */
+/* Bots: long-lived DS-Bot-powered team members in Chorux sessions     */
 /* ------------------------------------------------------------------ */
 
 /**
- * Design reference: DS Bot (https://github.com/Fei-Craft/DS-Bot), Apache-2.0,
- * reviewed at commit 4a31316bb5c45aa7408c7157d09fd5ad26f7ee50 (2026-11-28).
- * No code was copied from that project. The one idea reused — a bot is a
- * long-lived profile with a pinned continuous conversation — is expressed
- * through Chorux's own session model: a BotProfile stores the bot identity and
- * a `sessionId` pointing at a regular Chorux session that holds the history,
- * statuses and the final result. Recorded in NOTICE.md.
+ * Powered by ported/adapted core systems from Fei-Craft/DS-Bot (Apache-2.0):
+ * Chief/Main-bot orchestration, SQLite Call & Return coordination (`bot_works`),
+ * 3-way Group Chats, Markdown Agent Memory Repo, archive search, and 2-way Telegram.
+ * See THIRD_PARTY_NOTICES.md.
  */
 
 export const BOTS_KV_KEY = "chorux:bots:v1";
@@ -53,9 +52,32 @@ export interface BotStore {
   getSession(sessionId: string): { id: string; meta: Record<string, unknown> } | null;
 }
 
-/** Seeds the shipped profiles on first use. Research is always present. */
+/** Seeds shipped profiles on first use. Fresh installs get Chief (Main Bot) + Research. */
 export function seedBots(store: BotStore): BotProfile[] {
   const existing = store.listBots();
+  if (existing.length === 0) {
+    const chief: BotProfile = {
+      id: id("bot"),
+      name: "Chief",
+      role: "chief",
+      isChief: true,
+      capabilities: ["web", "browser", "files", "terminal", "delegate"],
+      notes: "Chief of Staff orchestrating the team: creates specialist bots, sets up group chats, delegates tracked #W tasks, and merges verified results.",
+      createdAt: now(),
+      updatedAt: now(),
+    };
+    const research: BotProfile = {
+      id: id("bot"),
+      name: "Research",
+      role: "research",
+      notes: "Read-only investigation across files and the web. Reports findings with primary sources before proposing changes.",
+      createdAt: now(),
+      updatedAt: now(),
+    };
+    store.saveBot(chief);
+    store.saveBot(research);
+    return store.listBots();
+  }
   if (existing.some((bot) => bot.role === "research")) return existing;
   const seeded: BotProfile = {
     id: id("bot"), name: "Research", role: "research",
@@ -91,6 +113,32 @@ export function allowedToolsForBot(
   if (caps.has("delegate")) tools.push("Task");
   if (connectors.length > 0) tools.push("Connector");
   return [...new Set(tools)];
+}
+
+/**
+ * Full runtime toolset for live DS-Bot sessions: base capability tools plus
+ * zero-token Wait and DS-Bot team/coordination/memory/group/archive tools.
+ */
+export function effectiveBotTools(
+  bot: Pick<BotProfile, "role" | "capabilities" | "isChief" | "isolated">,
+  connectors: GrantedBotConnector[] = [],
+  opts: { includeRead?: boolean } = {},
+): string[] {
+  const base = allowedToolsForBot(bot, connectors);
+  const chiefOnly = new Set<string>(CHIEF_ONLY_BOT_TOOL_NAMES);
+  const teamTools = DS_BOT_TOOL_NAMES.filter((toolName) => {
+    if (chiefOnly.has(toolName) && !bot.isChief) return false;
+    if (bot.isolated && (toolName === "DelegateWork" || toolName === "CreateGroup" || toolName === "PostToGroup")) {
+      return false;
+    }
+    return true;
+  });
+  return [...new Set([
+    ...base,
+    "Wait",
+    ...teamTools,
+    ...(opts.includeRead ? ["Read"] : []),
+  ])];
 }
 
 function readCapabilities(value: unknown): BotCapability[] | undefined | { error: string } {
@@ -157,6 +205,8 @@ export function cleanBotInput(input: {
 }): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
   if (!name) return { error: "Name is required." };
+  const nameErr = nameProblem(name);
+  if (nameErr) return { error: nameErr };
   const role = typeof input.role === "string" && input.role.trim() ? input.role.trim().slice(0, 40) : "custom";
   const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
   const providerId = typeof input.providerId === "string" && input.providerId.trim() ? input.providerId.trim().slice(0, 120) : undefined;
@@ -226,6 +276,8 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
   if (input.name !== undefined || input.role !== undefined) {
     const name = input.name !== undefined ? (typeof input.name === "string" ? input.name.trim().slice(0, 60) : "") : bot.name;
     if (!name) return { error: "Name is required." };
+    const nameErr = nameProblem(name);
+    if (nameErr) return { error: nameErr };
     const role = input.role !== undefined
       ? (typeof input.role === "string" && input.role.trim() ? input.role.trim().slice(0, 40) : "")
       : bot.role;
@@ -268,10 +320,21 @@ export function botSystemContext(
   bot: BotProfile,
   teammates: BotProfile[] = [],
   connectors: GrantedBotConnector[] = [],
+  opts: {
+    memorySection?: string;
+    inboxNotes?: Array<{ fromName: string; kind: string; workRef?: string; text: string }>;
+    groupContext?: {
+      name: string;
+      notice?: string;
+      mode: string;
+      members: string[];
+      todosSummary?: string;
+    };
+  } = {},
 ): string {
   const caps = botCapabilities(bot);
   const boundaryNote = bot.isolated
-    ? "Private isolated bot (separate @team scope; still verify account grants before sharing sensitive outputs)."
+    ? "Private isolated bot (separate memory & @team scope; still verify account grants before sharing sensitive outputs)."
     : "Shared workspace computer: files, local tools, and browser sessions can be shared across non-isolated crew bots.";
   const approvalNote = bot.approvalPolicy === "readonly"
     ? "Strict read-only policy: never mutate files, send external messages, or post online; prepare recommendations only."
@@ -280,14 +343,27 @@ export function botSystemContext(
       : "Auto Review policy: read and inspect autonomously, cite primary evidence, and confirm irreversible external side effects.";
   const lines = [
     "## Bot identity (trusted)",
-    `You are operating as the bot "${bot.name}" (role: ${bot.role}${bot.isChief ? ", Chief of Staff" : ""}${bot.isolated ? ", Private isolated mode" : ""}).`,
-    "Keep the persona consistent across the conversation; the operator addresses you by name.",
+    `You are "${bot.name}" (role: ${bot.role}${bot.isChief ? ", Chief of Staff / Main Bot" : ""}${bot.isolated ? ", Private isolated mode" : ""}), running inside Chorux Bots (DS-Bot orchestration).`,
+    "Keep your persona consistent across conversations; write in the user's language.",
     `Enabled capabilities: ${caps.join(", ")}.`,
     `Environment & boundary: ${boundaryNote}`,
     `Approval & safety policy: ${approvalNote}`,
-    "24/7 zero-token waiting: whenever you need to wait on a timer, deploy, URL/file update, or local check condition, call the Wait tool — never burn LLM tokens polling in a tight loop or sleeping in Bash.",
-    "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps (Offer-First), and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
+    "## DS-Bot collaboration, memory & 24/7 rules",
+    "- Team roster changes dynamically — call ListBots instead of guessing who exists or what is open.",
+    "- Bot-to-Bot delegation: use DelegateWork(to, goal, deliver_to) when another specialist bot needs to execute a concrete task or answer a question; never delegate thanks/acknowledgements (use NoteBot for silent zero-wake FYI notes, CancelWork to cancel silently). AskBack yields with a question; AnswerWork unblocks.",
+    "- Persistent memory: call BotRemember to store durable user preferences, facts, or decisions in MEMORY.md or a [[topic]] file (never store secrets/keys), BotRecall to search topics by keyword, and BotForget to clean outdated entries.",
+    "- Long 24/7 history & Wait: use ReadOwnChat / ReadGroupChat to inspect earlier turns or full tool outputs after compaction. Whenever waiting on a timer, deploy, URL, file, or shell condition, ALWAYS use Wait — never burn tokens polling.",
+    "- If operating in a Group Chat and nothing needs saying from your role, reply with exactly `[PASS]` to stay silent cleanly.",
+    "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps, and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
   ];
+  if (bot.isChief) {
+    lines.push(
+      "## Main Bot (Chief of Staff) powers",
+      "- You orchestrate the team: when the user asks for a new specialist or team workflow, check ListBots first, inspect real configured models with ListBotModels, and use CreateBot / UpdateBot / StopBot.",
+      "- You manage multi-bot Group Chats with CreateGroup, UpdateGroup, DeleteGroup, PostToGroup, and shared GroupTodo.",
+      "- Assign models or thinking levels only from ListBotModels (or when explicitly named by the operator).",
+    );
+  }
   if (connectors.length > 0) {
     lines.push("## Connected personal accounts (authorized for this bot)");
     for (const { connector, access } of connectors) {
@@ -299,14 +375,29 @@ export function botSystemContext(
     }
     lines.push("Respect each account's Read-only vs Read & Act boundary. Never ask the operator to paste passwords in chat.");
   }
-  if (bot.notes) lines.push(`Persona notes & memory: ${bot.notes.slice(0, 4_000)}`);
+  if (bot.notes) lines.push(`Persona notes & instructions: ${bot.notes.slice(0, 4_000)}`);
+  if (opts.memorySection?.trim()) lines.push(opts.memorySection.trim());
+  if (opts.inboxNotes?.length) {
+    lines.push(
+      "## Unread team notes & inbox updates (delivered without waking you earlier)",
+      ...opts.inboxNotes.map((n) => `- [${n.kind}${n.workRef ? ` #${n.workRef}` : ""} from ${n.fromName}] ${n.text}`),
+    );
+  }
+  if (opts.groupContext) {
+    lines.push(
+      `## Active Group Chat: "${opts.groupContext.name}"`,
+      `Reply mode: ${opts.groupContext.mode} · Members: ${opts.groupContext.members.join(", ")}`,
+      ...(opts.groupContext.notice ? [`Shared instructions: ${opts.groupContext.notice}`] : []),
+      ...(opts.groupContext.todosSummary ? [`Shared group todos:\n${opts.groupContext.todosSummary}`] : []),
+    );
+  }
   const publicPeers = !bot.isolated
     ? teammates.filter((peer) => peer.id !== bot.id && !peer.isolated)
     : [];
   if (publicPeers.length) {
     lines.push(
-      "Team roster (shared non-private teammates; operator can @mention them to collaborate): "
-      + publicPeers.map((peer) => `@${peer.name} (${peer.role})`).join(", "),
+      "Team roster (shared non-private teammates; DelegateWork / @Name to collaborate): "
+      + publicPeers.map((peer) => `@${peer.name} (${peer.role}${peer.isChief ? ", Chief" : ""})`).join(", "),
     );
   }
   return lines.join("\n");
@@ -316,21 +407,14 @@ export function botSystemContext(
 export function mentionedTeammates(message: string, bots: BotProfile[], currentBotId: string): BotProfile[] {
   const peers = bots.filter((bot) => bot.id !== currentBotId && !bot.isolated);
   const found: BotProfile[] = [];
-  const lower = message.toLowerCase();
-  for (const peer of peers) {
-    const token = `@${peer.name.toLowerCase()}`;
-    let at = lower.indexOf(token);
-    while (at !== -1) {
-      const before = at === 0 ? " " : lower[at - 1];
-      const after = lower[at + token.length] ?? " ";
-      if (/[\s(["',.:;!?]/.test(before) && /[\s)\]"',.:;!?]/.test(after)) {
-        found.push(peer);
-        break;
-      }
-      at = lower.indexOf(token, at + token.length);
+  const seen = new Set<string>();
+  for (const span of mentionSpans(message, peers)) {
+    if (span.bot && !seen.has(span.bot.id)) {
+      seen.add(span.bot.id);
+      found.push(span.bot as BotProfile);
     }
   }
-  return found.slice(0, 4);
+  return found.slice(0, 8);
 }
 
 /**

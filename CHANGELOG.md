@@ -2,6 +2,13 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.5
+
+### DS-Bot Team Orchestration, Multi-Bot Group Chats, Structured Memory & Two-Way Telegram Bridge
+- Integrated the core Apache-2.0 multi-bot architecture from [Fei-Craft/DS-Bot](https://github.com/Fei-Craft/DS-Bot) (`@chorux/bots` + `THIRD_PARTY_NOTICES.md`) natively into Chorux: added the **Chief** coordinator role (`CreateBot`, `UpdateBot`, `StopBot`, `ListBots`, `ListBotModels`, plus 1-click `+ Chief` button for existing setups), SQLite Call & Return delegation ledger (`#W` work refs with `DelegateWork`, `AskBack`, `AnswerWork`, `CancelWork`, `NoteBot`, directed wait-cycle prevention, and `request_id` idempotency).
+- Added real **Group Chats** (`Team Room` starter + `+ New group`, `Admin triages` vs `Everyone replies` routing, `@Name` / `@all` / `@все` autocomplete & highlight, `[PASS]` silent skipping, pinned notice, shared workspace folder, shared interactive Todos via `GroupTodo` and Inspector, and real-time multi-speaker thread UI).
+- Added disk-backed **Structured Markdown Memory** (`BotRemember`, `BotForget`, `BotRecall`, per-bot `MEMORY.md` + `[[topics]]`, group memory, shared `team` memory, BM25 recall, API-key/secret write guard, 14-day re-add guard, and a live Memory inspector tab), full session & tool archive lookup (`ReadOwnChat`, `ReadGroupChat`), and a two-way **Telegram Long-Poll Bridge** (`Bots → Accounts → Telegram`) to message any Bot or Group from Telegram with HTML formatting and chunking.
+
 ## 0.2.4
 
 ### True 24/7 Agents, Zero-Token Idle Waiting & Live Token/Cost Telemetry

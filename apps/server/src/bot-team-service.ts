@@ -1,0 +1,1244 @@
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, resolve } from "node:path";
+import {
+  BotCoordinationDb,
+  BotMemoryRepo,
+  TelegramLongPollBridge,
+  mentionSpans,
+  querySessionArchive,
+  resolveUserInvite,
+  type RoomReplyMode,
+} from "@chorux/bots";
+import {
+  EFFORTS,
+  id,
+  now,
+  type Attachment,
+  type ChoruxEvent,
+  type ChatMessage,
+  type Effort,
+  type Session,
+  type ToolResult,
+} from "@chorux/core";
+import type { QueryEngine } from "@chorux/engine";
+import type { LlmProvider } from "@chorux/llm";
+import type { Storage } from "@chorux/storage";
+import { CHIEF_ONLY_BOT_TOOL_NAMES, DS_BOT_TOOL_NAMES, type BotToolRuntime } from "@chorux/tools";
+import type { BotConnectorsManager } from "./connectors";
+import {
+  botCapabilities,
+  botSystemContext,
+  createBotProfile,
+  effectiveBotTools,
+  patchBotProfile,
+  type BotCapability,
+  type BotProfile,
+  type BotStore,
+} from "./bots";
+
+export const BOT_GROUPS_KV_KEY = "chorux:bot-groups:v1";
+export const BOT_GROUPS_SEEDED_KEY = "chorux:bot-groups:seeded:v1";
+export const TELEGRAM_BRIDGE_KV_KEY = "chorux:bot-telegram-bridge:v1";
+
+export interface BotGroupTodo {
+  id: string;
+  text: string;
+  done: boolean;
+  createdAt: number;
+}
+
+export interface BotGroup {
+  id: string;
+  name: string;
+  notice?: string;
+  mode: RoomReplyMode;
+  members: string[];
+  adminId?: string;
+  cwd?: string;
+  sessionId?: string;
+  todos: BotGroupTodo[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TelegramBridgeConfig {
+  enabled: boolean;
+  targetKind: "bot" | "group";
+  targetId: string;
+  chatId?: string;
+  offset?: number;
+  lastError?: string;
+}
+
+export interface BotTeamServiceDeps {
+  storage: Storage;
+  engine: QueryEngine;
+  botStore: BotStore;
+  botConnectors: BotConnectorsManager;
+  memoryDir: string;
+  defaultCwd: () => string;
+  sessionProvider: (session: Session) => LlmProvider;
+  botConversation: (bot: BotProfile, cwd: string) => Session;
+  syncBotSession: (bot: BotProfile) => void;
+  sessionRunning: (sessionId: string) => boolean;
+  listProvidersPublic: () => Array<{ id: string; label: string; enabled: boolean; model: string; models: string[] }>;
+  broadcast: (event: ChoruxEvent) => void;
+  markFinished: (sessionId: string, status?: string) => void;
+}
+
+function resolveOptionalDir(raw?: string): { cwd?: string } | { error: string } {
+  if (raw === undefined) return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return { cwd: "" };
+  const expanded = resolve(trimmed.replace(/^~(?=\/|$)/, homedir()));
+  if (!isAbsolute(expanded) || !existsSync(expanded)) return { error: `Directory does not exist: ${trimmed}` };
+  try {
+    if (!statSync(expanded).isDirectory()) return { error: `Path is not a directory: ${trimmed}` };
+  } catch {
+    return { error: `Directory unavailable: ${trimmed}` };
+  }
+  return { cwd: expanded };
+}
+
+function extractAssistantReplyText(messages: ChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== "assistant" || m.meta?.hidden) continue;
+    const text = m.parts
+      .filter((p) => p.type === "text")
+      .map((p) => (p as { text: string }).text)
+      .join("\n\n")
+      .trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+export class BotTeamService {
+  readonly coord: BotCoordinationDb;
+  readonly memory: BotMemoryRepo;
+  private readonly activeGroupRuns = new Map<string, { abort: AbortController; workingBotIds: Set<string> }>();
+  private readonly activeWorkIdsBySession = new Map<string, string>();
+  private telegramBridge?: TelegramLongPollBridge;
+
+  constructor(private readonly deps: BotTeamServiceDeps) {
+    this.coord = new BotCoordinationDb(deps.storage.db);
+    this.memory = new BotMemoryRepo(deps.memoryDir);
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Starter team & group storage                                      */
+  /* ---------------------------------------------------------------- */
+
+  listGroups(): BotGroup[] {
+    const raw = this.deps.storage.getKV<unknown>(BOT_GROUPS_KV_KEY, []);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((g): g is BotGroup => Boolean(g && typeof g.id === "string" && typeof g.name === "string"));
+  }
+
+  getGroup(groupIdOrName: string): BotGroup | undefined {
+    const key = groupIdOrName.trim();
+    const groups = this.listGroups();
+    return groups.find((g) => g.id === key)
+      ?? groups.find((g) => g.name.toLowerCase() === key.toLowerCase());
+  }
+
+  private saveGroups(groups: BotGroup[]): void {
+    this.deps.storage.setKV(BOT_GROUPS_KV_KEY, groups);
+  }
+
+  ensureStarterGroup(): void {
+    if (this.deps.storage.getKV<boolean>(BOT_GROUPS_SEEDED_KEY, false)) return;
+    if (this.listGroups().length > 0) {
+      this.deps.storage.setKV(BOT_GROUPS_SEEDED_KEY, true);
+      return;
+    }
+    const bots = this.deps.botStore.listBots().filter((b) => !b.isolated);
+    if (bots.length < 2) return;
+    const chief = bots.find((b) => b.isChief) ?? bots[0];
+    this.createGroup({
+      name: "Team Room",
+      members: bots.map((b) => b.id),
+      adminId: chief.id,
+      mode: "admin",
+      notice: "Shared workspace group chat. Chief triages open questions, or mention @Name / @all to invite specific bots.",
+    });
+    this.deps.storage.setKV(BOT_GROUPS_SEEDED_KEY, true);
+  }
+
+  /** Create or promote a Chief Bot (DS-Bot team manager) on operator request without disturbing existing bots. */
+  ensureChief(): BotProfile {
+    const existing = this.deps.botStore.listBots();
+    const existingChief = existing.find((b) => b.isChief);
+    if (existingChief) return existingChief;
+
+    const byName = existing.find((b) => b.name.toLowerCase() === "chief");
+    if (byName) {
+      const promoted = patchBotProfile(this.deps.botStore, byName.id, {
+        isChief: true,
+        capabilities: [...new Set([...(byName.capabilities ?? []), "web", "files", "delegate"])],
+      });
+      if (!("error" in promoted)) {
+        this.deps.syncBotSession(promoted);
+        return promoted;
+      }
+    }
+
+    const created = createBotProfile(this.deps.botStore, {
+      name: "Chief",
+      role: "team-lead",
+      isChief: true,
+      effort: "high",
+      capabilities: ["web", "files", "delegate"],
+      notes: [
+        "Team Coordinator. Coordinates multi-step goals across specialist bots using DelegateWork, NoteBot, and PostToGroup.",
+        "Creates specialist bots or topic groups when recurring responsibilities emerge, and curates durable facts into team/bot memory.",
+      ].join("\n"),
+    });
+    if ("error" in created) {
+      throw new Error(created.error);
+    }
+    const teamRoom = this.getGroup("Team Room");
+    if (teamRoom && !teamRoom.members.includes(created.id)) {
+      this.patchGroup(teamRoom.id, { addMembers: [created.id], adminId: created.id });
+    }
+    return created;
+  }
+
+  groupSession(group: BotGroup): Session {
+    const existing = group.sessionId ? this.deps.storage.getSession(group.sessionId) : null;
+    if (existing && !existing.meta?.archived) return existing;
+    const workspace = group.cwd && existsSync(group.cwd) ? group.cwd : this.deps.defaultCwd();
+    const session = this.deps.storage.createSession({
+      cwd: workspace,
+      title: `group: ${group.name}`,
+      meta: { kind: "bot-group", groupId: group.id, groupName: group.name, permissions: "auto" },
+    });
+    const next = this.listGroups().map((g) => (g.id === group.id ? { ...g, sessionId: session.id, updatedAt: now() } : g));
+    this.saveGroups(next);
+    this.deps.broadcast({ type: "session.updated", session });
+    return session;
+  }
+
+  createGroup(input: {
+    name?: string;
+    members: string[];
+    adminId?: string;
+    notice?: string;
+    mode?: RoomReplyMode;
+    cwd?: string;
+  }): BotGroup | { error: string } {
+    const bots = this.deps.botStore.listBots();
+    const resolvedIds = [...new Set(
+      input.members
+        .map((ref) => bots.find((b) => b.id === ref || b.name.toLowerCase() === ref.trim().toLowerCase()))
+        .filter((b): b is BotProfile => Boolean(b && !b.isolated))
+        .map((b) => b.id),
+    )];
+    if (resolvedIds.length === 0) return { error: "Select at least one non-private bot for the group." };
+
+    const dir = resolveOptionalDir(input.cwd);
+    if ("error" in dir) return { error: dir.error };
+
+    let adminId: string | undefined;
+    if (input.adminId?.trim()) {
+      const admin = bots.find((b) => b.id === input.adminId || b.name.toLowerCase() === input.adminId!.trim().toLowerCase());
+      if (admin && resolvedIds.includes(admin.id)) adminId = admin.id;
+    } else {
+      adminId = resolvedIds.find((bid) => bots.find((b) => b.id === bid)?.isChief) ?? resolvedIds[0];
+    }
+
+    const memberNames = resolvedIds.map((bid) => bots.find((b) => b.id === bid)?.name).filter(Boolean);
+    const name = input.name?.trim().slice(0, 80) || memberNames.slice(0, 3).join(", ") || "Team Group";
+    const group: BotGroup = {
+      id: id("grp"),
+      name,
+      ...(input.notice?.trim() ? { notice: input.notice.trim().slice(0, 2000) } : {}),
+      mode: input.mode === "everyone" ? "everyone" : "admin",
+      members: resolvedIds,
+      ...(adminId ? { adminId } : {}),
+      ...(dir.cwd ? { cwd: dir.cwd } : {}),
+      todos: [],
+      createdAt: now(),
+      updatedAt: now(),
+    };
+    this.saveGroups([...this.listGroups(), group]);
+    this.groupSession(group);
+    return this.getGroup(group.id)!;
+  }
+
+  patchGroup(groupId: string, patch: {
+    name?: string;
+    notice?: string | null;
+    mode?: RoomReplyMode;
+    members?: string[];
+    addMembers?: string[];
+    removeMembers?: string[];
+    adminId?: string | null;
+    cwd?: string | null;
+  }): BotGroup | { error: string } {
+    const groups = this.listGroups();
+    const idx = groups.findIndex((g) => g.id === groupId || g.name.toLowerCase() === groupId.trim().toLowerCase());
+    if (idx === -1) return { error: "Group not found." };
+    const cur = { ...groups[idx] };
+    const bots = this.deps.botStore.listBots();
+    const resolveMember = (ref: string) =>
+      bots.find((b) => !b.isolated && (b.id === ref || b.name.toLowerCase() === ref.trim().toLowerCase()))?.id;
+
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim().slice(0, 80);
+      if (!trimmed) return { error: "Group name cannot be empty." };
+      cur.name = trimmed;
+    }
+    if (patch.notice !== undefined) {
+      cur.notice = patch.notice?.trim() ? patch.notice.trim().slice(0, 2000) : undefined;
+    }
+    if (patch.mode === "admin" || patch.mode === "everyone") cur.mode = patch.mode;
+    if (patch.members) {
+      const nextMembers = [...new Set(patch.members.map(resolveMember).filter((x): x is string => Boolean(x)))];
+      if (!nextMembers.length) return { error: "Group must keep at least one member." };
+      cur.members = nextMembers;
+    }
+    if (patch.addMembers?.length) {
+      const added = patch.addMembers.map(resolveMember).filter((x): x is string => Boolean(x));
+      cur.members = [...new Set([...cur.members, ...added])];
+    }
+    if (patch.removeMembers?.length) {
+      const drop = new Set(patch.removeMembers.map(resolveMember).filter((x): x is string => Boolean(x)));
+      const remaining = cur.members.filter((m) => !drop.has(m));
+      if (!remaining.length) return { error: "Group must keep at least one member." };
+      cur.members = remaining;
+    }
+    if (patch.adminId !== undefined) {
+      if (patch.adminId === null || patch.adminId === "") cur.adminId = undefined;
+      else {
+        const aid = resolveMember(patch.adminId);
+        if (!aid || !cur.members.includes(aid)) return { error: "Group admin must be a member of the group." };
+        cur.adminId = aid;
+      }
+    }
+    if (cur.adminId && !cur.members.includes(cur.adminId)) {
+      cur.adminId = cur.members[0];
+    }
+    if (patch.cwd !== undefined) {
+      if (patch.cwd === null || patch.cwd.trim() === "") cur.cwd = undefined;
+      else {
+        const dir = resolveOptionalDir(patch.cwd);
+        if ("error" in dir) return { error: dir.error };
+        cur.cwd = dir.cwd || undefined;
+      }
+    }
+    cur.updatedAt = now();
+    groups[idx] = cur;
+    this.saveGroups(groups);
+    if (cur.sessionId) {
+      const sess = this.deps.storage.getSession(cur.sessionId);
+      if (sess) {
+        const updated = this.deps.storage.updateSession(sess.id, {
+          title: `group: ${cur.name}`,
+          ...(cur.cwd && existsSync(cur.cwd) ? { cwd: cur.cwd } : {}),
+          meta: { ...sess.meta, groupName: cur.name },
+        });
+        if (updated) this.deps.broadcast({ type: "session.updated", session: updated });
+      }
+    }
+    return cur;
+  }
+
+  deleteGroup(groupId: string): boolean {
+    const groups = this.listGroups();
+    const target = groups.find((g) => g.id === groupId || g.name.toLowerCase() === groupId.trim().toLowerCase());
+    if (!target) return false;
+    this.stopGroupRun(target.id);
+    if (target.sessionId) {
+      this.deps.storage.updateSession(target.sessionId, { meta: { archived: true } });
+    }
+    this.saveGroups(groups.filter((g) => g.id !== target.id));
+    return true;
+  }
+
+  onBotDeleted(botId: string): void {
+    this.coord.cancelBotWorks(botId, "Bot was deleted.", "System");
+    const groups = this.listGroups().map((g) => {
+      if (!g.members.includes(botId)) return g;
+      const members = g.members.filter((m) => m !== botId);
+      return {
+        ...g,
+        members,
+        adminId: g.adminId === botId ? members[0] : g.adminId,
+        updatedAt: now(),
+      };
+    });
+    this.saveGroups(groups);
+  }
+
+  groupWorkingBots(groupId: string): string[] {
+    return [...(this.activeGroupRuns.get(groupId)?.workingBotIds ?? [])];
+  }
+
+  stopGroupRun(groupId: string): boolean {
+    const run = this.activeGroupRuns.get(groupId);
+    if (!run) return false;
+    try { run.abort.abort(); } catch { /* ignore */ }
+    return true;
+  }
+
+  groupTodosSummary(group: BotGroup): string {
+    if (!group.todos.length) return "(empty)";
+    return group.todos
+      .map((t) => `- [${t.done ? "x" : " "}] ${t.text} (id: ${t.id.slice(0, 8)})`)
+      .join("\n");
+  }
+
+  private mutateGroupTodo(
+    group: BotGroup,
+    input: { action: "list" | "add" | "check" | "remove" | "clear"; text?: string; id?: string; done?: boolean },
+  ): ToolResult {
+    const groups = this.listGroups();
+    const idx = groups.findIndex((g) => g.id === group.id);
+    if (idx === -1) return { content: "Group not found.", isError: true };
+    const cur = { ...groups[idx], todos: [...groups[idx].todos] };
+
+    if (input.action === "list") {
+      return { content: cur.todos.length ? `Group todos for "${cur.name}":\n${this.groupTodosSummary(cur)}` : `Shared checklist of "${cur.name}" is empty.` };
+    }
+    if (input.action === "add") {
+      const text = input.text?.trim().slice(0, 500);
+      if (!text) return { content: "Provide `text` for the todo item.", isError: true };
+      if (cur.todos.length >= 100) return { content: "Shared checklist holds at most 100 items; clear completed ones first.", isError: true };
+      const todo: BotGroupTodo = { id: id("todo"), text, done: false, createdAt: now() };
+      cur.todos.push(todo);
+      cur.updatedAt = now();
+      groups[idx] = cur;
+      this.saveGroups(groups);
+      return { content: `Added todo ${todo.id.slice(0, 8)}: ${text}` };
+    }
+    if (input.action === "clear") {
+      const before = cur.todos.length;
+      cur.todos = cur.todos.filter((t) => !t.done);
+      cur.updatedAt = now();
+      groups[idx] = cur;
+      this.saveGroups(groups);
+      return { content: `Cleared ${before - cur.todos.length} completed todo item(s).` };
+    }
+    const targetRef = input.id?.trim() ?? "";
+    const todoIdx = cur.todos.findIndex((t) => t.id === targetRef || t.id.startsWith(targetRef));
+    if (todoIdx === -1) return { content: `Todo "${targetRef}" not found in "${cur.name}".`, isError: true };
+    if (input.action === "check") {
+      cur.todos[todoIdx] = { ...cur.todos[todoIdx], done: input.done !== false };
+      cur.updatedAt = now();
+      groups[idx] = cur;
+      this.saveGroups(groups);
+      return { content: `Marked "${cur.todos[todoIdx].text}" as ${cur.todos[todoIdx].done ? "done" : "open"}.` };
+    }
+    const [removed] = cur.todos.splice(todoIdx, 1);
+    cur.updatedAt = now();
+    groups[idx] = cur;
+    this.saveGroups(groups);
+    return { content: `Removed todo: ${removed.text}` };
+  }
+
+  /** Public helper for REST todo mutations from the Desktop Group Inspector. */
+  updateGroupTodos(
+    groupId: string,
+    input: { action: "list" | "add" | "check" | "remove" | "clear"; text?: string; id?: string; done?: boolean },
+  ): { group: BotGroup; result: ToolResult } | { error: string } {
+    const group = this.getGroup(groupId);
+    if (!group) return { error: "Group not found." };
+    const result = this.mutateGroupTodo(group, input);
+    if (result.isError) return { error: result.content };
+    return { group: this.getGroup(group.id) ?? group, result };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Prompt helpers + Group Chat relay                                 */
+  /* ---------------------------------------------------------------- */
+
+  systemContextForBot(
+    bot: BotProfile,
+    query?: string,
+    group?: BotGroup,
+  ): string {
+    const allBots = this.deps.botStore.listBots();
+    const conns = this.deps.botConnectors.grantedForBot(bot.id);
+    const memorySection = this.memory.renderForPrompt({
+      botId: bot.id,
+      groupId: group?.id,
+      isolated: bot.isolated,
+      query,
+    });
+    const inboxNotes = this.coord.consumeUnreadNotes(bot.id);
+    const memberNames = group
+      ? group.members.map((mid) => allBots.find((b) => b.id === mid)?.name).filter((x): x is string => Boolean(x))
+      : [];
+    return botSystemContext(bot, allBots, conns, {
+      memorySection,
+      inboxNotes,
+      ...(group
+        ? {
+            groupContext: {
+              name: group.name,
+              notice: group.notice,
+              mode: group.mode,
+              members: memberNames,
+              todosSummary: group.todos.length ? this.groupTodosSummary(group) : undefined,
+            },
+          }
+        : {}),
+    });
+  }
+
+  private recentGroupTranscript(groupSessionId: string, limit = 14): string {
+    const messages = this.deps.storage.listMessages(groupSessionId)
+      .filter((m) => !m.meta?.hidden && m.meta?.kind !== "tool_results")
+      .slice(-limit);
+    return messages.map((m) => {
+      const speaker = typeof m.meta?.botName === "string"
+        ? String(m.meta.botName)
+        : m.role === "user" ? "User" : "Assistant";
+      const text = m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n").trim();
+      return `${speaker}: ${text.slice(0, 1800)}`;
+    }).join("\n\n");
+  }
+
+  async runGroupTurn(
+    groupId: string,
+    messageText: string,
+    opts: { attachments?: Attachment[]; fromBotName?: string; externalSignal?: AbortSignal; appendUserMessage?: boolean } = {},
+  ): Promise<{ group: BotGroup; replies: Array<{ botId: string; botName: string; text: string }> }> {
+    const group = this.getGroup(groupId);
+    if (!group) throw new Error("Group not found.");
+    const groupSession = this.groupSession(group);
+    const allBots = this.deps.botStore.listBots();
+    const memberBots = group.members
+      .map((mid) => allBots.find((b) => b.id === mid && !b.isolated))
+      .filter((b): b is BotProfile => Boolean(b));
+    if (!memberBots.length) throw new Error("This group has no active non-isolated bots.");
+
+    if (opts.appendUserMessage !== false) {
+      const userMsg: ChatMessage = {
+        id: id("msg"),
+        sessionId: groupSession.id,
+        role: "user",
+        createdAt: now(),
+        parts: [
+          { type: "text", text: messageText },
+          ...(opts.attachments ?? []).map((attachment) => ({ type: "attachment" as const, attachment })),
+        ],
+        meta: {
+          kind: "user",
+          groupId: group.id,
+          ...(opts.fromBotName ? { fromBotName: opts.fromBotName } : {}),
+        },
+      };
+      this.deps.storage.appendMessage(userMsg);
+      this.deps.broadcast({ type: "message.start", sessionId: groupSession.id, message: userMsg });
+      this.deps.broadcast({ type: "message.end", sessionId: groupSession.id, message: userMsg });
+    }
+
+    const spans = mentionSpans(messageText, memberBots);
+    const mentionedAll = spans.some((s) => s.all);
+    const mentionedBots = [...new Map(spans.filter((s) => s.bot).map((s) => [s.bot!.id, s.bot as BotProfile])).values()];
+    const invite = resolveUserInvite({
+      members: memberBots,
+      adminId: group.adminId,
+      mode: group.mode,
+      mentions: { all: mentionedAll, found: mentionedBots },
+    });
+
+    const targets = invite.to
+      .map((tid) => memberBots.find((b) => b.id === tid))
+      .filter((b): b is BotProfile => Boolean(b));
+    const ctrl = new AbortController();
+    const abort = opts.externalSignal ? AbortSignal.any([opts.externalSignal, ctrl.signal]) : ctrl.signal;
+    const runState = { abort: ctrl, workingBotIds: new Set<string>(targets.map((t) => t.id)) };
+    this.activeGroupRuns.set(group.id, runState);
+
+    this.deps.broadcast({ type: "turn.start", sessionId: groupSession.id, turn: 1 });
+    this.deps.broadcast({
+      type: "run.progress",
+      sessionId: groupSession.id,
+      progress: {
+        phase: "thinking",
+        since: now(),
+        startedAt: now(),
+        detail: `${targets.map((t) => t.name).join(", ")} responding`,
+      },
+    });
+
+    const replies: Array<{ botId: string; botName: string; text: string }> = [];
+    try {
+      const executeMemberTurn = async (bot: BotProfile): Promise<{ bot: BotProfile; text: string } | null> => {
+        if (abort.aborted) return null;
+        const transcript = this.recentGroupTranscript(groupSession.id, 14);
+        const workspace = group.cwd && existsSync(group.cwd)
+          ? group.cwd
+          : bot.cwd && existsSync(bot.cwd) ? bot.cwd : this.deps.defaultCwd();
+        const botSession = this.deps.botConversation(bot, workspace);
+        const worker = this.deps.storage.createSession({
+          cwd: workspace,
+          title: `group-turn: ${bot.name} in ${group.name}`,
+          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
+          model: bot.model,
+          meta: {
+            hidden: true,
+            botId: bot.id,
+            groupId: group.id,
+            parentSessionId: groupSession.id,
+            permissions: botSession.meta?.permissions ?? "auto",
+            ...(bot.providerId ? { providerId: bot.providerId } : {}),
+          },
+        });
+        const prompt = [
+          `[Group Chat "${group.name}"] New message${opts.fromBotName ? ` from @${opts.fromBotName}` : " from the user"}.`,
+          transcript ? `Recent group messages:\n\n${transcript}` : `Latest message:\n${messageText}`,
+          "Respond cleanly to the group as yourself (short conversational turns; mention @Teammate or use DelegateWork only when needed, or reply `[PASS]` if nothing needs your contribution).",
+        ].join("\n\n");
+        const conns = this.deps.botConnectors.grantedForBot(bot.id);
+        await this.deps.engine.run(worker.id, prompt, {
+          provider: this.deps.sessionProvider(botSession),
+          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
+          systemContext: this.systemContextForBot(bot, messageText, group),
+          allowedTools: effectiveBotTools(bot, conns, { includeRead: Boolean(opts.attachments?.length) }),
+          attachments: opts.attachments,
+          hiddenPrompt: true,
+          suppressSuggestions: true,
+          finalizeOnBudget: true,
+          signal: abort,
+        });
+        const text = extractAssistantReplyText(this.deps.storage.listMessages(worker.id));
+        runState.workingBotIds.delete(bot.id);
+        if (!text || /^\[PASS\]$/i.test(text.trim())) return null;
+        return { bot, text };
+      };
+
+      const appendBotReply = (bot: BotProfile, text: string) => {
+        replies.push({ botId: bot.id, botName: bot.name, text });
+        const replyMsg: ChatMessage = {
+          id: id("msg"),
+          sessionId: groupSession.id,
+          role: "assistant",
+          createdAt: now(),
+          parts: [{ type: "text", text }],
+          meta: {
+            kind: "group-bot",
+            groupId: group.id,
+            botId: bot.id,
+            botName: bot.name,
+            botRole: bot.role,
+            appearance: bot.appearance,
+          },
+        };
+        this.deps.storage.appendMessage(replyMsg);
+        this.deps.broadcast({ type: "message.start", sessionId: groupSession.id, message: replyMsg });
+        this.deps.broadcast({ type: "message.end", sessionId: groupSession.id, message: replyMsg });
+      };
+
+      if (invite.ordered && targets.length > 1) {
+        for (const bot of targets) {
+          const out = await executeMemberTurn(bot);
+          if (out) appendBotReply(out.bot, out.text);
+        }
+      } else {
+        const results = await Promise.all(targets.map((bot) => executeMemberTurn(bot)));
+        for (const out of results) {
+          if (out) appendBotReply(out.bot, out.text);
+        }
+      }
+
+      this.deps.broadcast({ type: "turn.end", sessionId: groupSession.id, turn: 1, reason: abort.aborted ? "aborted" : "done" });
+      this.deps.markFinished(groupSession.id, abort.aborted ? "aborted" : "done");
+      return { group, replies };
+    } finally {
+      this.activeGroupRuns.delete(group.id);
+    }
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* DS-Bot ToolContext factory (Chief, Delegation, Groups, Memory)    */
+  /* ---------------------------------------------------------------- */
+
+  toolRuntimeForSession(session: Session, signal?: AbortSignal): BotToolRuntime | undefined {
+    const botId = typeof session.meta?.botId === "string" ? session.meta.botId : undefined;
+    if (!botId) return undefined;
+    const caller = () => this.deps.botStore.getBot(botId);
+    const parentWorkId = this.activeWorkIdsBySession.get(session.id);
+
+    return {
+      listBotsAndGroups: () => {
+        const bots = this.deps.botStore.listBots();
+        const groups = this.listGroups();
+        const activeWorks = this.coord.listWorks({ activeOnly: true, limit: 50 });
+        const lines: string[] = ["### Bots"];
+        for (const b of bots) {
+          const botSess = b.sessionId ? this.deps.storage.getSession(b.sessionId) : null;
+          const busy = botSess ? this.deps.sessionRunning(botSess.id) : false;
+          const open = activeWorks.filter((w) => w.botId === b.id).map((w) => `#${w.workRef}`);
+          lines.push(
+            `- **${b.name}** (${b.role}${b.isChief ? ", Chief" : ""}${b.isolated ? ", private" : ""}) · ${busy ? "working" : "idle"} · model: ${b.model || "default"}${b.cwd ? ` · cwd: ${b.cwd}` : ""}${open.length ? ` · open works: ${open.join(", ")}` : ""}`,
+          );
+        }
+        if (groups.length) {
+          lines.push("", "### Group Chats");
+          for (const g of groups) {
+            const members = g.members.map((mid) => bots.find((b) => b.id === mid)?.name ?? mid).join(", ");
+            const adminName = bots.find((b) => b.id === g.adminId)?.name ?? "none";
+            lines.push(`- **${g.name}** (id: ${g.id}, mode: ${g.mode}, admin: ${adminName}) · members: [${members}]${g.todos.length ? ` · todos: ${g.todos.filter((t) => !t.done).length} open` : ""}`);
+          }
+        } else {
+          lines.push("", "### Group Chats", "(none created yet — Chief can call CreateGroup)");
+        }
+        return lines.join("\n");
+      },
+
+      listBotModels: () => {
+        const providers = this.deps.listProvidersPublic().filter((p) => p.enabled);
+        if (!providers.length) return "No enabled model providers configured in Settings.";
+        return providers.map((p) => `- ${p.label} (providerId: ${p.id}): default=${p.model}${p.models?.length ? ` · models=[${p.models.join(", ")}]` : ""}`).join("\n");
+      },
+
+      createBot: async (input) => {
+        const me = caller();
+        if (!me?.isChief) return { content: "Only the Chief (Main Bot) can create new bots.", isError: true };
+        const bots = this.deps.botStore.listBots();
+        if (bots.some((b) => b.name.toLowerCase() === input.name.trim().toLowerCase())) {
+          return { content: `A bot named "${input.name}" already exists.`, isError: true };
+        }
+        const created = createBotProfile(this.deps.botStore, {
+          name: input.name,
+          role: input.role,
+          notes: input.instructions,
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          ...(input.capabilities?.length ? { capabilities: input.capabilities } : {}),
+        });
+        if ("error" in created) return { content: `Could not create bot: ${created.error}`, isError: true };
+        const sess = this.deps.botConversation(created, created.cwd ?? this.deps.defaultCwd());
+        if (input.brief?.trim()) {
+          this.coord.appendNote({
+            botId: created.id,
+            fromBotId: me.id,
+            fromName: me.name,
+            kind: "note",
+            text: `Initial kickoff brief from ${me.name}: ${input.brief.trim()}`,
+          });
+        }
+        this.deps.broadcast({ type: "session.updated", session: sess });
+        return { content: `Created bot "${created.name}" (${created.role}, id: ${created.id}, caps: ${botCapabilities(created).join(", ")}). It is now in the sidebar.` };
+      },
+
+      updateBot: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Caller bot not found.", isError: true };
+        const target = input.bot?.trim()
+          ? this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot!.trim().toLowerCase())
+          : me;
+        if (!target) return { content: `No bot named "${input.bot}".`, isError: true };
+        if (target.id !== me.id && !me.isChief) {
+          return { content: `Only Chief can edit "${target.name}". Ask Chief or omit \`bot\` to edit yourself.`, isError: true };
+        }
+        const updated = patchBotProfile(this.deps.botStore, target.id, {
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.role !== undefined ? { role: input.role } : {}),
+          ...(input.instructions !== undefined ? { notes: input.instructions } : {}),
+          ...(input.model !== undefined ? { model: input.model || null } : {}),
+          ...(input.effort !== undefined ? { effort: input.effort || null } : {}),
+          ...(input.cwd !== undefined ? { cwd: input.cwd || null } : {}),
+          ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
+        });
+        if ("error" in updated) return { content: `Could not update bot: ${updated.error}`, isError: true };
+        this.deps.syncBotSession(updated);
+        return { content: `Updated bot "${updated.name}" (${updated.role}).` };
+      },
+
+      stopBot: async (input) => {
+        const me = caller();
+        if (!me?.isChief) return { content: "Only Chief can stop other bots.", isError: true };
+        const target = this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot.trim().toLowerCase());
+        if (!target) return { content: `No bot named "${input.bot}".`, isError: true };
+        if (target.id === me.id) return { content: "You cannot stop yourself.", isError: true };
+        const reason = input.reason?.trim() || `Stopped by ${me.name}.`;
+        this.coord.cancelBotWorks(target.id, reason, me.name);
+        if (target.sessionId && this.deps.sessionRunning(target.sessionId)) {
+          this.deps.engine.abort(target.sessionId);
+        }
+        return { content: `Stopped ${target.name} and cancelled its open works cleanly without waking it.` };
+      },
+
+      delegateWork: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Caller bot not found.", isError: true };
+        const target = this.deps.botStore.listBots().find((b) => b.id === input.to || b.name.toLowerCase() === input.to.trim().toLowerCase());
+        if (!target) return { content: `No bot named "${input.to}". Call ListBots first.`, isError: true };
+        if (target.id === me.id) return { content: "You cannot delegate work to yourself.", isError: true };
+        if (target.isolated) return { content: `${target.name} is Private/isolated and cannot receive peer delegations.`, isError: true };
+
+        const deliverTo = input.deliver_to === "user" ? "user" : "me";
+        const reqId = input.request_id?.trim();
+        const fp = `${target.id}|${deliverTo}|${input.goal.trim()}`;
+        if (reqId) {
+          const admitted = this.coord.admitRequest(me.id, reqId, fp);
+          if (admitted.status === "replay") return { content: admitted.receipt };
+          if (admitted.status === "conflict") {
+            return { content: `Refused: request_id "${reqId}" was already used with a different goal.`, isError: true };
+          }
+        }
+        if (deliverTo === "me" && this.coord.checkCycle(me.id, target.id)) {
+          return { content: `Refused: ${target.name} is already waiting on your work (cycle prevented). Return your answer directly instead.`, isError: true };
+        }
+
+        const { work } = this.coord.openDelegation({
+          callerBotId: me.id,
+          targetBotId: target.id,
+          goal: input.goal,
+          deliverTo,
+          parentWorkId,
+        });
+
+        const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
+        const targetMain = this.deps.botConversation(target, workspace);
+        const conns = this.deps.botConnectors.grantedForBot(target.id);
+        const prompt = deliverTo === "user"
+          ? `[Work #${work.workRef} from ${me.name} · deliver directly to user]\n\n${input.goal}`
+          : `[Work #${work.workRef} from ${me.name} · reply closes work; call AskBack if blocked]\n\n${input.goal}`;
+
+        const runWorker = async (): Promise<string> => {
+          const workerSess = deliverTo === "user"
+            ? targetMain
+            : this.deps.storage.createSession({
+                cwd: workspace,
+                title: `work #${work.workRef}: ${target.name}`,
+                effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+                model: target.model,
+                meta: {
+                  hidden: true,
+                  botId: target.id,
+                  parentSessionId: targetMain.id,
+                  permissions: targetMain.meta?.permissions ?? "auto",
+                  ...(target.providerId ? { providerId: target.providerId } : {}),
+                },
+              });
+          this.activeWorkIdsBySession.set(workerSess.id, work.workId);
+          try {
+            if (deliverTo === "user") {
+              const userNotice: ChatMessage = {
+                id: id("msg"),
+                sessionId: targetMain.id,
+                role: "user",
+                createdAt: now(),
+                parts: [{ type: "text", text: prompt }],
+                meta: { kind: "work-handoff", fromBotId: me.id, fromName: me.name, workRef: work.workRef },
+              };
+              this.deps.storage.appendMessage(userNotice);
+              this.deps.broadcast({ type: "message.start", sessionId: targetMain.id, message: userNotice });
+              this.deps.broadcast({ type: "message.end", sessionId: targetMain.id, message: userNotice });
+            }
+            const outcome = await this.deps.engine.run(workerSess.id, prompt, {
+              provider: this.deps.sessionProvider(targetMain),
+              effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+              systemContext: this.systemContextForBot(target, input.goal),
+              allowedTools: effectiveBotTools(target, conns),
+              hiddenPrompt: true,
+              suppressSuggestions: true,
+              finalizeOnBudget: true,
+              signal,
+            });
+            const reply = extractAssistantReplyText(this.deps.storage.listMessages(workerSess.id));
+            const latestWork = this.coord.getWork(work.workId);
+            if (latestWork?.status === "waiting" && latestWork.question) {
+              return `[Work #${work.workRef} paused · ${target.name} asked via AskBack]: ${latestWork.question}\nCall AnswerWork(work_id: "${work.workRef}", answer: "...") to unblock or CancelWork(target: "${work.workRef}") to cancel.`;
+            }
+            if (outcome.reason === "done" && reply) {
+              this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000) });
+              return `[Work #${work.workRef} completed by ${target.name}]\n\n${reply}`;
+            }
+            const err = outcome.error || `Stopped (${outcome.reason})`;
+            this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err });
+            return `[Work #${work.workRef} failed (${target.name})]: ${err}`;
+          } finally {
+            this.activeWorkIdsBySession.delete(workerSess.id);
+          }
+        };
+
+        if (deliverTo === "user") {
+          void runWorker().catch(() => undefined);
+          const receipt = `Sent #${work.workRef} directly to ${target.name}'s own chat with the user.`;
+          if (reqId) this.coord.recordRequest(me.id, reqId, fp, receipt);
+          return { content: receipt };
+        }
+
+        const resultText = await runWorker();
+        if (reqId) this.coord.recordRequest(me.id, reqId, fp, resultText);
+        return { content: resultText, isError: resultText.includes("] failed") };
+      },
+
+      askBack: async (input) => {
+        const ref = input.work_id?.trim() || parentWorkId;
+        if (!ref) return { content: "AskBack requires an active delegated work (#W…) or work_id.", isError: true };
+        const updated = this.coord.askBack(ref, input.question.trim());
+        if (!updated) return { content: `Work "${ref}" not found.`, isError: true };
+        return { content: `Recorded AskBack question on #${updated.workRef}. End your turn so the caller can answer via AnswerWork.` };
+      },
+
+      answerWork: async (input) => {
+        const updated = this.coord.answerWork(input.work_id, input.answer.trim());
+        if (!updated) return { content: `Work "${input.work_id}" not found.`, isError: true };
+        const target = this.deps.botStore.getBot(updated.botId);
+        if (!target) return { content: "Target bot no longer exists.", isError: true };
+        const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
+        const targetMain = this.deps.botConversation(target, workspace);
+        const conns = this.deps.botConnectors.grantedForBot(target.id);
+        const workerSess = this.deps.storage.createSession({
+          cwd: workspace,
+          title: `work #${updated.workRef} resume: ${target.name}`,
+          effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+          model: target.model,
+          meta: {
+            hidden: true,
+            botId: target.id,
+            parentSessionId: targetMain.id,
+            permissions: targetMain.meta?.permissions ?? "auto",
+            ...(target.providerId ? { providerId: target.providerId } : {}),
+          },
+        });
+        this.activeWorkIdsBySession.set(workerSess.id, updated.workId);
+        try {
+          const prompt = `[Work #${updated.workRef} answered by caller]\nOriginal goal: ${updated.goal}\nAnswer: ${input.answer.trim()}\nContinue and complete #${updated.workRef}.`;
+          const outcome = await this.deps.engine.run(workerSess.id, prompt, {
+            provider: this.deps.sessionProvider(targetMain),
+            effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+            systemContext: this.systemContextForBot(target, input.answer),
+            allowedTools: effectiveBotTools(target, conns),
+            hiddenPrompt: true,
+            suppressSuggestions: true,
+            finalizeOnBudget: true,
+            signal,
+          });
+          const reply = extractAssistantReplyText(this.deps.storage.listMessages(workerSess.id));
+          if (outcome.reason === "done" && reply) {
+            this.coord.settleWork(updated.workId, "done", { summary: reply.slice(0, 4000) });
+            return { content: `[Work #${updated.workRef} completed by ${target.name}]\n\n${reply}` };
+          }
+          this.coord.settleWork(updated.workId, "failed", { error: outcome.error ?? outcome.reason });
+          return { content: `Work #${updated.workRef} ended with ${outcome.reason}`, isError: true };
+        } finally {
+          this.activeWorkIdsBySession.delete(workerSess.id);
+        }
+      },
+
+      cancelWork: async (input) => {
+        const me = caller();
+        const work = this.coord.getWork(input.target);
+        if (work) {
+          this.coord.settleWork(work.workId, "stopped", { error: input.reason ?? "Cancelled" });
+          this.coord.appendNote({
+            botId: work.botId,
+            fromBotId: me?.id,
+            fromName: me?.name ?? "Caller",
+            kind: "cancelled",
+            workRef: work.workRef,
+            text: input.reason?.trim() || `Work #${work.workRef} was cancelled silently.`,
+          });
+          return { content: `Cancelled #${work.workRef} silently.` };
+        }
+        const target = this.deps.botStore.listBots().find((b) => b.name.toLowerCase() === input.target.trim().toLowerCase());
+        if (!target) return { content: `No open work or bot matching "${input.target}".`, isError: true };
+        const cancelled = this.coord.cancelBotWorks(target.id, input.reason?.trim() || "Cancelled by caller", me?.name ?? "Caller");
+        return { content: cancelled.length ? `Cancelled ${cancelled.map((w) => `#${w.workRef}`).join(", ")} silently.` : `No open delegated works for ${target.name}.` };
+      },
+
+      noteBot: async (input) => {
+        const me = caller();
+        const target = this.deps.botStore.listBots().find((b) => b.id === input.to || b.name.toLowerCase() === input.to.trim().toLowerCase());
+        if (!target) return { content: `No bot named "${input.to}".`, isError: true };
+        if (me && target.id === me.id) return { content: "Cannot leave a note for yourself.", isError: true };
+        this.coord.appendNote({
+          botId: target.id,
+          fromBotId: me?.id,
+          fromName: me?.name ?? "Teammate",
+          kind: "note",
+          text: input.note.trim(),
+        });
+        return { content: `Left a silent note for ${target.name}. It will see this note on its next turn.` };
+      },
+
+      createGroup: async (input) => {
+        const me = caller();
+        if (!me?.isChief) return { content: "Only Chief can create Group Chats.", isError: true };
+        const members = [...new Set([me.id, ...input.members])];
+        const res = this.createGroup({
+          name: input.name,
+          members,
+          adminId: input.admin ?? me.id,
+          notice: input.notice,
+          mode: input.mode,
+          cwd: input.cwd,
+        });
+        if ("error" in res) return { content: res.error, isError: true };
+        return { content: `Created Group Chat "${res.name}" (id: ${res.id}, mode: ${res.mode}) in sidebar.` };
+      },
+
+      updateGroup: async (input) => {
+        const me = caller();
+        const group = this.getGroup(input.group);
+        if (!group) return { content: `Group "${input.group}" not found.`, isError: true };
+        if (!me?.isChief && group.adminId !== me?.id) {
+          return { content: "Only Chief or this group's admin can update group settings.", isError: true };
+        }
+        const res = this.patchGroup(group.id, {
+          name: input.name,
+          notice: input.notice,
+          addMembers: input.add_members,
+          removeMembers: input.remove_members,
+          adminId: input.admin,
+          mode: input.mode,
+          cwd: input.cwd,
+        });
+        if ("error" in res) return { content: res.error, isError: true };
+        return { content: `Updated group "${res.name}" (mode: ${res.mode}, members: ${res.members.length}).` };
+      },
+
+      deleteGroup: async (input) => {
+        const me = caller();
+        if (!me?.isChief) return { content: "Only Chief can archive Group Chats.", isError: true };
+        return this.deleteGroup(input.group)
+          ? { content: `Archived group "${input.group}".` }
+          : { content: `Group "${input.group}" not found.`, isError: true };
+      },
+
+      postToGroup: async (input) => {
+        const me = caller();
+        const group = this.getGroup(input.group);
+        if (!group) return { content: `Group "${input.group}" not found.`, isError: true };
+        if (input.intent === "notice") {
+          const groupSession = this.groupSession(group);
+          const msg: ChatMessage = {
+            id: id("msg"),
+            sessionId: groupSession.id,
+            role: "assistant",
+            createdAt: now(),
+            parts: [{ type: "text", text: input.message.trim() }],
+            meta: { kind: "group-bot", groupId: group.id, botId: me?.id, botName: me?.name ?? "Bot", botRole: me?.role, appearance: me?.appearance },
+          };
+          this.deps.storage.appendMessage(msg);
+          this.deps.broadcast({ type: "message.start", sessionId: groupSession.id, message: msg });
+          this.deps.broadcast({ type: "message.end", sessionId: groupSession.id, message: msg });
+          return { content: `Posted silent notice to "${group.name}".` };
+        }
+        const res = await this.runGroupTurn(group.id, input.message.trim(), { fromBotName: me?.name, externalSignal: signal });
+        if (!res.replies.length) return { content: `Posted to "${group.name}"; members passed silently.` };
+        return {
+          content: res.replies.map((r) => `**${r.botName}**: ${r.text}`).join("\n\n---\n\n"),
+        };
+      },
+
+      groupTodo: async (input) => {
+        const group = this.getGroup(input.group);
+        if (!group) return { content: `Group "${input.group}" not found.`, isError: true };
+        return this.mutateGroupTodo(group, input);
+      },
+
+      remember: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Bot not found.", isError: true };
+        if (input.scope === "team" && me.isolated) {
+          return { content: "Isolated bots cannot write to shared team memory.", isError: true };
+        }
+        const group = input.scope === "group" ? (input.group ? this.getGroup(input.group) : this.listGroups().find((g) => g.sessionId === session.id || session.meta?.groupId === g.id)) : undefined;
+        if (input.scope === "group" && !group) return { content: "Specify a valid group name for group memory.", isError: true };
+        const scope = input.scope === "team"
+          ? { kind: "team" as const }
+          : input.scope === "group" && group
+            ? { kind: "group" as const, groupId: group.id }
+            : { kind: "bot" as const, botId: me.id };
+        const res = this.memory.remember(scope, input.text, {
+          topic: input.topic,
+          by: me.name,
+          isolated: me.isolated,
+          pinned: input.pinned,
+        });
+        if (!res.ok) return { content: res.error, isError: true };
+        return { content: `Saved [${res.id}]${res.topic ? ` in [[${res.topic}]]` : ""}: ${res.text}` };
+      },
+
+      forget: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Bot not found.", isError: true };
+        const group = input.scope === "group" && input.group ? this.getGroup(input.group) : undefined;
+        const scope = input.scope === "team"
+          ? { kind: "team" as const }
+          : input.scope === "group" && group
+            ? { kind: "group" as const, groupId: group.id }
+            : { kind: "bot" as const, botId: me.id };
+        const res = this.memory.forget(scope, input.query, { topic: input.topic, isolated: me.isolated });
+        if (!res.ok) return { content: res.error, isError: true };
+        return { content: `Removed ${res.removed.map((r) => `[${r.id}] ${r.text}`).join("; ")}` };
+      },
+
+      recall: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Bot not found.", isError: true };
+        const group = input.group ? this.getGroup(input.group) : undefined;
+        const scopes = input.scope === "team"
+          ? (me.isolated ? [] : [{ kind: "team" as const }])
+          : input.scope === "group" && group
+            ? [{ kind: "group" as const, groupId: group.id }]
+            : input.scope === "bot"
+              ? [{ kind: "bot" as const, botId: me.id }]
+              : [
+                  { kind: "bot" as const, botId: me.id },
+                  ...(me.isolated ? [] : [{ kind: "team" as const }]),
+                  ...(group ? [{ kind: "group" as const, groupId: group.id }] : []),
+                ];
+        const hits = this.memory.recall(scopes, input.query, input.limit ?? 12);
+        if (!hits.length) return { content: input.query ? `No memory entries matched "${input.query}".` : "Memory is empty." };
+        return {
+          content: hits.map((h) => `- [${h.id} · ${h.scope}${h.topic ? ` · [[${h.topic}]]` : ""}] ${h.text}`).join("\n"),
+        };
+      },
+
+      readOwnChat: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Bot not found.", isError: true };
+        if (input.group) {
+          const g = this.getGroup(input.group);
+          if (!g || !g.members.includes(me.id)) return { content: `Not a member of group "${input.group}".`, isError: true };
+          const sess = this.groupSession(g);
+          return {
+            content: querySessionArchive(this.deps.storage, sess.id, `group: ${g.name}`, {
+              view: input.view, query: input.query, scope: input.scope, callId: input.call_id, offset: input.offset, limit: input.limit,
+            }),
+          };
+        }
+        const sess = this.deps.botConversation(me, me.cwd ?? this.deps.defaultCwd());
+        return {
+          content: querySessionArchive(this.deps.storage, sess.id, me.name, {
+            view: input.view, query: input.query, scope: input.scope, tool: input.tool, onlyErrors: input.only_errors, callId: input.call_id, offset: input.offset, limit: input.limit,
+          }),
+        };
+      },
+
+      readGroupChat: async (input) => {
+        const g = this.getGroup(input.group);
+        if (!g) return { content: `Group "${input.group}" not found.`, isError: true };
+        const sess = this.groupSession(g);
+        return {
+          content: querySessionArchive(this.deps.storage, sess.id, `group: ${g.name}`, {
+            view: input.view, query: input.query, scope: input.scope, callId: input.call_id, offset: input.offset, limit: input.limit,
+          }),
+        };
+      },
+    };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* 2-way Telegram Bridge                                             */
+  /* ---------------------------------------------------------------- */
+
+  getTelegramConfig(): TelegramBridgeConfig {
+    return this.deps.storage.getKV<TelegramBridgeConfig>(TELEGRAM_BRIDGE_KV_KEY, {
+      enabled: false,
+      targetKind: "bot",
+      targetId: "",
+    });
+  }
+
+  async configureTelegramBridge(patch: Partial<TelegramBridgeConfig>): Promise<TelegramBridgeConfig> {
+    const cur = this.getTelegramConfig();
+    const next: TelegramBridgeConfig = { ...cur, ...patch };
+    if (!next.targetId) {
+      const chief = this.deps.botStore.listBots().find((b) => b.isChief) ?? this.deps.botStore.listBots()[0];
+      if (chief) {
+        next.targetKind = "bot";
+        next.targetId = chief.id;
+      }
+    }
+    this.deps.storage.setKV(TELEGRAM_BRIDGE_KV_KEY, next);
+    await this.restartTelegramBridge();
+    return this.getTelegramConfig();
+  }
+
+  async restartTelegramBridge(): Promise<void> {
+    if (this.telegramBridge) {
+      await this.telegramBridge.stop();
+      this.telegramBridge = undefined;
+    }
+    const cfg = this.getTelegramConfig();
+    if (!cfg.enabled || !cfg.targetId) return;
+    const token = await this.deps.botConnectors.telegramBotToken?.();
+    if (!token) return;
+
+    const bridge = new TelegramLongPollBridge(
+      token,
+      async (msg) => {
+        const latest = this.getTelegramConfig();
+        if (latest.chatId !== msg.chatId || latest.offset !== bridge.currentOffset()) {
+          this.deps.storage.setKV(TELEGRAM_BRIDGE_KV_KEY, {
+            ...latest,
+            chatId: msg.chatId,
+            offset: bridge.currentOffset(),
+            lastError: undefined,
+          });
+        }
+        if (latest.targetKind === "group") {
+          try {
+            const { group, replies } = await this.runGroupTurn(latest.targetId, `[Telegram · ${msg.fromName}]: ${msg.text}`);
+            for (const r of replies) {
+              await bridge.sendMessage(msg.chatId, `**${r.botName}** _(${group.name})_\n\n${r.text}`);
+            }
+          } catch (err) {
+            await bridge.sendMessage(msg.chatId, `Error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          return;
+        }
+        const bot = this.deps.botStore.getBot(latest.targetId);
+        if (!bot) return;
+        const workspace = bot.cwd && existsSync(bot.cwd) ? bot.cwd : this.deps.defaultCwd();
+        const session = this.deps.botConversation(bot, workspace);
+        const prompt = `[Telegram · ${msg.fromName}]: ${msg.text}`;
+        const userMsg: ChatMessage = {
+          id: id("msg"),
+          sessionId: session.id,
+          role: "user",
+          createdAt: now(),
+          parts: [{ type: "text", text: prompt }],
+          meta: { kind: "telegram", from: msg.fromName, chatId: msg.chatId },
+        };
+        this.deps.storage.appendMessage(userMsg);
+        this.deps.broadcast({ type: "message.start", sessionId: session.id, message: userMsg });
+        this.deps.broadcast({ type: "message.end", sessionId: session.id, message: userMsg });
+        const conns = this.deps.botConnectors.grantedForBot(bot.id);
+        await this.deps.engine.run(session.id, prompt, {
+          provider: this.deps.sessionProvider(session),
+          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
+          systemContext: this.systemContextForBot(bot, msg.text),
+          allowedTools: effectiveBotTools(bot, conns),
+          hiddenPrompt: true,
+          finalizeOnBudget: true,
+        });
+        const reply = extractAssistantReplyText(this.deps.storage.listMessages(session.id));
+        if (reply) await bridge.sendMessage(msg.chatId, reply);
+      },
+      (err) => {
+        const latest = this.getTelegramConfig();
+        this.deps.storage.setKV(TELEGRAM_BRIDGE_KV_KEY, { ...latest, lastError: err.message.slice(0, 300) });
+      },
+      cfg.offset ?? 0,
+    );
+    this.telegramBridge = bridge;
+    bridge.start();
+  }
+
+  async close(): Promise<void> {
+    for (const run of this.activeGroupRuns.values()) {
+      try { run.abort.abort(); } catch { /* ignore */ }
+    }
+    this.activeGroupRuns.clear();
+    await this.telegramBridge?.stop();
+    this.telegramBridge = undefined;
+  }
+}
+
+export { DS_BOT_TOOL_NAMES, CHIEF_ONLY_BOT_TOOL_NAMES };

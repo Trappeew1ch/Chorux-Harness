@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.4",
+  version: "0.2.5",
   channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -250,6 +250,16 @@ export const HONEST = [
 ];
 
 export const CHANGELOG = [
+  {
+    version: "0.2.5",
+    date: "2026-12-01",
+    tag: "bots beta",
+    items: [
+      "DS-Bot team runtime & Chief Coordinator: ported Fei-Craft/DS-Bot (Apache-2.0) orchestration into `@chorux/bots` with 20 flat-schema tools, Chief bot management (`CreateBot`, `UpdateBot`, `StopBot`, `+ Chief`), SQLite `#W` Call & Return delegation ledger (`DelegateWork`, `AskBack`, `AnswerWork`, `NoteBot`), wait-cycle detection, and `request_id` idempotency.",
+      "Multi-bot Group Chats: added shared group rooms (`Team Room` starter + `+ New group`), `admin` triage vs `everyone` mode with `[PASS]` skip support, multi-language `@Name` / `@all` autocomplete, pinned room notice, shared interactive Todos, and live speaker telemetry.",
+      "Structured Markdown Memory, Archive Recall & Two-Way Telegram: added per-bot/group/team `MEMORY.md` + `[[topics]]` with BM25 search, secret & 14-day re-add guards, Memory inspector panel, `ReadOwnChat`/`ReadGroupChat` archive search, and 2-way Telegram long-polling bound to any Bot or Group.",
+    ],
+  },
   {
     version: "0.2.4",
     date: "2026-12-01",

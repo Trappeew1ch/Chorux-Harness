@@ -8,7 +8,7 @@ import {
 } from "@chorux/core";
 import { beginWork, changeWork, readWork, OperationJournal, type Storage } from "@chorux/storage";
 import {
-  type AskUserPayload, type InstallSkillRequest, type McpRegistry, type PlanModeState, type SkillInfo, type ToolContext, type ToolRegistry,
+  type AskUserPayload, type BotToolRuntime, type InstallSkillRequest, type McpRegistry, type PlanModeState, type SkillInfo, type ToolContext, type ToolRegistry,
   BackgroundProcesses, FileStateTracker, PermissionGate, PersistentShell, canConnect, createToolRegistry, invalidateSearchIndex, operationRisk, projectToolDenial,
 } from "@chorux/tools";
 import { CHATGPT_REASONING_SIGNATURE, isContextLengthFailure, MalformedToolArguments, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
@@ -78,6 +78,7 @@ export interface EngineDeps {
   onPersistTrustedPath?: (session: Session, dirPath: string) => void;
   connectorsForSession?: (session: Session) => ConnectorBridge | undefined;
   browserProfilesForSession?: (session: Session) => BrowserVaultProfile[] | undefined;
+  botRuntimeForSession?: (session: Session, signal: AbortSignal) => BotToolRuntime | undefined;
   desktopNotify?: (session: Session, payload: { title: string; message: string; subtitle?: string; sound?: string }) => boolean | Promise<boolean>;
 }
 
@@ -597,7 +598,7 @@ export class QueryEngine {
       ? ["Read", "Glob", "Grep", "RepoMap", "Bash", "Browser", "Workflow", "ToolSearch", "UpdatePlan"]
       : chatMode ? [...CHAT_TOOL_NAMES] : undefined);
     const allowedTools = runTools ? new Set(runTools) : undefined;
-    if (opts.allowedTools?.length && opts.allowedTools.length <= 16) {
+    if (opts.allowedTools?.length && opts.allowedTools.length <= 64) {
       for (const toolName of opts.allowedTools) {
         if (this.registry.get(toolName)) rt.activeTools.add(toolName);
       }
@@ -1516,6 +1517,7 @@ export class QueryEngine {
       integrationReady: this.deps.integrationReady ? (id) => this.deps.integrationReady!(session, id) : undefined,
       connectors: this.deps.connectorsForSession?.(session),
       browserProfiles: this.deps.browserProfilesForSession?.(session),
+      botRuntime: this.deps.botRuntimeForSession?.(session, signal),
       spawnAgent: this.spawner
         ? (spec) => this.spawner!(spec, { sessionId: session.id })
         : undefined,

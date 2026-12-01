@@ -19,7 +19,7 @@
     },
     "apps/desktop": {
       "name": "@chorux/desktop",
-      "version": "0.1.1",
+      "version": "0.2.4",
       "dependencies": {
         "@tauri-apps/api": "^2.9.0",
         "@tauri-apps/plugin-dialog": "^2",
@@ -38,6 +38,7 @@
       "name": "@chorux/server",
       "version": "0.1.0",
       "dependencies": {
+        "@chorux/bots": "workspace:*",
         "@chorux/core": "workspace:*",
         "@chorux/engine": "workspace:*",
         "@chorux/goal": "workspace:*",
@@ -47,6 +48,15 @@
         "@chorux/tools": "workspace:*",
         "@chorux/ultracode": "workspace:*",
         "hono": "^4.13.19",
+      },
+    },
+    "packages/bots": {
+      "name": "@chorux/bots",
+      "version": "0.1.0",
+      "dependencies": {
+        "@chorux/core": "workspace:*",
+        "@chorux/storage": "workspace:*",
+        "zod": "^4.1.13",
       },
     },
     "packages/core": {
@@ -174,6 +184,8 @@
     "@babel/traverse": ["@babel/traverse@7.29.15", "", { "dependencies": { "@babel/code-frame": "^7.29.7", "@babel/generator": "^7.29.15", "@babel/helper-globals": "^7.29.7", "@babel/parser": "^7.29.15", "@babel/template": "^7.29.7", "@babel/types": "^7.29.15", "debug": "^4.3.1" } }, "sha512-ZfawBo2i8vvt+BTt37dWDKBPjUfm/H+bw+ltwsCRhW7gPtyNVwUXuNo54eO2Xo+P4VXpalPFfFISbBTRKC8SOQ=="],
 
     "@babel/types": ["@babel/types@7.29.15", "", { "dependencies": { "@babel/helper-string-parser": "^7.29.15", "@babel/helper-validator-identifier": "^7.29.7" } }, "sha512-/XKpKDakL//LZ66bq1XsZOswuqeI5MZqPLDu18o3XdkU1fNJ7bdPtzgnc4ZNS+bBGHV0FJG8jjb8SwcC3nNVQQ=="],
+
+    "@chorux/bots": ["@chorux/bots@workspace:packages/bots"],
 
     "@chorux/core": ["@chorux/core@workspace:packages/core"],
 

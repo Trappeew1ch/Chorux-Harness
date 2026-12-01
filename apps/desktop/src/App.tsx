@@ -7,7 +7,7 @@ import {
   Pause, Play, Plus, RotateCcw, RotateCw, SquareTerminal, Table2, Target, Terminal, Video, X,
 } from "lucide-react";
 import type {
-  ChoruxEvent, ApprovalRequest, AskRequest, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
+  ChoruxEvent, ApprovalRequest, AskRequest, BotGroup, BotGroupReplyMode, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
   Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, SessionMode, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, LiveRunUsage, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
@@ -15,6 +15,7 @@ import { api, eventSource, attachmentUrl } from "./api";
 import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar, type WorkspaceMode } from "./Sidebar";
+import { BotGroupRoom } from "./BotGroupRoom";
 import { BotsRoster, BotsShell } from "./BotsShell";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
@@ -273,14 +274,23 @@ export default function App() {
   const [harnessId, setHarnessId] = useState<string>();
   const [showBotChat, setShowBotChat] = useState(false);
   const [bots, setBots] = useState<BotProfile[] | null>(null);
+  const [botGroups, setBotGroups] = useState<BotGroup[]>([]);
   const [botLoadError, setBotLoadError] = useState<string>();
   const [selectedBotId, setSelectedBotId] = useState<string>();
+  const [selectedGroupId, setSelectedGroupId] = useState<string>();
   const [creatingBot, setCreatingBot] = useState(false);
+  const [creatingGroup, setCreatingGroup] = useState(false);
   const selectedBot = bots?.find((bot) => bot.id === selectedBotId) ?? bots?.[0];
+  const selectedGroup = botGroups.find((g) => g.id === selectedGroupId);
 
   const refreshBots = useCallback(async () => {
     try {
-      setBots(await api.bots());
+      const [nextBots, nextGroups] = await Promise.all([
+        api.bots(),
+        api.botGroups().catch(() => [] as BotGroup[]),
+      ]);
+      setBots(nextBots);
+      setBotGroups(nextGroups);
       setBotLoadError(undefined);
     } catch (err) {
       setBotLoadError(err instanceof Error ? err.message : String(err));
@@ -1374,19 +1384,74 @@ export default function App() {
 
   function selectBot(id: string) {
     setSelectedBotId(id);
+    setSelectedGroupId(undefined);
     setShowBotChat(false);
     setCreatingBot(false);
+    setCreatingGroup(false);
   }
 
   function openCreateBot() {
     setShowBotChat(false);
+    setCreatingGroup(false);
+    setSelectedGroupId(undefined);
     setCreatingBot(true);
+  }
+
+  function selectGroup(id: string) {
+    setSelectedGroupId(id);
+    setShowBotChat(false);
+    setCreatingBot(false);
+    setCreatingGroup(false);
+  }
+
+  function openCreateGroup() {
+    setShowBotChat(false);
+    setCreatingBot(false);
+    setCreatingGroup(true);
+  }
+
+  async function ensureChiefBot() {
+    const chief = await api.ensureChief();
+    await refreshBots();
+    setSelectedBotId(chief.id);
+    setSelectedGroupId(undefined);
+    setCreatingBot(false);
+    setCreatingGroup(false);
+  }
+
+  async function createBotGroup(input: {
+    name?: string; members: string[]; adminId?: string; notice?: string; mode: BotGroupReplyMode; cwd?: string;
+  }) {
+    const created = await api.createBotGroup(input);
+    setBotGroups((prev) => [...prev, created]);
+    setSelectedGroupId(created.id);
+    setCreatingGroup(false);
+    void refreshSessions();
+  }
+
+  async function patchBotGroup(
+    groupId: string,
+    patch: {
+      name?: string; notice?: string | null; mode?: BotGroupReplyMode;
+      members?: string[]; adminId?: string | null; cwd?: string | null;
+    },
+  ) {
+    const updated = await api.patchBotGroup(groupId, patch);
+    setBotGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+    return updated;
+  }
+
+  async function removeBotGroup(groupId: string) {
+    await api.deleteBotGroup(groupId);
+    setBotGroups((prev) => prev.filter((g) => g.id !== groupId));
+    setSelectedGroupId(undefined);
   }
 
   async function createBotProfile(profile: NewBotProfile) {
     const bot = await api.createBot(profile);
     setBots((previous) => [...(previous ?? []), bot]);
     setSelectedBotId(bot.id);
+    setSelectedGroupId(undefined);
     setCreatingBot(false);
   }
 
@@ -1410,12 +1475,23 @@ export default function App() {
   async function removeBotProfile(id: string) {
     await api.deleteBot(id);
     setBots((previous) => previous?.filter((bot) => bot.id !== id) ?? previous);
+    void refreshBots();
   }
 
   const botRosterProps = {
-    bots, activeId: creatingBot ? undefined : selectedBot?.id, sessions, loadError: botLoadError,
+    bots,
+    groups: botGroups,
+    activeId: (creatingBot || creatingGroup || selectedGroupId) ? undefined : selectedBot?.id,
+    activeGroupId: creatingGroup ? undefined : selectedGroupId,
+    sessions,
+    loadError: botLoadError,
     defaultModel: config?.model,
-    onSelect: selectBot, onCreate: openCreateBot, onRetry: () => void refreshBots(),
+    onSelect: selectBot,
+    onCreate: openCreateBot,
+    onSelectGroup: selectGroup,
+    onCreateGroup: openCreateGroup,
+    onEnsureChief: ensureChiefBot,
+    onRetry: () => void refreshBots(),
   };
 
   async function renameSession(id: string, title: string) {
@@ -2435,27 +2511,45 @@ export default function App() {
         )}
         {workspaceMode === "bots" && (
           <div className="bot-workspace-host" hidden={showBotChat}>
-            <BotsShell
-              bot={selectedBot}
-              bots={bots ?? []}
-              config={config}
-              session={selectedBot ? sessions.find((session) => session.id === selectedBot.sessionId)
-                ?? sessions.find((session) => session.meta.kind === "bot" && session.meta.botId === selectedBot.id) : undefined}
-              compactRoster={<BotsRoster {...botRosterProps} compact />}
-              creating={creatingBot}
-              onCreate={createBotProfile}
-              onCloseCreate={() => setCreatingBot(false)}
-              onSave={saveBotNotes}
-              onPatch={patchBotProfile}
-              onRemove={removeBotProfile}
-              onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
-              onOpenChat={openBotChat}
-              onOpenSettings={() => openSettings("providers")}
-              onRunResult={(id, sessionId) => {
-                setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, sessionId } : bot) ?? previous);
-                void refreshSessions();
-              }}
-            />
+            {(creatingGroup || selectedGroup) ? (
+              <BotGroupRoom
+                group={selectedGroup}
+                bots={bots ?? []}
+                creating={creatingGroup}
+                onCreate={createBotGroup}
+                onCloseCreate={() => setCreatingGroup(false)}
+                onPatch={patchBotGroup}
+                onDelete={removeBotGroup}
+                onGroupUpdated={(updated) => {
+                  setBotGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+                }}
+                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+                onOpenChat={openBotChat}
+                onSessionChange={() => void refreshSessions()}
+              />
+            ) : (
+              <BotsShell
+                bot={selectedBot}
+                bots={bots ?? []}
+                config={config}
+                session={selectedBot ? sessions.find((session) => session.id === selectedBot.sessionId)
+                  ?? sessions.find((session) => session.meta.kind === "bot" && session.meta.botId === selectedBot.id) : undefined}
+                compactRoster={<BotsRoster {...botRosterProps} compact />}
+                creating={creatingBot}
+                onCreate={createBotProfile}
+                onCloseCreate={() => setCreatingBot(false)}
+                onSave={saveBotNotes}
+                onPatch={patchBotProfile}
+                onRemove={removeBotProfile}
+                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+                onOpenChat={openBotChat}
+                onOpenSettings={() => openSettings("providers")}
+                onRunResult={(id, sessionId) => {
+                  setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, sessionId } : bot) ?? previous);
+                  void refreshSessions();
+                }}
+              />
+            )}
           </div>
         )}
         {(workspaceMode === "harness" || showBotChat) && (

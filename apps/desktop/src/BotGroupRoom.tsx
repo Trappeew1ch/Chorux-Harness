@@ -1,0 +1,1078 @@
+import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  ArrowRight, ArrowUp, AtSign, Brain, Check, Crown, FolderOpen, ListTodo,
+  LoaderCircle, PanelLeft, Paperclip, Plus, Settings2, Square, Trash2, Users, X,
+} from "lucide-react";
+import { LiveUsageBadge } from "./AgentStatus";
+import { api, attachmentUrl, eventSource } from "./api";
+import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
+import { BotMemoryPanel } from "./BotMemoryPanel";
+import { BotFace, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
+import { Markdown } from "./Markdown";
+import type {
+  Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
+  LiveRunUsage, RunProgress, SessionDetail,
+} from "./types";
+import { baseName, classNames } from "./util";
+import { chooseWorkspaceFolder } from "./workspace-folder";
+
+type GroupInspectorTab = "members" | "todos" | "memory";
+
+interface GroupCreateInput {
+  name?: string;
+  members: string[];
+  adminId?: string;
+  notice?: string;
+  mode: BotGroupReplyMode;
+  cwd?: string;
+}
+
+function CreateGroupView({
+  bots,
+  onCreate,
+  onCancel,
+  canCancel,
+}: {
+  bots: BotProfile[];
+  onCreate: (input: GroupCreateInput) => Promise<void>;
+  onCancel: () => void;
+  canCancel: boolean;
+}) {
+  const eligible = useMemo(() => bots.filter((b) => !b.isolated), [bots]);
+  const [name, setName] = useState("");
+  const [notice, setNotice] = useState("");
+  const [mode, setMode] = useState<BotGroupReplyMode>("admin");
+  const [selected, setSelected] = useState<string[]>(() => eligible.slice(0, 4).map((b) => b.id));
+  const [adminId, setAdminId] = useState<string>(() => (
+    eligible.find((b) => b.isChief)?.id ?? eligible[0]?.id ?? ""
+  ));
+  const [cwd, setCwd] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  function toggleMember(botId: string) {
+    setSelected((cur) => {
+      const next = cur.includes(botId) ? cur.filter((id) => id !== botId) : [...cur, botId];
+      if (adminId && !next.includes(adminId)) setAdminId(next[0] ?? "");
+      else if (!adminId && next.length > 0) setAdminId(next[0]);
+      return next;
+    });
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (selected.length === 0) {
+      setError("Pick at least one non-isolated bot.");
+      return;
+    }
+    setBusy(true);
+    setError(undefined);
+    try {
+      await onCreate({
+        name: name.trim() || undefined,
+        members: selected,
+        adminId: selected.includes(adminId) ? adminId : selected[0],
+        notice: notice.trim() || undefined,
+        mode,
+        cwd: cwd.trim() || undefined,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create group chat.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="bot-create">
+      <div className="bot-create-head">
+        <h2>New Group Chat</h2>
+        <p>Put bots in one shared room with @mentions, admin triage or open discussion, shared todos, and shared memory.</p>
+      </div>
+
+      {error && <p className="bot-error">{error}</p>}
+
+      <form className="bot-create-form" onSubmit={(e) => void submit(e)}>
+        <div className="bot-create-row">
+          <label className="bot-field">
+            <span>Group name (optional)</span>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Launch War Room"
+              autoFocus
+            />
+          </label>
+
+          <div className="bot-field">
+            <span>Reply mode</span>
+            <div className="bot-mode-group" role="radiogroup" aria-label="Reply mode">
+              <button
+                type="button"
+                className={classNames("bot-mode-btn", mode === "admin" && "active")}
+                onClick={() => setMode("admin")}
+              >
+                Admin triages
+              </button>
+              <button
+                type="button"
+                className={classNames("bot-mode-btn", mode === "everyone" && "active")}
+                onClick={() => setMode("everyone")}
+              >
+                Everyone replies
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="bot-field">
+          <span>Members ({selected.length} selected · private isolated bots stay excluded)</span>
+          {eligible.length === 0 ? (
+            <p className="bot-panel-empty">All existing bots are marked private/isolated. Create or un-isolate a bot first.</p>
+          ) : (
+            <div className="bot-group-member-grid">
+              {eligible.map((b) => {
+                const active = selected.includes(b.id);
+                const app = botAppearance(b);
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    className={classNames("bot-group-member-chip", active && "active")}
+                    style={portraitColor(app)}
+                    onClick={() => toggleMember(b.id)}
+                  >
+                    <BotFace appearance={app} size={22} />
+                    <span>{b.name}</span>
+                    {b.isChief && <Crown size={11} />}
+                    {active && <Check size={12} />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {selected.length > 0 && (
+          <div className="bot-create-row">
+            <label className="bot-field">
+              <span>Group Admin (default speaker)</span>
+              <select value={adminId} onChange={(e) => setAdminId(e.target.value)}>
+                {eligible.filter((b) => selected.includes(b.id)).map((b) => (
+                  <option key={b.id} value={b.id}>{b.name}{b.isChief ? " (Chief)" : ""}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="bot-field">
+              <span>Shared workspace folder (optional)</span>
+              <div className="bot-folder-row">
+                <input
+                  type="text"
+                  value={cwd}
+                  onChange={(e) => setCwd(e.target.value)}
+                  placeholder="Default workspace"
+                />
+                <button
+                  type="button"
+                  className="bot-folder-pick"
+                  onClick={() => void chooseWorkspaceFolder("Choose group workspace").then((dir) => { if (dir) setCwd(dir); })}
+                >
+                  <FolderOpen size={13} /> Browse
+                </button>
+              </div>
+            </label>
+          </div>
+        )}
+
+        <label className="bot-field">
+          <span>Pinned room notice (optional)</span>
+          <textarea
+            rows={2}
+            value={notice}
+            onChange={(e) => setNotice(e.target.value)}
+            placeholder="Rules, release deadline, or shared scope all bots should see on every turn…"
+          />
+        </label>
+
+        <div className="bot-create-actions">
+          {canCancel && (
+            <button type="button" className="bot-ghost" onClick={onCancel}>
+              Cancel
+            </button>
+          )}
+          <button type="submit" className="bot-button" disabled={busy || selected.length === 0}>
+            {busy ? "Creating…" : "Create Group"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function BotGroupRoom({
+  group,
+  bots,
+  creating,
+  onCreate,
+  onCloseCreate,
+  onPatch,
+  onDelete,
+  onGroupUpdated,
+  onShowSidebar,
+  onOpenChat,
+  onSessionChange,
+}: {
+  group?: BotGroup;
+  bots: BotProfile[];
+  creating: boolean;
+  onCreate: (input: GroupCreateInput) => Promise<void>;
+  onCloseCreate: () => void;
+  onPatch: (groupId: string, patch: {
+    name?: string;
+    notice?: string | null;
+    mode?: BotGroupReplyMode;
+    members?: string[];
+    adminId?: string | null;
+    cwd?: string | null;
+  }) => Promise<BotGroup>;
+  onDelete: (groupId: string) => Promise<void>;
+  onGroupUpdated: (group: BotGroup) => void;
+  onShowSidebar?: () => void;
+  onOpenChat: (sessionId: string) => void;
+  onSessionChange?: () => void;
+}) {
+  if (creating || !group) {
+    return (
+      <div className="bots">
+        <CreateGroupView bots={bots} onCreate={onCreate} onCancel={onCloseCreate} canCancel={Boolean(group)} />
+      </div>
+    );
+  }
+
+  return (
+    <ActiveGroupRoom
+      key={group.id}
+      group={group}
+      bots={bots}
+      onPatch={onPatch}
+      onDelete={onDelete}
+      onGroupUpdated={onGroupUpdated}
+      onShowSidebar={onShowSidebar}
+      onOpenChat={onOpenChat}
+      onSessionChange={onSessionChange}
+    />
+  );
+}
+
+function ActiveGroupRoom({
+  group,
+  bots,
+  onPatch,
+  onDelete,
+  onGroupUpdated,
+  onShowSidebar,
+  onOpenChat,
+  onSessionChange,
+}: {
+  group: BotGroup;
+  bots: BotProfile[];
+  onPatch: (groupId: string, patch: {
+    name?: string;
+    notice?: string | null;
+    mode?: BotGroupReplyMode;
+    members?: string[];
+    adminId?: string | null;
+    cwd?: string | null;
+  }) => Promise<BotGroup>;
+  onDelete: (groupId: string) => Promise<void>;
+  onGroupUpdated: (group: BotGroup) => void;
+  onShowSidebar?: () => void;
+  onOpenChat: (sessionId: string) => void;
+  onSessionChange?: () => void;
+}) {
+  const [sessionId, setSessionId] = useState<string | undefined>(group.sessionId);
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [progress, setProgress] = useState<RunProgress | null>(null);
+  const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
+  const [working, setWorking] = useState(Boolean(group.workingBotIds?.length));
+  const [inspector, setInspector] = useState<GroupInspectorTab | null>(null);
+  const [memoryRefresh, setMemoryRefresh] = useState(0);
+
+  const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [sendError, setSendError] = useState<string>();
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [newTodoText, setNewTodoText] = useState("");
+  const [todoBusy, setTodoBusy] = useState(false);
+
+  // Settings draft inside Members inspector
+  const [gName, setGName] = useState(group.name);
+  const [gNotice, setGNotice] = useState(group.notice ?? "");
+  const [gMode, setGMode] = useState<BotGroupReplyMode>(group.mode);
+  const [gMembers, setGMembers] = useState<string[]>(group.members);
+  const [gAdminId, setGAdminId] = useState<string>(group.adminId ?? "");
+  const [gCwd, setGCwd] = useState(group.cwd ?? "");
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const dragDepth = useRef(0);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const attachFileRef = useRef<HTMLInputElement>(null);
+
+  const memberBots = useMemo(
+    () => group.members.map((id) => bots.find((b) => b.id === id)).filter((b): b is BotProfile => Boolean(b)),
+    [group.members, bots],
+  );
+  const nonIsolatedBots = useMemo(() => bots.filter((b) => !b.isolated), [bots]);
+  const adminBot = bots.find((b) => b.id === group.adminId) ?? memberBots[0];
+
+  useEffect(() => {
+    setGName(group.name);
+    setGNotice(group.notice ?? "");
+    setGMode(group.mode);
+    setGMembers(group.members);
+    setGAdminId(group.adminId ?? "");
+    setGCwd(group.cwd ?? "");
+    setWorking(Boolean(group.workingBotIds?.length));
+    if (group.sessionId) setSessionId(group.sessionId);
+  }, [group]);
+
+  const loadSession = useCallback(async (sid: string, signal?: AbortSignal) => {
+    try {
+      const next = await api.session(sid, "recent", signal);
+      setDetail(next);
+      setMessages(next.messages);
+      setWorking(next.running || Boolean(group.workingBotIds?.length));
+    } catch {
+      /* ignore transient fetch errors while group initialises */
+    }
+  }, [group.workingBotIds?.length]);
+
+  useEffect(() => {
+    let active = true;
+    const ctrl = new AbortController();
+    (async () => {
+      if (group.sessionId) {
+        await loadSession(group.sessionId, ctrl.signal);
+        return;
+      }
+      const res = await api.ensureGroupSession(group.id);
+      if (!active) return;
+      setSessionId(res.sessionId);
+      onGroupUpdated(res.group);
+      await loadSession(res.sessionId, ctrl.signal);
+    })();
+    return () => {
+      active = false;
+      ctrl.abort();
+    };
+  }, [group.id, group.sessionId, loadSession, onGroupUpdated]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const es = eventSource(sessionId);
+    es.onmessage = (e) => {
+      let ev: ChoruxEvent;
+      try { ev = JSON.parse(e.data) as ChoruxEvent; } catch { return; }
+      if (ev.type === "turn.start") {
+        setWorking(true);
+      } else if (ev.type === "run.usage") {
+        setLiveUsage(ev.usage);
+      } else if (ev.type === "run.progress") {
+        setProgress(ev.progress);
+      } else if (ev.type === "message.start" || ev.type === "message.end") {
+        const msg = ev.message;
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === msg.id);
+          return idx === -1 ? [...prev, msg] : prev.map((m, i) => (i === idx ? msg : m));
+        });
+      } else if (ev.type === "turn.end") {
+        setWorking(false);
+        setProgress(null);
+        setLiveUsage(null);
+        setMemoryRefresh((n) => n + 1);
+        void loadSession(sessionId);
+        onSessionChange?.();
+      }
+    };
+    return () => es.close();
+  }, [sessionId, loadSession, onSessionChange]);
+
+  useEffect(() => {
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, working]);
+
+  const mentionCandidates = useMemo(() => [
+    { id: "all", name: "all", subtitle: "Invite every member to respond" },
+    ...memberBots.map((b) => ({
+      id: b.id,
+      name: b.name,
+      subtitle: b.isChief ? "Chief coordinator" : b.role,
+      bot: b,
+    })),
+  ], [memberBots]);
+
+  const filteredMentions = useMemo(() => {
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.toLowerCase();
+    return mentionCandidates.filter((c) => c.name.toLowerCase().startsWith(q));
+  }, [mentionCandidates, mentionQuery]);
+
+  function updateDraft(val: string) {
+    setDraft(val);
+    const match = val.match(/(?:^|\s)@([\p{L}\p{N}_-]*)$/u);
+    if (match) {
+      setMentionQuery(match[1]);
+      setMentionIdx(0);
+    } else {
+      setMentionQuery(null);
+    }
+  }
+
+  function insertMention(name: string) {
+    const replaced = draft.replace(/(^|\s)@[\p{L}\p{N}_-]*$/u, `$1@${name} `);
+    setDraft(replaced);
+    setMentionQuery(null);
+    composerRef.current?.focus();
+  }
+
+  async function resolveUploadSid(): Promise<string> {
+    if (sessionId) return sessionId;
+    const res = await api.ensureGroupSession(group.id);
+    setSessionId(res.sessionId);
+    onGroupUpdated(res.group);
+    return res.sessionId;
+  }
+
+  async function uploadFiles(files: UploadCandidate[]) {
+    if (!files.length) return;
+    setUploading(true);
+    setSendError(undefined);
+    try {
+      const sid = await resolveUploadSid();
+      const added = await api.upload(sid, files);
+      setAttachments((prev) => [...prev, ...added]);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not attach files");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function sendMessage(overrideText?: string) {
+    const text = (overrideText ?? draft).trim();
+    const attached = overrideText ? [] : attachments;
+    if ((!text && attached.length === 0) || sending || uploading) return;
+    setSending(true);
+    setSendError(undefined);
+    if (!overrideText) {
+      setDraft("");
+      setAttachments([]);
+      setMentionQuery(null);
+    }
+    try {
+      const res = await api.runBotGroup(group.id, {
+        message: text || undefined,
+        attachments: attached.length ? attached : undefined,
+      });
+      setSessionId(res.sessionId);
+      setWorking(true);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not send message to group.");
+      if (!overrideText) setDraft(text);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function stopRun() {
+    await api.stopBotGroup(group.id).catch(() => undefined);
+    setWorking(false);
+  }
+
+  function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (filteredMentions.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setMentionIdx((i) => (i + 1) % filteredMentions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setMentionIdx((i) => (i - 1 + filteredMentions.length) % filteredMentions.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        insertMention(filteredMentions[mentionIdx].name);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void sendMessage();
+    }
+  }
+
+  async function mutateTodo(input: { action: "add" | "check" | "remove" | "clear"; text?: string; id?: string; done?: boolean }) {
+    if (todoBusy) return;
+    setTodoBusy(true);
+    try {
+      const res = await api.updateGroupTodos(group.id, input);
+      onGroupUpdated(res.group);
+      if (input.action === "add") setNewTodoText("");
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Todo update failed.");
+    } finally {
+      setTodoBusy(false);
+    }
+  }
+
+  async function saveGroupSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (gMembers.length === 0) return;
+    setSavingMeta(true);
+    try {
+      const updated = await onPatch(group.id, {
+        name: gName.trim() || group.name,
+        notice: gNotice.trim() || null,
+        mode: gMode,
+        members: gMembers,
+        adminId: gAdminId && gMembers.includes(gAdminId) ? gAdminId : gMembers[0],
+        cwd: gCwd.trim() || null,
+      });
+      onGroupUpdated(updated);
+    } finally {
+      setSavingMeta(false);
+    }
+  }
+
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => !m.meta?.hidden && m.meta?.kind !== "tool_results"),
+    [messages],
+  );
+  const openTodosCount = group.todos.filter((t) => !t.done).length;
+
+  return (
+    <div className="bot-room bot-group-room">
+      <header className="bot-head">
+        <div className="bot-head-left">
+          {onShowSidebar && (
+            <button type="button" className="icon-btn" onClick={onShowSidebar} aria-label="Show sidebar">
+              <PanelLeft size={16} />
+            </button>
+          )}
+          <div className="bot-group-avatar-stack" aria-hidden="true">
+            {memberBots.slice(0, 3).map((b) => (
+              <span key={b.id} className="bot-group-stack-item">
+                <BotFace appearance={botAppearance(b)} working={working} size={22} />
+              </span>
+            ))}
+          </div>
+          <h2 className="bot-head-title">{group.name}</h2>
+          <span className="bot-group-mode-badge" title={group.mode === "admin" ? "Admin triages open messages unless @Bot or @all is mentioned" : "All members read and respond in turn"}>
+            {group.mode === "admin" ? `Admin: ${adminBot?.name ?? "Auto"}` : "Everyone"}
+          </span>
+          <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />
+        </div>
+
+        <div className="bot-head-actions">
+          <div className="bot-segmented" role="tablist" aria-label="Group inspector panels">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "members"}
+              className={classNames("bot-seg-btn", inspector === "members" && "active")}
+              onClick={() => setInspector((c) => (c === "members" ? null : "members"))}
+            >
+              <Users size={13} />
+              <span>Members</span>
+              <em className="bot-seg-count">{memberBots.length}</em>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "todos"}
+              className={classNames("bot-seg-btn", inspector === "todos" && "active")}
+              onClick={() => setInspector((c) => (c === "todos" ? null : "todos"))}
+            >
+              <ListTodo size={13} />
+              <span>Todos</span>
+              {openTodosCount > 0 && <em className="bot-seg-count pulse">{openTodosCount}</em>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "memory"}
+              className={classNames("bot-seg-btn", inspector === "memory" && "active")}
+              onClick={() => setInspector((c) => (c === "memory" ? null : "memory"))}
+            >
+              <Brain size={13} />
+              <span>Memory</span>
+            </button>
+          </div>
+          {sessionId && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => onOpenChat(sessionId)}
+              title="Open full workspace thread"
+              aria-label="Open full thread"
+            >
+              <ArrowRight size={15} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="bot-main">
+        <section
+          className={classNames("bot-chat", dragging && "dragging")}
+          onDragEnter={(e) => {
+            if (e.dataTransfer?.types.includes("Files")) {
+              dragDepth.current += 1;
+              setDragging(true);
+            }
+          }}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types.includes("Files")) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+            }
+          }}
+          onDragLeave={() => {
+            dragDepth.current = Math.max(0, dragDepth.current - 1);
+            if (dragDepth.current === 0) setDragging(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            dragDepth.current = 0;
+            setDragging(false);
+            if (e.dataTransfer) void filesFromDataTransfer(e.dataTransfer).then(uploadFiles);
+          }}
+        >
+          {group.notice && (
+            <div className="bot-group-notice">
+              <Settings2 size={12} />
+              <span>{group.notice}</span>
+            </div>
+          )}
+
+          {visibleMessages.length === 0 ? (
+            <div className="bot-stage">
+              <div className="bot-stage-identity">
+                <div className="bot-group-stage-faces">
+                  {memberBots.slice(0, 5).map((b) => (
+                    <div key={b.id} className="bot-group-stage-member" style={portraitColor(botAppearance(b))}>
+                      <BotFace appearance={botAppearance(b)} size={42} />
+                      <span>{b.name}</span>
+                    </div>
+                  ))}
+                </div>
+                <h3>{group.name}</h3>
+                <p>
+                  {group.mode === "admin"
+                    ? `${adminBot?.name ?? "The group admin"} handles open messages automatically. Mention @BotName or @all anytime to bring teammates directly into the conversation.`
+                    : "Everyone mode is active — all group bots hear each message and pass cleanly with [PASS] when nothing needs their input."}
+                </p>
+              </div>
+              <div className="bot-starter-grid">
+                {[
+                  { title: "Ask the whole room", prompt: "@all Introduce your role cleanly in 2 lines and say how you can help on this project." },
+                  { title: "Assign via admin", prompt: `Coordinate with the best specialists here to plan our next 3 concrete milestones and add them to shared todos.` },
+                ].map((starter) => (
+                  <button
+                    key={starter.title}
+                    type="button"
+                    className="bot-starter-card"
+                    onClick={() => { setDraft(starter.prompt); composerRef.current?.focus(); }}
+                  >
+                    <div className="bot-starter-head">
+                      <strong>{starter.title}</strong>
+                      <ArrowRight size={13} className="bot-starter-arrow" />
+                    </div>
+                    <span>{starter.prompt}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="bot-thread" ref={threadRef}>
+              {visibleMessages.map((msg) => {
+                if (msg.role === "user") {
+                  const fromBot = typeof msg.meta?.fromBotName === "string" ? String(msg.meta.fromBotName) : undefined;
+                  return (
+                    <div key={msg.id} className="bot-msg user">
+                      <div className="bot-bubble user">
+                        {fromBot && <div className="bot-group-sender-tag">Posted by @{fromBot}</div>}
+                        <p>{formatMentionParts(messageText(msg))}</p>
+                        {msg.parts.filter((p) => p.type === "attachment").map((p, i) => {
+                          const att = (p as { attachment: Attachment }).attachment;
+                          return (
+                            <span key={i} className="bot-att-chip">
+                              <Paperclip size={11} /> {att.name}
+                            </span>
+                          );
+                        })}
+                        <time className="bot-msg-time">{formatThreadTime(msg.createdAt)}</time>
+                      </div>
+                    </div>
+                  );
+                }
+
+                const speakerBot = bots.find((b) => b.id === msg.meta?.botId);
+                const app = (msg.meta?.appearance as BotAppearance | undefined)
+                  ?? (speakerBot ? botAppearance(speakerBot) : botAppearance({ id: "group", name: String(msg.meta?.botName ?? "Bot"), role: String(msg.meta?.botRole ?? "assistant") }));
+                const speakerName = String(msg.meta?.botName ?? speakerBot?.name ?? "Bot");
+                const speakerRole = String(msg.meta?.botRole ?? speakerBot?.role ?? "");
+                return (
+                  <div key={msg.id} className="bot-msg assistant group" style={portraitColor(app)}>
+                    <div className="bot-msg-avatar">
+                      <BotFace appearance={app} size={28} />
+                    </div>
+                    <div className="bot-bubble assistant">
+                      <div className="bot-group-speaker-head">
+                        <strong>{speakerName}</strong>
+                        {speakerRole && <span>{speakerRole}</span>}
+                        <time>{formatThreadTime(msg.createdAt)}</time>
+                      </div>
+                      <Markdown text={messageText(msg)} />
+                    </div>
+                  </div>
+                );
+              })}
+
+              {working && (
+                <div className="bot-group-working-pill" role="status">
+                  <LoaderCircle size={13} className="spin" />
+                  <span>{progress?.detail || "Group bots are collaborating…"}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="bot-composer-wrap">
+            {sendError && <p className="bot-error">{sendError}</p>}
+
+            <form
+              className="bot-composer"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendMessage();
+              }}
+            >
+              {filteredMentions.length > 0 && (
+                <div className="bot-mention-menu" role="listbox" aria-label="Mention group member">
+                  {filteredMentions.map((cand, idx) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      className={classNames("bot-mention-item", idx === mentionIdx && "active")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        insertMention(cand.name);
+                      }}
+                    >
+                      <strong>@{cand.name}</strong>
+                      <span>{cand.subtitle}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {attachments.length > 0 && (
+                <div className="bot-composer-attachments">
+                  {attachments.map((att) => (
+                    <span key={att.id} className="bot-att-pill">
+                      {att.kind === "image" ? <img src={attachmentUrl(att.path ?? att.id)} alt="" /> : <Paperclip size={11} />}
+                      <span>{att.name}</span>
+                      <button type="button" onClick={() => setAttachments((p) => p.filter((x) => x.id !== att.id))} aria-label="Remove attachment">
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <textarea
+                ref={composerRef}
+                rows={2}
+                value={draft}
+                onChange={(e) => updateDraft(e.target.value)}
+                onKeyDown={onComposerKeyDown}
+                placeholder={`Message ${group.name}… Use @BotName or @all to pull members in`}
+              />
+
+              <div className="bot-composer-bar">
+                <div className="bot-composer-tools">
+                  <button
+                    type="button"
+                    className="bot-tool-btn"
+                    disabled={uploading}
+                    onClick={() => attachFileRef.current?.click()}
+                  >
+                    <Paperclip size={12} /> <span>Attach</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="bot-tool-btn"
+                    onClick={() => updateDraft(`${draft ? `${draft.trimEnd()} ` : ""}@all `)}
+                    title="Invite all group members to respond"
+                  >
+                    <AtSign size={12} /> <span>@all</span>
+                  </button>
+                  {memberBots.slice(0, 3).map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className="bot-team-pill"
+                      onClick={() => updateDraft(`${draft ? `${draft.trimEnd()} ` : ""}@${b.name} `)}
+                    >
+                      @{b.name}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="bot-composer-send">
+                  {working ? (
+                    <button type="button" className="bot-stop-btn" onClick={() => void stopRun()}>
+                      <Square size={12} /> <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="bot-send-btn"
+                      disabled={(!draft.trim() && attachments.length === 0) || sending || uploading}
+                      aria-label="Send group message"
+                    >
+                      <ArrowUp size={15} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <input
+                ref={attachFileRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []).map((file) => ({ file, path: file.name }));
+                  e.target.value = "";
+                  void uploadFiles(files);
+                }}
+              />
+            </form>
+          </div>
+        </section>
+
+        {inspector && (
+          <aside className="bot-inspector">
+            <div className="bot-inspector-head">
+              <strong>
+                {inspector === "members" && "Group Members & Rules"}
+                {inspector === "todos" && "Shared Checklist"}
+                {inspector === "memory" && "Group & Team Memory"}
+              </strong>
+              <button type="button" className="icon-btn" onClick={() => setInspector(null)} aria-label="Close panel">
+                <X size={14} />
+              </button>
+            </div>
+
+            {inspector === "members" && (
+              <form className="bot-profile-form bot-inspector-content" onSubmit={(e) => void saveGroupSettings(e)}>
+                <label>
+                  <span>Group name</span>
+                  <input type="text" value={gName} onChange={(e) => setGName(e.target.value)} />
+                </label>
+
+                <div className="bot-field">
+                  <span>Reply mode</span>
+                  <div className="bot-mode-group">
+                    <button
+                      type="button"
+                      className={classNames("bot-mode-btn", gMode === "admin" && "active")}
+                      onClick={() => setGMode("admin")}
+                    >
+                      Admin triages
+                    </button>
+                    <button
+                      type="button"
+                      className={classNames("bot-mode-btn", gMode === "everyone" && "active")}
+                      onClick={() => setGMode("everyone")}
+                    >
+                      Everyone
+                    </button>
+                  </div>
+                </div>
+
+                <label>
+                  <span>Group Admin</span>
+                  <select value={gAdminId} onChange={(e) => setGAdminId(e.target.value)}>
+                    {nonIsolatedBots.filter((b) => gMembers.includes(b.id)).map((b) => (
+                      <option key={b.id} value={b.id}>{b.name}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="bot-field">
+                  <span>Members</span>
+                  <div className="bot-group-member-grid">
+                    {nonIsolatedBots.map((b) => {
+                      const active = gMembers.includes(b.id);
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          className={classNames("bot-group-member-chip", active && "active")}
+                          onClick={() => {
+                            if (active && gMembers.length <= 1) return;
+                            setGMembers((cur) => (active ? cur.filter((id) => id !== b.id) : [...cur, b.id]));
+                          }}
+                        >
+                          <span>{b.name}</span>
+                          {active && <Check size={11} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label>
+                  <span>Workspace folder</span>
+                  <div className="bot-folder-row">
+                    <input
+                      type="text"
+                      value={gCwd}
+                      onChange={(e) => setGCwd(e.target.value)}
+                      placeholder="Default workspace"
+                    />
+                    <button
+                      type="button"
+                      className="bot-folder-pick"
+                      onClick={() => void chooseWorkspaceFolder("Choose group workspace").then((dir) => { if (dir) setGCwd(dir); })}
+                    >
+                      <FolderOpen size={12} />
+                    </button>
+                  </div>
+                  {gCwd && <small>{baseName(gCwd)}</small>}
+                </label>
+
+                <label>
+                  <span>Room notice / rules</span>
+                  <textarea rows={3} value={gNotice} onChange={(e) => setGNotice(e.target.value)} />
+                </label>
+
+                <div className="bot-profile-actions">
+                  <button type="submit" className="bot-button" disabled={savingMeta}>
+                    {savingMeta ? "Saving…" : "Save changes"}
+                  </button>
+                  {!confirmDelete ? (
+                    <button type="button" className="bot-danger" onClick={() => setConfirmDelete(true)}>
+                      Delete group
+                    </button>
+                  ) : (
+                    <span className="bot-confirm-delete">
+                      <button type="button" className="bot-danger solid" onClick={() => void onDelete(group.id)}>
+                        <Trash2 size={11} /> Confirm
+                      </button>
+                      <button type="button" className="bot-text-action" onClick={() => setConfirmDelete(false)}>
+                        Cancel
+                      </button>
+                    </span>
+                  )}
+                </div>
+              </form>
+            )}
+
+            {inspector === "todos" && (
+              <div className="bot-inspector-content">
+                <form
+                  className="bot-mem-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (newTodoText.trim()) void mutateTodo({ action: "add", text: newTodoText.trim() });
+                  }}
+                >
+                  <div className="bot-mem-form-row">
+                    <input
+                      type="text"
+                      value={newTodoText}
+                      onChange={(e) => setNewTodoText(e.target.value)}
+                      placeholder="Add shared task for the group…"
+                      disabled={todoBusy}
+                    />
+                    <button type="submit" className="bot-button" disabled={todoBusy || !newTodoText.trim()}>
+                      <Plus size={12} /> Add
+                    </button>
+                  </div>
+                </form>
+
+                {group.todos.some((t) => t.done) && (
+                  <div className="bot-section-head">
+                    <span>{openTodosCount} open · {group.todos.length - openTodosCount} done</span>
+                    <button type="button" className="bot-text-action" onClick={() => void mutateTodo({ action: "clear" })}>
+                      Clear done
+                    </button>
+                  </div>
+                )}
+
+                {group.todos.length === 0 ? (
+                  <p className="bot-panel-empty">
+                    No shared tasks yet. Bots can also update this list directly with the GroupTodo tool.
+                  </p>
+                ) : (
+                  <ul className="bot-group-todo-list">
+                    {group.todos.map((t) => (
+                      <li key={t.id} className={classNames("bot-group-todo-item", t.done && "done")}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={t.done}
+                            disabled={todoBusy}
+                            onChange={(e) => void mutateTodo({ action: "check", id: t.id, done: e.target.checked })}
+                          />
+                          <span>{t.text}</span>
+                        </label>
+                        <button
+                          type="button"
+                          className="bot-mem-forget"
+                          onClick={() => void mutateTodo({ action: "remove", id: t.id })}
+                          aria-label="Remove todo"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {inspector === "memory" && (
+              <BotMemoryPanel
+                target={{ kind: "group", groupId: group.id, groupName: group.name }}
+                refreshToken={memoryRefresh}
+              />
+            )}
+          </aside>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -313,6 +313,78 @@ export type NewBotProfile = Pick<
   "name" | "role" | "notes" | "model" | "providerId" | "effort" | "cwd" | "capabilities" | "approvalPolicy" | "isolated" | "isChief" | "appearance"
 >;
 
+export type BotGroupReplyMode = "admin" | "everyone";
+
+export interface BotGroupTodo {
+  id: string;
+  text: string;
+  done: boolean;
+  createdAt: number;
+}
+
+export interface BotGroup {
+  id: string;
+  name: string;
+  notice?: string;
+  mode: BotGroupReplyMode;
+  members: string[];
+  adminId?: string;
+  cwd?: string;
+  sessionId?: string;
+  todos: BotGroupTodo[];
+  workingBotIds?: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BotMemoryEntry {
+  id: string;
+  added?: string;
+  by?: string;
+  text: string;
+  pinned?: boolean;
+  topic?: string;
+  links?: string[];
+}
+
+export interface BotMemoryScopeView {
+  scope: { kind: string; botId?: string; groupId?: string } | string;
+  main: string;
+  entries: BotMemoryEntry[];
+  topics: Array<{ name: string; entries: BotMemoryEntry[] }>;
+}
+
+export interface BotMemorySnapshot extends BotMemoryScopeView {
+  team?: BotMemoryScopeView;
+}
+
+export interface BotWorkItem {
+  workId: string;
+  workRef: string;
+  botId: string;
+  kind: "foreground" | "room_work" | "task";
+  status: "queued" | "running" | "waiting" | "done" | "failed" | "stopped";
+  callerBotId?: string;
+  parentWorkId?: string;
+  roomId?: string;
+  deliverTo: "me" | "user";
+  goal: string;
+  resultSummary?: string;
+  question?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TelegramBridgeConfig {
+  enabled: boolean;
+  targetKind: "bot" | "group";
+  targetId: string;
+  chatId?: string;
+  offset?: number;
+  lastError?: string;
+}
+
 
 export interface UiPrefs {
   theme: "graphite" | "midnight";

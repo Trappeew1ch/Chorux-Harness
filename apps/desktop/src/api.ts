@@ -91,6 +91,78 @@ export const api = {
   runBot: (botId: string, input: { message?: string; mode?: "auto" | "research" | "agent"; attachments?: Attachment[] }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
       .then((r) => json<{ sessionId: string; url?: string; mode?: string }>(r)),
+  ensureChief: () =>
+    fetch("/api/bots/ensure-chief", { method: "POST" })
+      .then((r) => json<{ bot: BotProfile }>(r)).then((res) => res.bot),
+  botMemory: (botId: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/memory`, { signal })
+      .then((r) => json<import("./types").BotMemorySnapshot>(r)),
+  rememberBotMemory: (botId: string, input: { text: string; topic?: string; scope?: "bot" | "team"; pinned?: boolean }) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/memory`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<{ ok: boolean; id?: string; text?: string; topic?: string }>(r)),
+  forgetBotMemory: (botId: string, input: { query: string; topic?: string; scope?: "bot" | "team" }) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/memory`, {
+      method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<{ ok: boolean }>(r)),
+  botWorks: (botId: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/works`, { signal })
+      .then((r) => json<{
+        works: import("./types").BotWorkItem[];
+        notes: Array<{ id: string; fromName: string; kind: string; workRef?: string; text: string; createdAt: number }>;
+      }>(r)),
+  botGroups: (signal?: AbortSignal) =>
+    fetch("/api/bots/groups", { signal })
+      .then((r) => json<{ groups: import("./types").BotGroup[] }>(r)).then((res) => res.groups),
+  createBotGroup: (input: {
+    name?: string; members: string[]; adminId?: string; notice?: string; mode?: import("./types").BotGroupReplyMode; cwd?: string;
+  }) =>
+    fetch("/api/bots/groups", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
+      .then((r) => json<{ group: import("./types").BotGroup }>(r)).then((res) => res.group),
+  patchBotGroup: (groupId: string, patch: {
+    name?: string; notice?: string | null; mode?: import("./types").BotGroupReplyMode;
+    members?: string[]; addMembers?: string[]; removeMembers?: string[]; adminId?: string | null; cwd?: string | null;
+  }) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch),
+    }).then((r) => json<{ group: import("./types").BotGroup }>(r)).then((res) => res.group),
+  deleteBotGroup: (groupId: string) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" })
+      .then((r) => json<{ ok: boolean }>(r)),
+  ensureGroupSession: (groupId: string) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/session`, { method: "POST" })
+      .then((r) => json<{ sessionId: string; group: import("./types").BotGroup }>(r)),
+  runBotGroup: (groupId: string, input: { message?: string; attachments?: Attachment[] }) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/run`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<{ started: boolean; sessionId: string }>(r)),
+  stopBotGroup: (groupId: string) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/stop`, { method: "POST" })
+      .then((r) => json<{ stopped: boolean }>(r)),
+  updateGroupTodos: (groupId: string, input: {
+    action: "list" | "add" | "check" | "remove" | "clear"; text?: string; id?: string; done?: boolean;
+  }) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/todos`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<{ todos: import("./types").BotGroupTodo[]; group: import("./types").BotGroup }>(r)),
+  groupMemory: (groupId: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/memory`, { signal })
+      .then((r) => json<import("./types").BotMemorySnapshot>(r)),
+  rememberGroupMemory: (groupId: string, input: { text: string; topic?: string; scope?: "group" | "team"; pinned?: boolean }) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/memory`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<{ ok: boolean; id?: string; text?: string; topic?: string }>(r)),
+  forgetGroupMemory: (groupId: string, input: { query: string; topic?: string; scope?: "group" | "team" }) =>
+    fetch(`/api/bots/groups/${encodeURIComponent(groupId)}/memory`, {
+      method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<{ ok: boolean }>(r)),
+  telegramBridge: (signal?: AbortSignal) =>
+    fetch("/api/bots/connectors/telegram/bridge", { headers: integrationHeaders, signal })
+      .then((r) => json<{ bridge: import("./types").TelegramBridgeConfig }>(r)).then((res) => res.bridge),
+  configureTelegramBridge: (patch: Partial<import("./types").TelegramBridgeConfig>) =>
+    fetch("/api/bots/connectors/telegram/bridge", {
+      method: "POST", headers: integrationHeaders, body: JSON.stringify(patch),
+    }).then((r) => json<{ bridge: import("./types").TelegramBridgeConfig }>(r)).then((res) => res.bridge),
   botWatch: (id: string, signal?: AbortSignal) =>
     fetch(`/api/bots/${encodeURIComponent(id)}/watch`, { signal })
       .then((r) => json<{ watch: import("./types").BotWatch | null }>(r)).then(({ watch }) => watch),

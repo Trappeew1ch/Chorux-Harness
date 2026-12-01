@@ -124,6 +124,8 @@ export interface ToolContext {
   /** Subscribe to operator steering messages so Wait/long tools can wake immediately. */
   onSteering?: (cb: () => void) => () => void;
   hasSteering?: () => boolean;
+  /** Team coordination, memory, and group-chat bridge for Bots sessions. */
+  botRuntime?: import("./bot-tools").BotToolRuntime;
 }
 
 /* ------------------------------------------------------------------ */
@@ -850,6 +852,7 @@ export * from "./search";
 export * from "./frames";
 export * from "./automations";
 export * from "./wait";
+export * from "./bot-tools";
 export * from "./registry";
 
 export { screenshotBrowser, screenCaptureAllowed } from "./screenshots";
