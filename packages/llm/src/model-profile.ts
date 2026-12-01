@@ -132,8 +132,9 @@ export function modelProfile(input: ModelProfileInput): ModelProfile {
 
 export function reasoningLevel(profile: ModelProfile, effort: Exclude<Effort, "auto">, requested?: ChatGptReasoning): ChatGptReasoning | undefined {
   if (requested) return profile.reasoning.includes(requested) ? requested : undefined;
-  if (profile.wire === "chatgpt") return undefined;
-  const target = effort === "standard" ? "low" : effort === "high" ? "high"
+  const target: ChatGptReasoning = effort === "standard"
+    ? (profile.wire === "deepseek" ? "none" : "low")
+    : effort === "high" ? "high"
     : profile.wire === "deepseek" ? "max" : "xhigh";
   const index = REASONING_LEVELS.indexOf(target);
   return profile.reasoning.filter((value) => REASONING_LEVELS.indexOf(value) <= index).at(-1) ?? profile.reasoning[0];

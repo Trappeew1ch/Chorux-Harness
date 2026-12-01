@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createProvider, modelProfile, type LlmRequest } from "../src/index";
+import { createProvider, modelProfile, reasoningLevel, type LlmRequest } from "../src/index";
 
 interface Capture { path: string; body: any }
 
@@ -190,4 +190,11 @@ test("DeepSeek sends the selected wire effort and replays only same-scope reason
   for await (const _event of provider.stream({ ...baseRequest, messages, chatGptReasoning: "none" })) { /* drain */ }
   expect(openaiBody.thinking).toEqual({ type: "disabled" });
   expect(JSON.stringify(openaiBody)).not.toContain("reasoning_content");
+
+  // Standard effort disables thinking on DeepSeek and resolves ChatGPT Auto to low reasoning
+  for await (const _event of provider.stream({ ...baseRequest, messages, effort: "standard" })) { /* drain */ }
+  expect(openaiBody.thinking).toEqual({ type: "disabled" });
+  const chatGpt = modelProfile({ protocol: "chatgpt", model: "gpt-5.3-codex", reasoning: ["low", "medium", "high", "xhigh"] });
+  expect(reasoningLevel(chatGpt, "standard")).toBe("low");
+  expect(reasoningLevel(chatGpt, "high")).toBe("high");
 });

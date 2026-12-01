@@ -12,6 +12,7 @@ const GROUPS = [
     items: [
       { keys: "⌘ K", label: "Command palette & quick actions" },
       { keys: "Shift + Tab", label: "Cycle permission mode (Plan / Ask / Auto / Full)" },
+      { keys: "⌘ .", label: "Toggle Chat / Build mode" },
       { keys: "⌘ L", label: "Focus composer" },
       { keys: "⌘ ⇧ E", label: "Expand / collapse multiline prompt editor" },
       { keys: "↑ / ↓", label: "Recall previous sent prompts" },

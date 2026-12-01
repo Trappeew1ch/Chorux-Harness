@@ -115,6 +115,12 @@ export interface ToolContext {
   browserProfiles?: BrowserVaultProfile[];
   /** Registry used by Task/ToolSearch (set by the harness). */
   registry?: ToolRegistry;
+  /** Effective tool allowlist for this run; ToolSearch only offers these. */
+  allowedToolNames?: readonly string[];
+  /** The run only inspects: any tool that can write or execute is refused. */
+  readOnlyRun?: boolean;
+  /** Trigger a persistent scheduled automation immediately from chat. */
+  runAutomation?: (automationId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 /* ------------------------------------------------------------------ */
@@ -744,6 +750,18 @@ export class ToolRegistry {
     if (ctx.planMode.active && risk !== "read-only") {
       return failed(`Blocked: plan mode is read-only. Finish the plan and call ExitPlanMode before using ${name}.`, "policy_blocked");
     }
+    // Chat mode guard: even if a schema slips through, nothing that can change
+    // the workspace or the machine is dispatched. Task (read-only research) and
+    // session-local planning tools (TaskCreate/TaskUpdate) remain allowed.
+    if (ctx.readOnlyRun && risk !== "read-only") {
+      const researchOnly = name === "Task"
+        && !(Array.isArray((parsed.data as { write_scope?: unknown } | null)?.write_scope)
+          && ((parsed.data as { write_scope: unknown[] }).write_scope.length > 0));
+      const sessionPlanningOnly = name === "TaskCreate" || name === "TaskUpdate";
+      if (!researchOnly && !sessionPlanningOnly) {
+        return failed(`${name} changes the workspace, which Chat mode does not do. Switch to Build to apply it.`, "policy_blocked");
+      }
+    }
     try {
       ctx.signal.throwIfAborted();
       const permission = await ctx.permissions.check(name, risk, parsed.data, ctx);
@@ -827,6 +845,7 @@ export {
 export { ConnectorTool } from "./connectors";
 export * from "./search";
 export * from "./frames";
+export * from "./automations";
 export * from "./registry";
 
 export { screenshotBrowser, screenCaptureAllowed } from "./screenshots";

@@ -2,6 +2,15 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.1
+
+### Universal Agent & Fast Chat / Build
+- Made **Chat** the fast default mode for new interactive sessions (using low-latency `Auto` reasoning without inheriting heavy `Build` settings), with `⌘.` / `/chat` / `/build` switching and automatic escalation on build/render/save/automate requests.
+- Enabled session-local planning (`TaskCreate`, `TaskUpdate`, `EnterPlanMode`, `ExitPlanMode`), `ShowInCanvas`, `Lsp`, `Advisor`, read-only `Automations` (`list`/`get`), and read-only MCP tools in Chat while blocking workspace mutations and write MCP calls.
+- Sped up pure questions even inside `Build` sessions (`isQuestionPrompt` resolves `auto` effort to `standard` and skips `UpdatePlan` ceremony), and made dynamic prompt git status loading asynchronous.
+- Extended intent detection, evidence checks (`isNonCodeArtifact`), and post-run suggestions across non-code deliverables (motion-design videos, marketing strategies, spreadsheets, docs) so media and documents complete without false test-verification blocks.
+- Added the native `Automations` tool so agents can inspect, create, update, pause/enable, run, and delete persistent scheduled automations directly.
+
 ## 0.2.0
 
 ### Bots Beta

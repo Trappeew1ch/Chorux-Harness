@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, opendir, readFile, realpath } from "node:fs/promises";
 import { release } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { evidenceFreshness, sha256, type EvidenceBasis, type WorkRun } from "@chorux/core";
 
@@ -141,7 +141,22 @@ export function evidenceNeedsRefresh(work: WorkRun): boolean {
   return work.evidence.some((entry) => Boolean(entry.check?.basis)) || work.state === "verified";
 }
 
+const NON_CODE_ARTIFACT_EXT = new Set([
+  ".md", ".mdx", ".rst", ".adoc",
+  ".csv", ".tsv", ".pdf", ".docx", ".xlsx", ".pptx",
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico", ".avif",
+  ".mp4", ".mov", ".webm", ".mkv", ".m4v",
+  ".mp3", ".wav", ".m4a", ".aac", ".ogg",
+  ".srt", ".vtt",
+]);
+
+/** True for content, strategy, design, spreadsheet, or media files that do not have code test suites. */
+export function isNonCodeArtifact(filePath: string): boolean {
+  return NON_CODE_ARTIFACT_EXT.has(extname(filePath).toLowerCase());
+}
+
 export function needsPassingProjectCheck(work: WorkRun): boolean {
-  return Boolean(work.files.length || work.workspaceChanged || work.state === "verified"
-    || work.evidence.some((entry) => entry.status !== "captured" && entry.check?.basis));
+  if (work.workspaceChanged || work.state === "verified") return true;
+  if (work.evidence.some((entry) => entry.status !== "captured" && entry.check?.basis)) return true;
+  return work.files.some((file) => !isNonCodeArtifact(file));
 }

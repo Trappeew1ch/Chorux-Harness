@@ -43,6 +43,8 @@ export const COMMANDS: CommandInfo[] = [
   { name: "batch", usage: "/batch <task>", description: "Parallelize large work across multi-worker swarm/subagents" },
   { name: "model", usage: "/model [name]", description: "Show or switch the active model" },
   { name: "mode", usage: "/mode [plan|ask|auto|yolo]", description: "Switch session permission mode" },
+  { name: "chat", usage: "/chat", description: "Switch this session to Chat: talk, plan and research without edits" },
+  { name: "build", usage: "/build", description: "Switch this session to Build: the full coding agent" },
   { name: "mcp", usage: "/mcp [status|reload|import]", description: "Inspect, reload, or import MCP servers" },
   { name: "hooks", usage: "/hooks [status|reload]", description: "Inspect configured lifecycle and workflow hooks" },
   { name: "lsp", usage: "/lsp", description: "Check connected Language Server Protocol status" },

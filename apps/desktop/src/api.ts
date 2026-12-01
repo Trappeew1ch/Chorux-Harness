@@ -265,7 +265,7 @@ export const api = {
     background: import("./types").BackgroundTask[];
     swarm?: import("./types").SwarmRun | null;
   }>(r)),
-  createSession: (input: { cwd?: string; title?: string }) =>
+  createSession: (input: { cwd?: string; title?: string; mode?: import("./types").SessionMode }) =>
     fetch("/api/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<Session>(r)),
   sessionImports: (signal?: AbortSignal) =>
     fetch("/api/session-imports", { signal, headers: { "x-chorux-session-import": "1" } })
@@ -312,7 +312,7 @@ export const api = {
     fetch(`/api/sessions/${id}/project-policy`, {
       method: "PUT", headers: { "content-type": "application/json", "x-chorux-project-policy": "1" }, body: JSON.stringify(policy),
     }).then(json<ProjectPolicyView>),
-  patchSession: (id: string, patch: { title?: string; effort?: Effort; model?: string; providerId?: string; chatGptReasoning?: ChatGptReasoning | null; archived?: boolean; unread?: boolean; permissions?: import("./types").PermissionMode; meta?: { ultracodeArmed?: boolean } }) =>
+  patchSession: (id: string, patch: { title?: string; effort?: Effort; model?: string; providerId?: string; chatGptReasoning?: ChatGptReasoning | null; archived?: boolean; unread?: boolean; permissions?: import("./types").PermissionMode; mode?: import("./types").SessionMode; meta?: { ultracodeArmed?: boolean } }) =>
     fetch(`/api/sessions/${id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<Session>(r)),
   createWorkspace: (path: string) =>
     fetch("/api/workspaces", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path }) }).then((r) => json<{ cwd: string }>(r)),

@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import type {
   ChoruxEvent, ApprovalRequest, AskRequest, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
-  Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
+  Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, SessionMode, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
 import { api, eventSource, attachmentUrl } from "./api";
@@ -243,6 +243,7 @@ export default function App() {
   const [syncingSession, setSyncingSession] = useState(true);
   const [chatLoadError, setChatLoadError] = useState(false);
   const [effort, setEffort] = useState<Effort>("auto");
+  const [composerMode, setComposerMode] = useState<SessionMode>("chat");
   const [armedUltracode, setArmedUltracode] = useState<string>();
   const composerEffort = armedUltracode && armedUltracode === activeId ? "ultracode" : effort;
   const [askQueue, setAskQueue] = useState<AskRequest[]>([]);
@@ -297,6 +298,7 @@ export default function App() {
   const [rewindBusy, setRewindBusy] = useState(false);
   const [btwState, setBtwState] = useState<BtwState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const toggleModeRef = useRef<() => void>(() => {});
   useEffect(() => {
     const open = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -305,6 +307,9 @@ export default function App() {
       } else if ((event.metaKey || event.ctrlKey) && event.key === "/") {
         event.preventDefault();
         setShortcutsOpen((value) => !value);
+      } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key === ".") {
+        event.preventDefault();
+        toggleModeRef.current();
       }
     };
     window.addEventListener("keydown", open);
@@ -706,6 +711,7 @@ export default function App() {
     // and returning to the session keeps the fleet mode on.
     if (cached?.detail.session.meta?.ultracodeArmed === true) setArmedUltracode(activeId);
     setEffort(cached?.detail.session.effort === "ultracode" ? "high" : cached?.detail.session.effort ?? "auto");
+    setComposerMode(cached?.detail.session.meta?.mode === "chat" ? "chat" : "build");
     setInspectContext(null);
     setBackground(cached?.background ?? []);
     setRelated(cached?.related ?? []);
@@ -826,6 +832,7 @@ export default function App() {
         flush();
         eventSequence.current = next.sequence ?? 0;
         setDetail(next);
+        setComposerMode(next.session.meta?.mode === "chat" ? "chat" : "build");
         if (!historicalRef.current && restorePage?.messages.some((message) => message.id === anchor?.id)) {
           showHistorical(true);
           sessionViewGeneration.current++;
@@ -877,6 +884,7 @@ export default function App() {
         setApproval(next.approval ?? null);
         setBackground(next.background ?? []);
         setEffort(next.session.effort === "ultracode" ? "high" : next.session.effort);
+        setComposerMode(next.session.meta?.mode === "chat" ? "chat" : "build");
         setRelated(next.children);
         readySession.current = id;
         setSyncingSession(false);
@@ -1005,7 +1013,10 @@ export default function App() {
           ? prev.filter((s) => s.id !== event.session.id)
           : prev.map((s) => s.id === event.session.id ? { ...s, ...event.session } : s));
         setDetail((prev) => prev && prev.session.id === event.session.id ? { ...prev, session: event.session } : prev);
-        if (event.session.id === activeIdRef.current) setEffort(event.session.effort === "ultracode" ? "high" : event.session.effort);
+        if (event.session.id === activeIdRef.current) {
+          setEffort(event.session.effort === "ultracode" ? "high" : event.session.effort);
+          setComposerMode(event.session.meta?.mode === "chat" ? "chat" : "build");
+        }
         break;
       case "provider.retry":
         if (event.sessionId !== activeIdRef.current) break;
@@ -1300,6 +1311,9 @@ export default function App() {
   }
 
   async function onSuggestion(s: Suggestion) {
+    // The chat-mode chip is a mode change, not a prompt.
+    if (s.prompt === "/build") { await changeMode("build"); return; }
+    if (s.prompt === "/chat") { await changeMode("chat"); return; }
     await send({ text: s.prompt, attachments: [], effort: composerEffort });
   }
 
@@ -1428,11 +1442,14 @@ export default function App() {
 
   async function createSession(cwd?: string, title?: string) {
     try {
-      const session = await api.createSession({ cwd: cwd ?? stats?.lastProject ?? config?.defaultCwd, title });
+      // Desktop chats open in Chat: a blank conversation is for talking first.
+      // Build is one click away, and any concrete change request escalates.
+      const session = await api.createSession({ cwd: cwd ?? stats?.lastProject ?? config?.defaultCwd, title, mode: "chat" });
       const [list, activity] = await Promise.all([api.sessions(), api.stats()]);
       setSessions(list);
       setStats(activity);
       selectSession(session.id);
+      setComposerMode("chat");
           } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
       throw err;
@@ -1450,6 +1467,41 @@ export default function App() {
       toast(err instanceof Error ? err.message : String(err), "error");
     }
   }
+
+  async function changeMode(mode: SessionMode) {
+    if (!activeId) return;
+    const previous = composerMode;
+    const previousEffort = effort;
+    const previousReasoning = detail?.session.meta?.chatGptReasoning;
+    const switchingToChat = mode === "chat" && previous !== "chat";
+    setComposerMode(mode);
+    if (switchingToChat) {
+      setEffort("auto");
+      setArmedUltracode(undefined);
+    }
+    setDetail((prev) => {
+      if (!prev) return prev;
+      const nextMeta: Record<string, unknown> = { ...prev.session.meta, mode };
+      if (switchingToChat) delete nextMeta.chatGptReasoning;
+      return { ...prev, session: { ...prev.session, ...(switchingToChat ? { effort: "auto" } : {}), meta: nextMeta } };
+    });
+    try {
+      await api.patchSession(activeId, { mode });
+    } catch (err) {
+      setComposerMode(previous);
+      if (switchingToChat) setEffort(previousEffort);
+      setDetail((prev) => {
+        if (prev?.session.id !== activeId) return prev;
+        const nextMeta: Record<string, unknown> = { ...prev.session.meta, mode: previous };
+        if (switchingToChat && previousReasoning !== undefined) nextMeta.chatGptReasoning = previousReasoning;
+        return { ...prev, session: { ...prev.session, effort: previousEffort, meta: nextMeta } };
+      });
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }
+  toggleModeRef.current = () => {
+    if (activeId && !settingsOpen) void changeMode(composerMode === "chat" ? "build" : "chat");
+  };
 
   async function updateModelChoice(patch: { model?: string; providerId?: string; chatGptReasoning?: ChatGptReasoning | null }) {
     if (!activeId) return;
@@ -2250,6 +2302,8 @@ export default function App() {
         }}
         permissions={(detail?.session.meta?.permissions as PermissionMode | undefined) ?? "auto"}
         onPermissions={(mode) => void changePermissions(mode)}
+        mode={composerMode}
+        onMode={(mode) => void changeMode(mode)}
         providerLabel={connection?.label ?? (connectionId ? "Connection unavailable" : config?.providerLabel)}
         maxWorkers={config?.maxConcurrent}
         onNewSessionInFolder={newSessionInFolder}
@@ -2555,6 +2609,7 @@ export default function App() {
             plan={detail?.plan as { title?: string; steps?: Array<{ title?: string; content?: string; status?: "pending" | "in_progress" | "done" | "completed" | "skipped" | "failed" }>; approved?: boolean } | null | undefined}
             btw={btwState}
             onDismissBtw={() => setBtwState(null)}
+            mode={composerMode}
             onSuggestion={(s) => { if (!syncingSession) void onSuggestion(s).catch(() => undefined); }}
             onRestore={(c) => void restore(c)}
             onOpenFile={openFileInCanvas}

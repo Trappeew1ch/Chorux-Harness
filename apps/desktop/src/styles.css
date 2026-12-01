@@ -1603,6 +1603,32 @@ svg.lucide { stroke-width: 1.65; }
 .permission-item b { display: block; font-size: 11.5px; font-weight: 500; }
 .permission-item span { display: block; font-size: 9.5px; color: var(--dim); line-height: 1.5; margin-top: 1px; }
 
+/* composer chat/build mode */
+.mode-wrap { position: relative; }
+.mode-trigger {
+  display: inline-flex; align-items: center; gap: 5px; height: 27px; padding: 0 7px;
+  border-radius: 7px; border: 0; background: transparent; color: var(--muted); font-size: 11px;
+}
+.mode-trigger:hover, .mode-trigger.active { color: var(--ink); background: var(--panel-2); }
+.mode-trigger.chat { color: #a9c2e0; }
+.mode-menu {
+  position: absolute; bottom: 38px; left: 0; width: 306px; padding: 6px;
+  background: linear-gradient(180deg, #18181b, #121214); border: 1px solid var(--line-soft);
+  border-radius: 13px; box-shadow: 0 24px 70px rgba(0,0,0,.6); z-index: 46;
+}
+.mode-menu-head { font-size: 8.5px; color: var(--dim); text-transform: uppercase; letter-spacing: .09em; padding: 5px 8px 6px; }
+.mode-item {
+  width: 100%; display: flex; align-items: flex-start; gap: 10px; padding: 7px 8px; border-radius: 7px;
+  color: var(--muted); text-align: left;
+}
+.mode-item:hover { background: var(--panel-2); color: var(--ink); }
+.mode-item.active { background: var(--panel-3); }
+.mode-item .mode-bare { margin-top: 2px; }
+.mode-item b { display: block; font-size: 11.5px; font-weight: 500; }
+.mode-item span { display: block; font-size: 9.5px; color: var(--dim); line-height: 1.5; margin-top: 1px; }
+.mode-check { margin-left: auto; color: var(--ink); }
+.composer.mode-chat { border-color: rgba(140,170,210,.24); }
+
 /* ------------------------------- automations ------------------------------ */
 .status-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #4a4a52; }
 .status-dot.ok { background: var(--green); }

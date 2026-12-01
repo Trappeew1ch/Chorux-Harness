@@ -3,8 +3,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import {
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ApprovalMetadata, type ApprovalResponsePayload, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
-  type Effort, type EvidenceBasis, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
-  EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, now, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
+  type Effort, type EvidenceBasis, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type SessionMode, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
+  EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, isQuestionPrompt, now, normalizeSessionMode, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
 } from "@chorux/core";
 import { beginWork, changeWork, readWork, OperationJournal, type Storage } from "@chorux/storage";
 import {
@@ -16,12 +16,12 @@ import { autoCompactAt, COMPACTION_PROMPT, Compactor, contextTextTokens, totalTo
 
 import { SteeringQueue } from "./h2a";
 import { ShadowGit } from "./checkpoints";
-import { COMPACT_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT, buildDynamicPrompt } from "./prompt";
+import { CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, COMPACT_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT, buildDynamicPrompt, readGitPromptInfo } from "./prompt";
 import { generateSuggestions } from "./suggestions";
 import { RunAccounting } from "./run-accounting";
 import { evaluateRunHooks, loadRunHooks, RunHookBlocked, runLifecycleHooks } from "./run-hooks";
 import { affectedProjectChecks, learnProjectProfile, projectProfile } from "./project-profile";
-import { captureEvidenceBasis, currentCheckEvidence, directCheck, evidenceFolder, evidenceNeedsRefresh, filteredCheck, needsPassingProjectCheck } from "./evidence";
+import { captureEvidenceBasis, currentCheckEvidence, directCheck, evidenceFolder, evidenceNeedsRefresh, filteredCheck, isNonCodeArtifact, needsPassingProjectCheck } from "./evidence";
 import { checkFileDiagnostics, DiagnosticBaselineTracker } from "./diagnostics";
 import { LspManager } from "./lsp";
 import { analyzeHistoryImages, readImageBase64, recentToolImageKeys, type VisionAnalysisEntry, type VisionProviderCandidate } from "./vision-bridge";
@@ -53,6 +53,7 @@ export interface EngineDeps {
   projectPolicy?: (session: Session) => ProjectPolicy | undefined;
   reviewChanges?: (session: Session, focus: string, signal: AbortSignal) => Promise<ToolResult>;
   scheduleLoop?: (session: Session, task: string, intervalMs: number, runs: number) => ToolResult;
+  runAutomation?: (automationId: string) => Promise<{ ok: boolean; error?: string }>;
   onModel?: (session: Session, provider: LlmProvider, effort: Effort, connection?: string, reason?: string, reasoning?: string) => void;
   recoveryProvider?: (session: Session, contextTokens: number) => { provider: LlmProvider; connection: string } | undefined;
   /** Ordered vision-capable models used to analyze images when the active model is text-only. */
@@ -106,6 +107,11 @@ export interface EngineRunOptions {
   resume?: boolean;
   /** External cancellation (swarm timeout/cancel) for this run. */
   signal?: AbortSignal;
+  /**
+   * Override the session mode for this run. Chat limits the toolset to
+   * inspection and skips the build ceremony; omitted means the session's mode.
+   */
+  mode?: SessionMode;
 }
 
 type PendingToolCall = { id: string; name: string; input: unknown; fingerprint: string };
@@ -165,6 +171,8 @@ interface Runtime {
   pendingCommit: Set<string>;
   /** A free-form command ran; the next commit does a stat-scan for its effects. */
   dirtyScan: boolean;
+  /** This run only inspects (Chat): writes and commands are refused. */
+  readOnlyRun?: boolean;
 }
 
 interface PendingAsk {
@@ -533,7 +541,15 @@ export class QueryEngine {
       }
     }
 
-    let effort = resolveEffort(opts.effort ?? session.effort, text);
+    // Chat runs read, search and advise. They inherit nothing that can write,
+    // and they skip the plan/verification ceremony that makes a question slow.
+    // Internal workflows (goal, loop, recipes, verification, orchestrated tools)
+    // keep their own contract even in a chat session.
+    const wantsChat = (opts.mode ?? normalizeSessionMode(session.meta)) === "chat";
+    const chatMode = wantsChat && !opts.workKind && !opts.allowedTools && !opts.recipe && !opts.verifyCompletion;
+    rt.readOnlyRun = chatMode;
+    const runMode: SessionMode = chatMode ? "chat" : "build";
+    let effort = resolveEffort(opts.effort ?? session.effort, text, { mode: runMode });
     const abort = new AbortController();
     const external = opts.signal;
     const onExternalAbort = () => abort.abort();
@@ -562,13 +578,16 @@ export class QueryEngine {
     rt.metrics = metrics;
     const startingUsage = this.storage.sessionUsage(sessionId);
     const previousWork = opts.workId ? readWork(this.storage, sessionId) : null;
-    const work = session.meta?.hidden ? null : previousWork && previousWork.id === opts.workId
+    // A question must not archive an unfinished build in the same chat, so chat
+    // runs keep no work record at all.
+    const work = chatMode || session.meta?.hidden ? null : previousWork && previousWork.id === opts.workId
       ? previousWork : beginWork(this.storage, sessionId, opts.workKind ?? "chat", opts.workObjective ?? text);
     rt.workId = work?.id;
     const recipe = opts.recipe ?? (work?.recipe && PROJECT_RECIPES.find((item) => item.id === work.recipe?.id && item.version === work.recipe.version));
     const recipeRef = recipe && { id: recipe.id, version: recipe.version, owner: recipe.owner };
     const runTools = opts.allowedTools ?? (recipe
-      ? ["Read", "Glob", "Grep", "RepoMap", "Bash", "Browser", "Workflow", "ToolSearch", "UpdatePlan"] : undefined);
+      ? ["Read", "Glob", "Grep", "RepoMap", "Bash", "Browser", "Workflow", "ToolSearch", "UpdatePlan"]
+      : chatMode ? [...CHAT_TOOL_NAMES] : undefined);
     const allowedTools = runTools ? new Set(runTools) : undefined;
     const recipeNeeds = (value: WorkRun | null) => {
       if (!recipe || !value) return undefined;
@@ -582,7 +601,7 @@ export class QueryEngine {
       const projectLimit = this.deps.projectPolicy?.(session)?.runTokenLimit;
       return opts.tokenBudget === undefined ? projectLimit : Math.min(projectLimit ?? Infinity, opts.tokenBudget);
     }, work?.id, () => opts.costBudget);
-    const profile = !session.meta?.hidden ? projectProfile(this.storage, session.cwd) : null;
+    const profile = !chatMode && !session.meta?.hidden ? projectProfile(this.storage, session.cwd) : null;
     const profileContext = profile && (profile.commands.length || profile.files.length)
       ? "\n\n## Project profile\n"
         + (profile.commands.length ? "Available commands: " + profile.commands.join(", ") + "\n" : "")
@@ -598,7 +617,10 @@ export class QueryEngine {
         ...(changed ? { revision: work.revision + 1, fileVersions: versions } : {}),
       });
     }
-    if (work?.steps.length || text.length >= 40 || recipe || opts.verifyCompletion || opts.workKind === "goal") rt.activeTools.add("UpdatePlan");
+    // Chat and pure conversational questions have no build plan to track: the
+    // checklist would be ceremony around a question that just needs an answer.
+    const pureQuestion = isQuestionPrompt(text);
+    if (!chatMode && (work?.steps.length || (!pureQuestion && text.length >= 40) || recipe || opts.verifyCompletion || opts.workKind === "goal")) rt.activeTools.add("UpdatePlan");
     else rt.activeTools.delete("UpdatePlan");
     const configuredProvider = opts.provider ?? this.deps.providerForSession?.(session) ?? this.deps.provider;
     let fallback: { provider: LlmProvider; connection?: string; connectionId?: string } | undefined;
@@ -653,11 +675,22 @@ export class QueryEngine {
         }
       }
       if (previousWork && evidenceNeedsRefresh(previousWork)) await this.refreshRunEvidence(session, rt, abort.signal);
-      const skillCatalog = await this.deps.listSkills?.(session);
-      if (this.deps.projectPolicy?.(session)?.externalTools !== false) await this.deps.prepareIntegrations?.(session);
+      const [skillCatalog, initialGit] = await Promise.all([
+        this.deps.listSkills?.(session),
+        readGitPromptInfo(session.cwd, abort.signal),
+      ]);
+      let gitInfo = initialGit;
+      let gitRefreshNeeded = false;
+      // Chat answers from the project and the web. Restoring remote MCP servers
+      // first would add seconds to every question for tools chat cannot use.
+      if (!chatMode && this.deps.projectPolicy?.(session)?.externalTools !== false) await this.deps.prepareIntegrations?.(session);
       const mcp = this.deps.mcpForSession?.(session) ?? this.deps.mcp;
       for (let iteration = 0; iteration < maxTurns; iteration++) {
         if (abort.signal.aborted) { reason = "aborted"; break; }
+        if (gitRefreshNeeded) {
+          gitInfo = await readGitPromptInfo(session.cwd, abort.signal);
+          gitRefreshNeeded = false;
+        }
 
         // h2A: inject anything the user typed while we were working.
         for (const steering of rt.steering.drain()) {
@@ -684,15 +717,16 @@ export class QueryEngine {
         const goal = this.storage.activeGoal(sessionId);
         const currentWork = rt.workId ? readWork(this.storage, sessionId) : null;
         const dynamicBase = buildDynamicPrompt({
-          session, storage: this.storage, registry: this.registry,
-          mcpStubs: mcp?.stubs().map((s) => ({ name: s.name, server: s.server, description: s.description })),
-          plan, goal, previewUrl: rt.previewUrl, skillCatalog, contextWindow: this.windowFor(session),
+          session, storage: this.storage, registry: this.registry, mode: runMode,
+          mcpStubs: mcp?.stubs().map((s) => ({ name: s.name, server: s.server, description: s.description, risk: s.managedRisk })),
+          plan, goal, previewUrl: rt.previewUrl, skillCatalog, git: gitInfo, contextWindow: this.windowFor(session),
         });
         const livePlan = currentWork?.steps.length
           ? "\n\n## Live work plan\n" + currentWork.steps.map((step) =>
               `${step.status} ${step.id}: ${step.title}${step.criterion ? " · " + step.criterion : ""}`).join("\n")
           : "";
-        const affected = profile && currentWork?.files.length ? affectedProjectChecks(profile, currentWork.files) : [];
+        const hasCodeWork = !currentWork?.files.length || currentWork.files.some((file) => !isNonCodeArtifact(file));
+        const affected = profile && currentWork?.files.length && hasCodeWork ? affectedProjectChecks(profile, currentWork.files) : [];
         const scopedChecks = affected.length ? "\n\n## Verification targets for touched files\n"
           + affected.map((check) => `${check.cwd} → ${check.command}`).join("\n") : "";
         const recipeContext = recipe ? `\n\n## ${recipe.title} v${recipe.version}\n${recipe.instructions}` : "";
@@ -737,7 +771,9 @@ export class QueryEngine {
         traceModel(activeProvider, activeConnection);
         const window = Math.min(this.windowFor(session), activeProvider.profile?.contextWindow ?? Infinity);
         const autoAt = autoCompactAt(Math.min(window, activeProvider.profile?.maxInput ?? Infinity), this.deps.maxTokens);
-        const systemStatic = compactTools ? COMPACT_SYSTEM_PROMPT : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
+        const systemStatic = compactTools ? COMPACT_SYSTEM_PROMPT
+          : chatMode ? CHAT_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")
+          : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
         const systemDynamic = dynamic + (recoveryReason
           ? "\n\nA check is repeating the same failure. Try a different diagnosis using the latest observed evidence." : "");
         const overhead = contextTextTokens(systemStatic) + contextTextTokens(systemDynamic) + contextTextTokens(JSON.stringify(toolDefs));
@@ -1030,6 +1066,19 @@ export class QueryEngine {
         if (streamFailed) break;
 
         if (!toolCalls.length) {
+          // Chat never edited anything, so there is no check evidence to chase
+          // and no next-action chips about deploys or commits.
+          if (chatMode) {
+            if (!opts.suppressSuggestions) {
+              const suggestions: Suggestion[] = [{
+                id: `${sessionId}_mode_build`, label: "Switch to Build", icon: "⚒", kind: "custom",
+                prompt: "/build",
+              }];
+              this.storage.setKV(`suggestions:${sessionId}`, suggestions);
+              this.emit({ type: "suggestions", sessionId, suggestions });
+            }
+            break;
+          }
           const saved = await this.refreshRunEvidence(session, rt, abort.signal);
           const pending = saved?.steps.filter((step) => step.status === "pending" || step.status === "in_progress") ?? [];
           const current = saved ? currentCheckEvidence(saved) : [];
@@ -1080,9 +1129,12 @@ export class QueryEngine {
           break;
         }
 
-        const ctx = this.toolContext(session, rt, abort.signal);
+        const ctx = this.toolContext(session, rt, abort.signal, runTools);
         ctx.recipe = recipeRef;
         const { results, loaded } = await this.executeCalls(toolCalls, assistantMessage.id, ctx, rt, session, turn, dispatchedTools);
+        if (toolCalls.some((c) => c.name === "Write" || c.name === "Edit" || c.name === "NotebookEdit" || c.name === "Bash" || c.name === "FileOps")) {
+          gitRefreshNeeded = true;
+        }
         for (const n of loaded) rt.activeTools.add(n);
         for (const r of results) toolNamesUsed.add(r.name);
 
@@ -1158,6 +1210,7 @@ export class QueryEngine {
       this.cancelAsks(sessionId);
       this.cancelApprovals(sessionId);
       rt.abort = null;
+      rt.readOnlyRun = undefined;
       rt.progress = undefined;
       rt.metrics = undefined;
       rt.checks = undefined;
@@ -1328,7 +1381,7 @@ export class QueryEngine {
 
   /* --------------------------- tool execution ------------------------ */
 
-  private toolContext(session: Session, rt: Runtime, signal: AbortSignal): ToolContext {
+  private toolContext(session: Session, rt: Runtime, signal: AbortSignal, allowed?: readonly string[]): ToolContext {
     return {
       sessionId: session.id,
       cwd: session.cwd,
@@ -1347,6 +1400,8 @@ export class QueryEngine {
       listSkills: this.deps.listSkills ? () => this.deps.listSkills!(session) : undefined,
       installSkill: this.deps.installSkill ? (input, signal) => this.deps.installSkill!(session, input, signal) : undefined,
       registry: this.registry,
+      allowedToolNames: allowed,
+      readOnlyRun: rt.readOnlyRun,
       mcp: this.deps.mcpForSession?.(session) ?? this.deps.mcp,
       integrationReady: this.deps.integrationReady ? (id) => this.deps.integrationReady!(session, id) : undefined,
       connectors: this.deps.connectorsForSession?.(session),
@@ -1378,6 +1433,7 @@ export class QueryEngine {
       scheduleLoop: !session.meta?.hidden && !rt.planMode.active && this.deps.scheduleLoop
         ? (task, intervalMs, runs) => this.deps.scheduleLoop!(session, task, intervalMs, runs)
         : undefined,
+      runAutomation: this.deps.runAutomation,
       advisorPending: () => Boolean(rt.advisorPending),
       askAdvisor: this.deps.requestAdvisor ? (payload) => {
         if (rt.advisorPending) return Promise.resolve("An advisor request is already in flight for this chat.");
@@ -1545,7 +1601,7 @@ export class QueryEngine {
       this.emit({ type: "tool.end", sessionId: session.id, callId: call.id, name: call.name, result, durationMs: 0 });
       return { part, loaded: [] };
     };
-    if (allowedTools && !allowedTools.has(call.name)) {
+    if (allowedTools && !allowedTools.has(call.name) && !(ctx.readOnlyRun && mcpTool)) {
       return deny(`Tool ${call.name} is not allowed in this run.`, "policy_blocked");
     }
     if (ctx.recipe) {
@@ -1669,6 +1725,7 @@ export class QueryEngine {
     } else if (ctx.mcp?.call && mcpTool) {
       try {
         if (ctx.planMode.active && mutating) return deny("Plan mode allows read-only tools.", "policy_blocked");
+        if (ctx.readOnlyRun && mutating) return deny(`${call.name} changes external state, which Chat mode does not do. Switch to Build to apply it.`, "policy_blocked");
         const permission = await ctx.permissions.check(call.name, risk, call.input, ctx, true);
         if (!permission.allowed) return deny(permission.reason ?? "Permission denied.", permission.code ?? "policy_blocked");
         if (mcpTool.managedRisk === "destructive-exec" && ctx.permissions.mode !== "yolo"
@@ -1856,8 +1913,8 @@ export class QueryEngine {
 
     for (const name of rt.activeTools) {
       if (this.registry.get(name)) continue;
-      if (allow && !allow.has(name)) continue;
       const stub = mcp?.load(name);
+      if (allow && !allow.has(name) && !(rt.readOnlyRun && stub?.managedRisk === "read-only")) continue;
       if (stub) defs.push({ name: stub.name, description: stub.description, inputSchema: (stub.schema as Record<string, unknown>) ?? { type: "object" } });
     }
     return defs;
@@ -2091,14 +2148,20 @@ ${request.transcript}`;
       const result = await rt.compactor.full(history, this.compactContext(session, rt), summarize, window);
       controller.signal.throwIfAborted();
       if (result.layer && through) {
+        const mode = normalizeSessionMode(session.meta);
         const autoAt = autoCompactAt(Math.min(window, provider.profile?.maxInput ?? Infinity), this.deps.maxTokens);
+        const mcp = this.deps.mcpForSession?.(session) ?? this.deps.mcp;
         const dynamic = buildDynamicPrompt({
-          session, storage: this.storage, registry: this.registry,
-          mcpStubs: (this.deps.mcpForSession?.(session) ?? this.deps.mcp)?.stubs(), goal: this.storage.activeGoal(session.id),
+          session, storage: this.storage, registry: this.registry, mode,
+          mcpStubs: mcp?.stubs().map((s) => ({ name: s.name, server: s.server, description: s.description, risk: s.managedRisk })),
+          goal: this.storage.activeGoal(session.id),
           previewUrl: rt.previewUrl, contextWindow: window,
         });
-        const overhead = contextTextTokens(STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")) + contextTextTokens(dynamic)
-          + contextTextTokens(JSON.stringify(this.toolDefs(rt)));
+        const staticPrompt = mode === "chat"
+          ? CHAT_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")
+          : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
+        const overhead = contextTextTokens(staticPrompt) + contextTextTokens(dynamic)
+          + contextTextTokens(JSON.stringify(this.toolDefs(rt, mode === "chat" ? [...CHAT_TOOL_NAMES] : undefined, mcp)));
         this.saveContext(sessionId, { tokens: result.after + overhead, at: now(), window, autoAt, through });
         this.saveCompaction(sessionId, rt, result, "full", through);
       }

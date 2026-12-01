@@ -290,6 +290,72 @@ describe("Chorux Harness Upgrades E2E", () => {
     expect(closed.ok).toBe(true);
   }, 10_000);
 
+  test("session mode: chat answers without edits, /build switches it, and a change request escalates", async () => {
+    const session = await api<{ id: string; meta: Record<string, unknown> }>(
+      "/api/sessions",
+      jsonReq("POST", { cwd: workspace, title: "mode test", mode: "chat" }),
+    );
+    expect(session.meta.mode).toBe("chat");
+
+    await api(`/api/sessions/${session.id}/messages`, jsonReq("POST", { text: "What is in this workspace?", effort: "standard" }));
+    await waitUntil(async () => {
+      const detail = await api<{ running: boolean; messages: Array<{ role: string }>; work: unknown }>(`/api/sessions/${session.id}`);
+      return !detail.running && detail.messages.some((m) => m.role === "assistant") ? detail : undefined;
+    }, 10_000, "chat answer");
+
+    const afterChat = await api<{ session: { meta: Record<string, unknown> }; work: unknown; suggestions: Array<{ label: string }> }>(
+      `/api/sessions/${session.id}?view=meta`,
+    );
+    expect(afterChat.session.meta.mode).toBe("chat");
+    expect(afterChat.work).toBeNull();
+    expect(afterChat.suggestions.map((chip) => chip.label)).toContain("Switch to Build");
+
+    await api(`/api/sessions/${session.id}/messages`, jsonReq("POST", { text: "/build" }));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect((await api<{ session: { meta: Record<string, unknown> } }>(`/api/sessions/${session.id}?view=meta`)).session.meta.mode).toBe("build");
+
+    const switched = await api<{ id: string; meta: Record<string, unknown> }>(
+      "/api/sessions",
+      jsonReq("POST", { cwd: workspace, title: "escalation test", mode: "chat" }),
+    );
+    await api(`/api/sessions/${switched.id}/messages`, jsonReq("POST", { text: "Fix the failing test in src/app.ts" }));
+    const escalated = await waitUntil(async () => {
+      const detail = await api<{ session: { meta: Record<string, unknown> } }>(`/api/sessions/${switched.id}?view=meta`);
+      return detail.session.meta.mode === "build" ? detail : undefined;
+    }, 5_000, "chat → build escalation");
+    expect(escalated.session.meta.mode).toBe("build");
+
+    const rejected = await fetch(`${BASE}/api/sessions/${switched.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode: "sideways" }),
+    });
+    expect(rejected.status).toBe(400);
+
+    // A new Chat session never inherits heavy effort from a prior Build session,
+    // and switching Build -> Chat resets sticky effort back to auto.
+    await api(`/api/sessions/${switched.id}`, jsonReq("PATCH", { effort: "xhigh" }));
+    const freshChat = await api<{ id: string; effort: string; meta: Record<string, unknown> }>(
+      "/api/sessions",
+      jsonReq("POST", { cwd: workspace, title: "fresh chat", mode: "chat" }),
+    );
+    expect(freshChat.meta.mode).toBe("chat");
+    expect(freshChat.effort).toBe("auto");
+
+    await api(`/api/sessions/${switched.id}`, jsonReq("PATCH", { mode: "chat" }));
+    const resetChat = await api<{ session: { effort: string; meta: Record<string, unknown> } }>(
+      `/api/sessions/${switched.id}?view=meta`,
+    );
+    expect(resetChat.session.meta.mode).toBe("chat");
+    expect(resetChat.session.effort).toBe("auto");
+
+    // Non-code action prompts (motion video, automation) also escalate from Chat -> Build.
+    await api(`/api/sessions/${freshChat.id}/messages`, jsonReq("POST", { text: "Создай автоматизацию для ежедневного дайджеста" }));
+    const escalatedAuto = await waitUntil(async () => {
+      const detail = await api<{ session: { meta: Record<string, unknown> } }>(`/api/sessions/${freshChat.id}?view=meta`);
+      return detail.session.meta.mode === "build" ? detail : undefined;
+    }, 5_000, "chat → build automation escalation");
+    expect(escalatedAuto.session.meta.mode).toBe("build");
+  }, 20_000);
+
   test("Slash commands /context, /mcp, /hooks, /lsp, /fork, /export, /rewind (chat-only) execute cleanly", async () => {
     const session = await api<{ id: string }>("/api/sessions", jsonReq("POST", { cwd: workspace, title: "commands test" }));
     await api(`/api/sessions/${session.id}/messages`, jsonReq("POST", { text: "First turn", effort: "standard" }));

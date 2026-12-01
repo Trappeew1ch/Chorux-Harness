@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.0",
+  version: "0.2.1",
   channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -250,6 +250,17 @@ export const HONEST = [
 ];
 
 export const CHANGELOG = [
+  {
+    version: "0.2.1",
+    date: "2026-12-01",
+    tag: "bots beta",
+    items: [
+      "Fast Chat / Build modes (`⌘.`, `/chat`, `/build`): new desktop sessions open in fast Chat with `Auto` reasoning, planning (`TaskCreate` / `EnterPlanMode` / `ExitPlanMode`), `ShowInCanvas`, `Lsp`, `Advisor`, and read-only MCP/automations.",
+      "Conversational questions stay fast (`standard` effort, no forced `UpdatePlan`) even inside Build sessions, with async git status in dynamic prompts.",
+      "General-purpose domain support: motion-design videos, strategy documents, and non-code deliverables complete cleanly without false code-test verification blocks.",
+      "Added the native `Automations` tool so agents can create, inspect, update, run, and delete persistent scheduled tasks.",
+    ],
+  },
   {
     version: "0.2.0",
     date: "2026-11-30",

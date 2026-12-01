@@ -972,6 +972,148 @@ describe("Dynamic prompt", () => {
   });
 });
 
+describe("Chat mode", () => {
+  function chatSession(): string {
+    return storage.createSession({ cwd: dir, title: "chat", meta: { mode: "chat" } }).id;
+  }
+
+  test("answers without a plan, a work record or verification follow-ups", async () => {
+    const id = chatSession();
+    const provider = new MockProvider("chat-fixture", [
+      { toolCalls: [{ name: "Read", input: { file_path: "package.json" } }] },
+      { text: "This workspace is a small Bun project; the package manifest is the entry point." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((event) => events.push(event));
+    try {
+      const result = await engine.run(id, "What kind of project is this?");
+      expect(result.reason).toBe("done");
+      expect(readWork(storage, id)).toBeNull();
+      expect(events.some((event) => event.type === "tool.end" && event.name === "Read")).toBe(true);
+      expect(storage.listMessages(id).some((message) => message.meta?.kind === "verification")).toBe(false);
+      const chips = events.filter((event) => event.type === "suggestions").at(-1);
+      expect(chips && chips.type === "suggestions" && chips.suggestions.map((s) => s.label)).toEqual(["Switch to Build"]);
+    } finally { engine.dispose(); }
+  }, 20_000);
+
+  test("refuses writes and commands that slip through the allowlist", async () => {
+    const id = chatSession();
+    const provider = new MockProvider("chat-guard", [
+      { toolCalls: [
+        { name: "Write", input: { file_path: "should-not-exist.txt", content: "x" } },
+        { name: "Bash", input: { command: "echo should-not-run" } },
+      ] },
+      { text: "Chat cannot write; switch to Build for that change." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(id, "please save this note");
+      expect(existsSync(join(dir, "should-not-exist.txt"))).toBe(false);
+      expect(storage.listToolCalls(id).every((call) => call.status === "denied")).toBe(true);
+    } finally { engine.dispose(); }
+  }, 20_000);
+
+  test("uses the build toolset when the request switches the session to build", async () => {
+    const id = chatSession();
+    const provider = new MockProvider("chat-build", [
+      { toolCalls: [{ name: "Write", input: { file_path: "built.txt", content: "done" } }] },
+      { text: "Written." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(id, "Write built.txt", { mode: "build" });
+      expect(readFileSync(join(dir, "built.txt"), "utf8")).toBe("done");
+    } finally { engine.dispose(); }
+  }, 20_000);
+
+  test("keeps the build prompt and tools for a session without a mode", async () => {
+    const provider = new MockProvider("build-default", [
+      { toolCalls: [{ name: "Write", input: { file_path: "default.txt", content: "ok" } }] },
+      { text: "Written." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(sessionId, "Write default.txt");
+      expect(readFileSync(join(dir, "default.txt"), "utf8")).toBe("ok");
+      expect(readWork(storage, sessionId)?.kind).toBe("chat");
+    } finally { engine.dispose(); }
+  }, 20_000);
+
+  test("chat mode allows TaskCreate, ShowInCanvas, Automations list, and read-only MCP while blocking mutating MCP", async () => {
+    const id = chatSession();
+    writeFileSync(join(dir, "deck.md"), "# Launch Deck\n");
+    const mcpCalls: string[] = [];
+    const provider = new MockProvider("chat-planning-mcp", [
+      { toolCalls: [{ name: "ToolSearch", input: { query: "TaskCreate ShowInCanvas Automations" } }] },
+      { toolCalls: [
+        { name: "TaskCreate", input: { title: "Draft GTM plan" } },
+        { name: "ShowInCanvas", input: { path: "deck.md" } },
+        { name: "Automations", input: { action: "list" } },
+        { name: "mcp_read", input: {} },
+        { name: "mcp_write", input: {} },
+      ] },
+      { text: "Outlined the plan, opened the deck, and checked read-only tools." },
+    ]);
+    const mcp = {
+      stubs: () => [
+        { name: "mcp_read", server: "crm", description: "Read CRM stats", schema: { type: "object" }, managedRisk: "read-only" as const },
+        { name: "mcp_write", server: "crm", description: "Update CRM", schema: { type: "object" }, managedRisk: "destructive-exec" as const },
+      ],
+      load: (name: string) => mcp.stubs().find((s) => s.name === name),
+      call: async (name: string) => { mcpCalls.push(name); return { content: `ok:${name}` }; },
+    };
+    const engine = new QueryEngine({ storage, provider, mcp });
+    const events: ChoruxEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+    try {
+      const result = await engine.run(id, "Let's plan our launch and check CRM stats");
+      expect(result.reason).toBe("done");
+      expect(storage.listTasks(id)).toHaveLength(1);
+      expect(events.some((e) => e.type === "preview.file" && e.path.endsWith("deck.md"))).toBe(true);
+      expect(mcpCalls).toEqual(["mcp_read"]);
+      const writeCall = storage.listToolCalls(id).find((c) => c.name === "mcp_write");
+      expect(writeCall?.status).toBe("denied");
+    } finally { engine.dispose(); }
+  }, 20_000);
+
+  test("non-code deliverables (strategies, rendered videos) complete without forced test verification", async () => {
+    const provider = new MockProvider("non-code-deliverables", [
+      { toolCalls: [
+        { name: "Write", input: { file_path: "docs/marketing-strategy.md", content: "# Marketing Strategy\n" } },
+        { name: "Write", input: { file_path: "renders/launch.mp4", content: "mp4-placeholder" } },
+      ] },
+      { text: "Created the marketing strategy and rendered video." },
+    ]);
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      const result = await engine.run(sessionId, "Create marketing strategy and launch video");
+      expect(result.reason).toBe("done");
+      expect(readWork(storage, sessionId)?.state).toBe("done");
+      expect(storage.listMessages(sessionId).some((m) => m.meta?.kind === "verification")).toBe(false);
+    } finally { engine.dispose(); }
+  }, 20_000);
+
+  test("pure questions in a build session answer at standard effort without forcing UpdatePlan", async () => {
+    const seenRequests: Array<{ effort: string; tools: string[] }> = [];
+    const provider: LlmProvider = {
+      id: "spy", model: "spy", supportsVision: false,
+      async *stream(req) {
+        seenRequests.push({ effort: req.effort, tools: req.tools.map((t) => t.name) });
+        yield { type: "text_delta", text: "Here is how it works." };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      await engine.run(sessionId, "How does the architecture of this system handle retries and checkpoints?");
+      expect(seenRequests).toHaveLength(1);
+      expect(seenRequests[0].effort).toBe("standard");
+      expect(seenRequests[0].tools).not.toContain("UpdatePlan");
+    } finally { engine.dispose(); }
+  }, 20_000);
+});
+
 describe("Visible run endings", () => {
   test("a turn that leaves a background process says so in the final message", async () => {
     const provider = new MockProvider("mock-bg", [

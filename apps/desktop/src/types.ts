@@ -13,6 +13,7 @@ export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";
 export type Risk = "read-only" | "reversible-write" | "destructive-exec";
 export type SessionStatus = "working" | "attention" | "done" | "idle";
 export type PermissionMode = "readonly" | "ask" | "auto" | "yolo";
+export type SessionMode = "chat" | "build";
 
 export interface Session {
   id: string;

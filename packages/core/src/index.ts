@@ -85,15 +85,75 @@ export const EFFORT_LABEL: Record<Effort, string> = {
   ultracode: "Ultracode · swarm",
 };
 
-/** Deterministic auto-effort heuristic. */
-export function resolveEffort(requested: Effort, prompt: string): Exclude<Effort, "auto"> {
+/**
+ * Deterministic auto-effort heuristic.
+ *
+ * Chat is a conversation surface: unless the user picked a level, a question
+ * should answer now, not spend a minute thinking. Build keeps the deeper
+ * ladder because edits need care.
+ */
+export function resolveEffort(
+  requested: Effort,
+  prompt: string,
+  options: { mode?: SessionMode } = {},
+): Exclude<Effort, "auto"> {
   if (requested !== "auto") return requested;
+  if (options.mode === "chat") return "standard";
+  if (isQuestionPrompt(prompt)) return "standard";
   const t = prompt.toLowerCase();
-  if (/(architecture|refactor|migrate|design|security|race condition|performance|debug|plan)/.test(t)) {
+  if (/(architecture|refactor|migrate|design|security|race condition|performance|debug|plan|strateg|архитектур|рефактор|миграц|безопасност|производительност|стратег)/.test(t)) {
     return "xhigh";
   }
-  if (/(implement|build|create|add|fix|test|review|multi|across)/.test(t)) return "high";
+  if (/(implement|build|create|add|fix|test|review|multi|across|render|automate|schedule|реализ|создай|добавь|исправь|почини|настрой|сделай|отрендери|автоматиз)/.test(t)) return "high";
   return "standard";
+}
+
+/* ------------------------------------------------------------------ */
+/* Session modes                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Chat is for talking, planning, research and advice; it reads the project but
+ * never edits it. Build is the full coding agent. Sessions without a mode keep
+ * the original behaviour so existing chats do not silently lose tools.
+ */
+export type SessionMode = "chat" | "build";
+
+export const SESSION_MODES: SessionMode[] = ["chat", "build"];
+
+export function normalizeSessionMode(meta: Record<string, unknown> | undefined | null): SessionMode {
+  return meta?.mode === "chat" ? "chat" : "build";
+}
+
+const BUILD_TARGET = /(файл|код[аеу]?\b|компонент|функци|тест|баг|сборк|депло|коммит|репозитор|проект|страниц|сайт|приложени|вёрстк|верстк|интерфейс|экран|кнопк|форм|дашборд|лендинг|скрипт|конфиг|css|html|tsx?|jsx?|api|endpoint|modules?|repo|readme|документац|админк|бот[аеу]?\b|сервер|бэкенд|фронтенд|бд\b|базу данных|schema|схем|docker|npm|зависимост|package\.json|релиз|видео|ролик|рилс|анимац|моушн|рендер|раскадровк|презентац|слайд|баннер|обложк|логотип|стратег|маркетинг|контент[- ]?план|документ|отчет|отчёт|бриф|таблиц|диаграмм|график|roadmap|спецификац|тз\b|автоматизац|крон|cron|вебхук|webhook|триггер|мониторинг|парсер|парсинг|скрапер|воркфлоу|пайплайн|аккаунт|постинг|hyperframes|remotion|ffmpeg)/i;
+const BUILD_TARGET_EN = /(file|codebase|code\b|component|function|test|bug|build|deploy|commit|repo|project|page|site|app\b|ui\b|screen|button|form|dashboard|landing|script|config|api\b|endpoint|module|readme|docs|server|backend|frontend|database|schema|styles?\b|layout|feature|dependency|package\.json|release|docker|motion|video|reel|clip|animation|render|storyboard|slides|deck|banner|cover|logo|strategy|campaign|report|document|spreadsheet|csv|xlsx|docx|pdf|markdown|automation|workflow|pipeline|scraper|monitor|account|webhook|cron|hyperframes|remotion|ffmpeg)/i;
+/** Verbs that only make sense as an action on the workspace or the machine. */
+const WORK_VERB = /(исправь|почини|переделай|обнови|удали|убери|запусти|перенеси|переименуй|внедри|настрой|отрефактор|задеплой|закоммить|запушь|установи|доработай|поправь|измени|отредактируй|сохрани|запиши|отрендери|экспортируй|выгрузи|автоматизируй|опубликуй|запости|\bfix(?:es)?\b|\brefactor|\brename|\bdelete\b|\bremove\b|\binstall|\bupgrade|\bdeploy\b|\bcommit\b|\bpush\b|\brevert\b|\bmigrate|\bimplement|\bscaffold|\bconfigure|\brestart\b|\boptimi[sz]e|\breplace\b|\bsplit\b|\bmerge\b|\bconvert\b|\bport\b|\bredesign|\brestyle|\bwire\b|\bhook up\b|\bset up\b|\brender\b|\bexport\b|\bsave\b|\bautomate\b|\bschedule\b|\bpublish\b|\bexecute\b)/i;
+/** Neutral create verbs: they only mean work when a concrete artifact is named. */
+const CREATE_VERB = /(сделай|добавь|создай|напиши|сгенерируй|сверстай|реализуй|собери|оформи|\bmake\b|\badd\b|\bcreate\b|\bwrite\b|\bbuild\b|\bgenerate\b|\bdesign\b|\bimplement\b|\bchange\b|\bedit\b|\bupdate\b)/i;
+const QUESTION_OPEN = /^(как|что|почему|зачем|где\b|когда|какой|какая|какие|каком|кто\b|сколько|есть ли|нужно ли|можно ли|стоит ли|расскажи|объясни|посоветуй|подскажи|помоги понять|помоги разобраться|помоги продумать|давай обсудим|давай подумаем|давай продумаем|давай спланируем|что думаешь|what|how|why|when|where|which|who|should|could|would|is|are|do|does|did|can\b|tell me|explain|help me|advise|compare|summar|thoughts|let's discuss|let's brainstorm|let's think)/i;
+const PLAN_EXECUTION = /^(?:ultracode\s+)?approved\.\s*execute\b|^(?:выполни|реализуй|запускай|делай)\s+(?:этот\s+)?план\b/i;
+
+/**
+ * True when the message asks Chorux to change the workspace or run something.
+ * Conservative on purpose: a wrong "yes" hijacks a conversation, a wrong "no"
+ * is visible and one click away.
+ */
+export function detectBuildIntent(prompt: string): boolean {
+  const text = prompt.trim();
+  if (!text) return false;
+  if (PLAN_EXECUTION.test(text)) return true;
+  // Questions and discussion openers never edit anything.
+  if (/\?\s*$/.test(text) || QUESTION_OPEN.test(text)) return false;
+  if (WORK_VERB.test(text)) return true;
+  return CREATE_VERB.test(text) && (BUILD_TARGET.test(text) || BUILD_TARGET_EN.test(text));
+}
+
+/** True when the prompt is a question or discussion opener rather than a workspace action. */
+export function isQuestionPrompt(prompt: string): boolean {
+  const text = prompt.trim();
+  if (!text || detectBuildIntent(text)) return false;
+  return /\?\s*$/.test(text) || QUESTION_OPEN.test(text);
 }
 
 /** Extract `ultracode` keyword and strip it, so it acts as a modifier. */

@@ -13,12 +13,12 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type AgentRunResult, type AgentSpec, type ApprovalDecision, type ApprovalResponsePayload, type AutomationInput, type AutomationRow,
   type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
-  type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type ToolResult,
-  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AUTOMATION_SCHEDULE_KINDS, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
-  consolidateMemory, estimateTokens, id, now, parseCron, sha256, readMemoryList, readPersonaFiles, resolveEffort, writePersonaFile, PERSONA_TEMPLATES,
+  type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
+  consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, sha256, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
-import { autoCompactAt, captureEvidenceBasis, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets } from "@chorux/engine";
+import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets } from "@chorux/engine";
 import { PROVIDER_PRESETS, contextWindowFor, isReasoningLevel, ProviderFailure, REASONING_LEVELS, type LlmProvider } from "@chorux/llm";
 import { completeText } from "./llm-once";
 import { reviewHash, type RuntimeContributions } from "@chorux/plugins";
@@ -205,7 +205,7 @@ if (!ephemeralRunner) {
   });
 }
 
-const engine = new QueryEngine({
+const engine: QueryEngine = new QueryEngine({
   storage, provider: providerManager.current(), registry, attachmentsDir: attachmentsDir(),
   contextWindow: contextWindowFor(providerManager.currentProviderSettings()?.model),
   contextWindowForSession: (session) => {
@@ -249,6 +249,7 @@ const engine = new QueryEngine({
   },
   reviewChanges: reviewCurrentChanges,
   scheduleLoop: ephemeralRunner ? undefined : (session, task, intervalMs, runs) => startLoop(session.id, { task, intervalMs, runs }),
+  runAutomation: ephemeralRunner ? undefined : (automationId: string) => automationRunner.runOnce(automationId).then(({ ok, error }) => ({ ok, error })),
   listSkills: (session) => skillsFor(session.cwd),
   installSkill: async (session, input, signal) => {
     const result = await installRequestedSkill(session.cwd, input, signal);
@@ -323,6 +324,12 @@ function goalRunning(sessionId: string): boolean {
 
 function sessionRunning(sessionId: string): boolean {
   return engine.isRunning(sessionId) || activeSwarms.has(sessionId) || triageRuns.has(sessionId) || goalRunning(sessionId);
+}
+
+/** Validated session mode from a request body, falling back when absent. */
+function sessionMode(value: unknown, fallback: SessionMode): SessionMode {
+  if (value === "chat" || value === "build") return value;
+  return fallback;
 }
 
 function sessionView(session: Session): SessionView {
@@ -1198,6 +1205,7 @@ async function handleCommand(
     void engine.run(session.id, `Follow the loaded skill${args ? ` with these arguments: ${args}` : "."}`, {
       hiddenPrompt: true,
       effort: session.effort,
+      mode: "build",
       systemContext: `# Skill: ${skill.name} (${skill.pluginId ? `${skill.pluginId}/` : ""}${skill.path})\n${instructions}`,
     }).catch((err) => {
       broadcast({ type: "error", sessionId: session.id, message: `Skill run failed: ${err instanceof Error ? err.message : String(err)}` });
@@ -1212,6 +1220,7 @@ async function handleCommand(
     void engine.run(session.id, `Design a plan for: ${command.args}`, {
       hiddenPrompt: true,
       effort: "high",
+      mode: "build",
       systemContext: [
         "You are in plan mode: read-only research, no file edits.",
         "Call ToolSearch for the plan-mode tools, use EnterPlanMode, inspect the repository, then call ExitPlanMode with a concrete, ordered plan and verification criteria.",
@@ -1305,7 +1314,7 @@ async function handleCommand(
       "Review our recent code changes in this workspace for unnecessary duplication, overly deep nesting, dead helpers, or missed efficiency improvements.",
       "Apply surgical cleanups without breaking behavior, then run relevant tests/typechecks to confirm everything passes.",
       ...(focus ? [`Focus: ${focus}`] : []),
-    ].join("\n"), { hiddenPrompt: true, effort: session.effort }).catch((err) => {
+    ].join("\n"), { hiddenPrompt: true, effort: session.effort, mode: "build" }).catch((err) => {
       broadcast({ type: "error", sessionId: session.id, message: `Simplify run failed: ${err instanceof Error ? err.message : String(err)}` });
     });
     return { status: 202, body: { handled: true, started: true } };
@@ -1317,7 +1326,7 @@ async function handleCommand(
     void engine.run(session.id, [
       "Explore this repository structure, tech stack, build/test commands, and key entrypoints.",
       "Create or update `.chorux/AGENT.md` (and starter project notes in `MEMORY.md` if empty) with crisp, practical instructions and verified commands for future sessions.",
-    ].join("\n"), { hiddenPrompt: true, effort: "high" }).catch((err) => {
+    ].join("\n"), { hiddenPrompt: true, effort: "high", mode: "build" }).catch((err) => {
       broadcast({ type: "error", sessionId: session.id, message: `Init failed: ${err instanceof Error ? err.message : String(err)}` });
     });
     return { status: 202, body: { handled: true, started: true } };
@@ -1355,6 +1364,22 @@ async function handleCommand(
     }
     storage.updateSession(session.id, { meta: { ...session.meta, permissions: mapped } });
     return reply(`Permission mode set to \`${mapped === "readonly" ? "plan (readonly)" : mapped}\`.`);
+  }
+
+  if (command.name === "chat" || command.name === "build") {
+    appendCommandUser(session, command.raw, attachments);
+    const next: SessionMode = command.name === "chat" ? "chat" : "build";
+    const switchingToChat = next === "chat" && normalizeSessionMode(session.meta) !== "chat";
+    const meta: Record<string, unknown> = { ...session.meta, mode: next };
+    if (switchingToChat) delete meta.chatGptReasoning;
+    const updated = storage.updateSession(session.id, {
+      meta,
+      ...(switchingToChat ? { effort: "auto" } : {}),
+    });
+    if (updated) broadcast({ type: "session.updated", session: updated });
+    return reply(next === "chat"
+      ? "**Chat mode.** Ask, plan, research and think here — files stay untouched. Switch back with `/build`, `⌘.`, or the composer switch when you want changes applied."
+      : "**Build mode.** The full agent is back: code, motion videos, strategies, automations and commands.");
   }
 
   if (command.name === "mcp") {
@@ -3046,24 +3071,30 @@ app.post("/api/workspaces", async (c) => {
   }
 });
 
-function newSessionDefaults(requestedEffort?: Effort) {
+function newSessionDefaults(requestedEffort?: Effort, requestedMode?: string) {
   const permissions = storage.getKV<{ default: string } | null>("chorux:permissions:v1", null);
   const mode = permissions && ["readonly", "ask", "auto", "yolo"].includes(permissions.default)
     ? permissions.default : "auto";
   // A new session inherits the workspace, model and reasoning level of the
   // session the user was last in, so restarts and new chats feel continuous.
   const last = [...storage.listSessions(50)].find((x) => !x.meta?.hidden && !x.meta?.archived);
-  const inheritedEffort = last?.effort === "ultracode" ? "high" : last?.effort;
+  const resolvedMode = sessionMode(requestedMode, "build");
+  const inheritedEffort = resolvedMode === "chat" ? "auto" : (last?.effort === "ultracode" ? "high" : last?.effort);
   const validEffort = requestedEffort && requestedEffort !== "ultracode" && EFFORTS.includes(requestedEffort)
     ? requestedEffort : undefined;
   const provider = providerManager.currentProviderSettings();
-  const chatGptReasoning = last?.meta?.providerId === provider?.id && last?.model === provider?.model
+  const chatGptReasoning = resolvedMode !== "chat" && last?.meta?.providerId === provider?.id && last?.model === provider?.model
     && isReasoningLevel(last?.meta?.chatGptReasoning) ? last.meta.chatGptReasoning : undefined;
   return {
     lastCwd: last?.cwd,
     model: provider?.model,
     effort: validEffort ?? inheritedEffort ?? providerManager.get().defaultEffort,
-    meta: { permissions: mode, providerId: provider?.id, chatGptReasoning },
+    meta: {
+      permissions: mode,
+      providerId: provider?.id,
+      chatGptReasoning,
+      ...(requestedMode !== undefined ? { mode: resolvedMode } : {}),
+    },
   };
 }
 
@@ -3079,8 +3110,9 @@ app.route("/api/session-imports", createExternalChatRoutes({
 }));
 
 app.post("/api/sessions", async (c) => {
-  const body = await c.req.json().catch(() => ({})) as { cwd?: string; title?: string; effort?: Effort };
-  const { lastCwd, model, effort, meta } = newSessionDefaults(body.effort);
+  const body = await c.req.json().catch(() => ({})) as { cwd?: string; title?: string; effort?: Effort; mode?: string };
+  const resolvedMode = sessionMode(body.mode, "build");
+  const { lastCwd, model, effort, meta } = newSessionDefaults(body.effort, body.mode);
   const cwd = body.cwd
     ? resolve(body.cwd.replace(/^~/, homedir()))
     : lastCwd && existsSync(lastCwd) ? lastCwd : defaultCwd();
@@ -3089,7 +3121,7 @@ app.post("/api/sessions", async (c) => {
     cwd, title: body.title ?? "New session",
     model,
     effort,
-    meta,
+    meta: { ...meta, mode: resolvedMode },
   });
   return c.json(sessionView(session), 201);
 });
@@ -3413,7 +3445,7 @@ app.patch("/api/sessions/:sessionId", async (c) => {
   const body = await c.req.json().catch(() => ({})) as {
     title?: string; effort?: Effort; model?: string; providerId?: string; cwd?: string;
     archived?: boolean; unread?: boolean; permissions?: string; chatGptReasoning?: unknown;
-    meta?: { ultracodeArmed?: boolean };
+    mode?: string; meta?: { ultracodeArmed?: boolean };
   };
   // The workspace folder is fixed for the lifetime of a session.
   // Changing it would desync history, checkpoints and the shadow git baseline.
@@ -3422,9 +3454,15 @@ app.patch("/api/sessions/:sessionId", async (c) => {
   }
   let meta: Record<string, unknown> | undefined;
   const choiceChanged = body.model !== undefined || body.providerId !== undefined;
+  const switchingToChat = body.mode === "chat" && normalizeSessionMode(session.meta) !== "chat";
   if (typeof body.archived === "boolean" || typeof body.unread === "boolean" || body.permissions
-      || choiceChanged || body.chatGptReasoning !== undefined || body.meta?.ultracodeArmed !== undefined) {
+      || choiceChanged || body.chatGptReasoning !== undefined || body.mode !== undefined || body.meta?.ultracodeArmed !== undefined) {
     meta = { ...session.meta };
+    if (body.mode !== undefined) {
+      if (body.mode !== "chat" && body.mode !== "build") return c.json({ error: "Mode must be chat or build." }, 400);
+      meta.mode = body.mode;
+      if (switchingToChat && body.chatGptReasoning === undefined) delete meta.chatGptReasoning;
+    }
     const previous = sessionProviderSettings(session);
     let provider = previous;
     if (body.providerId !== undefined) {
@@ -3479,8 +3517,11 @@ app.patch("/api/sessions/:sessionId", async (c) => {
   const updated = storage.updateSession(session.id, {
     title: body.title?.trim() || undefined,
     // Ultracode is per-message; persist the reasoning level the next turn
-    // should actually use instead of a sticky swarm trigger.
-    effort: body.effort && body.effort !== "ultracode" && EFFORTS.includes(body.effort) ? body.effort : undefined,
+    // should actually use instead of a sticky swarm trigger. Switching into
+    // Chat resets inherited deep reasoning to Auto unless explicitly overridden.
+    effort: body.effort && body.effort !== "ultracode" && EFFORTS.includes(body.effort)
+      ? body.effort
+      : switchingToChat ? "auto" : undefined,
     model: body.model, meta,
   });
   if (!updated) return c.json({ error: "Session not found" }, 404);
@@ -3726,6 +3767,17 @@ app.post("/api/sessions/:sessionId/messages", async (c) => {
   }
 
   writeModelRoutes(session.id, []);
+  // Chat answers questions in place. When the message instead asks for a
+  // change, switch the session to Build once and say so, rather than refusing
+  // an edit the person clearly wants.
+  let runMode = normalizeSessionMode(session.meta);
+  if (runMode === "chat" && text && detectBuildIntent(text)) {
+    const switched = storage.updateSession(session.id, { meta: { ...session.meta, mode: "build" } });
+    if (switched) {
+      runMode = "build";
+      broadcast({ type: "session.updated", session: switched });
+    }
+  }
   if (wantsUltracode) {
     let useSwarm = Boolean(body.script);
     const possiblyComplex = outgoing.length >= 120
@@ -3761,7 +3813,7 @@ app.post("/api/sessions/:sessionId/messages", async (c) => {
     return c.json({ started: true, ultracode: true }, 202);
   }
 
-  void engine.run(session.id, outgoing, { attachments: body.attachments, effort, allowedTools: pluginTools }).catch((err) => {
+  void engine.run(session.id, outgoing, { attachments: body.attachments, effort, allowedTools: pluginTools, mode: runMode }).catch((err) => {
     broadcast({ type: "error", sessionId: session.id, message: err instanceof Error ? err.message : String(err) });
   });
   return c.json({ started: true }, 202);
@@ -4159,6 +4211,7 @@ function sessionContextBreakdown(session: Session, overrideTokens?: number) {
     : contextWindowFor(session.model, Number(process.env.CHORUX_CONTEXT_WINDOW ?? 32_000));
   const window = report?.window ?? modelWindow;
   const usage = storage.sessionUsage(session.id);
+  const isChat = normalizeSessionMode(session.meta) === "chat";
   return computeContextBreakdown({
     storage,
     sessionId: session.id,
@@ -4170,8 +4223,8 @@ function sessionContextBreakdown(session: Session, overrideTokens?: number) {
     compacted: Boolean(report?.compactedAt),
     cachedTokens: usage.cachedTokens,
     tokensIn: usage.tokensIn,
-    staticPromptChars: STATIC_SYSTEM_PROMPT.length,
-    toolSchemaCount: registry.list().length,
+    staticPromptChars: isChat ? CHAT_SYSTEM_PROMPT.length : STATIC_SYSTEM_PROMPT.length,
+    toolSchemaCount: isChat ? CHAT_TOOL_NAMES.length : registry.list().length,
     mcpToolCount: mcpManager.registryFor(session.cwd).stubs().length,
   });
 }
@@ -5021,8 +5074,6 @@ app.get("/api/workflows/:name", (c) => {
 
 /* ----------------------------- automations ---------------------------- */
 
-const AUTOMATION_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
-
 function automationOr404(c: { req: { param: (k: string) => string } }): AutomationRow | null {
   return storage.getAutomation(c.req.param("id"));
 }
@@ -5055,28 +5106,13 @@ function automationInputFrom(base: AutomationRow | null, body: Record<string, un
   const cwd = resolve(cwdRaw.replace(/^~/, homedir()));
   if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return { error: `Directory does not exist: ${cwd}` };
 
-  const kindProvided = body.scheduleKind !== undefined;
-  const kindRaw = str(body.scheduleKind)?.trim() ?? "";
-  if (kindProvided && !AUTOMATION_SCHEDULE_KINDS.includes(kindRaw as AutomationScheduleKind)) {
-    return { error: `scheduleKind must be one of ${AUTOMATION_SCHEDULE_KINDS.join(", ")}` };
-  }
-  const scheduleKind = kindProvided ? (kindRaw as AutomationScheduleKind) : base?.scheduleKind;
-  if (!scheduleKind) return { error: `scheduleKind must be one of ${AUTOMATION_SCHEDULE_KINDS.join(", ")}` };
-
-  const cron = body.cron !== undefined ? (str(body.cron)?.trim() || null) : (base?.cron ?? null);
-  if (scheduleKind === "cron") {
-    if (!cron) return { error: "cron expression required for scheduleKind 'cron'" };
-    if (!parseCron(cron)) {
-      return { error: "invalid cron expression: use 5 fields (minute hour * * dow) — day-of-month and month must be *" };
-    }
-  }
-
-  let scheduleTime = body.scheduleTime !== undefined ? (str(body.scheduleTime)?.trim() ?? "") : (base?.scheduleTime ?? "");
-  if (scheduleKind === "daily" || scheduleKind === "weekdays" || scheduleKind === "weekly") {
-    if (!AUTOMATION_TIME.test(scheduleTime)) return { error: "scheduleTime must be a valid HH:MM (24h local time)" };
-  } else if (!AUTOMATION_TIME.test(scheduleTime)) {
-    scheduleTime = "09:00"; // hourly and cron ignore it; kept for the editor
-  }
+  const schedule = validateAutomationSchedule(
+    body.scheduleKind !== undefined ? str(body.scheduleKind) : base?.scheduleKind,
+    body.scheduleTime !== undefined ? str(body.scheduleTime) : base?.scheduleTime,
+    body.cron !== undefined ? str(body.cron) : base?.cron,
+  );
+  if (!schedule.ok) return { error: schedule.error };
+  const { scheduleKind, scheduleTime, cron } = schedule;
 
   const precheck = body.precheck !== undefined ? (str(body.precheck)?.trim() || null) : (base?.precheck ?? null);
   const model = body.model !== undefined ? (str(body.model)?.trim() || null) : (base?.model ?? null);
@@ -5121,7 +5157,7 @@ function publicAutomation(a: AutomationRow) {
   return { ...row, webhookConfigured: Boolean(_secret), webhookPath: `/api/automations/${a.id}/webhook` };
 }
 
-const automationRunner = new AutomationRunner({
+const automationRunner: AutomationRunner = new AutomationRunner({
   storage,
   createSession: (cwd, title, automation) => {
     const provider = automation?.providerId
@@ -5399,7 +5435,7 @@ app.get("*", (c) => {
 
 ensureDirs();
 if (!visibleSessions().some((session) => session.meta.kind !== "bot" && typeof session.meta.botId !== "string")) {
-  storage.createSession({ cwd: defaultCwd(), title: "New session" });
+  storage.createSession({ cwd: defaultCwd(), title: "New session", meta: { mode: ephemeralRunner ? "build" : "chat" } });
 }
 
 // Scheduled agent runs: the interval only nudges the runner; runs are

@@ -171,12 +171,15 @@ export const ToolSearchTool: ToolDefinition<typeof SearchToolsInput> = {
   concurrency: "parallel",
   async execute(input, ctx) {
     const candidates: Array<{ name: string; description: string; server?: string; schema?: unknown }> = [];
+    const allow = ctx.allowedToolNames ? new Set(ctx.allowedToolNames) : undefined;
 
     for (const stub of ctx.registry?.stubs() ?? []) {
       if (stub.name === "ToolSearch") continue;
+      if (allow && !allow.has(stub.name)) continue;
       candidates.push({ name: stub.name, description: stub.description });
     }
     for (const stub of ctx.mcp?.stubs() ?? []) {
+      if (allow && !allow.has(stub.name) && !(ctx.readOnlyRun && stub.managedRisk === "read-only")) continue;
       candidates.push({ name: stub.name, description: stub.description, server: stub.server, schema: stub.schema });
     }
 

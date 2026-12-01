@@ -34,6 +34,7 @@ const PAGES = {
     title: "更新记录",
     description: "当前源码版本及 Bots Beta 公开发布记录。",
     sections: [
+      ["0.2.1 · Chat / Build 与通用智能体", "新增 Chat / Build 双模式（⌘.、/chat、/build），问题与规划无需等待重度推理即可结合工作区上下文快速回复；支持动效视频、营销策略等非代码交付物免误报测试阻断，并新增原生 Automations 定时任务工具。"],
       ["0.2.0 · Bots Beta", "推出独立的 Chorux | Bots 工作台（Auto / Crew / Agent 模式）、零费用本地连接器、LobeHub 品牌图标、多格式附件、Canvas 内置实时浏览器，以及 Apple Silicon (M1–M5)、Intel Mac 与 Windows x64 安装包。"],
       ["0.1.1 · 桌面预览版", "修复了 Windows 与 Linux 上的聊天内终端命令，并在 Windows 安装测试中验证命令执行。"],
       ["0.1.0 · 开源测试版", "桌面界面与 Bun 执行引擎一起打包。支持模型路由、任务进度、独立验证、检查点回退，以及 Canvas 中的文件预览和终端。"],

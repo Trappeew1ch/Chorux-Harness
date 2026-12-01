@@ -551,3 +551,71 @@ describe("BrowserTool upgrades", () => {
     }
   }, 30_000);
 });
+
+describe("Automations & Chat planning tools", () => {
+  test("AutomationsTool supports CRUD, run callback, secret redaction, and read-only enforcement", async () => {
+    const ran: string[] = [];
+    ctx.runAutomation = async (automationId) => {
+      ran.push(automationId);
+      return { ok: true };
+    };
+
+    const emptyList = await registry.execute("Automations", { action: "list" }, ctx);
+    expect(emptyList.result.isError).toBeFalsy();
+    expect(emptyList.result.content).toContain("No automations");
+
+    const created = await registry.execute("Automations", {
+      action: "create",
+      name: "Daily digest",
+      prompt: "Summarize new commits and open items",
+      schedule_kind: "daily",
+      schedule_time: "09:30",
+    }, ctx);
+    expect(created.result.isError).toBeFalsy();
+    const row = (created.result.metadata as { automation: { id: string; webhookConfigured: boolean } }).automation;
+    expect(row.id).toBeTruthy();
+    expect(row.webhookConfigured).toBe(false);
+
+    const listed = await registry.execute("Automations", { action: "list" }, { ...ctx, readOnlyRun: true });
+    expect(listed.result.isError).toBeFalsy();
+    expect(listed.result.content).toContain("Daily digest");
+
+    const blockedInChat = await registry.execute("Automations", {
+      action: "update",
+      id: row.id,
+      enabled: false,
+    }, { ...ctx, readOnlyRun: true });
+    expect(blockedInChat.result.isError).toBe(true);
+    expect(blockedInChat.result.failure?.code).toBe("policy_blocked");
+
+    const toggled = await registry.execute("Automations", {
+      action: "update",
+      id: row.id,
+      enabled: false,
+    }, ctx);
+    expect(toggled.result.isError).toBeFalsy();
+    expect(storage.getAutomation(row.id)?.enabled).toBe(false);
+
+    const runRes = await registry.execute("Automations", { action: "run", id: row.id }, ctx);
+    expect(runRes.result.isError).toBeFalsy();
+    expect(ran).toEqual([row.id]);
+
+    const delRes = await registry.execute("Automations", { action: "delete", id: row.id }, ctx);
+    expect(delRes.result.isError).toBeFalsy();
+    expect(storage.getAutomation(row.id)).toBeNull();
+  });
+
+  test("TaskCreate and TaskUpdate remain usable in Chat readOnlyRun while disk writes stay blocked", async () => {
+    const chatCtx: ToolContext = { ...ctx, readOnlyRun: true };
+    const created = await registry.execute("TaskCreate", { title: "Outline launch strategy" }, chatCtx);
+    expect(created.result.isError).toBeFalsy();
+    const taskId = (created.result.metadata as { task: { id: string } }).task.id;
+
+    const updated = await registry.execute("TaskUpdate", { task_id: taskId, status: "completed" }, chatCtx);
+    expect(updated.result.isError).toBeFalsy();
+
+    const blockedWrite = await registry.execute("Write", { file_path: "nope.md", content: "x" }, chatCtx);
+    expect(blockedWrite.result.isError).toBe(true);
+    expect(blockedWrite.result.failure?.code).toBe("policy_blocked");
+  });
+});

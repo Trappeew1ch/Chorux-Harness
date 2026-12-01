@@ -136,9 +136,44 @@ export function parseCron(expr: string): CronFields | null {
 /* Scheduling math (local time)                                        */
 /* ------------------------------------------------------------------ */
 
+const AUTOMATION_TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
 function parseTimeOfDay(value: string): { hour: number; minute: number } | null {
-  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
+  const match = AUTOMATION_TIME.exec(value.trim());
   return match ? { hour: Number(match[1]), minute: Number(match[2]) } : null;
+}
+
+export type AutomationScheduleValidation =
+  | { ok: true; scheduleKind: AutomationScheduleKind; scheduleTime: string; cron: string | null }
+  | { ok: false; error: string };
+
+/** Validate and normalize automation schedule fields shared across HTTP API and agent tools. */
+export function validateAutomationSchedule(
+  rawKind: unknown,
+  rawTime: unknown,
+  rawCron: unknown,
+): AutomationScheduleValidation {
+  const kind = typeof rawKind === "string" ? rawKind.trim() : "";
+  if (!AUTOMATION_SCHEDULE_KINDS.includes(kind as AutomationScheduleKind)) {
+    return { ok: false, error: `scheduleKind must be one of ${AUTOMATION_SCHEDULE_KINDS.join(", ")}` };
+  }
+  const scheduleKind = kind as AutomationScheduleKind;
+  const cron = typeof rawCron === "string" && rawCron.trim() ? rawCron.trim() : null;
+  if (scheduleKind === "cron") {
+    if (!cron) return { ok: false, error: "cron expression required for scheduleKind 'cron'" };
+    if (!parseCron(cron)) {
+      return { ok: false, error: "invalid cron expression: use 5 fields (minute hour * * dow) — day-of-month and month must be *" };
+    }
+  }
+  let scheduleTime = typeof rawTime === "string" ? rawTime.trim() : "";
+  if (scheduleKind === "daily" || scheduleKind === "weekdays" || scheduleKind === "weekly") {
+    if (!AUTOMATION_TIME.test(scheduleTime)) {
+      return { ok: false, error: "scheduleTime must be a valid HH:MM (24h local time)" };
+    }
+  } else if (!AUTOMATION_TIME.test(scheduleTime)) {
+    scheduleTime = "09:00";
+  }
+  return { ok: true, scheduleKind, scheduleTime, cron };
 }
 
 function matchesScheduleDay(day: Date, kind: AutomationScheduleKind): boolean {

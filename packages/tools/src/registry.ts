@@ -21,6 +21,7 @@ import { NotifyTool } from "./notify";
 import { FileOpsTool, SpotlightTool } from "./file-ops";
 import { LspTool } from "./lsp-tool";
 import { TaskInputTool } from "./pty-tool";
+import { AutomationsTool } from "./automations";
 
 /**
  * Core tools and capabilities available through ToolSearch.
@@ -42,6 +43,8 @@ export function createToolRegistry(): ToolRegistry {
     MacAutomationTool, DesktopControlTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
     // Multimodal
     InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectorTool, ConnectIntegrationTool, ShowInCanvasTool,
+    // Scheduled automations
+    AutomationsTool,
   ]);
 }
 
