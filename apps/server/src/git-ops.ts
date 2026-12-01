@@ -1,7 +1,37 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+
+export class WorkspaceConflictError extends Error {}
+
+function assertSafeWorkspaceTarget(cwd: string, rawPath: string): { root: string; abs: string; relPath: string } {
+  const trimmed = rawPath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!trimmed || trimmed === ".") throw new Error("Path is required.");
+  const segments = trimmed.split("/").filter(Boolean);
+  if (!segments.length || segments.some((s) => s === "." || s === "..")) {
+    throw new Error("Invalid relative workspace path.");
+  }
+  if (segments.includes(".git")) {
+    throw new Error("Refusing to modify .git internals.");
+  }
+  const root = realpathSync(resolve(cwd));
+  const abs = resolve(root, ...segments);
+  if (!insideRoot(root, abs) || abs === root) {
+    throw new Error("Cannot access paths outside the session workspace.");
+  }
+  // Verify the deepest existing ancestor does not symlink outside workspace.
+  let probe = abs;
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (existsSync(probe) && !insideRoot(root, realpathSync(probe))) {
+    throw new Error("Refusing to follow a symlink outside workspace.");
+  }
+  return { root, abs, relPath: segments.join("/") };
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -104,23 +134,43 @@ export async function listWorkspaceTree(cwd: string, opts?: { maxEntries?: numbe
   return { root, git, entries: walk(root, 0), truncated };
 }
 
-export function writeWorkspaceFile(cwd: string, rawPath: string, content: string): { path: string; bytes: number } {
+export function writeWorkspaceFile(
+  cwd: string,
+  rawPath: string,
+  content: string,
+  opts?: { createOnly?: boolean },
+): { path: string; relPath: string; bytes: number } {
   if (Buffer.byteLength(content, "utf8") > 1024 * 1024) {
     throw new Error("File content exceeds 1 MB editor limit.");
   }
-  const root = realpathSync(resolve(cwd));
-  const abs = resolve(root, rawPath);
-  if (!insideRoot(root, abs)) {
-    throw new Error("Cannot write outside the session workspace.");
+  const { root, abs, relPath } = assertSafeWorkspaceTarget(cwd, rawPath);
+  if (existsSync(abs)) {
+    const stat = lstatSync(abs);
+    if (stat.isDirectory()) throw new WorkspaceConflictError("A folder already exists at this path.");
+    if (opts?.createOnly) throw new WorkspaceConflictError("A file already exists at this path.");
   }
-  const parent = resolve(abs, "..");
+  const parent = dirname(abs);
   mkdirSync(parent, { recursive: true });
   const realParent = realpathSync(parent);
   if (!insideRoot(root, realParent)) {
     throw new Error("Refusing to write through a symlink outside workspace.");
   }
   writeFileSync(abs, content, "utf8");
-  return { path: abs, bytes: Buffer.byteLength(content, "utf8") };
+  return { path: abs, relPath, bytes: Buffer.byteLength(content, "utf8") };
+}
+
+export function createWorkspaceDir(cwd: string, rawPath: string): { path: string; relPath: string } {
+  const { root, abs, relPath } = assertSafeWorkspaceTarget(cwd, rawPath);
+  if (existsSync(abs)) {
+    const stat = lstatSync(abs);
+    if (!stat.isDirectory()) throw new WorkspaceConflictError("A file already exists at this path.");
+  }
+  mkdirSync(abs, { recursive: true });
+  const realTarget = realpathSync(abs);
+  if (!insideRoot(root, realTarget)) {
+    throw new Error("Refusing to create directory through a symlink outside workspace.");
+  }
+  return { path: abs, relPath };
 }
 
 export async function getGitStatusSummary(cwd: string): Promise<{

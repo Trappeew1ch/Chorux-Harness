@@ -2,6 +2,13 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.3
+
+### Bots Completion Fix, Kimi / OpenAI Schema Compatibility & Workspace File Creation
+- Fixed Bots research failing with `Worker stopped: max_turns` after deep searches: added `finalizeOnBudget` warning + tool-free final wrap-up synthesis in `QueryEngine`, raised research worker budgets (`24` turns; `16` for team runs), and added `extractWorkerSummary` fallback extraction so gathered URLs and evidence are never lost on step boundaries.
+- Fixed HTTP `400: tools.function.parameters.type is required and must be "object"` on Kimi / Moonshot and strict OpenAI-compatible endpoints by normalizing all top-level `oneOf`/`anyOf` discriminated-union tool schemas (`Browser`, `Automations`, `FileOps`, `DesktopControl`, `MacAutomation`, `Clipboard`, `Lsp`, `Connector`) into flat `{ type: "object", properties, required }` JSON schemas.
+- Added New File and New Folder creation directly inside the Files browser (`FilesPanel` header buttons + per-folder `+` actions) backed by `POST /api/sessions/:sessionId/files/mkdir` and conflict-safe `createOnly` file writes.
+
 ## 0.2.2
 
 ### Overnight Resilience, Bots Stability & Restart Recovery

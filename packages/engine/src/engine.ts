@@ -93,6 +93,8 @@ export interface EngineRunOptions {
   attachments?: Attachment[];
   allowedTools?: string[];
   maxTurns?: number;
+  /** When true on a fixed maxTurns budget, warn near end and synthesize without tools on final turn. */
+  finalizeOnBudget?: boolean;
   tokenBudget?: number;
   costBudget?: number;
   /** Extra trusted context appended to the dynamic system block for this run. */
@@ -760,7 +762,9 @@ export class QueryEngine {
         const activeConnection = recoveryProvider ? recoveryConnection : fallback?.connection;
         const compactTools = activeProvider.profile?.toolProfile === "compact";
         const supportsTask = !compactTools || opts.allowedTools?.includes("Task");
-        const toolDefs = this.toolDefs(rt, runTools, mcp).filter(({ name }) => name !== "Task" || supportsTask);
+        const budgetWrapTurn = Boolean(opts.finalizeOnBudget && explicitBudget !== undefined && maxTurns >= 2 && iteration === maxTurns - 1 && toolNamesUsed.size > 0);
+        const budgetWarningTurn = Boolean(!budgetWrapTurn && opts.finalizeOnBudget && explicitBudget !== undefined && maxTurns >= 3 && iteration === maxTurns - 2);
+        const toolDefs = budgetWrapTurn ? [] : this.toolDefs(rt, runTools, mcp).filter(({ name }) => name !== "Task" || supportsTask);
         const dispatchedTools = compactTools ? new Set(toolDefs.map(({ name }) => name)) : allowedTools;
         const thinkingBudget = effort === "standard" ? 0 : EFFORT_BUDGETS[effort];
         let usedProvider = activeProvider;
@@ -780,9 +784,13 @@ export class QueryEngine {
           : chatMode ? CHAT_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")
           : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
         const systemDynamic = dynamic
-          + (toolDefs.length === 0
-            ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
-            : "")
+          + (budgetWrapTurn
+            ? "\n\n[FINAL TURN — SYNTHESIZE NOW] Your step budget ends on this turn and tools are now disabled. Output your complete, evidence-backed final report right now using all sources, URLs, and results collected in earlier turns."
+            : budgetWarningTurn
+              ? "\n\n[STEP BUDGET NOTICE] Only 1 tool-using step remains before your final synthesis turn. Finish collecting essential facts now so you can write your full report next turn."
+              : toolDefs.length === 0
+                ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
+                : "")
           + (recoveryReason
             ? "\n\nA check is repeating the same failure. Try a different diagnosis using the latest observed evidence." : "");
         const overhead = contextTextTokens(systemStatic) + contextTextTokens(systemDynamic) + contextTextTokens(JSON.stringify(toolDefs));

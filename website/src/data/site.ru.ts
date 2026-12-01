@@ -266,6 +266,16 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU = [
   {
+    version: "0.2.3",
+    date: "2026-12-01",
+    tag: "bots beta",
+    items: [
+      "Исправлены падения ботов в исследованиях на лимите шагов (`max_turns`): добавлено предупреждение перед лимитом и финальный шаг синтеза без инструментов (`finalizeOnBudget`), увеличены лимиты воркеров (`24` / `16` ходов), а `extractWorkerSummary` сохраняет собранные URL и факты вместо потери результата.",
+      "Исправлена ошибка Kimi / Moonshot и OpenAI-совместимых провайдеров (`HTTP 400: tools.function.parameters.type is required and must be \"object\"`) — `oneOf`-схемы инструментов автоматически нормализуются в `{ type: \"object\", properties, required }`.",
+      "Добавлено создание файлов и папок прямо в браузере файлов (кнопки в шапке и `+` на каждой папке) с защитой от перезаписи существующих файлов и новым `/files/mkdir`.",
+    ],
+  },
+  {
     version: "0.2.2",
     date: "2026-12-01",
     tag: "bots beta",

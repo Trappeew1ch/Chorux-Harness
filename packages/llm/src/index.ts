@@ -1,4 +1,4 @@
-import type { Effort, TextPart, ThinkingPart, ToolCallPart } from "@chorux/core";
+import { normalizeObjectToolSchema, type Effort, type TextPart, type ThinkingPart, type ToolCallPart } from "@chorux/core";
 import { GeminiProvider, GEMINI_API_BASE } from "./gemini";
 import { geminiAccountScope } from "./model-profile";
 import type { ChatGptModel, ChatGptReasoning } from "./chatgpt-models";
@@ -487,7 +487,7 @@ export class AnthropicProvider implements LlmProvider {
       temperature: thinkingBudget > 0 ? 1 : (req.temperature ?? 1),
       ...(system.length ? { system } : {}),
       messages: toAnthropicMessages(req.messages, this.profile.scope, this.profile.images !== "unsupported"),
-      tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })),
+      tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: normalizeObjectToolSchema(t.inputSchema) })),
     };
     if (thinkingBudget > 0) {
       body.thinking = { type: "enabled", budget_tokens: thinkingBudget };
@@ -761,7 +761,7 @@ export class OpenAICompatProvider implements LlmProvider {
         ...(this.profile.wire === "openai" ? { store: false } : {}),
         ...(req.tools.length ? {
           tools: req.tools.map((t) => ({
-            type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false,
+            type: "function", name: t.name, description: t.description, parameters: normalizeObjectToolSchema(t.inputSchema), strict: false,
           })),
           tool_choice: "auto",
         } : {}),
@@ -789,7 +789,7 @@ export class OpenAICompatProvider implements LlmProvider {
         ...(req.tools.length ? {
           tools: req.tools.map((t) => ({
             type: "function",
-            function: { name: t.name, description: t.description, parameters: t.inputSchema },
+            function: { name: t.name, description: t.description, parameters: normalizeObjectToolSchema(t.inputSchema) },
           })),
           tool_choice: "auto",
         } : {}),
@@ -944,7 +944,7 @@ export class ChatGptPlanProvider implements LlmProvider {
         tools: [{
           type: "namespace", name: CHATGPT_TOOL_NAMESPACE, description: "Chorux workspace tools",
           tools: req.tools.map((tool) => ({
-            type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false,
+            type: "function", name: tool.name, description: tool.description, parameters: normalizeObjectToolSchema(tool.inputSchema), strict: false,
           })),
         }],
         tool_choice: "auto",

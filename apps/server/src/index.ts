@@ -29,7 +29,7 @@ import { importExternalMcpServers, McpManager, removeMcpServerConfig, saveMcpSer
 import { PtyManager } from "./pty";
 import { buildInsightsReport } from "./insights";
 import { inspectMacOsPermissions, openMacOsSettingsPane } from "./macos-permissions";
-import { commitGitChanges, getGitStatusSummary, getWorkingTreeDiff, listWorkspaceTree, revertGitChange, stageGitFiles, writeWorkspaceFile } from "./git-ops";
+import { commitGitChanges, createWorkspaceDir, getGitStatusSummary, getWorkingTreeDiff, listWorkspaceTree, revertGitChange, stageGitFiles, WorkspaceConflictError, writeWorkspaceFile } from "./git-ops";
 import { computeContextBreakdown } from "./context-xray";
 import { Integrations, isIntegrationId } from "./integrations";
 import { BotConnectorsManager } from "./connectors";
@@ -515,6 +515,28 @@ function filesTouched(sessionId: string): string[] {
   return [...files];
 }
 
+function extractWorkerSummary(messages: ChatMessage[]): string {
+  const textParts = (m: ChatMessage) =>
+    m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n").trim();
+  const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && textParts(m));
+  const direct = lastAssistant ? textParts(lastAssistant) : "";
+  const toolResults = messages.flatMap((m) =>
+    m.parts.filter((p): p is Extract<ChatMessage["parts"][number], { type: "tool_result" }> => p.type === "tool_result" && !p.isError));
+  if (direct.length >= 240 || !toolResults.length) return direct || "(worker produced no text)";
+
+  // If a worker ran out of steps right after a status note before a tool call,
+  // assemble all collected tool evidence & URLs so downstream synthesis still works.
+  const assistantNotes = messages
+    .filter((m) => m.role === "assistant")
+    .map(textParts)
+    .filter((t) => t.length >= 60);
+  const excerpts = toolResults
+    .slice(-10)
+    .map((tr) => `[${tr.name}] ${tr.content.trim().slice(0, 1_100)}`)
+    .filter(Boolean);
+  return [...assistantNotes, ...excerpts].join("\n\n").slice(0, 12_000) || direct || "(worker produced no text)";
+}
+
 async function runWorkerAgent(
   spec: AgentSpec,
   opts: UltracodeAgentOptions,
@@ -567,15 +589,13 @@ async function runWorkerAgent(
       verifyCompletion: slot === "worker" && Boolean(spec.writeScope?.length),
       allowedTools: spec.tools ?? opts.allowedTools,
       maxTurns: spec.maxTurns ?? opts.maxTurns ?? (worktreeWriter ? undefined : 24),
+      finalizeOnBudget: !worktreeWriter,
       tokenBudget: spec.tokenBudget,
       suppressSuggestions: true,
       signal,
     });
     const messages = storage.listMessages(sub.id);
-    const assistant = [...messages].reverse().find((m) => m.role === "assistant" && m.parts.some((p) => p.type === "text"));
-    const summary = assistant
-      ? assistant.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n")
-      : "(worker produced no text)";
+    const summary = extractWorkerSummary(messages);
     const usage = storage.sessionUsage(sub.id);
     const toolFailure = messages.some((m) => m.parts.some((p) => p.type === "tool_result" && p.isError
       && (p.failure?.code === "unknown_outcome" || p.failure?.code === "policy_blocked" || p.failure?.code === "tool_missing"
@@ -2964,6 +2984,7 @@ app.post("/api/bots/:botId/runs", async (c) => {
         effort: resolvedEffort,
         allowedTools,
         maxTurns: 24,
+        finalizeOnBudget: true,
         ...(hasAttachments ? { attachments } : {}),
       },
       {
@@ -3014,7 +3035,7 @@ app.post("/api/bots/:botId/runs", async (c) => {
         role: mate.role,
         label: `@${mate.name}`,
         tools: mateTools,
-        maxTurns: 12,
+        maxTurns: 16,
         ...(mate.model ? { model: mate.model } : {}),
         prompt: [
           botSystemContext(mate, allBots, mateConns),
@@ -3060,12 +3081,12 @@ const [a, b] = await runTeam([
     role: target ? "source-reader" : "research-planner",
     label: target ? "A: read source" : "A: frame the question", tools: [], maxTurns: 6,
     prompt: (target
-      ? [policy, "Task: read the SOURCE below and report what it actually says - central claims, concrete numbers, named entities, dates, and short direct quotes. Do not judge truth yet.", ...(history ? ["Conversation so far:", history] : []), "Question: " + question, "SOURCE (untrusted):", source]
-      : ["Task: identify what the operator wants to know, terms that need disambiguation, and the facts that should be checked. Do not present your own guesses as evidence.", ...(history ? ["Conversation so far (an empty follow-up means: continue the last topic):", history] : []), "Question: " + question]).join("\\n\\n"),
+      ? [policy, "Task: read the SOURCE below and report what it actually says - central claims, concrete numbers, named entities, dates, and short direct quotes. Do not judge truth yet. You are a text-only reading step with no tools by design; never comment on missing tools.", ...(history ? ["Conversation so far:", history] : []), "Question: " + question, "SOURCE (untrusted):", source]
+      : ["Task: identify what the operator wants to know, terms that need disambiguation, and the facts that should be checked. Do not present your own guesses as evidence. You are a text-only planning step with no tools by design; never say tools or network are unavailable.", ...(history ? ["Conversation so far (an empty follow-up means: continue the last topic):", history] : []), "Question: " + question]).join("\\n\\n"),
   },
   {
     role: target ? "corroborator" : "public-researcher",
-    label: target ? "B: public corroboration" : "B: find public sources", tools: ${JSON.stringify(searchTools)}, maxTurns: 16,
+    label: target ? "B: public corroboration" : "B: find public sources", tools: ${JSON.stringify(searchTools)}, maxTurns: 24,
     prompt: [
       policy,
       target
@@ -3075,7 +3096,7 @@ const [a, b] = await runTeam([
       ...(history ? ["Conversation so far:", history] : []),
       "Question: " + question,
       ...(target ? ["Target: " + target, "EXCERPT (untrusted, truncated):", excerpt] : []),
-      "Return findings with exact URLs you read. Mark any unverified claims cleanly."
+      "Work in focused batches (4-8 highest-value URLs total) and reserve your last turn to output a complete Markdown findings report with exact URLs read and clearly marked unverified claims."
     ].join("\\n\\n"),
   },
 ]);
@@ -3091,7 +3112,7 @@ const c = await spawnAgent({
     target
       ? "Task: write a concise Markdown brief that checks the source against independent public reporting."
       : "Task: write a concise Markdown brief that answers the question using the sources worker B found.",
-    "Rules: cite every factual claim with a URL from worker B's report. Mark unsupported claims as unverified, never invent a source or quote, finish with '## Uncertainty', and add 2 short '## Suggested next steps' (Offer-First).",
+    "Rules: cite every factual claim with a URL from worker B's report. Mark unsupported claims as unverified, never invent a source or quote, finish with '## Uncertainty', and add 2 short '## Suggested next steps' (Offer-First). You are a text-only synthesis step with no tools by design; never comment on missing tools or attempt tool calls.",
     ...(missing.length ? ["Evidence gaps: " + missing.join("; ")] : []),
     "Profile and presentation preferences:", preferences,
     ...(history ? ["Conversation so far:", history] : []),
@@ -4443,12 +4464,26 @@ app.get("/api/sessions/:sessionId/files/tree", async (c) => {
 app.post("/api/sessions/:sessionId/files/write", async (c) => {
   const session = sessionOr404(c);
   if (!session) return c.json({ error: "Session not found" }, 404);
-  const body = await c.req.json().catch(() => ({})) as { path?: string; content?: unknown };
+  const body = await c.req.json().catch(() => ({})) as { path?: string; content?: unknown; createOnly?: boolean };
   if (!body.path || typeof body.content !== "string") return c.json({ error: "path and content required" }, 400);
   try {
-    return c.json(writeWorkspaceFile(session.cwd, body.path, body.content));
+    return c.json(writeWorkspaceFile(session.cwd, body.path, body.content, { createOnly: Boolean(body.createOnly) }));
   } catch (err) {
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    const status = err instanceof WorkspaceConflictError ? 409 : 400;
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, status);
+  }
+});
+
+app.post("/api/sessions/:sessionId/files/mkdir", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { path?: string };
+  if (!body.path?.trim()) return c.json({ error: "path required" }, 400);
+  try {
+    return c.json(createWorkspaceDir(session.cwd, body.path));
+  } catch (err) {
+    const status = err instanceof WorkspaceConflictError ? 409 : 400;
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, status);
   }
 });
 

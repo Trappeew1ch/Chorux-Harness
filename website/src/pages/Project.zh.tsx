@@ -34,6 +34,7 @@ const PAGES = {
     title: "更新记录",
     description: "当前源码版本及 Bots Beta 公开发布记录。",
     sections: [
+      ["0.2.3 · Bots 完结保障、Kimi Schema 兼容与新建文件", "为受限步数的 Bot 与团队研究增加 `finalizeOnBudget` 末步无工具总结阶段及 `extractWorkerSummary` 证据兜底，消除达到 `max_turns` 后丢失已检索资料导致的失败；将 `oneOf` 联合工具参数统一归一化为顶层 `type: \"object\"`，修复 Kimi 等 OpenAI 兼容接口的 HTTP 400 报错；在工作区文件浏览器中新增直接创建文件与文件夹功能。"],
       ["0.2.2 · 稳定性、夜间韧性与重启恢复", "修复 `TimeoutError` 与网络中断不重试的问题，支持按限流重置头耐心等待（最长 4 小时）与上下文超限自动压缩；将 Bots 子任务与团队研究超时延长至 10m / 25m 并消除无工具时的 `<｜DSML｜>` 幻觉；桌面端改用优雅 `SIGTERM` 停止并自动拉起异常退出的后台，服务端在重启后自动恢复运行中的对话、Bot、Swarm、Goal 与 `/loop` 任务。"],
       ["0.2.1 · Chat / Build 与通用智能体", "新增 Chat / Build 双模式（⌘.、/chat、/build），问题与规划无需等待重度推理即可结合工作区上下文快速回复；支持动效视频、营销策略等非代码交付物免误报测试阻断，并新增原生 Automations 定时任务工具。"],
       ["0.2.0 · Bots Beta", "推出独立的 Chorux | Bots 工作台（Auto / Crew / Agent 模式）、零费用本地连接器、LobeHub 品牌图标、多格式附件、Canvas 内置实时浏览器，以及 Apple Silicon (M1–M5)、Intel Mac 与 Windows x64 安装包。"],

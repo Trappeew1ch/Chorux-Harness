@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ChevronDown, ChevronRight, Eye, File, FileCode, Folder, FolderOpen, RefreshCw, Search, X,
+  ChevronDown, ChevronRight, Eye, File, FileCode, FilePlus, Folder, FolderOpen, FolderPlus, RefreshCw, Search, X,
 } from "lucide-react";
 import { CanvasFile } from "./CanvasFile";
 import { normalizeSyntaxLanguage } from "./syntax";
@@ -220,6 +220,11 @@ export function FilesPanel({ sessionId, cwd, activePath, onSelectFile }: FilesPa
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [localActive, setLocalActive] = useState<string | undefined>();
   const [previewPath, setPreviewPath] = useState<string | undefined>();
+  const [createMode, setCreateMode] = useState<"file" | "dir" | null>(null);
+  const [createPath, setCreatePath] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const createInputRef = useRef<HTMLInputElement | null>(null);
   const reqId = useRef(0);
 
   const loadTree = useCallback(async (signal?: AbortSignal) => {
@@ -265,10 +270,85 @@ export function FilesPanel({ sessionId, cwd, activePath, onSelectFile }: FilesPa
     setExpanded(new Set());
     setPreviewPath(undefined);
     setLocalActive(undefined);
+    setCreateMode(null);
+    setCreatePath("");
+    setCreateError("");
     const abort = new AbortController();
     void loadTree(abort.signal);
     return () => abort.abort();
   }, [loadTree]);
+
+  useEffect(() => {
+    if (!createMode) return;
+    const id = requestAnimationFrame(() => {
+      const el = createInputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [createMode]);
+
+  function openCreate(mode: "file" | "dir", baseDir?: string) {
+    setCreateMode(mode);
+    setCreatePath(baseDir ? `${baseDir.replace(/\/+$/, "")}/` : "");
+    setCreateError("");
+    if (baseDir) {
+      setExpanded((prev) => new Set([...prev, baseDir]));
+    }
+  }
+
+  async function submitCreate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!sessionId || !createMode || creating) return;
+    const raw = createPath.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!raw) {
+      setCreateError(createMode === "file" ? "Enter a file name." : "Enter a folder name.");
+      return;
+    }
+    setCreating(true);
+    setCreateError("");
+    try {
+      const endpoint = createMode === "file"
+        ? `/api/sessions/${encodeURIComponent(sessionId)}/files/write`
+        : `/api/sessions/${encodeURIComponent(sessionId)}/files/mkdir`;
+      const payload = createMode === "file"
+        ? { path: raw, content: "", createOnly: true }
+        : { path: raw };
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let body: { relPath?: string; error?: string; detail?: string } | null = null;
+      try { body = text ? JSON.parse(text) : null; } catch { body = null; }
+      if (!res.ok) {
+        throw new Error(body?.error ?? body?.detail ?? `Failed to create ${createMode} (${res.status})`);
+      }
+      const createdRel = body?.relPath ?? raw;
+      const parts = createdRel.split("/").filter(Boolean);
+      const expandTargets: string[] = [];
+      const dirLimit = createMode === "dir" ? parts.length : parts.length - 1;
+      for (let i = 1; i <= dirLimit; i++) {
+        expandTargets.push(parts.slice(0, i).join("/"));
+      }
+      if (expandTargets.length) {
+        setExpanded((prev) => new Set([...prev, ...expandTargets]));
+      }
+      setCreateMode(null);
+      setCreatePath("");
+      await loadTree();
+      if (createMode === "file") {
+        handleClickFile(createdRel);
+      }
+    } catch (reason) {
+      setCreateError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setCreating(false);
+    }
+  }
 
   const trimmedQuery = query.trim();
   const visibleTree = useMemo(() => filterTree(tree, trimmedQuery), [tree, trimmedQuery]);
@@ -299,22 +379,52 @@ export function FilesPanel({ sessionId, cwd, activePath, onSelectFile }: FilesPa
         const isOpen = Boolean(trimmedQuery) || expanded.has(node.path);
         return (
           <div key={node.path} className="files-dir-group" role="treeitem" aria-expanded={isOpen}>
-            <button
-              type="button"
-              className="files-row files-dir-row"
-              style={{ paddingLeft: `${8 + depth * 13}px` }}
-              onClick={() => toggleDir(node.path)}
-              title={node.path}
-            >
-              {isOpen ? <ChevronDown size={12} className="files-chevron" /> : <ChevronRight size={12} className="files-chevron" />}
-              {isOpen ? <FolderOpen size={13} className="files-icon dir" /> : <Folder size={13} className="files-icon dir" />}
-              <span className="files-name">{node.name}</span>
-              {node.gitStatus && (
-                <span className={classNames("git-badge", gitBadgeClass(node.gitStatus))} title={`Git status: ${node.gitStatus}`}>
-                  {node.gitStatus}
-                </span>
+            <div className="files-dir-wrap">
+              <button
+                type="button"
+                className="files-row files-dir-row"
+                style={{ paddingLeft: `${8 + depth * 13}px` }}
+                onClick={() => toggleDir(node.path)}
+                title={node.path}
+              >
+                {isOpen ? <ChevronDown size={12} className="files-chevron" /> : <ChevronRight size={12} className="files-chevron" />}
+                {isOpen ? <FolderOpen size={13} className="files-icon dir" /> : <Folder size={13} className="files-icon dir" />}
+                <span className="files-name">{node.name}</span>
+                {node.gitStatus && (
+                  <span className={classNames("git-badge", gitBadgeClass(node.gitStatus))} title={`Git status: ${node.gitStatus}`}>
+                    {node.gitStatus}
+                  </span>
+                )}
+              </button>
+              {sessionId && (
+                <div className="files-dir-actions">
+                  <button
+                    type="button"
+                    className="icon-btn files-inline-create-btn"
+                    title={`New file in ${node.name}`}
+                    aria-label={`New file in ${node.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openCreate("file", node.path);
+                    }}
+                  >
+                    <FilePlus size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn files-inline-create-btn"
+                    title={`New folder in ${node.name}`}
+                    aria-label={`New folder in ${node.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openCreate("dir", node.path);
+                    }}
+                  >
+                    <FolderPlus size={11} />
+                  </button>
+                </div>
               )}
-            </button>
+            </div>
             {isOpen && node.children && node.children.length > 0 && (
               <div className="files-dir-children" role="group">
                 {renderNodes(node.children, depth + 1)}
@@ -381,16 +491,38 @@ export function FilesPanel({ sessionId, cwd, activePath, onSelectFile }: FilesPa
               </span>
             )}
           </div>
-          <button
-            type="button"
-            className="icon-btn"
-            title="Refresh file tree"
-            aria-label="Refresh file tree"
-            disabled={!sessionId || loading}
-            onClick={() => void loadTree()}
-          >
-            <RefreshCw size={13} className={classNames(loading && "spin")} />
-          </button>
+          <div className="files-head-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              title="New file"
+              aria-label="New file"
+              disabled={!sessionId}
+              onClick={() => openCreate("file")}
+            >
+              <FilePlus size={13} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="New folder"
+              aria-label="New folder"
+              disabled={!sessionId}
+              onClick={() => openCreate("dir")}
+            >
+              <FolderPlus size={13} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="Refresh file tree"
+              aria-label="Refresh file tree"
+              disabled={!sessionId || loading}
+              onClick={() => void loadTree()}
+            >
+              <RefreshCw size={13} className={classNames(loading && "spin")} />
+            </button>
+          </div>
         </div>
 
         <div className="files-search-wrap">
@@ -414,6 +546,46 @@ export function FilesPanel({ sessionId, cwd, activePath, onSelectFile }: FilesPa
             </button>
           )}
         </div>
+
+        {createMode && (
+          <form className="files-create-bar" onSubmit={(e) => void submitCreate(e)}>
+            <div className="files-create-row">
+              {createMode === "file"
+                ? <FilePlus size={12} className="files-icon" />
+                : <FolderPlus size={12} className="files-icon dir" />}
+              <input
+                ref={createInputRef}
+                type="text"
+                className="files-create-input"
+                aria-label={createMode === "file" ? "New file path" : "New folder path"}
+                placeholder={createMode === "file" ? "path/to/file.ts" : "path/to/folder"}
+                value={createPath}
+                disabled={creating}
+                onChange={(e) => { setCreatePath(e.target.value); if (createError) setCreateError(""); }}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setCreateMode(null);
+                    setCreateError("");
+                  }
+                }}
+              />
+              <button type="submit" className="ghost-mini" disabled={creating || !createPath.trim()}>
+                {creating ? "…" : "Create"}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                title="Cancel"
+                aria-label="Cancel creation"
+                onClick={() => { setCreateMode(null); setCreateError(""); }}
+              >
+                <X size={11} />
+              </button>
+            </div>
+            {createError && <div className="files-create-error" role="alert">{createError}</div>}
+          </form>
+        )}
 
         <div className="files-tree-scroll" role="tree" aria-label="Workspace files">
           {!sessionId ? (

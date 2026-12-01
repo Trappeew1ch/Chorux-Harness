@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.2",
+  version: "0.2.3",
   channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -251,7 +251,26 @@ export const HONEST = [
 
 export const CHANGELOG = [
   {
+    version: "0.2.3",
+    date: "2026-12-01",
+    tag: "bots beta",
+    items: [
+      "Fixed Bots failing mid-research at worker step limits: added budget-warning and tool-free wrap-up synthesis (`finalizeOnBudget`), raised researcher budgets (`24` turns / `16` for team runs), and preserved collected URLs/tool digests in `extractWorkerSummary`.",
+      "Fixed Kimi / Moonshot / OpenAI-compatible HTTP 400 (`tools.function.parameters.type is required and must be \"object\"`) by normalizing `oneOf` discriminated-union tool schemas into flat `{ type: \"object\", properties, required }` schemas.",
+      "Added direct New File and New Folder creation in the Canvas Files browser (header toolbar and per-folder `+` actions) backed by conflict-safe `createOnly` writes and `/files/mkdir`.",
+    ],
+  },
+  {
     version: "0.2.2",
+    date: "2026-12-01",
+    tag: "bots beta",
+    items: [
+      "Overnight provider resilience: fixed zero-retry `TimeoutError` handling, classified socket/network drops (`ECONNRESET`, `ETIMEDOUT`, `UND_ERR_*`), added multi-hour rate-limit waiting, stream inactivity timeouts, and HTTP 400 context-overflow auto-compaction.",
+      "Bots stability & restart recovery: Tauri sends graceful `SIGTERM` and auto-respawns unexpected server exits; Chorux and Bots persist active runs (`engine`, `bot`, `swarm`, `goal`, `/loop`) in SQLite and resume them automatically on boot.",
+    ],
+  },
+  {
+    version: "0.2.1",
     date: "2026-12-01",
     tag: "bots beta",
     items: [

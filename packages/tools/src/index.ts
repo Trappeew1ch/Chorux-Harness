@@ -4,7 +4,7 @@ import type {
   ToolFailureCode, ToolResult, WorkStep,
 } from "@chorux/core";
 import { z } from "zod";
-import { toolFailure } from "@chorux/core";
+import { normalizeObjectToolSchema, toolFailure } from "@chorux/core";
 import { riskAssessmentForTool } from "@chorux/security";
 import type { Storage } from "@chorux/storage";
 import { createHash } from "node:crypto";
@@ -718,7 +718,7 @@ export class ToolRegistry {
     return tools.map((t) => ({
       name: t.name,
       description: t.description,
-      inputSchema: z.toJSONSchema(t.schema, { io: "input", unrepresentable: "any" }) as Record<string, unknown>,
+      inputSchema: normalizeObjectToolSchema(z.toJSONSchema(t.schema, { io: "input", unrepresentable: "any" })),
     }));
   }
 

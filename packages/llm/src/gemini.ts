@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ProviderPartState } from "@chorux/core";
+import { normalizeObjectToolSchema, type ProviderPartState } from "@chorux/core";
 import { fetchWithRetry, sseEvents } from "./index";
 import type { LlmProvider, LlmRequest, LlmStreamEvent, NativeModelPart } from "./index";
 import { reasoningLevel, type ModelProfile } from "./model-profile";
@@ -199,7 +199,7 @@ export class GeminiProvider implements LlmProvider {
         contents: geminiContents(req, this.profile.scope, /^gemini-[34](?:\.|-)/.test(model), this.profile.images !== "unsupported"),
         ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
         ...(req.tools.length ? { tools: [{ functionDeclarations: req.tools.map((tool) => ({
-          name: functionName(tool.name), description: tool.description, parametersJsonSchema: tool.inputSchema,
+          name: functionName(tool.name), description: tool.description, parametersJsonSchema: normalizeObjectToolSchema(tool.inputSchema),
         })) }] } : {}),
         generationConfig,
       }),

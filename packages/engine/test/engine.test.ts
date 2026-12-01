@@ -1413,4 +1413,46 @@ describe("Engine completion status", () => {
       expect(seenDynamic[1]).toContain("[NO TOOLS MODE]");
     } finally { engine.dispose(); }
   });
+
+  test("finalizeOnBudget turns disable tools on the final step so workers synthesize cleanly instead of hitting max_turns", async () => {
+    const toolCountsPerTurn: number[] = [];
+    const seenDynamic: string[] = [];
+    let call = 0;
+    const provider: LlmProvider = {
+      id: "budget-wrap-test",
+      model: "mock-budget",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        call++;
+        toolCountsPerTurn.push(req.tools.length);
+        seenDynamic.push(req.systemDynamic);
+        if (req.tools.length > 0 && call <= 2) {
+          yield { type: "tool_call", id: `tc_${call}`, name: "Glob", input: { pattern: "*" } };
+          yield { type: "done", stopReason: "tool_calls" };
+          return;
+        }
+        yield { type: "text_delta", text: "Final evidence-backed summary across both prior tool runs." };
+        yield { type: "usage", inputTokens: 80, outputTokens: 20 };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      const outcome = await engine.run(sessionId, "Research workspace and return brief", {
+        allowedTools: ["Glob"],
+        maxTurns: 3,
+        finalizeOnBudget: true,
+        verifyCompletion: false,
+      });
+      expect(outcome.reason).toBe("done");
+      expect(call).toBe(3);
+      expect(toolCountsPerTurn[0]).toBe(1);
+      expect(toolCountsPerTurn[1]).toBe(1);
+      expect(toolCountsPerTurn[2]).toBe(0);
+      expect(seenDynamic[1]).toContain("[STEP BUDGET NOTICE]");
+      expect(seenDynamic[2]).toContain("[FINAL TURN — SYNTHESIZE NOW]");
+      const reply = storage.listMessages(sessionId).findLast((m) => m.role === "assistant");
+      expect(reply?.parts.map((p) => (p as { text?: string }).text).join("")).toContain("Final evidence-backed summary");
+    } finally { engine.dispose(); }
+  });
 });

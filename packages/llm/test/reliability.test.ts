@@ -186,4 +186,38 @@ describe("rate-limit metadata", () => {
     for await (const ev of sseEvents(slowActive, { idleTimeoutMs: 60 })) chunks.push(ev.data);
     expect(chunks).toEqual(['{"ok":1}', '{"ok":2}']);
   });
+
+  test("normalizes discriminatedUnion oneOf tool schemas to top-level object for OpenAI/Kimi endpoints", async () => {
+    let sentBody: any;
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      sentBody = JSON.parse(String(init.body));
+      return sse([
+        { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] },
+        "[DONE]",
+      ]);
+    }) as unknown as typeof fetch;
+
+    const provider = new OpenAICompatProvider({ apiKey: "key", model: "kimi-k2.5", baseUrl: "https://api.moonshot.cn/v1" });
+    const oneOfSchema = {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      oneOf: [
+        { type: "object", properties: { action: { type: "string", const: "open" }, url: { type: "string" } }, required: ["action", "url"] },
+        { type: "object", properties: { action: { type: "string", const: "close" }, force: { type: ["boolean", "null"] } }, required: ["action"] },
+      ],
+    };
+
+    const events = await collect(provider, {
+      ...request,
+      tools: [{ name: "Browser", description: "Control browser", inputSchema: oneOfSchema }],
+    });
+    expect(events.at(-1)).toEqual({ type: "done", stopReason: "stop" });
+    const params = sentBody.tools[0].function.parameters;
+    expect(params.type).toBe("object");
+    expect(params.$schema).toBeUndefined();
+    expect(params.oneOf).toBeUndefined();
+    expect(params.required).toEqual(["action"]);
+    expect(params.properties.action).toEqual({ type: "string", enum: ["open", "close"] });
+    expect(params.properties.force).toEqual({ type: "boolean" });
+    expect(params.properties.url).toEqual({ type: "string" });
+  });
 });
