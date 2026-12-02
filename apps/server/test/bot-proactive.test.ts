@@ -197,6 +197,18 @@ describe("BotProactiveCoordinator (Dots-style proactive autopilot)", () => {
         expect(patched.proactive?.enabled).toBe(false);
         expect(patched.proactive?.intervalMinutes).toBe(60);
       }
+
+      // Existing legacy Chief without `proactive` gets upgraded, while explicit disabled Chief stays disabled
+      const legacyChiefId = "bot_legacy_chief";
+      const disabledChiefId = "bot_disabled_chief";
+      botStore.saveBot({ id: legacyChiefId, name: "LegacyChief", role: "chief", isChief: true, createdAt: 10, updatedAt: 10 });
+      botStore.saveBot({
+        id: disabledChiefId, name: "MutedChief", role: "chief", isChief: true,
+        proactive: { enabled: false, intervalMinutes: 60 }, createdAt: 10, updatedAt: 10,
+      });
+      seedBots(botStore);
+      expect(botStore.getBot(legacyChiefId)?.proactive).toEqual({ enabled: true, intervalMinutes: 180 });
+      expect(botStore.getBot(disabledChiefId)?.proactive).toEqual({ enabled: false, intervalMinutes: 60 });
     } finally {
       cleanup();
     }

@@ -94,14 +94,23 @@ export function seedBots(store: BotStore): BotProfile[] {
     store.saveBot(research);
     return store.listBots();
   }
-  if (existing.some((bot) => bot.role === "research")) return existing;
-  const seeded: BotProfile = {
-    id: id("bot"), name: "Research", role: "research",
-    notes: "Read-only investigation across files and the web. Reports findings with sources before proposing changes.",
-    createdAt: now(), updatedAt: now(),
-  };
-  store.saveBot(seeded);
-  return store.listBots();
+  let changed = false;
+  for (const bot of existing) {
+    if (bot.isChief && bot.proactive === undefined) {
+      store.saveBot({ ...bot, proactive: { enabled: true, intervalMinutes: 180 }, updatedAt: now() });
+      changed = true;
+    }
+  }
+  if (!existing.some((bot) => bot.role === "research")) {
+    const seeded: BotProfile = {
+      id: id("bot"), name: "Research", role: "research",
+      notes: "Read-only investigation across files and the web. Reports findings with sources before proposing changes.",
+      createdAt: now(), updatedAt: now(),
+    };
+    store.saveBot(seeded);
+    changed = true;
+  }
+  return changed ? store.listBots() : existing;
 }
 
 export function defaultCapabilitiesForRole(role: string): BotCapability[] {
