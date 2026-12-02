@@ -2,10 +2,10 @@ import { availableBotAppearance, botAppearance, type BotAppearance } from "../..
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
-  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
-  Brain, CalendarClock, Check, CheckCircle2, ChevronDown, ChevronRight, CircleAlert, Clock3, Compass, Copy, Crown,
-  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Image, Link2, Loader2, LoaderCircle,
-  Lock, Monitor, PanelLeft, Paperclip, PauseCircle, Plug, Plus, Radar, RotateCcw, Search,
+  ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
+  Brain, CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Clock3, Compass, Copy, Crown,
+  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, Link2, Loader2, LoaderCircle,
+  Lock, PanelLeft, Paperclip, Plug, Plus, Radar, RotateCcw, Search,
   Settings2, ShieldCheck, Sparkles, Square, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
 import { api, attachmentUrl, eventSource } from "./api";
@@ -16,6 +16,7 @@ import {
 } from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotWatchPanel } from "./BotWatchPanel";
+import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
@@ -23,15 +24,15 @@ import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
 import type { AttachmentRef } from "./tool-types";
 import type {
-  Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotGroup, BotProfile,
-  BotSubSessionSummary, BotWatch, BotWeeklySummary, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage,
+  Attachment, BotApprovalPolicy, BotCapability, BotGroup, BotProfile,
+  BotSubSessionSummary, BotWatch, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage,
   ModelConnection, NewBotProfile, Part, RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 export type BotRunMode = "auto" | "research" | "agent";
-type InspectorTab = "activity" | "memory" | "routines" | "accounts" | "profile";
+type InspectorTab = "workspace" | "memory" | "routines" | "accounts" | "profile";
 
 export interface BotPatchPayload {
   name?: string;
@@ -85,16 +86,6 @@ export function formatThreadTime(ts: number): string {
   const sameDay = d.toDateString() === new Date().toDateString();
   const clock = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   return sameDay ? clock : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} · ${clock}`;
-}
-
-function formatRoutineSchedule(r: Automation): string {
-  if (!r.enabled) return "Paused";
-  if (r.lastOutcome === "failed") return r.lastError ? `Blocked · ${r.lastError.slice(0, 48)}` : "Last run failed";
-  if (r.scheduleKind === "hourly") return "Every hour";
-  if (r.scheduleKind === "daily") return `Every day at ${r.scheduleTime}`;
-  if (r.scheduleKind === "weekdays") return `Weekdays at ${r.scheduleTime}`;
-  if (r.scheduleKind === "weekly") return `Weekly at ${r.scheduleTime}`;
-  return r.cron || "Scheduled";
 }
 
 interface RosterProps {
@@ -1459,12 +1450,11 @@ function BotConversation({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
   const [inspector, setInspector] = useState<InspectorTab | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("browser");
+  const [inspectorWidth, setInspectorWidth] = useState(420);
   const [routineDraft, setRoutineDraft] = useState<string | undefined>(undefined);
   const [modelSignal, setModelSignal] = useState(0);
   const [watch, setWatch] = useState<BotWatch | null>(null);
-  const [routines, setRoutines] = useState<Automation[]>([]);
-  const [connectors, setConnectors] = useState<BotConnectorPublic[]>([]);
-  const [summary, setSummary] = useState<BotWeeklySummary | null>(null);
   const [works, setWorks] = useState<BotWorkItem[]>([]);
   const [workNotes, setWorkNotes] = useState<Array<{ id: string; fromName: string; text: string; createdAt: number }>>([]);
   const [subSessions, setSubSessions] = useState<BotSubSessionSummary[]>([]);
@@ -1562,17 +1552,11 @@ function BotConversation({
 
   const loadMonitorMeta = useCallback(async () => {
     try {
-      const [nextWatch, nextRoutines, nextConns, nextSummary, nextWorks] = await Promise.all([
+      const [nextWatch, nextWorks] = await Promise.all([
         api.botWatch(bot.id).catch(() => null),
-        api.botRoutines(bot.id).catch(() => []),
-        api.connectors().then((r) => r.connectors).catch(() => []),
-        api.botSummary(bot.id).catch(() => null),
         api.botWorks(bot.id).catch(() => ({ works: [], notes: [], subSessions: [] })),
       ]);
       setWatch(nextWatch);
-      setRoutines(nextRoutines);
-      setConnectors(nextConns);
-      setSummary(nextSummary);
       setWorks(nextWorks.works);
       setWorkNotes(nextWorks.notes);
       setSubSessions(nextWorks.subSessions ?? []);
@@ -1737,7 +1721,10 @@ function BotConversation({
             title: parsed.title,
             profileLabel: parsed.profileLabel,
           });
-          if (parsed.open) setInspector((cur) => cur ?? "activity");
+          if (parsed.open) {
+            setWorkspaceTab("browser");
+            setInspector("workspace");
+          }
         }
       } catch { /* ignore */ }
       scheduleRefresh();
@@ -2051,12 +2038,11 @@ function BotConversation({
     }),
     [messages, workers, works, subSessions, bots, liveTools, working, toolAttachmentsByReply],
   );
-  const activeRoutineCount = routines.filter((r) => r.enabled).length;
-  const enabledProactiveCount = activeRoutineCount + (watch?.enabled ? 1 : 0);
-  const grantedConnectors = useMemo(
-    () => connectors.filter((c) => c.status === "connected" && Boolean(c.botGrants?.[bot.id])),
-    [connectors, bot.id],
+  const standaloneSubSessions = useMemo(
+    () => subSessions.filter((s) => !works.some((w) => w.workerSessionId === s.id)),
+    [subSessions, works],
   );
+  const runsCount = workers.length + works.length + workNotes.length + standaloneSubSessions.length;
   const suggestions = (!working && detail?.suggestions?.length) ? detail.suggestions : [];
   const activeTool = detail?.activeTools?.[0];
   const latestUserPrompt = [...messages].reverse().find((m) => m.role === "user" && m.meta?.kind !== "tool_results" && !m.meta?.hidden);
@@ -2113,13 +2099,15 @@ function BotConversation({
             <button
               type="button"
               role="tab"
-              aria-selected={inspector === "activity"}
-              className={classNames("bot-seg-btn icon-only", inspector === "activity" && "active")}
-              onClick={() => toggleInspector("activity")}
-              title={`${bot.name}'s screen & telemetry`}
-              aria-label="Screen and telemetry"
+              aria-selected={inspector === "workspace"}
+              className={classNames("bot-seg-btn", inspector === "workspace" && "active")}
+              onClick={() => toggleInspector("workspace")}
+              title="Browser, files & terminal"
+              aria-label="Workspace and browser"
             >
-              <Monitor size={14} />
+              <Globe2 size={13} />
+              <span>Workspace</span>
+              {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
             </button>
             <button
               type="button"
@@ -2751,7 +2739,7 @@ function BotConversation({
               />
             </form>
           </div>
-          {browserExpanded && sessionId && (
+          {browserExpanded && (
             <div
               className="bot-lightbox"
               role="dialog"
@@ -2772,7 +2760,16 @@ function BotConversation({
                   sessionId={sessionId}
                   state={liveBrowser ?? detail?.browser}
                   running={working}
+                  onEnsureSession={resolveUploadSessionId}
                   onStateChange={setLiveBrowser}
+                  onSnapToChat={(screenshotPath) => {
+                    setAttachments((prev) => [
+                      ...prev,
+                      { id: `snap-${Date.now()}`, kind: "image", name: baseName(screenshotPath), path: screenshotPath },
+                    ]);
+                    setBrowserExpanded(false);
+                    composerRef.current?.focus();
+                  }}
                   onContinueInChat={() => {
                     setBrowserExpanded(false);
                     if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
@@ -2811,10 +2808,15 @@ function BotConversation({
         </section>
 
         {inspector && (
-          <aside className="bot-inspector" aria-label="Bot inspector">
+          <aside
+            className="bot-inspector"
+            aria-label="Bot inspector"
+            style={{ width: inspectorWidth, flex: `0 0 ${inspectorWidth}px` }}
+          >
+            <BotInspectorResize width={inspectorWidth} onWidthChange={setInspectorWidth} />
             <div className="bot-inspector-head">
               <strong>
-                {inspector === "activity" && `${bot.name}'s workspace`}
+                {inspector === "workspace" && `${bot.name} · Workspace`}
                 {inspector === "memory" && "Structured Memory"}
                 {inspector === "routines" && "Routines & Skills"}
                 {inspector === "accounts" && "Accounts & Vault"}
@@ -2830,266 +2832,150 @@ function BotConversation({
               </button>
             </div>
 
-            {inspector === "activity" && (
-              <div className="bot-inspector-content">
-                <div className="bot-screen-wrap">
-                  {(liveBrowser?.open || detail?.browser?.open) && sessionId ? (
-                    <div className="bot-live-screen">
-                      <LiveBrowserPanel
-                        compact
-                        sessionId={sessionId}
-                        state={liveBrowser ?? detail?.browser}
-                        running={working}
-                        onStateChange={setLiveBrowser}
-                        onContinueInChat={() => {
-                          if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="bot-screen-expand"
-                        onClick={() => setBrowserExpanded(true)}
-                      >
-                        Expand live browser
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className={classNames("bot-screen-card", working && "live", watch?.outcome === "error" && "error")}
-                      onClick={() => setInspector(watch?.url ? "routines" : grantedConnectors.length ? "accounts" : "profile")}
-                      title="Inspect watch source, workspace & accounts"
-                    >
-                      <div className="bot-screen-bar">
-                        <span className="bot-screen-dots"><i /><i /><i /></span>
-                        <span className="bot-screen-url">
-                          {activeTool
-                            ? `${toolVerb(activeTool.name, true)}`
-                            : watch?.url
-                              ? watch.url.replace(/^https?:\/\//, "")
-                              : bot.cwd ? baseName(bot.cwd) : "Shared computer"}
-                        </span>
-                        <span className={classNames("bot-screen-pill", working && "live", watch?.outcome === "error" && "error")}>
-                          {working ? "Live" : watch?.outcome === "error" ? "Blocked" : bot.isolated ? "Isolated" : "Ready"}
-                        </span>
-                      </div>
-                      <div className="bot-screen-body">
-                        <div className="bot-screen-grid">
-                          <div className="bot-screen-tile main">
-                            <strong>
-                              {activeTool
-                                ? (toolSubject(activeTool.name, activeTool.input) || activeTool.name)
-                                : watch?.url
-                                  ? (watch.outcome === "error" ? (watch.error || "Sign-in or source failure") : "Monitoring page diff (0 tok)")
-                                  : grantedConnectors.length > 0
-                                    ? `${grantedConnectors.map((c) => c.label).join(" · ")}`
-                                    : "Workspace & Chrome Vault"}
-                            </strong>
-                            <span>
-                              {bot.isolated
-                                ? "Isolated sandbox · separate @mentions"
-                                : `Shared computer · ${baseName(bot.cwd || config?.defaultCwd || "Workspace")}`}
-                            </span>
-                          </div>
-                          <div className="bot-screen-mini-row">
-                            <span>{summary?.completedTurns7d ?? messages.filter((m) => m.role === "assistant").length} replies (7d)</span>
-                            <span>{APPROVAL_META.find((a) => a.id === (bot.approvalPolicy ?? "auto"))?.label ?? "Auto Review"}</span>
-                          </div>
+            {inspector === "workspace" && (
+              <BotWorkspacePanel
+                sessionId={sessionId}
+                cwd={bot.cwd || config?.defaultCwd}
+                browserState={liveBrowser ?? detail?.browser}
+                working={working}
+                tab={workspaceTab}
+                onTabChange={setWorkspaceTab}
+                onEnsureSession={resolveUploadSessionId}
+                onBrowserStateChange={setLiveBrowser}
+                onExpandBrowser={() => setBrowserExpanded(true)}
+                onContinueBrowser={() => {
+                  if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                }}
+                onSnapBrowserToChat={(screenshotPath) => {
+                  setAttachments((prev) => [
+                    ...prev,
+                    { id: `snap-${Date.now()}`, kind: "image", name: baseName(screenshotPath), path: screenshotPath },
+                  ]);
+                  composerRef.current?.focus();
+                }}
+                runsCount={runsCount}
+                renderRuns={() => (
+                  <>
+                    {workers.length > 0 && (
+                      <>
+                        <div className="bot-section-head">
+                          <span>Crew</span>
+                          <em>{workers.length}</em>
                         </div>
-                        <svg className="bot-screen-cursor" width="14" height="16" viewBox="0 0 14 16" aria-hidden="true">
-                          <path d="M1 1l11 6.5-4.7 1.4-2.1 4.6z" fill="#f5f5f5" stroke="#111" strokeWidth="1.2" />
-                        </svg>
-                      </div>
-                    </button>
-                  )}
-                  <div className="bot-screen-caption">{bot.name}'s screen</div>
-                </div>
+                        <ul className="bot-workers">
+                          {workers.map((worker) => (
+                            <li key={worker.id} className="bot-worker">
+                              <button
+                                type="button"
+                                disabled={!worker.sessionId}
+                                onClick={() => worker.sessionId && onOpenChat(worker.sessionId)}
+                                aria-label={`Open ${worker.label} · ${worker.state}`}
+                              >
+                                {workerIcon(worker.state)}
+                                <span className="bot-worker-copy">
+                                  <strong>{worker.label}</strong>
+                                  <span>{worker.progress || worker.role || worker.state}</span>
+                                </span>
+                                <ArrowRight size={13} />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
 
-                <div className="bot-screen-routines">
-                  <div className="bot-section-head">
-                    <span>Routines</span>
-                    <button type="button" className="bot-text-action" onClick={() => setInspector("routines")}>
-                      {routines.length > 0 ? "Manage" : "+ Add"}
-                    </button>
-                  </div>
-                  {routines.length === 0 ? (
-                    <button type="button" className="bot-routine-empty-cta" onClick={() => setInspector("routines")}>
-                      <CalendarClock size={13} />
-                      <span>Schedule a daily brief or page watch</span>
-                    </button>
-                  ) : (
-                    <ul className="bot-routine-flat-list">
-                      {routines.slice(0, 5).map((r) => (
-                        <li key={r.id}>
-                          <button type="button" className="bot-routine-flat" onClick={() => setInspector("routines")}>
-                            {!r.enabled ? (
-                              <PauseCircle size={15} className="bot-r-icon paused" />
-                            ) : r.lastOutcome === "failed" ? (
-                              <CircleAlert size={15} className="bot-r-icon failed" />
-                            ) : (
-                              <CheckCircle2 size={15} className="bot-r-icon ok" />
-                            )}
-                            <span className="bot-r-copy">
-                              <strong>{r.name}</strong>
-                              <span>{formatRoutineSchedule(r)}</span>
-                            </span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-
-                <div className="bot-telemetry-card compact">
-                  <div className="bot-telemetry-row">
-                    <span>Boundary</span>
-                    <strong>{bot.isolated ? "Private isolated" : "Shared workspace & browser"}</strong>
-                  </div>
-                  <div className="bot-telemetry-row">
-                    <span>Approval rule</span>
-                    <strong>{APPROVAL_META.find((a) => a.id === (bot.approvalPolicy ?? "auto"))?.label ?? "Auto Review"}</strong>
-                  </div>
-                  <div className="bot-telemetry-row">
-                    <span>Weekly outcomes</span>
-                    <strong>
-                      {summary
-                        ? `${summary.completedTurns7d} ok · ${summary.routineRuns7d} routines · ${summary.failedRuns7d} err`
-                        : `${messages.filter((m) => m.role === "assistant").length} replies`}
-                    </strong>
-                  </div>
-                  {(detail?.usage && (detail.usage.tokensIn > 0 || detail.usage.tokensOut > 0)) || (summary && (summary.tokensIn + summary.tokensOut) > 0) ? (
-                    <div className="bot-telemetry-row">
-                      <span>Tokens used</span>
-                      <strong>
-                        {(detail?.usage ? detail.usage.tokensIn + detail.usage.tokensOut : (summary ? summary.tokensIn + summary.tokensOut : 0)).toLocaleString()}
-                      </strong>
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className="bot-section-head">
-                  <span>Crew & subagent activity</span>
-                  {workers.length > 0 && <em>{workers.length}</em>}
-                </div>
-                {workers.length === 0 ? (
-                  <p className="bot-panel-empty">
-                    No parallel crew runs yet. Ask {bot.name} to research a topic or mention a @teammate.
-                  </p>
-                ) : (
-                  <ul className="bot-workers">
-                    {workers.map((worker) => (
-                      <li key={worker.id} className="bot-worker">
-                        <button
-                          type="button"
-                          disabled={!worker.sessionId}
-                          onClick={() => worker.sessionId && onOpenChat(worker.sessionId)}
-                          aria-label={`Open ${worker.label} · ${worker.state}`}
-                        >
-                          {workerIcon(worker.state)}
-                          <span className="bot-worker-copy">
-                            <strong>{worker.label}</strong>
-                            <span>{worker.progress || worker.role || worker.state}</span>
-                          </span>
-                          <ArrowRight size={13} />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-
-                {(works.length > 0 || workNotes.length > 0 || subSessions.length > 0) && (
-                  <div className="bot-works-section">
-                    <div className="bot-section-head">
-                      <span>Delegations & Subagents (#W)</span>
-                      <em>{works.length + subSessions.filter((s) => !works.some((w) => w.workerSessionId === s.id)).length}</em>
-                    </div>
-                    {workNotes.length > 0 && (
-                      <div className="bot-work-notes">
-                        {workNotes.map((n) => (
-                          <div key={n.id} className="bot-work-note">
-                            <strong>Note from @{n.fromName}:</strong> <span>{n.text}</span>
+                    {(works.length > 0 || workNotes.length > 0 || standaloneSubSessions.length > 0) && (
+                      <div className="bot-works-section">
+                        <div className="bot-section-head">
+                          <span>Delegations & Subagents</span>
+                          <em>{works.length + standaloneSubSessions.length}</em>
+                        </div>
+                        {workNotes.length > 0 && (
+                          <div className="bot-work-notes">
+                            {workNotes.map((n) => (
+                              <div key={n.id} className="bot-work-note">
+                                <strong>@{n.fromName}:</strong> <span>{n.text}</span>
+                              </div>
+                            ))}
                           </div>
-                        ))}
+                        )}
+                        <ul className="bot-works-list">
+                          {works.slice(0, 12).map((w) => {
+                            const callerName = w.callerBotId ? bots.find((b) => b.id === w.callerBotId)?.name : undefined;
+                            const targetName = bots.find((b) => b.id === w.botId)?.name;
+                            const traceOpen = openWorkTraces.has(w.workId);
+                            return (
+                              <li key={w.workId} className={classNames("bot-work-row", `status-${w.status}`)}>
+                                <div className="bot-work-row-top">
+                                  <span className="bot-work-ref">#{w.workRef}</span>
+                                  <span className={classNames("bot-work-status", w.status)}>{w.status}</span>
+                                  <span className="bot-work-caller">
+                                    {callerName ? `@${callerName} → ` : ""}{targetName ? `@${targetName}` : ""}
+                                  </span>
+                                  {w.toolCount != null && w.toolCount > 0 && (
+                                    <span className="bot-subagent-stat">{w.toolCount} tools</span>
+                                  )}
+                                </div>
+                                <p className="bot-work-goal">{w.goal}</p>
+                                {w.question && <p className="bot-work-question">Ask: {w.question}</p>}
+                                {w.resultSummary && !traceOpen && <p className="bot-work-summary">{w.resultSummary}</p>}
+                                {w.error && <p className="bot-work-question">Error: {w.error}</p>}
+                                {w.workerSessionId && (
+                                  <button
+                                    type="button"
+                                    className="bot-subagent-inspect-btn"
+                                    onClick={() => setOpenWorkTraces((cur) => {
+                                      const next = new Set(cur);
+                                      if (next.has(w.workId)) next.delete(w.workId);
+                                      else next.add(w.workId);
+                                      return next;
+                                    })}
+                                  >
+                                    <Wrench size={11} />
+                                    <span>{traceOpen ? "Hide execution log" : "Inspect tools & output"}</span>
+                                    <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
+                                  </button>
+                                )}
+                                {traceOpen && w.workerSessionId && (
+                                  <WorkerTraceInspector sessionId={w.workerSessionId} onOpenThread={onOpenChat} />
+                                )}
+                              </li>
+                            );
+                          })}
+                          {standaloneSubSessions.slice(0, 8).map((sub) => {
+                            const traceOpen = openWorkTraces.has(sub.id);
+                            return (
+                              <li key={sub.id} className="bot-work-row status-done">
+                                <div className="bot-work-row-top">
+                                  <span className="bot-work-ref">{sub.role}</span>
+                                  <span className="bot-work-status done">done</span>
+                                  {sub.toolCount > 0 && <span className="bot-subagent-stat">{sub.toolCount} tools</span>}
+                                </div>
+                                <p className="bot-work-goal">{sub.title}</p>
+                                <button
+                                  type="button"
+                                  className="bot-subagent-inspect-btn"
+                                  onClick={() => setOpenWorkTraces((cur) => {
+                                    const next = new Set(cur);
+                                    if (next.has(sub.id)) next.delete(sub.id);
+                                    else next.add(sub.id);
+                                    return next;
+                                  })}
+                                >
+                                  <Wrench size={11} />
+                                  <span>{traceOpen ? "Hide execution log" : "Inspect tools & output"}</span>
+                                  <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
+                                </button>
+                                {traceOpen && <WorkerTraceInspector sessionId={sub.id} onOpenThread={onOpenChat} />}
+                              </li>
+                            );
+                          })}
+                        </ul>
                       </div>
                     )}
-                    <ul className="bot-works-list">
-                      {works.slice(0, 12).map((w) => {
-                        const callerName = w.callerBotId ? bots.find((b) => b.id === w.callerBotId)?.name : undefined;
-                        const targetName = bots.find((b) => b.id === w.botId)?.name;
-                        const traceOpen = openWorkTraces.has(w.workId);
-                        return (
-                          <li key={w.workId} className={classNames("bot-work-row", `status-${w.status}`)}>
-                            <div className="bot-work-row-top">
-                              <span className="bot-work-ref">#{w.workRef}</span>
-                              <span className={classNames("bot-work-status", w.status)}>{w.status}</span>
-                              <span className="bot-work-caller">
-                                {callerName ? `@${callerName} → ` : ""}{targetName ? `@${targetName}` : ""}
-                              </span>
-                              {w.toolCount != null && w.toolCount > 0 && (
-                                <span className="bot-subagent-stat">{w.toolCount} tools</span>
-                              )}
-                            </div>
-                            <p className="bot-work-goal">{w.goal}</p>
-                            {w.question && <p className="bot-work-question">Ask: {w.question}</p>}
-                            {w.resultSummary && !traceOpen && <p className="bot-work-summary">{w.resultSummary}</p>}
-                            {w.error && <p className="bot-work-question">Error: {w.error}</p>}
-                            {w.workerSessionId && (
-                              <button
-                                type="button"
-                                className="bot-subagent-inspect-btn"
-                                onClick={() => setOpenWorkTraces((cur) => {
-                                  const next = new Set(cur);
-                                  if (next.has(w.workId)) next.delete(w.workId);
-                                  else next.add(w.workId);
-                                  return next;
-                                })}
-                              >
-                                <Wrench size={11} />
-                                <span>{traceOpen ? "Hide execution log" : "Inspect tools & output"}</span>
-                                <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
-                              </button>
-                            )}
-                            {traceOpen && w.workerSessionId && (
-                              <WorkerTraceInspector sessionId={w.workerSessionId} onOpenThread={onOpenChat} />
-                            )}
-                          </li>
-                        );
-                      })}
-                      {subSessions
-                        .filter((s) => !works.some((w) => w.workerSessionId === s.id))
-                        .slice(0, 8)
-                        .map((sub) => {
-                          const traceOpen = openWorkTraces.has(sub.id);
-                          return (
-                            <li key={sub.id} className="bot-work-row status-done">
-                              <div className="bot-work-row-top">
-                                <span className="bot-work-ref">{sub.role}</span>
-                                <span className="bot-work-status done">done</span>
-                                {sub.toolCount > 0 && <span className="bot-subagent-stat">{sub.toolCount} tools</span>}
-                              </div>
-                              <p className="bot-work-goal">{sub.title}</p>
-                              <button
-                                type="button"
-                                className="bot-subagent-inspect-btn"
-                                onClick={() => setOpenWorkTraces((cur) => {
-                                  const next = new Set(cur);
-                                  if (next.has(sub.id)) next.delete(sub.id);
-                                  else next.add(sub.id);
-                                  return next;
-                                })}
-                              >
-                                <Wrench size={11} />
-                                <span>{traceOpen ? "Hide execution log" : "Inspect tools & output"}</span>
-                                <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
-                              </button>
-                              {traceOpen && <WorkerTraceInspector sessionId={sub.id} onOpenThread={onOpenChat} />}
-                            </li>
-                          );
-                        })}
-                    </ul>
-                  </div>
+                  </>
                 )}
-              </div>
+              />
             )}
 
             {inspector === "memory" && (

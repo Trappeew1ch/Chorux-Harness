@@ -1,7 +1,7 @@
 import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ArrowRight, ArrowUp, AtSign, Brain, Check, ChevronRight, Clock3, Crown, FolderOpen, ListTodo,
+  ArrowRight, ArrowUp, AtSign, Brain, Check, ChevronRight, Clock3, Crown, FolderOpen, Globe2, ListTodo,
   LoaderCircle, PanelLeft, Paperclip, Plus, Settings2, Square, Trash2, Users, Wrench, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
@@ -12,6 +12,8 @@ import {
 } from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotFace, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
+import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
+import type { BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
 import type {
   Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
@@ -20,7 +22,7 @@ import type {
 import { baseName, classNames, fmtDuration } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
-type GroupInspectorTab = "members" | "todos" | "memory";
+type GroupInspectorTab = "workspace" | "members" | "todos" | "memory";
 
 interface GroupCreateInput {
   name?: string;
@@ -323,6 +325,9 @@ function ActiveGroupRoom({
   const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
   const [working, setWorking] = useState(Boolean(group.workingBotIds?.length));
   const [inspector, setInspector] = useState<GroupInspectorTab | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("browser");
+  const [inspectorWidth, setInspectorWidth] = useState(420);
+  const [liveBrowser, setLiveBrowser] = useState<BrowserLiveState | undefined>(undefined);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [collapsedRounds, setCollapsedRounds] = useState<Set<string>>(() => new Set());
   const [openWorkerLogs, setOpenWorkerLogs] = useState<Set<string>>(() => new Set());
@@ -427,6 +432,17 @@ function ActiveGroupRoom({
         setMemoryRefresh((n) => n + 1);
         void loadSession(sessionId);
         onSessionChange?.();
+      } else if (ev.type === "browser.state") {
+        setLiveBrowser({
+          open: Boolean(ev.open),
+          url: ev.url,
+          title: ev.title,
+          profileLabel: ev.profileLabel,
+        });
+        if (ev.open) {
+          setWorkspaceTab("browser");
+          setInspector("workspace");
+        }
       }
     };
     return () => es.close();
@@ -648,6 +664,18 @@ function ActiveGroupRoom({
 
         <div className="bot-head-actions">
           <div className="bot-segmented" role="tablist" aria-label="Group inspector panels">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspector === "workspace"}
+              className={classNames("bot-seg-btn", inspector === "workspace" && "active")}
+              onClick={() => setInspector((c) => (c === "workspace" ? null : "workspace"))}
+              title="Browser, files & terminal"
+            >
+              <Globe2 size={13} />
+              <span>Workspace</span>
+              {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
+            </button>
             <button
               type="button"
               role="tab"
@@ -1077,9 +1105,11 @@ function ActiveGroupRoom({
         </section>
 
         {inspector && (
-          <aside className="bot-inspector">
+          <aside className="bot-inspector" style={{ width: inspectorWidth, flex: `0 0 ${inspectorWidth}px` }}>
+            <BotInspectorResize width={inspectorWidth} onWidthChange={setInspectorWidth} />
             <div className="bot-inspector-head">
               <strong>
+                {inspector === "workspace" && `${group.name} · Workspace`}
                 {inspector === "members" && "Group Members & Rules"}
                 {inspector === "todos" && "Shared Checklist"}
                 {inspector === "memory" && "Group & Team Memory"}
@@ -1088,6 +1118,29 @@ function ActiveGroupRoom({
                 <X size={14} />
               </button>
             </div>
+
+            {inspector === "workspace" && (
+              <BotWorkspacePanel
+                sessionId={sessionId}
+                cwd={group.cwd}
+                browserState={liveBrowser ?? detail?.browser}
+                working={working}
+                tab={workspaceTab}
+                onTabChange={setWorkspaceTab}
+                onEnsureSession={resolveUploadSid}
+                onBrowserStateChange={setLiveBrowser}
+                onContinueBrowser={() => {
+                  if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                }}
+                onSnapBrowserToChat={(screenshotPath) => {
+                  setAttachments((prev) => [
+                    ...prev,
+                    { id: `snap-${Date.now()}`, kind: "image", name: baseName(screenshotPath), path: screenshotPath },
+                  ]);
+                  composerRef.current?.focus();
+                }}
+              />
+            )}
 
             {inspector === "members" && (
               <form className="bot-profile-form bot-inspector-content" onSubmit={(e) => void saveGroupSettings(e)}>

@@ -1651,12 +1651,19 @@
 }
 
 .bot-mode-btn {
-  padding: 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 8px;
   border-radius: 5px;
   font-size: 11px;
   font-weight: 500;
   color: var(--dim);
+  white-space: nowrap;
 }
+
+.bot-mode-btn svg { flex: 0 0 auto; }
 
 .bot-mode-btn:hover { color: var(--ink); }
 .bot-mode-btn.active {
@@ -2201,8 +2208,9 @@ button.bot-msg-doc-card:hover {
 /* ----------------------------- Inspector --------------------------------- */
 
 .bot-inspector {
-  width: 344px;
-  flex: 0 0 344px;
+  position: relative;
+  width: 420px;
+  flex: 0 0 420px;
   border-left: 1px solid var(--line);
   background: var(--bg-soft);
   display: flex;
@@ -2210,11 +2218,39 @@ button.bot-msg-doc-card:hover {
   min-height: 0;
 }
 
+.bot-inspector-resize {
+  position: absolute;
+  left: -4px;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: col-resize;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+
+.bot-inspector-resize::after {
+  content: "";
+  width: 2px;
+  height: 40px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 120ms ease, height 120ms ease;
+}
+
+.bot-inspector-resize:hover::after {
+  background: var(--line-soft);
+  height: 56px;
+}
+
 .bot-inspector-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 14px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--line);
   font-size: 12.5px;
   flex: 0 0 auto;
@@ -2230,238 +2266,72 @@ button.bot-msg-doc-card:hover {
   gap: 14px;
 }
 
-.bot-screen-wrap {
+.bot-workspace-panel {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 7px;
 }
 
-.bot-screen-card {
-  width: 100%;
-  border-radius: 12px;
-  border: 1px solid var(--line-soft);
-  background: var(--inset);
-  overflow: hidden;
-  text-align: left;
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
-  transition: border-color 140ms ease, transform 140ms ease;
-}
-
-.bot-screen-card:hover {
-  border-color: var(--line-soft);
-  transform: none;
-}
-
-.bot-screen-card.error {
-  border-color: rgba(242, 132, 130, 0.4);
-}
-
-.bot-screen-bar {
+.bot-workspace-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
-}
-
-.bot-screen-dots {
-  display: inline-flex;
   gap: 4px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  flex: 0 0 auto;
 }
 
-.bot-screen-dots i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.18);
-}
-
-.bot-screen-url {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.bot-workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--dim);
   white-space: nowrap;
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
+  transition: background 120ms ease, color 120ms ease;
 }
 
-.bot-screen-pill {
-  font-size: 9.5px;
-  font-weight: 600;
-  padding: 1px 6px;
+.bot-workspace-tab:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.bot-workspace-tab.active {
+  color: var(--ink);
+  background: var(--panel-2);
+}
+
+.bot-workspace-tab em {
+  font-style: normal;
+  font-size: 10px;
+  font-family: var(--mono);
+  padding: 0 5px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   color: var(--muted);
 }
 
-.bot-screen-pill.live {
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--ink);
-}
-
-.bot-screen-pill.error {
-  background: rgba(242, 132, 130, 0.18);
-  color: var(--red);
-}
-
-.bot-screen-body {
-  position: relative;
-  padding: 12px;
-  min-height: 92px;
-  background: transparent;
-}
-
-.bot-screen-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bot-screen-tile.main {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding-right: 22px;
-}
-
-.bot-screen-tile.main strong {
-  font-size: 12px;
-  font-weight: 560;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bot-screen-tile.main span {
-  font-size: 11px;
-  color: var(--dim);
-}
-
-.bot-screen-mini-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding-top: 7px;
-  border-top: 1px solid var(--line);
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.bot-screen-cursor {
-  position: absolute;
-  right: 12px;
-  top: 14px;
-  opacity: 0.85;
-  pointer-events: none;
-}
-
-.bot-screen-caption {
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.bot-screen-routines {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bot-routine-flat-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.bot-routine-flat {
-  width: 100%;
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 7px 6px;
-  border-radius: 8px;
-  text-align: left;
-  transition: background 120ms ease;
-}
-
-.bot-routine-flat:hover {
-  background: rgba(255, 255, 255, 0.04);
-}
-
-.bot-r-icon {
-  flex: 0 0 auto;
-  margin-top: 2px;
-}
-
-.bot-r-icon.ok { color: var(--green); }
-.bot-r-icon.paused { color: var(--dim); }
-.bot-r-icon.failed { color: var(--red); }
-
-.bot-r-copy {
-  min-width: 0;
+.bot-workspace-stage {
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
 }
 
-.bot-r-copy strong {
-  font-size: 12.5px;
-  font-weight: 560;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.bot-inspector .files-panel.has-preview {
+  grid-template-columns: 1fr;
+  grid-template-rows: minmax(150px, 42%) 1fr;
 }
 
-.bot-r-copy span {
-  font-size: 11px;
-  color: var(--dim);
-}
-
-.bot-routine-empty-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.bot-routine-empty-cta:hover {
-  color: var(--ink);
-  border-color: var(--line-soft);
-  background: var(--panel-2);
-}
-
-.bot-telemetry-card,
-.bot-proactive-summary {
-  padding: 11px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.bot-telemetry-card.compact {
-  background: transparent;
-  padding: 10px 2px 2px;
-  border: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
+.bot-inspector .files-panel.has-preview .files-pane-tree {
+  border-right: 0;
+  border-bottom: 1px solid var(--line);
 }
 
 .bot-policy-grid,
@@ -2726,7 +2596,7 @@ button.bot-msg-doc-card:hover {
   height: 15px;
   margin: 0;
   flex: 0 0 auto;
-  accent-color: var(--bot-portrait);
+  accent-color: #e4e4e7;
   cursor: pointer;
 }
 
@@ -3014,8 +2884,8 @@ button.bot-msg-doc-card:hover {
 
 .bot-cap-chip.active {
   color: var(--ink);
-  background: color-mix(in oklab, var(--bot-portrait) 16%, var(--panel));
-  border-color: color-mix(in oklab, var(--bot-portrait) 44%, var(--line));
+  background: var(--panel-2);
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .bot-folder-row {
@@ -3051,6 +2921,10 @@ button.bot-msg-doc-card:hover {
 }
 
 .bot-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 32px;
   padding: 0 14px;
   border-radius: 8px;
@@ -3059,7 +2933,11 @@ button.bot-msg-doc-card:hover {
   color: var(--ink);
   font-size: 12.5px;
   font-weight: 550;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
+
+.bot-button svg { flex: 0 0 auto; }
 
 .bot-button:hover:not(:disabled) {
   background: var(--panel-3);
@@ -3532,7 +3410,7 @@ button.bot-msg-doc-card:hover {
   width: 14px;
   height: 14px;
   margin: 0;
-  accent-color: var(--bot-portrait);
+  accent-color: #e4e4e7;
 }
 
 .bot-conn-setup,
@@ -3932,6 +3810,11 @@ button.bot-msg-doc-card:hover {
   gap: 6px;
 }
 
+.bot-mem-form-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+}
+
 .bot-mem-pin {
   display: inline-flex;
   align-items: center;
@@ -3964,7 +3847,7 @@ button.bot-msg-doc-card:hover {
 
 .bot-mem-chip.active {
   color: var(--ink);
-  border-color: var(--agent-accent, var(--line-soft));
+  border-color: rgba(255, 255, 255, 0.28);
   background: var(--panel-2);
 }
 

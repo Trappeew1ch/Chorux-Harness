@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ChevronRight, Columns2, FileDiff, FileText, Globe, MessageSquarePlus, MoreVertical,
+  ChevronRight, Columns2, FileText, Globe, MessageSquarePlus, MoreVertical,
   Play, Puzzle, Search, Send, Settings2, SquareTerminal, Terminal, X,
 } from "lucide-react";
 import { api } from "./api";
@@ -193,14 +193,15 @@ export function CanvasHome(props: CanvasHomeProps) {
     }
   }
 
-  const quickActions = [
-    {
-      id: "review",
-      label: "Review",
-      Icon: FileDiff,
-      matchKeys: "review diffs changes checkpoints",
-      onClick: props.onOpenReview,
-    },
+  const quickActions: Array<{
+    id: string;
+    label: string;
+    Icon: typeof FileText;
+    matchKeys: string;
+    active?: boolean;
+    chevron?: boolean;
+    onClick: () => void;
+  }> = [
     {
       id: "file",
       label: "Open File",
@@ -208,24 +209,6 @@ export function CanvasHome(props: CanvasHomeProps) {
       matchKeys: "open file workspace code",
       active: drawer === "file",
       onClick: () => toggleDrawer("file"),
-    },
-    {
-      id: "terminal",
-      label: "Terminal",
-      Icon: SquareTerminal,
-      matchKeys: "terminal bash shell command run background",
-      active: drawer === "terminal",
-      onClick: () => toggleDrawer("terminal"),
-    },
-    {
-      id: "browser",
-      label: "Browser",
-      Icon: Globe,
-      matchKeys: "browser web url preview localhost",
-      onClick: () => {
-        setDrawer(null);
-        omnibarRef.current?.focus();
-      },
     },
     {
       id: "side-question",
@@ -488,12 +471,12 @@ export function CanvasHome(props: CanvasHomeProps) {
           </div>
         )}
 
-        <section className="canvas-bg-section" aria-label="Background Tasks">
-          <div className="canvas-bg-head">
-            <span>Background Tasks</span>
-            <span className="canvas-bg-count">{orderedTasks.length}</span>
-          </div>
-          {visibleTasks.length > 0 ? (
+        {orderedTasks.length > 0 && (
+          <section className="canvas-bg-section" aria-label="Background Tasks">
+            <div className="canvas-bg-head">
+              <span>Background Tasks</span>
+              <span className="canvas-bg-count">{orderedTasks.length}</span>
+            </div>
             <div className="canvas-bg-list">
               {visibleTasks.map((task) => (
                 <button
@@ -509,15 +492,11 @@ export function CanvasHome(props: CanvasHomeProps) {
                 </button>
               ))}
             </div>
-          ) : (
-            <p className="canvas-home-hint muted">No background tasks in this chat yet.</p>
-          )}
-          {orderedTasks.length > 0 && (
             <button type="button" className="canvas-see-all" onClick={props.onOpenBackground}>
               See all
             </button>
-          )}
-        </section>
+          </section>
+        )}
       </div>
     </div>
   );

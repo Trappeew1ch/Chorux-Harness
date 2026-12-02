@@ -194,8 +194,8 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
       <div className="bot-conn-intro">
         <p className="bot-watch-intro">
           {botId
-            ? `1–2 click local accounts for ${botName ?? "this bot"}. Credentials stay strictly on your Mac (Keychain + local Chrome vault) with zero cloud fees.`
-            : "Connect personal accounts locally in 1–2 clicks. Each bot only accesses accounts you explicitly allow."}
+            ? `Local accounts stored on this Mac for ${botName ?? "this bot"}.`
+            : "Local accounts stored on your Mac. Bots access only accounts you grant."}
         </p>
         {botId && botIsolated && (
           <p className="bot-conn-privacy-note">

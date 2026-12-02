@@ -260,7 +260,7 @@ export default function App() {
     setAttentionSession(undefined);
   }, [attentionSession, activeId, ask, approval]);
   const [notice, setNotice] = useState<{ id: number; text: string } | null>(null);
-  const [rightTab, setRightTab] = useState<RightTab>("home");
+  const [rightTab, setRightTab] = useState<RightTab>("files");
   const [runSection, setRunSection] = useState<RunSection>();
   const [rightOpen, setRightOpen] = useState(false);
   const canvasViews = useRef(new Map<string, CanvasView>());
@@ -693,7 +693,7 @@ export default function App() {
     restoredCanvas.current = Boolean(canvas);
     canvasOwner.current = activeId;
     setRightOpen(canvas?.open ?? false);
-    setRightTab(canvas?.tab ?? "home");
+    setRightTab(canvas?.tab ?? "files");
     setDetail(cached?.detail ?? null);
     setMessages(cached?.messages ?? []);
     setOlderCursor(cached?.before);
@@ -1692,7 +1692,7 @@ export default function App() {
   function closeCanvasPreviewTab(tabId: string) {
     setPreviews((previous) => {
       const next = closePreviewTab(previous, tabId);
-      if (next.tabs.length === 0 && rightTab === "preview") setRightTab("home");
+      if (next.tabs.length === 0 && rightTab === "preview") setRightTab("files");
       return next;
     });
   }

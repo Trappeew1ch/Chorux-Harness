@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowRight, Camera, Check, ExternalLink, Globe2, Lock, Play, RefreshCw, X,
+  ArrowLeft, ArrowRight, Camera, Check, ExternalLink, Globe2, Lock, Maximize2, Play, RefreshCw, X,
 } from "lucide-react";
 import { api, browserStreamUrl } from "./api";
 import { classNames } from "./util";
@@ -19,6 +19,8 @@ interface Props {
   running?: boolean;
   compact?: boolean;
   onStateChange?: (state: BrowserLiveState) => void;
+  onEnsureSession?: () => Promise<string | undefined>;
+  onExpand?: () => void;
   onContinueInChat?: () => void;
   onSnapToChat?: (path: string, url?: string) => void;
 }
@@ -61,6 +63,8 @@ export function LiveBrowserPanel({
   running,
   compact,
   onStateChange,
+  onEnsureSession,
+  onExpand,
   onContinueInChat,
   onSnapToChat,
 }: Props) {
@@ -127,10 +131,10 @@ export function LiveBrowserPanel({
     };
   }, []);
 
-  const sendInput = useCallback(async (command: Record<string, unknown>) => {
-    if (!sessionId) return;
+  const sendInput = useCallback(async (command: Record<string, unknown>, targetSessionId = sessionId) => {
+    if (!targetSessionId) return;
     try {
-      const res = await api.browserInput(sessionId, command);
+      const res = await api.browserInput(targetSessionId, command);
       if (res.state) {
         setLiveState(res.state);
         if (res.state.url) setAddress(res.state.url);
@@ -145,17 +149,21 @@ export function LiveBrowserPanel({
   }, [sessionId]);
 
   async function openAddress(raw: string) {
-    if (!sessionId) return;
     const url = normalizeUrlInput(raw);
     if (!url) return;
     setBusy(true);
     setError(null);
     try {
+      const targetSessionId = sessionId ?? await onEnsureSession?.();
+      if (!targetSessionId) {
+        setError("Could not start a browser session.");
+        return;
+      }
       if (liveState.open) {
-        const res = await sendInput({ type: "navigate", url });
+        const res = await sendInput({ type: "navigate", url }, targetSessionId);
         if (res?.state?.url) setAddress(res.state.url);
       } else {
-        const res = await api.openBrowser(sessionId, url);
+        const res = await api.openBrowser(targetSessionId, url);
         setLiveState(res.state);
         setAddress(res.state.url ?? url);
         stateRef.current?.(res.state);
@@ -265,6 +273,17 @@ export function LiveBrowserPanel({
               onClick={() => openExternally(liveState.url!)}
             >
               <ExternalLink size={12} />
+            </button>
+          )}
+          {onExpand && liveState.open && (
+            <button
+              type="button"
+              className="icon-btn"
+              title="Expand browser"
+              aria-label="Expand browser"
+              onClick={onExpand}
+            >
+              <Maximize2 size={12} />
             </button>
           )}
           {liveState.open && (
@@ -383,9 +402,9 @@ export function LiveBrowserPanel({
           )
         ) : (
           <div className="live-browser-empty">
-            <Globe2 size={26} />
-            <strong>Chorux Built-in Browser</strong>
-            <span>Pages Chorux opens — or sites where you need to sign in (Threads, X, GitHub) — appear here live so you can log in and click Continue.</span>
+            <Globe2 size={24} />
+            <strong>Built-in Browser</strong>
+            <span>Open any website to browse or sign in locally with session state saved on your Mac.</span>
             <form
               className="live-browser-quick"
               onSubmit={(event) => {
