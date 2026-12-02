@@ -5,14 +5,13 @@ import {
   FolderOpen, FolderTree, GitBranch, Hash, History, Image, Loader2, Map, Maximize2, Mic, Minimize2, Paperclip, Pencil, Scissors, ArrowUp, ArrowUpDown,
   Square, Target, Terminal, X,
 } from "lucide-react";
-import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, SessionMode, VoiceStatus } from "./types";
+import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
 import { baseName, classNames } from "./util";
 import { api, attachmentUrl } from "./api";
 import { filesFromDataTransfer } from "./attachments";
 import { Markdown } from "./Markdown";
 import { ReasoningControl } from "./ReasoningControl";
 import { PermissionControl } from "./PermissionControl";
-import { ModeControl } from "./ModeControl";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 import type { ChatViews, ComposerDraft } from "./chat-view";
@@ -40,8 +39,6 @@ interface Props {
   onModelReasoning: (level: ChatGptReasoning | null) => void;
   permissions: import("./types").PermissionMode;
   onPermissions: (mode: import("./types").PermissionMode) => void;
-  mode: SessionMode;
-  onMode: (mode: SessionMode) => void;
   providerLabel?: string;
   maxWorkers?: number;
   onNewSessionInFolder: (cwd: string) => Promise<void>;
@@ -550,7 +547,7 @@ export function Composer(props: Props) {
 
   return (
     <div
-      className={classNames("composer", dragging && "composer-drag", props.permissions === "readonly" && "composer-plan-mode", props.mode === "chat" && "mode-chat")}
+      className={classNames("composer", dragging && "composer-drag", props.permissions === "readonly" && "composer-plan-mode")}
       onDragEnter={(e) => { e.preventDefault(); dragDepth.current++; setDragging(true); }}
       onDragOver={(e) => e.preventDefault()}
       onDragLeave={(e) => { e.preventDefault(); dragDepth.current--; if (dragDepth.current <= 0) setDragging(false); }}
@@ -782,9 +779,7 @@ export function Composer(props: Props) {
         }}
         placeholder={props.running
           ? "Queue a message — Send now in the strip steers the running agent…"
-          : props.mode === "chat"
-            ? "Ask anything, or plan something out…"
-            : "Describe a task, or type / for commands…"}
+          : "Ask a question, describe a task, or type / for commands…"}
         rows={1}
         spellCheck={false}
       />
@@ -858,7 +853,6 @@ export function Composer(props: Props) {
             )}
           </div>
           <PermissionControl mode={props.permissions} onChange={props.onPermissions} />
-          <ModeControl mode={props.mode} onChange={props.onMode} />
           <ReasoningControl
             sessionId={props.sessionId}
             model={props.model}

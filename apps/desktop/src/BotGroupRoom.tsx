@@ -923,6 +923,7 @@ function ActiveGroupRoom({
                                 sessionId={workerSessionId}
                                 tools={traceSteps}
                                 subagents={syntheticSubagent}
+                                durationMs={durationMs}
                                 onOpenThread={onOpenChat}
                               />
                             )}

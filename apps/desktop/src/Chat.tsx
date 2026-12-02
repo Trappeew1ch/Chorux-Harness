@@ -71,8 +71,6 @@ interface Props {
   onApprovePlan?: () => void;
   btw?: BtwState | null;
   onDismissBtw?: () => void;
-  /** Session mode drives the welcome copy. */
-  mode?: "chat" | "build";
   onSuggestion: (s: Suggestion) => void;
   onRestore: (c: Checkpoint) => void;
   onOpenFile: (path: string, mediaType?: string) => void;
@@ -1113,7 +1111,7 @@ export function Chat(props: Props) {
           <PixelMark size={42} title={props.agentName ?? "Chorux"} accent={props.agentAccent} />
         )}
         <span className="welcome-agent-name">{props.agentName ?? "Chorux"}</span>
-        <h1>{props.mode === "chat" ? "What are we thinking through?" : "What are we building?"}</h1>
+        <h1>What are we building?</h1>
         <div className="welcome-activity">
           <div className="activity-top">
             <span>Last 6 months</span>

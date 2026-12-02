@@ -12,7 +12,7 @@ import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import {
   BotTopAvatarStrip, BotTurnActivityCard, WorkerTraceInspector, bubbleClusterPos, workToSubagent,
-  type BotSubagentEntry, type BotTraceStep, type BubbleClusterPos,
+  type BotProgressNote, type BotSubagentEntry, type BotTraceStep, type BubbleClusterPos,
 } from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotWatchPanel } from "./BotWatchPanel";
@@ -1210,11 +1210,14 @@ type BotTimelineEntry =
       promptSummary?: string;
       tools: BotTraceStep[];
       subagents: BotSubagentEntry[];
+      progressNotes: BotProgressNote[];
       replies: Array<{
         message: ChatMessage;
         text: string;
         attachments: Attachment[];
       }>;
+      durationMs?: number;
+      autonomous?: boolean;
       createdAt: number;
       running?: boolean;
     };
@@ -1246,16 +1249,34 @@ function buildBotTimelineTurns(params: {
     nextPromptAt: number,
     promptSummary: string | undefined,
     isLast: boolean,
+    autonomous = false,
   ): Extract<BotTimelineEntry, { kind: "turn" }> | null => {
     const slice = messages.slice(startIdx, endIdx);
     const stepMap = new Map<string, BotTraceStep>();
     const stepOrder: string[] = [];
-    const replies: Array<{ message: ChatMessage; text: string; attachments: Attachment[] }> = [];
+    const rawReplies: Array<{
+      message: ChatMessage;
+      text: string;
+      attachments: Attachment[];
+      hasToolCall: boolean;
+    }> = [];
 
-    for (const msg of slice) {
+    const hasToolResultsSoon = (slicePos: number): boolean => {
+      for (let j = slicePos + 1; j < slice.length; j++) {
+        const nextMsg = slice[j];
+        if (nextMsg.meta?.kind === "tool_results" || nextMsg.parts.some((p) => p.type === "tool_result")) return true;
+        if (nextMsg.role === "assistant" && !nextMsg.meta?.hidden) return false;
+      }
+      return false;
+    };
+
+    for (let sIdx = 0; sIdx < slice.length; sIdx++) {
+      const msg = slice[sIdx];
       if (msg.meta?.hidden && msg.meta?.kind !== "tool_results") continue;
+      let msgHasToolCall = false;
       for (const part of msg.parts) {
         if (part.type === "tool_call") {
+          msgHasToolCall = true;
           const existing = stepMap.get(part.id);
           if (existing) {
             existing.input = existing.input ?? part.input;
@@ -1306,7 +1327,12 @@ function buildBotTimelineTurns(params: {
         const turnShots = toolAttachmentsByReply.get(msg.id) ?? [];
         const combinedAtts = [...directAtts, ...turnShots.filter((s) => !directAtts.some((m) => m.path === s.path))];
         if (text.trim() || combinedAtts.length > 0) {
-          replies.push({ message: msg, text, attachments: combinedAtts });
+          rawReplies.push({
+            message: msg,
+            text,
+            attachments: combinedAtts,
+            hasToolCall: msgHasToolCall || hasToolResultsSoon(sIdx),
+          });
         }
       }
     }
@@ -1380,28 +1406,136 @@ function buildBotTimelineTurns(params: {
       }
     }
 
-    if (!tools.length && !subagents.length && !replies.length) return null;
+    if (!tools.length && !subagents.length && !rawReplies.length) return null;
+
+    // Collapse intermediate multi-step assistant prose inside a turn into `progressNotes`
+    // so only the single final synthesized report stays in the main messenger thread.
+    const turnRunning = isLast && working;
+    const progressNotes: BotProgressNote[] = [];
+    const replies: Array<{ message: ChatMessage; text: string; attachments: Attachment[] }> = [];
+
+    if (rawReplies.length > 0) {
+      const hasLiveSteps = turnRunning && tools.some((t) => t.live);
+      const lastReply = rawReplies[rawReplies.length - 1];
+      const holdBackLastAsStage = turnRunning && lastReply.hasToolCall && (tools.length > 0 || hasLiveSteps);
+      const splitIndex = holdBackLastAsStage ? rawReplies.length : rawReplies.length - 1;
+
+      const carriedAttachments: Attachment[] = [];
+      for (let i = 0; i < splitIndex; i++) {
+        const stepReply = rawReplies[i];
+        if (stepReply.text.trim()) {
+          progressNotes.push({
+            id: stepReply.message.id,
+            text: stepReply.text.trim(),
+            createdAt: stepReply.message.createdAt,
+          });
+        }
+        for (const att of stepReply.attachments) {
+          if (!carriedAttachments.some((x) => (x.path ?? x.id) === (att.path ?? att.id))) {
+            carriedAttachments.push(att);
+          }
+        }
+      }
+
+      if (!holdBackLastAsStage) {
+        const mergedAtts = [...carriedAttachments];
+        for (const att of lastReply.attachments) {
+          if (!mergedAtts.some((x) => (x.path ?? x.id) === (att.path ?? att.id))) {
+            mergedAtts.push(att);
+          }
+        }
+        replies.push({ message: lastReply.message, text: lastReply.text, attachments: mergedAtts });
+      }
+    }
+
+    const firstActivityTs = slice[0]?.createdAt ?? promptCreatedAt;
+    const lastActivityTs = replies[replies.length - 1]?.message.createdAt
+      ?? slice[slice.length - 1]?.createdAt
+      ?? firstActivityTs;
+    const spanMs = firstActivityTs > 0 && lastActivityTs >= firstActivityTs ? lastActivityTs - firstActivityTs : 0;
+
     return {
       kind: "turn",
       key: slice[0]?.id ?? `turn-${startIdx}`,
       promptSummary,
       tools,
       subagents,
+      progressNotes,
       replies,
+      durationMs: spanMs,
+      autonomous,
       createdAt: replies[0]?.message.createdAt ?? slice[0]?.createdAt ?? promptCreatedAt,
-      running: isLast && working,
+      running: turnRunning,
     };
   };
 
+  /** Splits autonomous runs (before the first user message or separate background routine wakes after a reply). */
+  const pushAutonomousSegments = (
+    startIdx: number,
+    endIdx: number,
+    windowStartTs: number,
+    promptSummary: string | undefined,
+    finalSegment: boolean,
+    firstIsAutonomous: boolean,
+  ) => {
+    if (startIdx >= endIdx) return;
+    const splitStarts: number[] = [startIdx];
+    let sawTerminalReply = false;
+    let lastTerminalTs = 0;
+
+    const followsToolResults = (idx: number): boolean => {
+      for (let j = idx + 1; j < endIdx; j++) {
+        const nextMsg = messages[j];
+        if (nextMsg.meta?.kind === "tool_results" || nextMsg.parts.some((p) => p.type === "tool_result")) return true;
+        if (nextMsg.role === "assistant" && !nextMsg.meta?.hidden) return false;
+      }
+      return false;
+    };
+
+    for (let i = startIdx; i < endIdx; i++) {
+      const m = messages[i];
+      if (m.meta?.hidden && m.meta?.kind !== "tool_results") continue;
+      if (m.meta?.kind === "tool_results") continue;
+      if (m.role === "assistant") {
+        const isTerminal = !m.parts.some((p) => p.type === "tool_call") && !followsToolResults(i);
+        const hasText = Boolean(messageText(m).trim());
+        // Only split when a completed answer was followed later (>= 45s) by a separate proactive wake/run
+        if (sawTerminalReply && m.createdAt - lastTerminalTs >= 45_000) {
+          splitStarts.push(i);
+          sawTerminalReply = false;
+        }
+        if (isTerminal && hasText) {
+          sawTerminalReply = true;
+          lastTerminalTs = m.createdAt;
+        }
+      }
+    }
+
+    for (let s = 0; s < splitStarts.length; s++) {
+      const segStart = splitStarts[s];
+      const segEnd = s + 1 < splitStarts.length ? splitStarts[s + 1] : endIdx;
+      const segStartTs = s === 0 ? windowStartTs : (messages[segStart]?.createdAt ?? windowStartTs);
+      const segNextTs = segEnd < messages.length ? messages[segEnd].createdAt : Infinity;
+      const turn = buildTurnBetween(
+        segStart,
+        segEnd,
+        segStartTs,
+        segNextTs,
+        s === 0 ? promptSummary : undefined,
+        finalSegment && s === splitStarts.length - 1,
+        s > 0 || firstIsAutonomous,
+      );
+      if (turn) timeline.push(turn);
+    }
+  };
+
   if (userIndices.length === 0) {
-    const headTurn = buildTurnBetween(0, messages.length, 0, Infinity, undefined, true);
-    if (headTurn) timeline.push(headTurn);
+    pushAutonomousSegments(0, messages.length, 0, undefined, true, true);
     return timeline;
   }
 
   if (userIndices[0] > 0) {
-    const pre = buildTurnBetween(0, userIndices[0], 0, messages[userIndices[0]].createdAt, undefined, false);
-    if (pre) timeline.push(pre);
+    pushAutonomousSegments(0, userIndices[0], 0, undefined, false, true);
   }
 
   for (let u = 0; u < userIndices.length; u++) {
@@ -1415,16 +1549,7 @@ function buildBotTimelineTurns(params: {
       text: uText,
     });
     const nextIdx = u + 1 < userIndices.length ? userIndices[u + 1] : messages.length;
-    const nextCreatedAt = u + 1 < userIndices.length ? messages[nextIdx].createdAt : Infinity;
-    const turn = buildTurnBetween(
-      idx + 1,
-      nextIdx,
-      userMsg.createdAt,
-      nextCreatedAt,
-      uText,
-      u === userIndices.length - 1,
-    );
-    if (turn) timeline.push(turn);
+    pushAutonomousSegments(idx + 1, nextIdx, userMsg.createdAt, uText, u === userIndices.length - 1, false);
   }
   return timeline;
 }
@@ -1499,6 +1624,7 @@ function BotConversation({
   const [subSessions, setSubSessions] = useState<BotSubSessionSummary[]>([]);
   const [liveTools, setLiveTools] = useState<Record<string, BotTraceStep>>({});
   const [openWorkTraces, setOpenWorkTraces] = useState<Set<string>>(() => new Set());
+  const [expandedOldReports, setExpandedOldReports] = useState<Set<string>>(() => new Set());
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedSkillMsgId, setSavedSkillMsgId] = useState<string | null>(null);
@@ -2377,12 +2503,38 @@ function BotConversation({
                         summaryTitle={entry.promptSummary}
                         tools={entry.tools}
                         subagents={entry.subagents}
+                        progressNotes={entry.progressNotes}
+                        durationMs={entry.durationMs}
                         running={entry.running}
                         onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
                         onOpenThread={onOpenChat}
                       />
 
-                      {entry.replies.map(({ message, text, attachments: combinedAttachments }, rIdx) => {
+                      {(() => {
+                        const collapseAutonomousReport = Boolean(
+                          entry.autonomous
+                          && !isLast
+                          && nextEntry?.kind === "turn"
+                          && entry.replies.length === 1
+                          && entry.replies[0].text.trim().length > 260
+                          && !expandedOldReports.has(entry.key),
+                        );
+                        if (collapseAutonomousReport) {
+                          const r = entry.replies[0];
+                          const previewLine = r.text.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").trim() || r.text;
+                          return (
+                            <button
+                              type="button"
+                              className="bot-archived-report"
+                              onClick={() => setExpandedOldReports((cur) => new Set(cur).add(entry.key))}
+                            >
+                              <span className="bot-archived-report-tag">{formatThreadTime(r.message.createdAt)}</span>
+                              <span className="bot-archived-report-text">{previewLine}</span>
+                              <ChevronRight size={13} />
+                            </button>
+                          );
+                        }
+                        return entry.replies.map(({ message, text, attachments: combinedAttachments }, rIdx) => {
                         const failure = detectProviderFailure(text);
                         const prevSameBot = rIdx > 0 || prevBareTurn;
                         const nextSameBot = rIdx < entry.replies.length - 1 || nextBareTurn;
@@ -2463,7 +2615,8 @@ function BotConversation({
                             )}
                           </div>
                         );
-                      })}
+                      });
+                      })()}
                     </div>
                   </article>
                 );

@@ -5679,7 +5679,7 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         ...(session ? { provider: sessionProvider(session) } : {}),
         ...(ownerBot ? {
           systemContext: botTeamService.systemContextForBot(ownerBot, a.prompt)
-            + "\nYou are executing a scheduled proactive routine. Lead with concrete findings or a ready draft, never take destructive side effects unasked, and suggest 1-2 concrete next steps.",
+            + "\nYou are executing a scheduled proactive routine. Skip intermediate commentary during tool calls and finish with ONE clean, structured report (key takeaway first, ready draft or verified deltas with URLs, and 1-2 concrete next steps), taking no destructive side effects unasked.",
           allowedTools: effectiveBotTools(ownerBot, ownerConns),
         } : {}),
         finalizeOnBudget: true,
