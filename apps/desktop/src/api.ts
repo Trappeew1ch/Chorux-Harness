@@ -466,14 +466,16 @@ export const api = {
     fetch(`/api/sessions/${id}/steer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, attachments }) }).then((r) => json<{ queued: boolean }>(r)),
   resumeWork: (id: string) =>
     fetch(`/api/sessions/${id}/resume-work`, { method: "POST" }).then((r) => json<{ started: boolean }>(r)),
-  openBrowser: (sessionId: string, url: string) =>
+  openBrowser: (sessionId: string, url: string, opts?: { tab?: string; label?: string }) =>
     fetch(`/api/sessions/${sessionId}/browser/open`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url }),
-    }).then((r) => json<{ state: { open: boolean; url?: string; title?: string; profileLabel?: string } }>(r)),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url, ...opts }),
+    }).then((r) => json<{ state: import("./types").BrowserLiveState }>(r)),
   browserInput: (sessionId: string, command: Record<string, unknown>) =>
     fetch(`/api/sessions/${sessionId}/browser/input`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(command),
-    }).then((r) => json<{ ok: boolean; state?: { open: boolean; url?: string; title?: string; profileLabel?: string }; screenshotPath?: string }>(r)),
+    }).then((r) => json<{ ok: boolean; state?: import("./types").BrowserLiveState; screenshotPath?: string }>(r)),
+  botBrowsers: () =>
+    fetch("/api/bots/browsers").then((r) => json<{ browsers: Record<string, import("./types").BrowserLiveState> }>(r)),
   abort: (id: string) => fetch(`/api/sessions/${id}/abort`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
   answer: (id: string, request: AskRequest, answers: string[]) =>
     fetch(`/api/sessions/${id}/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: request.requestId, answers }) }).then((r) => json<{ ok: boolean }>(r)),
@@ -556,8 +558,12 @@ export function eventSource(sessionId: string): EventSource {
   return new EventSource(`/api/sessions/${sessionId}/events`);
 }
 
-export function browserStreamUrl(sessionId: string): string {
-  return `/api/sessions/${sessionId}/browser/stream`;
+export function browserStreamUrl(sessionId: string, mode: "live" | "thumb" = "live"): string {
+  return `/api/sessions/${sessionId}/browser/stream${mode === "thumb" ? "?mode=thumb" : ""}`;
+}
+
+export function browserThumbUrl(sessionId: string, version?: number): string {
+  return `/api/sessions/${sessionId}/browser/thumb${version ? `?v=${version}` : ""}`;
 }
 
 export function attachmentUrl(path: string): string {

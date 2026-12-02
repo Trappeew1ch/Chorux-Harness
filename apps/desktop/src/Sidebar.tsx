@@ -320,9 +320,6 @@ export function Sidebar(props: Props) {
             >
               <Search size={15} /> <span>Search or run a command</span>
             </button>
-            <button className="side-action" onClick={props.onOpenSettings} title="Settings">
-              <Settings size={15} /> <span>Settings</span>
-            </button>
           </>
         )}
       </div>
@@ -476,13 +473,11 @@ export function Sidebar(props: Props) {
           </div>
         </div>
       )}
-      {props.workspaceMode === "bots" && (
-        <div className="sidebar-footer">
-          <button className="side-action" onClick={props.onOpenSettings} title="Settings">
-            <Settings size={14} /> <span>Settings</span>
-          </button>
-        </div>
-      )}
+      <div className="sidebar-footer">
+        <button className="side-action" onClick={props.onOpenSettings} title="Settings">
+          <Settings size={14} /> <span>Settings</span>
+        </button>
+      </div>
     </aside>
   );
 }

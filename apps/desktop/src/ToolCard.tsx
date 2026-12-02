@@ -122,7 +122,7 @@ export function ToolCard(props: {
     <div className={classNames("toolcard", props.result?.isError && "toolcard-error", props.live && "toolcard-live")}>
       <button className={classNames("toolcard-head", props.result?.isError && "error")} onClick={() => setOpen((v) => !v)}>
         <span className={classNames("tool-bullet", bullet)} />
-        <span className={classNames("tool-verb", liveNow && "live")}>{toolVerb(props.name, liveNow)}</span>
+        <span className={classNames("tool-verb", liveNow && "live")}>{toolVerb(props.name, liveNow, input)}</span>
         {subject && (
           props.onOpenFile && (subjectPath || /^(\/|~|\.\/)/.test(subject.trim()))
             ? <span className="tool-subject link" onClick={(e) => { e.stopPropagation(); const p = subjectPath ?? subject.trim(); props.onOpenFile!(p.startsWith("~") ? p : p); }}>{subject.replace(/\s+/g, " ").slice(0, 90)}</span>

@@ -19,6 +19,7 @@ import { BotWatchPanel } from "./BotWatchPanel";
 import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { LiveBrowserMiniCard } from "./LiveBrowserMiniCard";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
@@ -89,6 +90,7 @@ interface RosterProps {
   onEnsureChief?: () => Promise<void> | void;
   onRetry: () => void;
   compact?: boolean;
+  activeBrowsers?: Record<string, BrowserLiveState>;
 }
 
 interface Props {
@@ -764,6 +766,7 @@ export function BotsRoster({
   onEnsureChief,
   onRetry,
   compact = false,
+  activeBrowsers,
 }: RosterProps) {
   const [addingChief, setAddingChief] = useState(false);
   const statusByBot = new Map<string, Session["status"]>();
@@ -893,13 +896,18 @@ export function BotsRoster({
               const active = !activeGroupId && bot.id === activeId;
               const roleMeta = templateForRole(bot.role);
               const stamp = formatRosterTime(session?.updatedAt);
+              const browserLive = session?.id ? activeBrowsers?.[session.id] : undefined;
+              const isBrowsing = Boolean(browserLive?.open);
+              const browserHost = browserLive?.url ? (() => { try { return new URL(browserLive.url).hostname.replace(/^www\./, ""); } catch { return ""; } })() : "";
               const subtitle = status === "working"
-                ? "Thinking…"
+                ? (isBrowsing && browserHost ? `Browsing ${browserHost}…` : "Thinking…")
                 : status === "attention"
                   ? "Waiting for approval"
-                  : unread
-                    ? "New reply"
-                    : roleMeta.tagline;
+                  : isBrowsing && browserHost
+                    ? `Browser · ${browserHost}`
+                    : unread
+                      ? "New reply"
+                      : roleMeta.tagline;
               return (
                 <button
                   key={bot.id}
@@ -918,6 +926,7 @@ export function BotsRoster({
                     <span className="bot-card-top">
                       <strong>{bot.name}</strong>
                       {bot.isolated && <Lock size={10} className="bot-badge-icon private" aria-label="Private" />}
+                      {isBrowsing && <Globe2 size={10} className="bot-badge-icon browser" aria-label="Browser active" />}
                       {!compact && stamp && <time className="bot-card-time">{stamp}</time>}
                     </span>
                     {!compact && (
@@ -1827,12 +1836,8 @@ function BotConversation({
     };
     source.onmessage = (raw) => {
       try {
-        const parsed = JSON.parse(raw.data) as {
+        const parsed = JSON.parse(raw.data) as Partial<BrowserLiveState> & {
           type?: string;
-          open?: boolean;
-          url?: string;
-          title?: string;
-          profileLabel?: string;
           usage?: LiveRunUsage;
           progress?: RunProgress;
           callId?: string;
@@ -1885,8 +1890,16 @@ function BotConversation({
             url: parsed.url,
             title: parsed.title,
             profileLabel: parsed.profileLabel,
+            tabs: parsed.tabs,
+            activeTabId: parsed.activeTabId,
+            activeBrowserId: parsed.activeBrowserId,
+            browserCount: parsed.browserCount,
+            lastAction: parsed.lastAction,
+            recentActions: parsed.recentActions,
+            thumbAt: parsed.thumbAt,
+            attentionReason: parsed.attentionReason,
           });
-          if (parsed.open) {
+          if (parsed.open && parsed.attentionReason) {
             setInspector("browser");
           }
         }
@@ -2211,7 +2224,7 @@ function BotConversation({
   const latestUserPrompt = [...messages].reverse().find((m) => m.role === "user" && m.meta?.kind !== "tool_results" && !m.meta?.hidden);
   const statusSubtitle = working
     ? (activeTool
-        ? `${toolVerb(activeTool.name, true)}…`
+        ? `${toolVerb(activeTool.name, true, activeTool.input)}…`
         : `${PHASE_LABELS[liveProgress?.phase ?? ""] ?? "Working"}`)
     : template.label;
 
@@ -2646,7 +2659,7 @@ function BotConversation({
                   : activeTool
                     ? (() => {
                         const subj = toolSubject(activeTool.name, activeTool.input);
-                        return `${toolVerb(activeTool.name, true)}${subj ? ` · ${subj}` : ""}`;
+                        return `${toolVerb(activeTool.name, true, activeTool.input)}${subj ? ` · ${subj}` : ""}`;
                       })()
                     : workers.some((w) => w.state === "running")
                       ? `Collaborating with ${workers.filter((w) => w.state === "running").map((w) => w.label).join(", ")}`
@@ -2682,6 +2695,18 @@ function BotConversation({
           )}
 
           <div className="bot-composer-wrap">
+            {(liveBrowser?.open || detail?.browser?.open) && inspector !== "browser" && !browserExpanded && (
+              <LiveBrowserMiniCard
+                sessionId={sessionId}
+                state={liveBrowser ?? detail?.browser}
+                running={working}
+                onOpenLive={() => setInspector("browser")}
+                onStateChange={setLiveBrowser}
+                onContinue={() => {
+                  if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                }}
+              />
+            )}
             {filteredMentions.length > 0 && (
               <div className="bot-mention-menu" role="listbox" aria-label="Mention teammate bot">
                 {filteredMentions.map((mate, idx) => (

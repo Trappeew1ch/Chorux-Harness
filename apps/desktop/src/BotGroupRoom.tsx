@@ -13,6 +13,7 @@ import {
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotFace, GroupAvatarCluster, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
 import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
+import { LiveBrowserMiniCard } from "./LiveBrowserMiniCard";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
 import type {
@@ -439,8 +440,16 @@ function ActiveGroupRoom({
           url: ev.url,
           title: ev.title,
           profileLabel: ev.profileLabel,
+          tabs: ev.tabs,
+          activeTabId: ev.activeTabId,
+          activeBrowserId: ev.activeBrowserId,
+          browserCount: ev.browserCount,
+          lastAction: ev.lastAction,
+          recentActions: ev.recentActions,
+          thumbAt: ev.thumbAt,
+          attentionReason: ev.attentionReason,
         });
-        if (ev.open) {
+        if (ev.open && ev.attentionReason) {
           setInspector("browser");
         }
       }
@@ -962,6 +971,18 @@ function ActiveGroupRoom({
           )}
 
           <div className="bot-composer-wrap">
+            {(liveBrowser?.open || detail?.browser?.open) && inspector !== "browser" && (
+              <LiveBrowserMiniCard
+                sessionId={sessionId}
+                state={liveBrowser ?? detail?.browser}
+                running={working}
+                onOpenLive={() => setInspector("browser")}
+                onStateChange={setLiveBrowser}
+                onContinue={() => {
+                  if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                }}
+              />
+            )}
             {sendError && <p className="bot-error">{sendError}</p>}
 
             <form

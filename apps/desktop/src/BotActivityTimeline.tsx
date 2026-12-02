@@ -295,7 +295,7 @@ function summarizeWorkHeadline(
     const liveTool = tools.find((t) => t.live);
     if (liveTool) {
       const subj = conciseStepSubject(liveTool.name, liveTool.input);
-      return `Working · ${toolVerb(liveTool.name, true)}${subj ? ` ${subj}` : ""}…`;
+      return `Working · ${toolVerb(liveTool.name, true, liveTool.input)}${subj ? ` ${subj}` : ""}…`;
     }
     const activeSub = subagents.find((s) => s.status === "running" || s.status === "queued");
     if (activeSub) return `Working · @${activeSub.label}…`;
@@ -455,7 +455,7 @@ export function BotTurnActivityCard({
                         {step.live ? <Loader2 size={12} className="spin" /> : step.isError ? <CircleAlert size={12} /> : briefStepIcon(step.name)}
                       </span>
                       <span className="bot-summary-item-text">
-                        <strong>{toolVerb(step.name, step.live)}</strong>
+                        <strong>{toolVerb(step.name, step.live, step.input)}</strong>
                         {subj && <span>{subj}</span>}
                       </span>
                       {step.durationMs != null && step.durationMs > 0 && (

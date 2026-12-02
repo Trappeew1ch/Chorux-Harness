@@ -1,13 +1,36 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import type { BrowserVaultProfile, ChoruxEvent, ToolResult } from "@chorux/core";
+import type {
+  BrowserActionInfo,
+  BrowserTabInfo,
+  BrowserVaultProfile,
+  ChoruxEvent,
+  ToolResult,
+} from "@chorux/core";
 import type { ToolContext, ToolDefinition } from "./index";
 import { screenshotBrowser } from "./screenshots";
+import {
+  inspectElementGeometry,
+  isRefTarget,
+  releaseObject,
+  resolveElementTarget,
+  takeSnapshot,
+  TabRefMap,
+  withRefAnnotations,
+  type CdpSend,
+} from "./browser-snapshot";
+
+const targetFields = {
+  selector: z.string().min(1).max(500).optional().describe("Snapshot ref like @e3 or CSS selector"),
+  ref: z.string().min(1).max(32).optional().describe("Snapshot ref ID like @e3"),
+  browser: z.string().trim().min(1).max(60).optional().describe("Optional isolated browser slot name (default: 'default')"),
+};
 
 const smokeSchema = z.object({ url: z.url().max(2048), selector: z.string().trim().min(1).max(400) });
 const inputSchema = z.discriminatedUnion("action", [
@@ -17,41 +40,133 @@ const inputSchema = z.discriminatedUnion("action", [
     url: z.url().max(4096),
     headed: z.boolean().optional().describe("Open a visible browser window instead of headless mode"),
     connector: z.string().max(120).optional().describe("Optional authorized browser vault connector ID"),
+    tab: z.string().trim().min(1).max(64).optional().describe("'new' to open a new tab, or existing tabId/label"),
+    label: z.string().trim().min(1).max(40).optional().describe("Optional memorable label for the opened tab (e.g. 'threads', 'x')"),
+    browser: z.string().trim().min(1).max(60).optional().describe("Optional isolated browser profile slot within this chat"),
   }),
-  z.object({ action: z.literal("inspect") }),
-  z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional() }),
-  z.object({ action: z.literal("click"), selector: z.string().min(1).max(400) }),
-  z.object({ action: z.literal("fill"), selector: z.string().min(1).max(400), text: z.string().max(4000) }),
+  z.object({
+    action: z.literal("snapshot"),
+    interactive: z.boolean().optional().describe("Only include interactive/ref elements (default false so feed text & headings remain visible; set true for dense pages)"),
+    compact: z.boolean().optional().describe("Prune empty structural branches (default true)"),
+    selector: z.string().min(1).max(400).optional().describe("Optional CSS container to scope snapshot (e.g. 'main', '[role=dialog]')"),
+    depth: z.number().int().min(1).max(30).optional().describe("Max tree depth"),
+    urls: z.boolean().optional().describe("Include link href URLs"),
+    delta: z.boolean().optional().describe("Return line delta relative to previous snapshot on this tab/options"),
+    full: z.boolean().optional().describe("Force full snapshot even when delta is set"),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({ action: z.literal("inspect"), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({
+    action: z.literal("read"),
+    selector: z.string().min(1).max(400).optional().describe("Optional CSS selector to narrow readable content"),
+    maxChars: z.number().int().min(500).max(40_000).optional(),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({
+    action: z.literal("tab_new"),
+    url: z.url().max(4096).optional().describe("Optional URL to open immediately in the new tab"),
+    label: z.string().trim().min(1).max(40).optional().describe("Short memorable label like 'threads', 'instagram', 'x'"),
+    connector: z.string().max(120).optional(),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({ action: z.literal("tab_list"), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({
+    action: z.literal("tab_switch"),
+    tab: z.string().trim().min(1).max(64).describe("Tab ID (t1, t2, ...) or tab label"),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({
+    action: z.literal("tab_close"),
+    tab: z.string().trim().min(1).max(64).optional().describe("Tab ID or label to close (default: active tab)"),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({
+    action: z.literal("find"),
+    by: z.enum(["role", "text", "label", "placeholder", "testid"]),
+    value: z.string().min(1).max(300).describe("Role name (when by='role'), visible text, label, placeholder, or data-testid"),
+    name: z.string().trim().min(1).max(160).optional().describe("Accessible name filter when by='role' (e.g. by='role', value='button', name='Post')"),
+    exact: z.boolean().optional(),
+    act: z.enum(["click", "fill", "type", "hover", "get_text"]).optional(),
+    text: z.string().max(8000).optional().describe("Text to input when act is 'fill' or 'type'"),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional(), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({
+    action: z.literal("click"),
+    ...targetFields,
+    button: z.enum(["left", "right", "middle"]).optional(),
+    double: z.boolean().optional(),
+    newTab: z.boolean().optional().describe("Open link target in a new tab when clicking a link"),
+  }),
+  z.object({ action: z.literal("fill"), ...targetFields, text: z.string().max(12_000) }),
+  z.object({
+    action: z.literal("type"),
+    ...targetFields,
+    text: z.string().max(12_000),
+    clear: z.boolean().optional(),
+  }),
+  z.object({ action: z.literal("check"), ...targetFields }),
+  z.object({ action: z.literal("uncheck"), ...targetFields }),
+  z.object({ action: z.literal("focus"), ...targetFields }),
+  z.object({
+    action: z.literal("upload"),
+    ...targetFields,
+    paths: z.array(z.string().min(1).max(1024)).min(1).max(12),
+  }),
   z.object({
     action: z.literal("scroll"),
     x: z.number().min(-50_000).max(50_000).optional(),
     y: z.number().min(-50_000).max(50_000).optional(),
-    selector: z.string().min(1).max(400).optional(),
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    amount: z.number().int().min(50).max(10_000).optional(),
+    ...targetFields,
   }),
   z.object({
     action: z.literal("press_key"),
-    key: z.string().trim().min(1).max(40).describe("Key name such as Enter, Escape, Tab, ArrowDown, Backspace, or a single character"),
+    key: z.string().trim().min(1).max(40).describe("Key name or combo such as Enter, Escape, Tab, ArrowDown, Control+a, Meta+Enter"),
+    browser: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("wait_for"),
-    selector: z.string().min(1).max(400).optional(),
+    ...targetFields,
     text: z.string().min(1).max(1000).optional(),
+    url: z.string().min(1).max(500).optional().describe("Wait until location.href matches glob or substring"),
+    fn: z.string().min(1).max(1000).optional().describe("Wait until JS expression returns truthy"),
+    state: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
     timeoutMs: z.number().int().min(100).max(20_000).optional(),
   }),
-  z.object({ action: z.literal("hover"), selector: z.string().min(1).max(400) }),
-  z.object({ action: z.literal("select"), selector: z.string().min(1).max(400), value: z.string().max(1000) }),
+  z.object({ action: z.literal("hover"), ...targetFields }),
+  z.object({ action: z.literal("select"), ...targetFields, value: z.string().max(1000) }),
+  z.object({
+    action: z.literal("eval"),
+    expression: z.string().min(1).max(16_000).describe("Evaluate JS expression inside the active tab"),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({
+    action: z.literal("request_user"),
+    reason: z.string().trim().min(3).max(280).describe("Short instruction for the operator (e.g. 'Sign in to Threads in the Live Browser, then click Continue')"),
+    url: z.url().max(4096).optional(),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
   z.object({
     action: z.literal("console_logs"),
     limit: z.number().int().min(1).max(200).optional(),
     clear: z.boolean().optional(),
+    browser: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("network_requests"),
     failedOnly: z.boolean().optional(),
     limit: z.number().int().min(1).max(50).optional(),
+    browser: z.string().trim().min(1).max(60).optional(),
   }),
-  z.object({ action: z.literal("screenshot") }),
-  z.object({ action: z.literal("close") }),
+  z.object({
+    action: z.literal("screenshot"),
+    annotate: z.boolean().optional().describe("Overlay @eN bounding boxes & labels onto screenshot (useful for vision models)"),
+    fullPage: z.boolean().optional(),
+    ...targetFields,
+  }),
+  z.object({ action: z.literal("close"), browser: z.string().trim().min(1).max(60).optional() }),
 ]);
 
 interface ConsoleEntry {
@@ -93,12 +208,31 @@ interface ProtocolResult {
     response?: { status?: number; statusText?: string; mimeType?: string };
     errorText?: string;
     data?: string;
-    sessionId?: number;
+    sessionId?: number | string;
+    targetId?: string;
+    targetInfo?: { targetId?: string; type?: string; url?: string; title?: string; openerId?: string };
     metadata?: { deviceWidth?: number; deviceHeight?: number; offsetTop?: number };
-    frame?: { id?: string; parentId?: string; url?: string };
+    frame?: { id?: string; parentId?: string; url?: string; loaderId?: string };
+    frameId?: string;
     url?: string;
+    navigationType?: string;
   };
   sessionId?: string;
+}
+
+interface BrowserTabRecord {
+  tabId: string;
+  label?: string;
+  targetId: string;
+  cdpSessionId: string;
+  url?: string;
+  title?: string;
+  refMap: TabRefMap;
+  consoleLogs: ConsoleEntry[];
+  networkOrder: string[];
+  networkById: Map<string, NetworkEntry>;
+  createdAt: number;
+  lastActiveAt: number;
 }
 
 export interface BrowserLiveState {
@@ -106,11 +240,23 @@ export interface BrowserLiveState {
   url?: string;
   title?: string;
   profileLabel?: string;
+  tabs?: BrowserTabInfo[];
+  activeTabId?: string;
+  activeBrowserId?: string;
+  browserCount?: number;
+  lastAction?: BrowserActionInfo;
+  recentActions?: BrowserActionInfo[];
+  thumbAt?: number;
+  attentionReason?: string;
 }
 
 export type BrowserViewerEvent =
   | { type: "frame"; data: string; width: number; height: number }
+  | { type: "thumb"; data: string; width: number; height: number; at: number }
+  | { type: "action"; action: BrowserActionInfo }
   | ({ type: "state" } & BrowserLiveState);
+
+export type BrowserViewerMode = "live" | "thumb";
 
 export type BrowserInputCommand =
   | { type: "mouse"; eventType: "mouseMoved" | "mousePressed" | "mouseReleased"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: number }
@@ -120,26 +266,80 @@ export type BrowserInputCommand =
   | { type: "navigate"; url: string }
   | { type: "history"; delta: -1 | 1 }
   | { type: "reload" }
-  | { type: "snap" };
+  | { type: "snap" }
+  | { type: "tab_new"; url?: string; label?: string }
+  | { type: "tab_switch"; tabId: string; browserId?: string }
+  | { type: "tab_close"; tabId?: string; browserId?: string }
+  | { type: "clear_attention" };
 
-const BROWSER_IDLE_TIMEOUT_MS = 15 * 60_000;
+const BROWSER_IDLE_TIMEOUT_MS = 12 * 60_000;
+const MAX_OPEN_BROWSERS = 12;
+const MAX_TABS_PER_BROWSER = 12;
+const MAX_CONSOLE_LOGS = 200;
+const MAX_NETWORK_REQUESTS = 150;
+const MAX_RECENT_ACTIONS = 14;
 
 type Pending = (message: ProtocolResult) => void;
+
+// Global registry: each sessionId may own multiple isolated BrowserSession slots (e.g. "default", or different Vault profiles)
 const browsers = new Map<string, BrowserSession>();
+const sessionSlots = new Map<string, Set<string>>();
 const activeBrowserKeys = new Map<string, string>();
+const browserSessionOwners = new Map<string, string>();
 
 interface LaunchOptions {
+  slotKey: string;
+  sessionId: string;
+  browserId: string;
   observe?: (event: ProtocolResult) => void;
   headed?: boolean;
   downloadDir?: string;
   captureTelemetry?: boolean;
   profileDir?: string;
+  persistentProfile?: boolean;
   profileLabel?: string;
   profileAccess?: "read" | "act";
 }
 
-const MAX_CONSOLE_LOGS = 200;
-const MAX_NETWORK_REQUESTS = 150;
+function registerBrowserSlot(sessionId: string, slotKey: string, browser: BrowserSession) {
+  browsers.set(slotKey, browser);
+  browserSessionOwners.set(slotKey, sessionId);
+  let set = sessionSlots.get(sessionId);
+  if (!set) {
+    set = new Set();
+    sessionSlots.set(sessionId, set);
+  }
+  set.add(slotKey);
+  activeBrowserKeys.set(sessionId, slotKey);
+}
+
+function unregisterBrowserSlot(slotKey: string) {
+  const sessionId = browserSessionOwners.get(slotKey);
+  browserSessionOwners.delete(slotKey);
+  browsers.delete(slotKey);
+  if (!sessionId) return;
+  const set = sessionSlots.get(sessionId);
+  if (set) {
+    set.delete(slotKey);
+    if (set.size === 0) sessionSlots.delete(sessionId);
+  }
+  if (activeBrowserKeys.get(sessionId) === slotKey) {
+    const nextSlot = set ? [...set][0] : undefined;
+    if (nextSlot) activeBrowserKeys.set(sessionId, nextSlot);
+    else activeBrowserKeys.delete(sessionId);
+  }
+}
+
+function sessionSlotsFor(sessionId: string): BrowserSession[] {
+  const keys = sessionSlots.get(sessionId);
+  if (!keys) return [];
+  const live: BrowserSession[] = [];
+  for (const key of keys) {
+    const b = browsers.get(key);
+    if (b && !b.closed) live.push(b);
+  }
+  return live;
+}
 
 class BrowserSession {
   private counter = 0;
@@ -147,27 +347,48 @@ class BrowserSession {
   private readonly input: Writable;
   private readonly output: Readable;
   private bytes = Buffer.alloc(0);
-  private tab?: string;
+
+  private tabs: BrowserTabRecord[] = [];
+  private nextTabNum = 1;
+  private activeTabId?: string;
+  private tabByCdpSession = new Map<string, BrowserTabRecord>();
+  private tabByTargetId = new Map<string, BrowserTabRecord>();
+  private creatingTarget = false;
+  private autoAttachEnabled = false;
+  private suppressTargetCreated = false;
+
   private idle?: ReturnType<typeof setTimeout>;
   private active?: AbortController;
-  private consoleLogs: ConsoleEntry[] = [];
-  private networkOrder: string[] = [];
-  private networkById = new Map<string, NetworkEntry>();
-  private currentUrl?: string;
-  private currentTitle?: string;
-  private viewers = new Set<(event: BrowserViewerEvent) => void>();
+  private viewers = new Set<{ fn: (event: BrowserViewerEvent) => void; mode: BrowserViewerMode }>();
   private lastFrame?: { data: string; width: number; height: number };
+  private lastThumb?: { data: Buffer; base64: string; width: number; height: number; at: number };
+  private lastThumbCaptureAt = 0;
   private screencastActive = false;
+  private screencastTabCdp?: string;
   private inputQueue: Promise<unknown> = Promise.resolve();
+
+  private lastAction?: BrowserActionInfo;
+  private recentActions: BrowserActionInfo[] = [];
+  private attentionReason?: string;
+
+  readonly slotKey: string;
+  readonly sessionId: string;
+  readonly browserId: string;
+  readonly profileDir: string;
   readonly headed: boolean;
   readonly profileAccess?: "read" | "act";
   readonly profileLabel?: string;
   private readonly downloadDir?: string;
   private readonly captureTelemetry: boolean;
   private readonly observe?: (event: ProtocolResult) => void;
+  lastActivityAt = Date.now();
   closed = false;
 
-  constructor(private readonly child: ChildProcess, profile: string, opts: LaunchOptions = {}) {
+  constructor(private readonly child: ChildProcess, profile: string, opts: LaunchOptions) {
+    this.slotKey = opts.slotKey;
+    this.sessionId = opts.sessionId;
+    this.browserId = opts.browserId;
+    this.profileDir = profile;
     this.headed = Boolean(opts.headed);
     this.profileAccess = opts.profileAccess;
     this.profileLabel = opts.profileLabel;
@@ -182,92 +403,435 @@ class BrowserSession {
     child.once("error", () => this.close());
     child.once("close", () => {
       this.close();
-      if (!opts.profileDir) {
+      if (!opts.persistentProfile) {
         void rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
       }
     });
   }
 
+  get activeTab(): BrowserTabRecord | undefined {
+    return this.tabs.find((t) => t.tabId === this.activeTabId) ?? this.tabs[0];
+  }
+
+  get liveViewerCount(): number {
+    let n = 0;
+    for (const v of this.viewers) if (v.mode === "live") n++;
+    return n;
+  }
+
+  get thumbViewerCount(): number {
+    let n = 0;
+    for (const v of this.viewers) if (v.mode === "thumb") n++;
+    return n;
+  }
+
+  hasLiveViewers(): boolean {
+    return this.liveViewerCount > 0;
+  }
+
+  isActiveToolRun(): boolean {
+    return Boolean(this.active);
+  }
+
+  getThumb(): { data: Buffer; at: number } | undefined {
+    if (!this.lastThumb) return undefined;
+    return { data: this.lastThumb.data, at: this.lastThumb.at };
+  }
+
+  listTabs(): BrowserTabInfo[] {
+    const activeSlot = activeBrowserKeys.get(this.sessionId) ?? this.slotKey;
+    const isActiveBrowser = activeSlot === this.slotKey;
+    return this.tabs.map((tab) => ({
+      tabId: tab.tabId,
+      label: tab.label,
+      url: tab.url,
+      title: tab.title,
+      active: isActiveBrowser && tab.tabId === this.activeTabId,
+      browserId: this.browserId,
+      profileLabel: this.profileLabel,
+      working: Boolean(this.active) && isActiveBrowser && tab.tabId === this.activeTabId,
+    }));
+  }
+
   getState(): BrowserLiveState {
+    const tab = this.activeTab;
     return {
       open: !this.closed,
-      url: this.currentUrl,
-      title: this.currentTitle,
+      url: tab?.url,
+      title: tab?.title,
       profileLabel: this.profileLabel,
+      tabs: this.listTabs(),
+      activeTabId: tab?.tabId,
+      activeBrowserId: this.browserId,
+      lastAction: this.lastAction,
+      recentActions: this.recentActions.slice(-8),
+      thumbAt: this.lastThumb?.at,
+      attentionReason: this.attentionReason,
     };
   }
 
-  setLocation(url?: string, title?: string) {
-    const cleanUrl = url && /^https?:/.test(url) ? url : this.currentUrl;
-    const cleanTitle = title !== undefined ? title.slice(0, 200) : this.currentTitle;
-    if (cleanUrl === this.currentUrl && cleanTitle === this.currentTitle) return;
-    this.currentUrl = cleanUrl;
-    this.currentTitle = cleanTitle;
-    this.emitViewer({ type: "state", ...this.getState() });
+  recordAction(info: BrowserActionInfo) {
+    this.lastActivityAt = Date.now();
+    this.lastAction = info;
+    if (info.status !== "running") {
+      this.recentActions.push(info);
+      while (this.recentActions.length > MAX_RECENT_ACTIONS) this.recentActions.shift();
+    }
+    this.emitViewer({ type: "action", action: info });
+  }
+
+  setAttention(reason?: string) {
+    this.attentionReason = reason;
+    this.emitViewer({ type: "state", ...this.getMergedState() });
+  }
+
+  private getMergedState(): BrowserLiveState {
+    return buildMergedSessionState(this.sessionId) ?? this.getState();
+  }
+
+  setTabLocation(tab: BrowserTabRecord, url?: string, title?: string) {
+    const cleanUrl = url && /^https?:/.test(url) ? url : tab.url;
+    const cleanTitle = title !== undefined ? title.slice(0, 200) : tab.title;
+    if (cleanUrl === tab.url && cleanTitle === tab.title) return;
+    tab.url = cleanUrl;
+    tab.title = cleanTitle;
+    if (tab.tabId === this.activeTabId) {
+      this.emitViewer({ type: "state", ...this.getMergedState() });
+    }
+  }
+
+  emitStateChange() {
+    this.emitViewer({ type: "state", ...this.getMergedState() });
   }
 
   private emitViewer(event: BrowserViewerEvent) {
     for (const viewer of this.viewers) {
-      try { viewer(event); } catch { /* viewer closed */ }
+      try {
+        if (event.type === "frame" && viewer.mode !== "live") continue;
+        viewer.fn(event);
+      } catch {
+        /* viewer closed */
+      }
     }
   }
 
   private scheduleIdle() {
     clearTimeout(this.idle);
-    if (this.closed || this.viewers.size > 0) return;
+    if (this.closed || this.liveViewerCount > 0) return;
     this.idle = setTimeout(() => this.close(), BROWSER_IDLE_TIMEOUT_MS);
     this.idle.unref?.();
   }
 
-  subscribe(listener: (event: BrowserViewerEvent) => void): () => void {
-    this.viewers.add(listener);
-    clearTimeout(this.idle);
-    try { listener({ type: "state", ...this.getState() }); } catch { /* ignore */ }
-    if (this.lastFrame) {
+  subscribe(listener: (event: BrowserViewerEvent) => void, mode: BrowserViewerMode = "live"): () => void {
+    const entry = { fn: listener, mode };
+    this.viewers.add(entry);
+    if (mode === "live") clearTimeout(this.idle);
+    try { listener({ type: "state", ...this.getMergedState() }); } catch { /* ignore */ }
+    if (mode === "live" && this.lastFrame) {
       try { listener({ type: "frame", ...this.lastFrame }); } catch { /* ignore */ }
+    } else if (mode === "thumb" && this.lastThumb) {
+      try {
+        listener({
+          type: "thumb",
+          data: this.lastThumb.base64,
+          width: this.lastThumb.width,
+          height: this.lastThumb.height,
+          at: this.lastThumb.at,
+        });
+      } catch { /* ignore */ }
     }
-    if (!this.screencastActive && !this.closed) {
+    if (mode === "live" && !this.screencastActive && !this.closed) {
       this.screencastActive = true;
       void this.startViewerFeed();
     }
     return () => {
-      this.viewers.delete(listener);
-      if (this.viewers.size === 0 && this.screencastActive) {
+      this.viewers.delete(entry);
+      if (this.liveViewerCount === 0 && this.screencastActive) {
         this.screencastActive = false;
-        if (this.tab && !this.closed) {
-          void this.send("Page.stopScreencast", {}, AbortSignal.timeout(2_000), this.tab).catch(() => undefined);
+        const scTab = this.screencastTabCdp;
+        this.screencastTabCdp = undefined;
+        if (scTab && !this.closed) {
+          void this.send("Page.stopScreencast", {}, AbortSignal.timeout(2_000), scTab).catch(() => undefined);
         }
         if (!this.active) this.scheduleIdle();
       }
     };
   }
 
+  pauseScreencast() {
+    if (!this.screencastActive) return;
+    this.screencastActive = false;
+    const scTab = this.screencastTabCdp;
+    this.screencastTabCdp = undefined;
+    if (scTab && !this.closed) {
+      void this.send("Page.stopScreencast", {}, AbortSignal.timeout(2_000), scTab).catch(() => undefined);
+    }
+  }
+
+  resumeScreencastIfWatched() {
+    if (this.liveViewerCount > 0 && !this.closed) {
+      this.screencastActive = true;
+      void this.startViewerFeed();
+    }
+  }
+
   private async startViewerFeed() {
     try {
       const signal = AbortSignal.timeout(5_000);
-      await this.page("Page.startScreencast", { format: "jpeg", quality: 82, maxWidth: 1440, maxHeight: 1000 }, signal).catch(() => undefined);
-      const shot = await this.page("Page.captureScreenshot", { format: "jpeg", quality: 82 }, signal).catch(() => undefined);
+      const tab = await this.ensureTab(signal);
+      if (this.screencastTabCdp && this.screencastTabCdp !== tab.cdpSessionId) {
+        void this.send("Page.stopScreencast", {}, AbortSignal.timeout(1_500), this.screencastTabCdp).catch(() => undefined);
+      }
+      this.screencastTabCdp = tab.cdpSessionId;
+      await this.send("Page.startScreencast", { format: "jpeg", quality: 82, maxWidth: 1440, maxHeight: 1000 }, signal, tab.cdpSessionId).catch(() => undefined);
+      const shot = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 82 }, signal, tab.cdpSessionId).catch(() => undefined);
       if (shot && typeof shot.data === "string") {
         this.lastFrame = { data: shot.data, width: 1440, height: 1000 };
+        this.storeThumbBase64(shot.data, 1440, 1000);
         this.emitViewer({ type: "frame", ...this.lastFrame });
       }
       await this.refreshLocation(signal).catch(() => undefined);
     } catch { /* closed */ }
   }
 
+  private storeThumbBase64(base64: string, width = 1440, height = 1000) {
+    const nowMs = Date.now();
+    this.lastThumbCaptureAt = nowMs;
+    this.lastThumb = {
+      data: Buffer.from(base64, "base64"),
+      base64,
+      width,
+      height,
+      at: nowMs,
+    };
+    this.emitViewer({ type: "thumb", data: base64, width, height, at: nowMs });
+  }
+
+  async refreshThumbnail(signal: AbortSignal, force = false): Promise<number | undefined> {
+    if (this.closed) return this.lastThumb?.at;
+    const tab = this.activeTab;
+    if (!tab || !tab.url || !/^https?:/.test(tab.url)) return this.lastThumb?.at;
+    const nowMs = Date.now();
+    if (!force && nowMs - this.lastThumbCaptureAt < 450) return this.lastThumb?.at;
+    if (this.lastFrame && this.screencastActive && !force && nowMs - this.lastThumbCaptureAt < 900) {
+      return this.lastThumb?.at;
+    }
+    const shot = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 45 }, signal, tab.cdpSessionId).catch(() => undefined);
+    if (shot && typeof shot.data === "string") {
+      this.storeThumbBase64(shot.data, 1440, 1000);
+      return this.lastThumb?.at;
+    }
+    return this.lastThumb?.at;
+  }
+
   private async refreshLocation(signal: AbortSignal) {
-    const info = await this.evaluate<{ url?: string; title?: string }>(
+    const tab = this.activeTab;
+    if (!tab) return;
+    const info = await this.evaluateOnTab<{ url?: string; title?: string }>(
+      tab,
       '({ url: location.protocol.startsWith("http") ? location.href : undefined, title: document.title })',
       signal,
     ).catch(() => undefined);
-    if (info) this.setLocation(info.url, info.title);
+    if (info) this.setTabLocation(tab, info.url, info.title);
+  }
+
+  private async setupCdpTarget(tab: BrowserTabRecord, signal: AbortSignal) {
+    if (this.downloadDir) {
+      await mkdir(this.downloadDir, { recursive: true, mode: 0o700 });
+      await this.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal, tab.cdpSessionId).catch(() => undefined);
+      await this.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal).catch(() => undefined);
+    } else {
+      await this.send("Browser.setDownloadBehavior", { behavior: "deny" }, signal).catch(() => undefined);
+    }
+    await this.send("Page.enable", {}, signal, tab.cdpSessionId);
+    await this.send("DOM.enable", {}, signal, tab.cdpSessionId).catch(() => undefined);
+    await this.send("Accessibility.enable", {}, signal, tab.cdpSessionId).catch(() => undefined);
+    if (this.captureTelemetry) {
+      await this.send("Runtime.enable", {}, signal, tab.cdpSessionId).catch(() => undefined);
+      await this.send("Log.enable", {}, signal, tab.cdpSessionId).catch(() => undefined);
+      await this.send("Network.enable", {}, signal, tab.cdpSessionId).catch(() => undefined);
+    }
+  }
+
+  private async ensureAutoAttach(signal: AbortSignal) {
+    if (this.autoAttachEnabled) return;
+    this.autoAttachEnabled = true;
+    this.suppressTargetCreated = true;
+    try {
+      await this.send("Target.setDiscoverTargets", { discover: true }, signal).catch(() => undefined);
+    } finally {
+      this.suppressTargetCreated = false;
+    }
+  }
+
+  async createTab(url?: string, label?: string, signal: AbortSignal = AbortSignal.timeout(15_000)): Promise<BrowserTabRecord> {
+    if (this.tabs.length >= MAX_TABS_PER_BROWSER) {
+      throw new Error(`Maximum of ${MAX_TABS_PER_BROWSER} tabs open in this browser. Close unused tabs with tab_close first.`);
+    }
+    if (label && this.tabs.some((t) => t.label?.toLowerCase() === label.toLowerCase())) {
+      throw new Error(`A tab labeled '${label}' already exists. Switch to it with tab_switch or use a distinct label.`);
+    }
+    await this.ensureAutoAttach(signal);
+    this.creatingTarget = true;
+    let targetId = "";
+    let cdpSessionId = "";
+    try {
+      // Reuse Chrome's initial blank page on the very first tab instead of spawning an orphan "New Tab".
+      if (this.tabs.length === 0) {
+        const existing = await this.send("Target.getTargets", {}, signal).catch(() => ({}));
+        const infos = (existing as { targetInfos?: Array<{ targetId?: string; type?: string }> }).targetInfos ?? [];
+        const initialPage = infos.find((t) => t.type === "page" && t.targetId && !this.tabByTargetId.has(t.targetId));
+        if (initialPage?.targetId) {
+          targetId = initialPage.targetId;
+        }
+      }
+      if (!targetId) {
+        const created = await this.send("Target.createTarget", { url: "about:blank" }, signal);
+        targetId = String(created.targetId ?? "");
+      }
+      const attached = await this.send("Target.attachToTarget", { targetId, flatten: true }, signal);
+      cdpSessionId = String(attached.sessionId ?? "");
+      if (!targetId || !cdpSessionId) throw new Error("Could not open a browser tab.");
+    } finally {
+      this.creatingTarget = false;
+    }
+
+    const tab: BrowserTabRecord = {
+      tabId: `t${this.nextTabNum++}`,
+      ...(label ? { label } : {}),
+      targetId,
+      cdpSessionId,
+      url: url && /^https?:/.test(url) ? url : undefined,
+      refMap: new TabRefMap(),
+      consoleLogs: [],
+      networkOrder: [],
+      networkById: new Map(),
+      createdAt: Date.now(),
+      lastActiveAt: Date.now(),
+    };
+    this.tabs.push(tab);
+    this.tabByCdpSession.set(cdpSessionId, tab);
+    this.tabByTargetId.set(targetId, tab);
+    this.activeTabId = tab.tabId;
+
+    await this.setupCdpTarget(tab, signal);
+    await this.send("Target.activateTarget", { targetId }, signal).catch(() => undefined);
+
+    if (url) {
+      const target = httpUrl(url);
+      tab.url = target.href;
+      const { errorText } = await this.send("Page.navigate", { url: target.href }, signal, cdpSessionId);
+      if (typeof errorText === "string") throw new Error(errorText);
+      await this.waitReady(tab, signal);
+      await this.refreshLocation(signal);
+    }
+
+    if (this.liveViewerCount > 0) {
+      this.screencastActive = true;
+      void this.startViewerFeed();
+    }
+    this.emitStateChange();
+    return tab;
+  }
+
+  async ensureTab(signal: AbortSignal): Promise<BrowserTabRecord> {
+    if (this.activeTab) return this.activeTab;
+    return this.createTab(undefined, undefined, signal);
+  }
+
+  findTab(ref: string): BrowserTabRecord | undefined {
+    const clean = ref.trim();
+    return this.tabs.find((t) => t.tabId === clean)
+      ?? this.tabs.find((t) => t.label?.toLowerCase() === clean.toLowerCase())
+      ?? this.tabs.find((t) => t.targetId === clean);
+  }
+
+  async switchTab(ref: string, signal: AbortSignal = AbortSignal.timeout(10_000)): Promise<BrowserTabRecord> {
+    const tab = this.findTab(ref);
+    if (!tab) {
+      const names = this.tabs.map((t) => t.label ? `${t.tabId} (${t.label})` : t.tabId).join(", ");
+      throw new Error(`Tab '${ref}' not found. Open tabs: ${names || "none"}.`);
+    }
+    if (this.activeTabId !== tab.tabId) {
+      if (this.screencastActive && this.screencastTabCdp && this.screencastTabCdp !== tab.cdpSessionId) {
+        void this.send("Page.stopScreencast", {}, AbortSignal.timeout(1_500), this.screencastTabCdp).catch(() => undefined);
+      }
+      this.activeTabId = tab.tabId;
+      tab.lastActiveAt = Date.now();
+      await this.send("Target.activateTarget", { targetId: tab.targetId }, signal).catch(() => undefined);
+      if (this.liveViewerCount > 0) {
+        this.screencastActive = true;
+        void this.startViewerFeed();
+      }
+    }
+    await this.refreshThumbnail(signal, true).catch(() => undefined);
+    this.emitStateChange();
+    return tab;
+  }
+
+  async closeTab(ref?: string, signal: AbortSignal = AbortSignal.timeout(8_000)): Promise<{ remainingTabs: number }> {
+    const tab = ref ? this.findTab(ref) : this.activeTab;
+    if (!tab) throw new Error(ref ? `Tab '${ref}' not found.` : "No tab is open.");
+    await this.send("Target.closeTarget", { targetId: tab.targetId }, signal).catch(() => undefined);
+    this.removeTabRecord(tab);
+    if (this.tabs.length > 0 && this.liveViewerCount > 0) {
+      this.screencastActive = true;
+      void this.startViewerFeed();
+    }
+    this.emitStateChange();
+    return { remainingTabs: this.tabs.length };
+  }
+
+  private removeTabRecord(tab: BrowserTabRecord) {
+    this.tabs = this.tabs.filter((t) => t.tabId !== tab.tabId);
+    this.tabByCdpSession.delete(tab.cdpSessionId);
+    this.tabByTargetId.delete(tab.targetId);
+    tab.refMap.clear();
+    if (this.activeTabId === tab.tabId) {
+      this.activeTabId = this.tabs[this.tabs.length - 1]?.tabId;
+    }
   }
 
   dispatchInput(command: BrowserInputCommand, outputDir?: string): Promise<{ ok: true; state: BrowserLiveState; screenshotPath?: string }> {
     const task = this.inputQueue.then(async () => {
       if (this.closed) throw new Error("Browser closed.");
-      const signal = AbortSignal.timeout(10_000);
+      this.lastActivityAt = Date.now();
+      const signal = AbortSignal.timeout(15_000);
+      if (command.type === "clear_attention") {
+        this.attentionReason = undefined;
+        const merged = this.getMergedState();
+        broadcastSessionState(this.sessionId, merged);
+        this.emitViewer({ type: "state", ...merged });
+        return { ok: true as const, state: merged };
+      }
+      if (command.type === "tab_new") {
+        await this.createTab(command.url, command.label, signal);
+        await this.refreshThumbnail(signal, true).catch(() => undefined);
+        const merged = this.getMergedState();
+        broadcastSessionState(this.sessionId, merged);
+        return { ok: true as const, state: merged };
+      }
+      if (command.type === "tab_switch") {
+        await this.switchTab(command.tabId, signal);
+        const merged = this.getMergedState();
+        broadcastSessionState(this.sessionId, merged);
+        return { ok: true as const, state: merged };
+      }
+      if (command.type === "tab_close") {
+        const res = await this.closeTab(command.tabId, signal);
+        if (res.remainingTabs === 0) {
+          this.close();
+          const next = buildMergedSessionState(this.sessionId) ?? { open: false };
+          broadcastSessionState(this.sessionId, next);
+          return { ok: true as const, state: next };
+        }
+        await this.refreshThumbnail(signal, true).catch(() => undefined);
+        const merged = this.getMergedState();
+        broadcastSessionState(this.sessionId, merged);
+        return { ok: true as const, state: merged };
+      }
       if (command.type === "mouse") {
+        this.attentionReason = undefined;
         await this.page("Input.dispatchMouseEvent", {
           type: command.eventType,
           x: Math.max(0, Math.min(1440, Math.round(command.x))),
@@ -288,8 +852,10 @@ class BrowserSession {
           deltaY: command.deltaY,
         }, signal);
       } else if (command.type === "text") {
+        this.attentionReason = undefined;
         await this.page("Input.insertText", { text: command.text }, signal);
       } else if (command.type === "key") {
+        this.attentionReason = undefined;
         const k = resolveCdpKey(command.key);
         const mod = command.modifiers ?? 0;
         const commands = (mod & (2 | 4)) && command.key.toLowerCase() === "a" ? ["selectAll"] : undefined;
@@ -307,13 +873,18 @@ class BrowserSession {
           setTimeout(() => { void this.refreshLocation(AbortSignal.timeout(3_000)); }, 250);
         }
       } else if (command.type === "navigate") {
+        this.attentionReason = undefined;
         const target = httpUrl(command.url);
         const { errorText } = await this.page("Page.navigate", { url: target.href }, signal);
         if (typeof errorText === "string") throw new Error(errorText);
+        if (this.activeTab) await this.waitReady(this.activeTab, signal);
         await this.refreshLocation(signal);
+        await this.refreshThumbnail(signal, true).catch(() => undefined);
       } else if (command.type === "reload") {
         await this.page("Page.reload", {}, signal);
+        if (this.activeTab) await this.waitReady(this.activeTab, signal);
         await this.refreshLocation(signal);
+        await this.refreshThumbnail(signal, true).catch(() => undefined);
       } else if (command.type === "history") {
         const hist = await this.page("Page.getNavigationHistory", {}, signal) as {
           currentIndex?: number;
@@ -324,7 +895,9 @@ class BrowserSession {
         const entry = entries[nextIdx];
         if (entry) {
           await this.page("Page.navigateToHistoryEntry", { entryId: entry.id }, signal);
+          if (this.activeTab) await this.waitReady(this.activeTab, signal);
           await this.refreshLocation(signal);
+          await this.refreshThumbnail(signal, true).catch(() => undefined);
         }
       } else if (command.type === "snap") {
         const { data } = await this.page("Page.captureScreenshot", { format: "png" }, signal);
@@ -333,16 +906,31 @@ class BrowserSession {
         await mkdir(dir, { recursive: true, mode: 0o700 });
         const screenshotPath = join(dir, `browser-${randomUUID()}.png`);
         await writeFile(screenshotPath, Buffer.from(data, "base64"), { mode: 0o600 });
-        return { ok: true as const, state: this.getState(), screenshotPath };
+        return { ok: true as const, state: this.getMergedState(), screenshotPath };
       }
-      return { ok: true as const, state: this.getState() };
+      const merged = this.getMergedState();
+      return { ok: true as const, state: merged };
     });
     this.inputQueue = task.catch(() => undefined);
     return task;
   }
 
-  private recordTelemetry(event: ProtocolResult) {
-    if (!this.captureTelemetry || !event.method) return;
+  private async waitReady(tab: BrowserTabRecord, signal: AbortSignal) {
+    for (let attempt = 0; attempt < 25; attempt++) {
+      signal.throwIfAborted();
+      try {
+        if (await this.evaluateOnTab<boolean>(tab, 'location.protocol !== "about:" && document.readyState !== "loading"', signal)) {
+          break;
+        }
+      } catch {
+        if (attempt === 24) break;
+      }
+      await Bun.sleep(90);
+    }
+  }
+
+  private recordTelemetry(event: ProtocolResult, tab?: BrowserTabRecord) {
+    if (!this.captureTelemetry || !event.method || !tab) return;
     const params = event.params;
     if (event.method === "Runtime.consoleAPICalled" && params) {
       const text = (params.args ?? [])
@@ -350,18 +938,18 @@ class BrowserSession {
         .filter(Boolean)
         .join(" ")
         .slice(0, 1000);
-      this.pushConsole({ type: params.type ?? "log", text, timestamp: Date.now() });
+      this.pushConsole(tab, { type: params.type ?? "log", text, timestamp: Date.now() });
       return;
     }
     if (event.method === "Runtime.exceptionThrown" && params?.exceptionDetails) {
       const ex = params.exceptionDetails;
       const text = (ex.exception?.description || ex.text || ex.exception?.className || "Uncaught exception").slice(0, 1000);
-      this.pushConsole({ type: "exception", text, url: ex.url, timestamp: Date.now() });
+      this.pushConsole(tab, { type: "exception", text, url: ex.url, timestamp: Date.now() });
       return;
     }
     if (event.method === "Log.entryAdded" && params?.entry) {
       const entry = params.entry;
-      this.pushConsole({
+      this.pushConsole(tab, {
         type: entry.level ?? "log",
         text: (entry.text ?? "").slice(0, 1000),
         url: entry.url,
@@ -371,14 +959,14 @@ class BrowserSession {
     }
     if (event.method === "Network.requestWillBeSent" && params?.requestId && params.request) {
       const id = params.requestId;
-      if (!this.networkById.has(id)) {
-        this.networkOrder.push(id);
-        while (this.networkOrder.length > MAX_NETWORK_REQUESTS) {
-          const oldest = this.networkOrder.shift();
-          if (oldest) this.networkById.delete(oldest);
+      if (!tab.networkById.has(id)) {
+        tab.networkOrder.push(id);
+        while (tab.networkOrder.length > MAX_NETWORK_REQUESTS) {
+          const oldest = tab.networkOrder.shift();
+          if (oldest) tab.networkById.delete(oldest);
         }
       }
-      this.networkById.set(id, {
+      tab.networkById.set(id, {
         requestId: id,
         url: (params.request.url ?? "").slice(0, 1000),
         method: params.request.method ?? "GET",
@@ -388,7 +976,7 @@ class BrowserSession {
       return;
     }
     if (event.method === "Network.responseReceived" && params?.requestId && params.response) {
-      const entry = this.networkById.get(params.requestId);
+      const entry = tab.networkById.get(params.requestId);
       if (entry) {
         entry.status = params.response.status;
         entry.statusText = params.response.statusText;
@@ -397,7 +985,7 @@ class BrowserSession {
       return;
     }
     if (event.method === "Network.loadingFailed" && params?.requestId) {
-      const entry = this.networkById.get(params.requestId);
+      const entry = tab.networkById.get(params.requestId);
       if (entry) {
         entry.failed = true;
         entry.errorText = params.errorText ?? "Failed";
@@ -405,23 +993,61 @@ class BrowserSession {
     }
   }
 
-  private pushConsole(entry: ConsoleEntry) {
-    this.consoleLogs.push(entry);
-    while (this.consoleLogs.length > MAX_CONSOLE_LOGS) this.consoleLogs.shift();
+  private pushConsole(tab: BrowserTabRecord, entry: ConsoleEntry) {
+    tab.consoleLogs.push(entry);
+    while (tab.consoleLogs.length > MAX_CONSOLE_LOGS) tab.consoleLogs.shift();
   }
 
   getConsoleLogs(limit = 50, clear = false): ConsoleEntry[] {
-    const slice = this.consoleLogs.slice(-Math.min(limit, MAX_CONSOLE_LOGS));
-    if (clear) this.consoleLogs = [];
+    const tab = this.activeTab;
+    if (!tab) return [];
+    const slice = tab.consoleLogs.slice(-Math.min(limit, MAX_CONSOLE_LOGS));
+    if (clear) tab.consoleLogs = [];
     return slice;
   }
 
   getNetworkRequests(failedOnly = false, limit = 50): NetworkEntry[] {
-    const entries = this.networkOrder
-      .map((id) => this.networkById.get(id))
+    const tab = this.activeTab;
+    if (!tab) return [];
+    const entries = tab.networkOrder
+      .map((id) => tab.networkById.get(id))
       .filter((e): e is NetworkEntry => Boolean(e))
       .filter((e) => !failedOnly || Boolean(e.failed) || (typeof e.status === "number" && e.status >= 400));
     return entries.slice(-Math.min(limit, 50));
+  }
+
+  private async handlePopupTarget(targetInfo: { targetId?: string; type?: string; url?: string; title?: string; openerId?: string }) {
+    if (this.closed || this.creatingTarget || this.suppressTargetCreated || targetInfo.type !== "page" || !targetInfo.targetId) return;
+    if (!targetInfo.openerId && this.tabs.length === 0) return;
+    if (this.tabByTargetId.has(targetInfo.targetId) || this.tabs.length >= MAX_TABS_PER_BROWSER) return;
+    try {
+      const attached = await this.send("Target.attachToTarget", { targetId: targetInfo.targetId, flatten: true }, AbortSignal.timeout(4_000));
+      const cdpSessionId = String(attached.sessionId ?? "");
+      if (!cdpSessionId || this.tabByTargetId.has(targetInfo.targetId)) return;
+      const tab: BrowserTabRecord = {
+        tabId: `t${this.nextTabNum++}`,
+        targetId: targetInfo.targetId,
+        cdpSessionId,
+        url: targetInfo.url && /^https?:/.test(targetInfo.url) ? targetInfo.url : undefined,
+        title: targetInfo.title?.slice(0, 200),
+        refMap: new TabRefMap(),
+        consoleLogs: [],
+        networkOrder: [],
+        networkById: new Map(),
+        createdAt: Date.now(),
+        lastActiveAt: Date.now(),
+      };
+      this.tabs.push(tab);
+      this.tabByCdpSession.set(cdpSessionId, tab);
+      this.tabByTargetId.set(targetInfo.targetId, tab);
+      this.activeTabId = tab.tabId;
+      await this.setupCdpTarget(tab, AbortSignal.timeout(5_000));
+      if (this.liveViewerCount > 0) {
+        this.screencastActive = true;
+        void this.startViewerFeed();
+      }
+      this.emitStateChange();
+    } catch { /* ignore transient target */ }
   }
 
   private receive(chunk: Buffer) {
@@ -433,32 +1059,55 @@ class BrowserSession {
       this.bytes = this.bytes.subarray(newline + 1);
       try {
         const data = JSON.parse(frame) as ProtocolResult;
-        if (typeof data.id === "number") this.pending.get(data.id)?.(data);
-        else {
+        if (typeof data.id === "number") {
+          this.pending.get(data.id)?.(data);
+        } else {
+          const eventTab = (data.sessionId ? this.tabByCdpSession.get(data.sessionId) : undefined) ?? this.activeTab;
           if (data.method === "Page.screencastFrame" && data.params?.data && typeof data.params.sessionId === "number") {
             const ackId = data.params.sessionId;
-            if (this.tab && !this.closed) {
-              void this.send("Page.screencastFrameAck", { sessionId: ackId }, AbortSignal.timeout(2_000), this.tab).catch(() => undefined);
+            const scSession = data.sessionId ?? this.screencastTabCdp;
+            if (scSession && !this.closed) {
+              void this.send("Page.screencastFrameAck", { sessionId: ackId }, AbortSignal.timeout(2_000), scSession).catch(() => undefined);
             }
             const meta = data.params.metadata;
-            this.lastFrame = {
-              data: data.params.data,
-              width: meta?.deviceWidth ?? 1440,
-              height: meta?.deviceHeight ?? 1000,
-            };
+            const width = meta?.deviceWidth ?? 1440;
+            const height = meta?.deviceHeight ?? 1000;
+            this.lastFrame = { data: data.params.data, width, height };
+            if (Date.now() - this.lastThumbCaptureAt >= 450) {
+              this.storeThumbBase64(data.params.data, width, height);
+            }
             this.emitViewer({ type: "frame", ...this.lastFrame });
-          } else if (data.method === "Page.frameNavigated" && data.params?.frame && !data.params.frame.parentId) {
-            this.setLocation(data.params.frame.url);
-          } else if (data.method === "Page.navigatedWithinDocument" && data.params?.url) {
-            this.setLocation(data.params.url);
+          } else if (data.method === "Page.frameNavigated" && data.params?.frame && !data.params.frame.parentId && eventTab) {
+            const isBfcache = data.params.navigationType === "BackForwardCacheRestore";
+            eventTab.refMap.onNavigated(data.params.frame.loaderId, isBfcache);
+            this.setTabLocation(eventTab, data.params.frame.url);
+          } else if (data.method === "Page.navigatedWithinDocument" && data.params?.url && eventTab) {
+            this.setTabLocation(eventTab, data.params.url);
+          } else if (data.method === "Target.targetCreated" && data.params?.targetInfo) {
+            void this.handlePopupTarget(data.params.targetInfo);
+          } else if (data.method === "Target.targetInfoChanged" && data.params?.targetInfo?.targetId) {
+            const target = this.tabByTargetId.get(data.params.targetInfo.targetId);
+            if (target) this.setTabLocation(target, data.params.targetInfo.url, data.params.targetInfo.title);
+          } else if (data.method === "Target.targetDestroyed" && data.params?.targetId) {
+            const target = this.tabByTargetId.get(data.params.targetId);
+            if (target) {
+              this.removeTabRecord(target);
+              this.emitStateChange();
+            }
           }
-          this.recordTelemetry(data);
+          this.recordTelemetry(data, eventTab);
           this.observe?.(data);
         }
-        if (data.method === "Page.javascriptDialogOpening" && this.tab && this.active) {
-          void this.send("Page.handleJavaScriptDialog", { accept: false }, this.active.signal, this.tab).catch(() => undefined);
+        if (data.method === "Page.javascriptDialogOpening" && this.active) {
+          const dlgSession = data.sessionId ?? this.activeTab?.cdpSessionId;
+          if (dlgSession) {
+            const accept = data.params?.type === "alert" || data.params?.type === "beforeunload";
+            void this.send("Page.handleJavaScriptDialog", { accept }, this.active.signal, dlgSession).catch(() => undefined);
+          }
         }
-      } catch { this.close(); }
+      } catch {
+        this.close();
+      }
     }
   }
 
@@ -466,33 +1115,41 @@ class BrowserSession {
     if (this.closed) return;
     this.closed = true;
     this.screencastActive = false;
+    this.screencastTabCdp = undefined;
     clearTimeout(this.idle);
     this.active?.abort();
-    for (const resolve of this.pending.values()) resolve({ error: { message: "The browser closed." } });
-    this.emitViewer({ type: "state", open: false });
+    for (const resolvePending of this.pending.values()) resolvePending({ error: { message: "The browser closed." } });
+    unregisterBrowserSlot(this.slotKey);
+    const nextState = buildMergedSessionState(this.sessionId) ?? { open: false };
+    this.emitViewer({ type: "state", ...nextState });
     this.viewers.clear();
+    this.tabs = [];
+    this.tabByCdpSession.clear();
+    this.tabByTargetId.clear();
     this.child.kill();
     this.child.unref();
   }
 
   async use<T>(signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    if (this.active) throw new Error("The browser for this chat is already working.");
+    if (this.active) throw new Error("The browser slot is already executing an action.");
     clearTimeout(this.idle);
+    this.lastActivityAt = Date.now();
     const active = new AbortController();
     this.active = active;
-    try { return await run(AbortSignal.any([signal, active.signal, AbortSignal.timeout(22_000)])); }
-    finally {
+    try {
+      return await run(AbortSignal.any([signal, active.signal, AbortSignal.timeout(25_000)]));
+    } finally {
       this.active = undefined;
       if (signal.aborted) this.close();
       if (!this.closed) this.scheduleIdle();
     }
   }
 
-  private async send(method: string, params: unknown, signal: AbortSignal, sessionId?: string): Promise<Record<string, unknown>> {
+  send: CdpSend = async (method: string, params: unknown = {}, signal: AbortSignal = AbortSignal.timeout(15_000), sessionId?: string) => {
     signal.throwIfAborted();
     if (this.closed) throw new Error("The browser closed.");
     const id = ++this.counter;
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePending, reject) => {
       const abort = () => {
         this.pending.delete(id);
         reject(signal.reason);
@@ -501,54 +1158,73 @@ class BrowserSession {
         this.pending.delete(id);
         signal.removeEventListener("abort", abort);
         if (message.error) reject(new Error(message.error.message));
-        else resolve(message.result ?? {});
+        else resolvePending(message.result ?? {});
       });
       signal.addEventListener("abort", abort, { once: true });
       this.input.write(JSON.stringify({ id, method, params, sessionId }) + "\0");
     });
-  }
+  };
 
   async page(method: string, params: unknown, signal: AbortSignal): Promise<Record<string, unknown>> {
-    if (!this.tab) {
-      const { targetId } = await this.send("Target.createTarget", { url: "about:blank" }, signal);
-      const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true }, signal);
-      if (typeof sessionId !== "string") throw new Error("Could not open a browser tab.");
-      this.tab = sessionId;
-      if (this.downloadDir) {
-        await mkdir(this.downloadDir, { recursive: true, mode: 0o700 });
-        await this.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal, this.tab).catch(() => undefined);
-        await this.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal).catch(() => undefined);
-      } else {
-        await this.send("Browser.setDownloadBehavior", { behavior: "deny" }, signal);
-      }
-      await this.send("Page.enable", {}, signal, this.tab);
-      if (this.captureTelemetry) {
-        await this.send("Runtime.enable", {}, signal, this.tab).catch(() => undefined);
-        await this.send("Log.enable", {}, signal, this.tab).catch(() => undefined);
-        await this.send("Network.enable", {}, signal, this.tab).catch(() => undefined);
-      }
-    }
-    return this.send(method, params, signal, this.tab);
+    const tab = await this.ensureTab(signal);
+    tab.lastActiveAt = Date.now();
+    return this.send(method, params, signal, tab.cdpSessionId);
   }
 
-  async evaluate<T>(expression: string, signal: AbortSignal): Promise<T> {
-    const response = await this.page("Runtime.evaluate", { expression, returnByValue: true }, signal);
+  async evaluateOnTab<T>(tab: BrowserTabRecord, expression: string, signal: AbortSignal): Promise<T> {
+    const response = await this.send("Runtime.evaluate", { expression, returnByValue: true }, signal, tab.cdpSessionId);
     if (response.exceptionDetails) {
       const exception = response.result as { description?: string } | undefined;
       throw new Error(exception?.description?.split("\n")[0] || "The page could not complete the action.");
     }
     return (response.result as { value: T }).value;
   }
+
+  async evaluate<T>(expression: string, signal: AbortSignal): Promise<T> {
+    const tab = await this.ensureTab(signal);
+    return this.evaluateOnTab<T>(tab, expression, signal);
+  }
 }
 
-async function launchBrowser(executable: string, opts: LaunchOptions = {}): Promise<BrowserSession> {
+const activeBrowserEmitHooks = new Map<string, (event: ChoruxEvent) => void>();
+
+function broadcastSessionState(sessionId: string, state: BrowserLiveState) {
+  const hook = activeBrowserEmitHooks.get(sessionId);
+  hook?.({ type: "browser.state", sessionId, ...state });
+}
+
+function buildMergedSessionState(sessionId: string): BrowserLiveState | undefined {
+  const slots = sessionSlotsFor(sessionId);
+  if (!slots.length) return undefined;
+  const activeKey = activeBrowserKeys.get(sessionId);
+  const primary = (activeKey ? browsers.get(activeKey) : undefined) ?? slots[0];
+  if (!primary || primary.closed) return undefined;
+  const primaryState = primary.getState();
+  const allTabs: BrowserTabInfo[] = [];
+  for (const s of slots) allTabs.push(...s.listTabs());
+  const latestThumb = slots.reduce((best, s) => Math.max(best, s.getThumb()?.at ?? 0), 0);
+  return {
+    ...primaryState,
+    tabs: allTabs,
+    browserCount: slots.length,
+    ...(latestThumb ? { thumbAt: latestThumb } : {}),
+  };
+}
+
+async function launchBrowser(executable: string, opts: LaunchOptions): Promise<BrowserSession> {
   const profile = opts.profileDir ?? await mkdtemp(join(tmpdir(), "chorux-browser-"));
   if (opts.profileDir) await mkdir(profile, { recursive: true, mode: 0o700 });
   const flags = [
     ...(opts.headed ? [] : ["--headless=new"]),
-    "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
-    "--disable-background-networking", "--disable-extensions", "--disable-sync",
-    "--disable-background-timer-throttling", "--window-size=1440,1000", `--user-data-dir=${profile}`,
+    "--remote-debugging-pipe",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-timer-throttling",
+    "--window-size=1440,1000",
+    `--user-data-dir=${profile}`,
   ];
   const child = spawn(executable, flags, {
     stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
@@ -568,34 +1244,65 @@ function matchBrowserProfile(ctx: ToolContext, url: URL, explicitConnector?: str
   }));
 }
 
+function evictIdleBrowserIfFull() {
+  for (const [id, b] of browsers) if (b.closed) unregisterBrowserSlot(id);
+  if (browsers.size < MAX_OPEN_BROWSERS) return;
+  const candidates = [...browsers.values()]
+    .filter((b) => !b.closed && !b.isActiveToolRun() && !b.hasLiveViewers())
+    .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+  if (candidates.length > 0) {
+    candidates[0].close();
+    return;
+  }
+  throw new Error(`${MAX_OPEN_BROWSERS} browsers are actively in use. Close an idle browser before opening another.`);
+}
+
 async function browserFor(
   sessionId: string,
   cwd: string,
   headed?: boolean,
   profile?: { id: string; label: string; dir: string; access: "read" | "act" },
+  opts: { slot?: string; persistentDefaultDir?: string } = {},
 ): Promise<BrowserSession> {
-  const key = profile ? `${sessionId}:profile:${profile.id}` : sessionId;
-  activeBrowserKeys.set(sessionId, key);
-  const existing = browsers.get(key);
-  if (existing && !existing.closed) {
-    if (headed === undefined || existing.headed === headed) return existing;
-    existing.close();
-    browsers.delete(key);
+  const slotName = opts.slot?.trim() || "default";
+  const slotKey = profile
+    ? `${sessionId}:profile:${profile.id}`
+    : `${sessionId}:slot:${slotName}`;
+
+  const prevKey = activeBrowserKeys.get(sessionId);
+  if (prevKey && prevKey !== slotKey) {
+    browsers.get(prevKey)?.pauseScreencast();
   }
-  for (const [id, session] of browsers) if (session.closed) browsers.delete(id);
-  if (browsers.size >= 5) throw new Error("Five chats have open browsers. Close one before opening a new browser.");
+  activeBrowserKeys.set(sessionId, slotKey);
+
+  const existing = browsers.get(slotKey);
+  if (existing && !existing.closed) {
+    if (headed === undefined || existing.headed === headed) {
+      existing.resumeScreencastIfWatched();
+      return existing;
+    }
+    existing.close();
+  }
+
+  evictIdleBrowserIfFull();
   const executable = await screenshotBrowser();
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to use the browser.");
+
+  const persistentDir = profile?.dir ?? (opts.persistentDefaultDir ? join(opts.persistentDefaultDir, slotName.replace(/[^a-zA-Z0-9._-]+/g, "_")) : undefined);
   try {
     const browser = await launchBrowser(executable, {
+      slotKey,
+      sessionId,
+      browserId: profile ? profile.id : slotName,
       headed: Boolean(headed),
       downloadDir: join(cwd, ".chorux", "tmp", "downloads"),
       captureTelemetry: true,
-      profileDir: profile?.dir,
-      profileLabel: profile?.label,
+      profileDir: persistentDir,
+      persistentProfile: Boolean(persistentDir),
+      profileLabel: profile?.label ?? (slotName !== "default" ? slotName : undefined),
       profileAccess: profile?.access,
     });
-    browsers.set(key, browser);
+    registerBrowserSlot(sessionId, slotKey, browser);
     return browser;
   } catch (err) {
     if (profile) {
@@ -611,7 +1318,11 @@ export async function probeBrowser(): Promise<"missing" | "launch_failed" | "ren
   let browser: BrowserSession | undefined;
   let rendered = false;
   try {
-    browser = await launchBrowser(executable);
+    browser = await launchBrowser(executable, {
+      slotKey: `probe:${randomUUID()}`,
+      sessionId: "probe",
+      browserId: "probe",
+    });
     const probe = browser;
     return await probe.use(AbortSignal.timeout(6500), async (signal) => {
       const marker = await probe.evaluate<string>(`(() => {
@@ -659,6 +1370,9 @@ export async function browserSmoke(
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to run a browser smoke check.");
   const errors: string[] = [];
   const browser = await launchBrowser(executable, {
+    slotKey: `smoke:${randomUUID()}`,
+    sessionId: "smoke",
+    browserId: "smoke",
     observe: (event) => {
       if (errors.length >= 20) return;
       if (event.method === "Runtime.exceptionThrown") {
@@ -729,9 +1443,9 @@ export async function browserSmoke(
 }
 
 const pageGuard = 'if (!/^https?:$/.test(location.protocol)) throw new Error("Open an HTTP or HTTPS page first.");';
-const inspectPage = `(() => {
+const inspectLegacyControlsJs = `(() => {
   ${pageGuard}
-  const controls = Array.from(document.querySelectorAll("a[href],button,input,textarea,select,[role=button]"))
+  const controls = Array.from(document.querySelectorAll("a[href],button,input,textarea,select,[role=button],[role=textbox],[contenteditable]"))
     .filter(el => el.getClientRects().length).slice(0, 60)
     .map(el => ({
       tag: el.tagName.toLowerCase(), id: el.id || undefined,
@@ -739,16 +1453,8 @@ const inspectPage = `(() => {
       text: (el.getAttribute("aria-label") || el.innerText || el.getAttribute("placeholder") || "").trim().slice(0, 140),
       href: el.tagName === "A" && /^https?:/.test(el.href) ? el.href : undefined,
     }));
-  return { url: location.href, title: document.title, text: (document.body?.innerText || "").trim().slice(0, 14000), controls };
+  return { url: location.href, title: document.title, text: (document.body?.innerText || "").trim().slice(0, 12000), controls };
 })()`;
-
-function selected(selector: string, script: string): string {
-  return `(() => { ${pageGuard}
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) throw new Error("No element matched the selector.");
-    ${script}
-  })()`;
-}
 
 const SPECIAL_KEYS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
   enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
@@ -785,23 +1491,100 @@ function resolveCdpKey(rawKey: string): { key: string; code: string; keyCode: nu
   return { key: rawKey, code: rawKey, keyCode: 0 };
 }
 
+function parseKeyChord(chord: string): { key: string; modifiers: number } {
+  const parts = chord.split("+").map((p) => p.trim()).filter(Boolean);
+  if (parts.length <= 1) return { key: chord.trim(), modifiers: 0 };
+  const mainKey = parts[parts.length - 1];
+  let modifiers = 0;
+  for (const mod of parts.slice(0, -1)) {
+    const m = mod.toLowerCase();
+    if (m === "alt" || m === "option") modifiers |= 1;
+    else if (m === "ctrl" || m === "control") modifiers |= 2;
+    else if (m === "meta" || m === "cmd" || m === "command") modifiers |= 4;
+    else if (m === "shift") modifiers |= 8;
+  }
+  return { key: mainKey, modifiers };
+}
+
 export function getSessionBrowser(sessionId: string): BrowserSession | undefined {
-  const activeKey = activeBrowserKeys.get(sessionId) ?? sessionId;
-  const current = browsers.get(activeKey);
-  return current && !current.closed ? current : undefined;
+  const activeKey = activeBrowserKeys.get(sessionId);
+  if (activeKey) {
+    const current = browsers.get(activeKey);
+    if (current && !current.closed) return current;
+  }
+  return sessionSlotsFor(sessionId)[0];
 }
 
 export function getSessionBrowserState(sessionId: string): BrowserLiveState | undefined {
+  return buildMergedSessionState(sessionId);
+}
+
+export function getSessionBrowserThumb(sessionId: string): { data: Buffer; at: number } | undefined {
+  const primary = getSessionBrowser(sessionId);
+  const direct = primary?.getThumb();
+  if (direct) return direct;
+  for (const slot of sessionSlotsFor(sessionId)) {
+    const t = slot.getThumb();
+    if (t) return t;
+  }
+  return undefined;
+}
+
+export function listActiveBrowserSessions(): Record<string, BrowserLiveState> {
+  const out: Record<string, BrowserLiveState> = {};
+  for (const sessionId of sessionSlots.keys()) {
+    const state = buildMergedSessionState(sessionId);
+    if (state?.open) out[sessionId] = state;
+  }
+  return out;
+}
+
+export async function switchSessionBrowserSlotOrTab(
+  sessionId: string,
+  command: BrowserInputCommand,
+  outputDir?: string,
+): Promise<{ ok: true; state: BrowserLiveState; screenshotPath?: string }> {
+  if (command.type === "tab_switch" && command.browserId) {
+    const targetSlot = sessionSlotsFor(sessionId).find((b) => b.browserId === command.browserId);
+    if (targetSlot) {
+      const prev = getSessionBrowser(sessionId);
+      if (prev && prev !== targetSlot) prev.pauseScreencast();
+      activeBrowserKeys.set(sessionId, targetSlot.slotKey);
+      targetSlot.resumeScreencastIfWatched();
+      await targetSlot.switchTab(command.tabId);
+      const merged = buildMergedSessionState(sessionId) ?? { open: false };
+      broadcastSessionState(sessionId, merged);
+      return { ok: true, state: merged };
+    }
+  }
+  if (command.type === "tab_close" && command.browserId) {
+    const targetSlot = sessionSlotsFor(sessionId).find((b) => b.browserId === command.browserId);
+    if (targetSlot) {
+      return targetSlot.dispatchInput(command, outputDir);
+    }
+  }
   const browser = getSessionBrowser(sessionId);
-  return browser ? browser.getState() : undefined;
+  if (!browser) throw new Error("Browser session is not active");
+  const result = await browser.dispatchInput(command, outputDir);
+  if (command.type === "tab_switch" || command.type === "tab_new" || command.type === "tab_close" || command.type === "clear_attention") {
+    broadcastSessionState(sessionId, result.state);
+  }
+  return result;
 }
 
 export async function openSessionBrowser(
   sessionId: string,
   cwd: string,
   rawUrl: string,
-  opts?: { browserProfiles?: BrowserVaultProfile[]; emit?: (event: ChoruxEvent) => void },
+  opts?: {
+    browserProfiles?: BrowserVaultProfile[];
+    defaultProfileDir?: string;
+    emit?: (event: ChoruxEvent) => void;
+    tab?: string;
+    label?: string;
+  },
 ): Promise<BrowserLiveState> {
+  if (opts?.emit) activeBrowserEmitHooks.set(sessionId, opts.emit);
   const target = httpUrl(rawUrl);
   const profiles = opts?.browserProfiles ?? [];
   const host = target.hostname.toLowerCase();
@@ -809,212 +1592,986 @@ export async function openSessionBrowser(
     const clean = d.toLowerCase();
     return host === clean || host.endsWith(`.${clean}`);
   }));
-  const browser = await browserFor(sessionId, cwd, undefined, profile);
-  await browser.dispatchInput({ type: "navigate", url: target.href });
-  const state = browser.getState();
+  const browser = await browserFor(sessionId, cwd, undefined, profile, {
+    persistentDefaultDir: opts?.defaultProfileDir,
+  });
+  if (opts?.tab === "new") {
+    await browser.createTab(target.href, opts.label);
+    await browser.refreshThumbnail(AbortSignal.timeout(3_000), true).catch(() => undefined);
+  } else {
+    await browser.dispatchInput({ type: "navigate", url: target.href });
+    if (opts?.label && browser.activeTab && !browser.activeTab.label) {
+      browser.activeTab.label = opts.label;
+    }
+  }
+  const state = buildMergedSessionState(sessionId) ?? browser.getState();
   opts?.emit?.({ type: "browser.state", sessionId, ...state });
   return state;
 }
 
-export function closeBrowsers(sessionId?: string) {
+export function closeBrowsers(sessionId?: string, browserSlot?: string) {
   if (sessionId) {
     for (const [key, browser] of [...browsers.entries()]) {
-      if (key === sessionId || key.startsWith(`${sessionId}:`)) {
+      const ownerMatches = browser.sessionId === sessionId || key === sessionId || key.startsWith(`${sessionId}:`);
+      const slotMatches = !browserSlot || browser.browserId === browserSlot;
+      if (ownerMatches && slotMatches) {
         browser.close();
-        browsers.delete(key);
       }
     }
-    activeBrowserKeys.delete(sessionId);
+    if (!browserSlot) {
+      activeBrowserKeys.delete(sessionId);
+      activeBrowserEmitHooks.delete(sessionId);
+    }
     return;
   }
-  for (const browser of browsers.values()) browser.close();
+  for (const browser of [...browsers.values()]) browser.close();
   browsers.clear();
+  sessionSlots.clear();
   activeBrowserKeys.clear();
+  activeBrowserEmitHooks.clear();
 }
 
-const INTERACTIVE_ACTIONS = new Set(["click", "fill", "press_key", "select", "hover"]);
+const INTERACTIVE_ACTIONS = new Set([
+  "click", "fill", "type", "press_key", "select", "check", "uncheck", "hover", "upload", "eval",
+]);
+const READONLY_PROFILE_BLOCKED = new Set([
+  "fill", "type", "press_key", "select", "check", "uncheck", "upload", "eval",
+]);
+
+function describeTarget(input: { ref?: string; selector?: string }): string {
+  const t = (input.ref ?? input.selector ?? "").trim();
+  if (!t) throw new Error("Provide a snapshot ref (e.g. '@e3') or a CSS selector.");
+  return t;
+}
+
+async function resolveAndCheck(
+  browser: BrowserSession,
+  tab: BrowserTabRecord,
+  target: string,
+  signal: AbortSignal,
+  opts: { checkOcclusion?: boolean } = {},
+) {
+  const resolved = await resolveElementTarget(browser.send, tab.cdpSessionId, tab.refMap, target, signal);
+  const geom = await inspectElementGeometry(browser.send, tab.cdpSessionId, resolved.objectId, signal, opts);
+  if (!geom?.visible) {
+    await releaseObject(browser.send, tab.cdpSessionId, resolved.objectId, signal);
+    throw new Error(`Element ${resolved.label} is hidden or outside layout flow.`);
+  }
+  if (geom.disabled) {
+    await releaseObject(browser.send, tab.cdpSessionId, resolved.objectId, signal);
+    throw new Error(`Element ${resolved.label} is disabled.`);
+  }
+  return { resolved, geom };
+}
+
+async function clickAtPoint(
+  browser: BrowserSession,
+  tab: BrowserTabRecord,
+  cx: number,
+  cy: number,
+  signal: AbortSignal,
+  opts: { button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: number } = {},
+) {
+  const btn = opts.button ?? "left";
+  const mods = opts.modifiers ?? 0;
+  const count = opts.clickCount ?? 1;
+  await browser.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none", modifiers: mods }, signal, tab.cdpSessionId);
+  for (let i = 1; i <= count; i++) {
+    await browser.send("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button: btn, clickCount: i, modifiers: mods }, signal, tab.cdpSessionId);
+    await browser.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button: btn, clickCount: i, modifiers: mods }, signal, tab.cdpSessionId);
+  }
+}
+
+async function clearAndTypeText(
+  browser: BrowserSession,
+  tab: BrowserTabRecord,
+  objectId: string,
+  geom: { cx: number; cy: number; isContentEditable: boolean; tagName: string },
+  text: string,
+  clear: boolean,
+  signal: AbortSignal,
+) {
+  await clickAtPoint(browser, tab, geom.cx, geom.cy, signal);
+  await browser.send("DOM.focus", { objectId }, signal, tab.cdpSessionId).catch(() => undefined);
+
+  if (clear) {
+    if (geom.isContentEditable) {
+      await browser.send("Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration: `function() {
+          this.focus();
+          const sel = window.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(this);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }`,
+        returnByValue: true,
+      }, signal, tab.cdpSessionId).catch(() => undefined);
+    } else {
+      await browser.send("Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration: `function() {
+          this.focus();
+          if (typeof this.select === 'function') this.select();
+          else if (typeof this.setSelectionRange === 'function') this.setSelectionRange(0, (this.value || '').length);
+        }`,
+        returnByValue: true,
+      }, signal, tab.cdpSessionId).catch(() => undefined);
+    }
+    const modMask = process.platform === "darwin" ? 4 : 2;
+    await browser.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: modMask, commands: ["selectAll"] }, signal, tab.cdpSessionId).catch(() => undefined);
+    await browser.send("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: modMask }, signal, tab.cdpSessionId).catch(() => undefined);
+    await browser.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, signal, tab.cdpSessionId).catch(() => undefined);
+    await browser.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 }, signal, tab.cdpSessionId).catch(() => undefined);
+  }
+
+  if (!geom.isContentEditable) {
+    if (text.length > 0) {
+      await browser.send("Input.insertText", { text }, signal, tab.cdpSessionId);
+    }
+    return;
+  }
+
+  // Rich contenteditable editors (Lexical/Draft/ProseMirror) need Shift+Enter between lines so line breaks stick without submitting.
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].length > 0) {
+      await browser.send("Input.insertText", { text: lines[i] }, signal, tab.cdpSessionId);
+    }
+    if (i < lines.length - 1) {
+      await browser.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8, text: "\r", unmodifiedText: "\r" }, signal, tab.cdpSessionId);
+      await browser.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 8 }, signal, tab.cdpSessionId);
+    }
+  }
+}
 
 export const BrowserTool: ToolDefinition<typeof inputSchema> = {
   name: "Browser",
-  description: "Use a browser in this chat to open HTTP pages (headless or headed), inspect links and controls, click, fill, scroll, hover, select, press_key, wait_for, read console_logs and network_requests, extract data with CSS selectors, or capture screenshots. When you open a page or pause for the user to log in, Chorux streams the live browser tab inside the right Canvas panel so the user can view or sign in directly.",
+  description: [
+    "Control Chrome/Chromium with accessibility-tree snapshots and @eN element refs (agent-browser model), multi-tab navigation, rich contenteditable composers (Threads, X, Instagram, LinkedIn), media upload, and live visual streaming.",
+    "CORE LOOP: (1) open URL (with optional tab='new' & label), (2) inspect compact @eN snapshot (no vision needed — fast and low tokens on every model!), (3) act via click/fill/type/upload using @eN refs (or semantic 'find'), (4) run snapshot(delta:true) to observe changes.",
+    "MULTI-TAB & USER TAKEOVER: Open multiple tabs per browser with tab_new/tab_switch/tab_close (or isolated slots via 'browser'). If a page needs sign-in, 2FA, or human help, call request_user so the user can interact in the Live Browser panel and click Continue. Only pass screenshot(annotate:true) when visual layout or posted images truly matter.",
+  ].join(" "),
   schema: inputSchema,
   risk: "read-only",
   riskFor(input) {
-    const action = (input as { action?: string } | null)?.action;
-    return action && INTERACTIVE_ACTIONS.has(action) ? "destructive-exec" : "read-only";
+    const raw = input as { action?: string; act?: string } | null;
+    if (raw?.action === "find" && raw.act && raw.act !== "hover" && raw.act !== "get_text") return "destructive-exec";
+    return raw?.action && INTERACTIVE_ACTIONS.has(raw.action) ? "destructive-exec" : "read-only";
   },
   concurrency: "serial",
   async execute(input, ctx) {
     if (input.action === "smoke") return browserSmoke(input, ctx.attachmentsDir ?? ctx.tmpDir, ctx.signal);
+    activeBrowserEmitHooks.set(ctx.sessionId, ctx.emit);
+
+    const requestedSlot = "browser" in input ? input.browser : undefined;
     if (input.action === "close") {
-      closeBrowsers(ctx.sessionId);
-      ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, open: false });
-      return { content: "Browser closed." };
+      closeBrowsers(ctx.sessionId, requestedSlot);
+      const nextState = buildMergedSessionState(ctx.sessionId) ?? { open: false };
+      ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...nextState });
+      return { content: requestedSlot ? `Closed browser '${requestedSlot}'.` : "Browser closed." };
     }
-    if (ctx.planMode.active && INTERACTIVE_ACTIONS.has(input.action)) {
+
+    const mutatesFind = input.action === "find" && Boolean(input.act && input.act !== "hover" && input.act !== "get_text");
+    if (ctx.planMode.active && (INTERACTIVE_ACTIONS.has(input.action) || mutatesFind)) {
       throw new Error("Browser interaction is unavailable in read-only plan mode.");
     }
-    const url = input.action === "open" ? httpUrl(input.url) : undefined;
-    const matchedProfile = url ? matchBrowserProfile(ctx, url, input.action === "open" ? input.connector : undefined) : undefined;
-    const activeKey = activeBrowserKeys.get(ctx.sessionId) ?? ctx.sessionId;
-    const browser = url
-      ? await browserFor(ctx.sessionId, ctx.cwd, input.action === "open" ? input.headed : undefined, matchedProfile)
-      : browsers.get(activeKey);
+
+    const urlStr = input.action === "open" || input.action === "tab_new" || input.action === "request_user" ? input.url : undefined;
+    const url = urlStr ? httpUrl(urlStr) : undefined;
+    const explicitConn = input.action === "open" || input.action === "tab_new" ? input.connector : undefined;
+    const matchedProfile = url ? matchBrowserProfile(ctx, url, explicitConn) : undefined;
+
+    let browser: BrowserSession | undefined;
+    if (input.action === "open" || input.action === "tab_new" || (input.action === "request_user" && url)) {
+      const headed = input.action === "open" ? input.headed : undefined;
+      browser = await browserFor(ctx.sessionId, ctx.cwd, headed, matchedProfile, {
+        slot: requestedSlot,
+        persistentDefaultDir: ctx.defaultBrowserProfileDir,
+      });
+    } else if (requestedSlot) {
+      const prev = getSessionBrowser(ctx.sessionId);
+      browser = sessionSlotsFor(ctx.sessionId).find((b) => b.browserId === requestedSlot);
+      if (browser && prev !== browser) {
+        prev?.pauseScreencast();
+        activeBrowserKeys.set(ctx.sessionId, browser.slotKey);
+        browser.resumeScreencastIfWatched();
+      }
+    } else if ((input.action === "tab_switch" || input.action === "tab_close") && input.tab) {
+      const current = getSessionBrowser(ctx.sessionId);
+      if (current?.findTab(input.tab)) {
+        browser = current;
+      } else {
+        const owner = sessionSlotsFor(ctx.sessionId).find((b) => b.findTab(input.tab!));
+        if (owner) {
+          current?.pauseScreencast();
+          activeBrowserKeys.set(ctx.sessionId, owner.slotKey);
+          owner.resumeScreencastIfWatched();
+          browser = owner;
+        } else {
+          browser = current;
+        }
+      }
+    } else {
+      browser = getSessionBrowser(ctx.sessionId);
+    }
+
     if (!browser || browser.closed) throw new Error("Open a page with Browser first.");
-    if (browser.profileAccess === "read" && (input.action === "fill" || input.action === "press_key" || input.action === "select")) {
+    if (browser.profileAccess === "read" && (READONLY_PROFILE_BLOCKED.has(input.action) || mutatesFind)) {
       throw new Error(
-        `Connector "${browser.profileLabel ?? "browser profile"}" is in Read-only mode. Switch it to "Read & Act" in Accounts to type, select, or submit actions.`,
+        `Connector "${browser.profileLabel ?? "browser profile"}" is in Read-only mode. Switch it to "Read & Act" in Accounts to type, upload, select, or run scripts.`,
       );
     }
-    return browser.use(ctx.signal, async (signal) => {
-      const syncBrowserState = async () => {
-        const meta = await browser.evaluate<{ url?: string; title?: string }>(
+
+    const session = browser;
+    return session.use(ctx.signal, async (signal) => {
+      const emitMergedState = async (captureThumb = false) => {
+        if (captureThumb) await session.refreshThumbnail(signal, false).catch(() => undefined);
+        const state = buildMergedSessionState(ctx.sessionId) ?? session.getState();
+        ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...state });
+        return state;
+      };
+
+      const ensureActiveTab = async (): Promise<BrowserTabRecord> => {
+        const t = await session.ensureTab(signal);
+        const meta = await session.evaluateOnTab<{ url?: string; title?: string }>(
+          t,
           '({ url: location.protocol.startsWith("http") ? location.href : undefined, title: document.title })',
           signal,
         ).catch(() => undefined);
-        browser.setLocation(meta?.url, meta?.title);
-        ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...browser.getState() });
+        if (meta) session.setTabLocation(t, meta.url, meta.title);
+        return t;
       };
-      if (url) {
-        browser.setLocation(url.href);
-        ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...browser.getState() });
-        const { errorText } = await browser.page("Page.navigate", { url: url.href }, signal);
-        if (typeof errorText === "string") throw new Error(errorText);
-      }
-      if (input.action === "console_logs") {
-        const logs = browser.getConsoleLogs(input.limit ?? 50, Boolean(input.clear));
-        const currentUrl = await browser.evaluate<string>("location.href", signal).catch(() => undefined);
-        return { content: JSON.stringify({ url: currentUrl, count: logs.length, logs }, null, 2) };
-      }
-      if (input.action === "network_requests") {
-        const requests = browser.getNetworkRequests(Boolean(input.failedOnly), input.limit ?? 50);
-        const currentUrl = await browser.evaluate<string>("location.href", signal).catch(() => undefined);
-        return { content: JSON.stringify({ url: currentUrl, count: requests.length, requests }, null, 2) };
-      }
-      if (input.action === "extract") {
-        const data = await browser.evaluate(`(() => { ${pageGuard}
-          return { url: location.href, items: Array.from(document.querySelectorAll(${JSON.stringify(input.selector)}))
-            .slice(0, ${input.limit ?? 20}).map(el => ({
-              text: (el.innerText || el.textContent || "").trim().slice(0, 1000),
-              href: /^https?:/.test(el.href || "") ? el.href : undefined,
-            })) };
-        })()`, signal);
-        return { content: JSON.stringify(data, null, 2) };
-      }
-      if (input.action === "click") {
-        await browser.evaluate(selected(input.selector, 'if (!el.getClientRects().length || el.disabled) throw new Error("Element is unavailable."); el.scrollIntoView({block:"center"}); if (typeof el.focus === "function") el.focus(); el.click(); return true;'), signal);
-      }
-      if (input.action === "fill") {
-        await browser.evaluate(selected(input.selector, `const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-          if ((! (el instanceof HTMLInputElement) && !(el instanceof HTMLTextAreaElement)) || el.disabled || el.readOnly || ["file","password","hidden"].includes(el.type)) throw new Error("Element is not an editable text field.");
-          el.focus(); Object.getOwnPropertyDescriptor(prototype, "value").set.call(el, ${JSON.stringify(input.text)});
-          el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true;`), signal);
-      }
-      if (input.action === "scroll") {
-        const x = input.x ?? 0;
-        const y = input.y ?? 0;
-        if (input.selector) {
-          await browser.evaluate(selected(input.selector, `
-            if (${x !== 0 || y !== 0}) { el.scrollBy(${x}, ${y}); }
-            else { el.scrollIntoView({ block: "center", inline: "center" }); }
-            return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) };
-          `), signal);
-        } else {
-          await browser.evaluate(`(() => { ${pageGuard} window.scrollBy(${x}, ${y}); return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) }; })()`, signal);
+
+      const actLabel = "tab" in input && typeof input.tab === "string"
+        ? input.tab
+        : "ref" in input && typeof input.ref === "string"
+          ? input.ref
+          : "selector" in input && typeof input.selector === "string"
+            ? input.selector
+            : url?.hostname;
+
+      session.recordAction({
+        action: input.action,
+        target: actLabel,
+        url: session.activeTab?.url ?? url?.href,
+        tabId: session.activeTab?.tabId,
+        at: Date.now(),
+        status: "running",
+      });
+      await emitMergedState(false);
+
+      let actionRect: { x?: number; y?: number; width?: number; height?: number; target?: string; detail?: string } = {};
+
+      try {
+        if (input.action === "open" && url) {
+          session.setAttention(undefined);
+          if (input.tab === "new") {
+            const tab = await session.createTab(url.href, input.label, signal);
+            actionRect = { target: url.hostname, detail: `Opened tab ${tab.label ?? tab.tabId}` };
+          } else {
+            let tab = session.activeTab;
+            if (input.tab) {
+              const found = session.findTab(input.tab);
+              tab = found ? await session.switchTab(input.tab, signal) : await session.createTab(url.href, input.label ?? input.tab, signal);
+            } else if (!tab) {
+              tab = await session.createTab(undefined, input.label, signal);
+            }
+            if (input.label && tab && !tab.label) tab.label = input.label;
+            session.setTabLocation(tab, url.href);
+            const { errorText } = await session.send("Page.navigate", { url: url.href }, signal, tab.cdpSessionId);
+            if (typeof errorText === "string") throw new Error(errorText);
+            for (let attempt = 0; attempt < 25; attempt++) {
+              signal.throwIfAborted();
+              try {
+                if (await session.evaluateOnTab<boolean>(tab, 'location.protocol !== "about:" && document.readyState !== "loading"', signal)) break;
+              } catch { /* wait */ }
+              await Bun.sleep(90);
+            }
+            await ensureActiveTab();
+            actionRect = { target: url.hostname };
+          }
+          const tab = await ensureActiveTab();
+          const snap = await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false }, signal);
+          const legacy = await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}));
+          session.recordAction({
+            action: "open",
+            target: url.hostname,
+            url: tab.url,
+            tabId: tab.tabId,
+            at: Date.now(),
+            status: "done",
+          });
+          await emitMergedState(true);
+          return {
+            content: JSON.stringify({
+              ...legacy,
+              url: tab.url,
+              title: tab.title,
+              activeTab: tab.tabId,
+              tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
+              snapshot: snap.snapshot,
+              refCount: snap.refCount,
+            }, null, 2),
+          };
         }
-      }
-      if (input.action === "hover") {
-        const point = await browser.evaluate<{ x: number; y: number }>(selected(input.selector, `
-          if (!el.getClientRects().length) throw new Error("Element is not visible.");
-          el.scrollIntoView({ block: "center", inline: "center" });
-          const r = el.getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        `), signal);
-        await browser.page("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y }, signal);
-        await Bun.sleep(100);
-      }
-      if (input.action === "select") {
-        await browser.evaluate(selected(input.selector, `
-          if (!(el instanceof HTMLSelectElement) || el.disabled) throw new Error("Element is not an enabled select control.");
-          const want = ${JSON.stringify(input.value)};
-          const opt = Array.from(el.options).find(o => o.value === want)
-            || Array.from(el.options).find(o => (o.textContent || "").trim() === want);
-          if (!opt) throw new Error("No option matched value: " + want);
-          el.focus();
-          el.value = opt.value;
-          el.dispatchEvent(new Event("input", { bubbles: true }));
-          el.dispatchEvent(new Event("change", { bubbles: true }));
-          return true;
-        `), signal);
-      }
-      if (input.action === "press_key") {
-        await browser.evaluate(`(() => { ${pageGuard} return true; })()`, signal);
-        const k = resolveCdpKey(input.key);
-        await browser.page("Input.dispatchKeyEvent", {
-          type: k.text ? "keyDown" : "rawKeyDown",
-          key: k.key,
-          code: k.code,
-          windowsVirtualKeyCode: k.keyCode,
-          nativeVirtualKeyCode: k.keyCode,
-          ...(k.text ? { text: k.text, unmodifiedText: k.text } : {}),
-        }, signal);
-        await browser.page("Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: k.key,
-          code: k.code,
-          windowsVirtualKeyCode: k.keyCode,
-          nativeVirtualKeyCode: k.keyCode,
-        }, signal);
-      }
-      if (input.action === "wait_for") {
-        if (!input.selector && !input.text) {
-          throw new Error("Provide a selector or text to wait for.");
+
+        if (input.action === "tab_new") {
+          const tab = await session.createTab(url?.href, input.label, signal);
+          const snap = url
+            ? await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false }, signal)
+            : undefined;
+          session.recordAction({
+            action: "tab_new",
+            target: tab.label ?? tab.tabId,
+            detail: url?.hostname,
+            url: tab.url,
+            tabId: tab.tabId,
+            at: Date.now(),
+            status: "done",
+          });
+          await emitMergedState(true);
+          return {
+            content: JSON.stringify({
+              created: { tabId: tab.tabId, label: tab.label, url: tab.url, title: tab.title },
+              tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
+              ...(snap ? { snapshot: snap.snapshot, refCount: snap.refCount } : {}),
+            }, null, 2),
+          };
         }
-        const timeoutMs = Math.min(input.timeoutMs ?? 5000, 20_000);
-        const deadline = performance.now() + timeoutMs;
-        let matched = false;
-        while (performance.now() < deadline) {
+
+        if (input.action === "tab_list") {
+          const merged = await emitMergedState(false);
+          session.recordAction({ action: "tab_list", target: `${merged.tabs?.length ?? 0} tabs`, at: Date.now(), status: "done" });
+          return { content: JSON.stringify({ activeTab: merged.activeTabId, tabs: merged.tabs ?? [] }, null, 2) };
+        }
+
+        if (input.action === "tab_switch") {
+          const tab = await session.switchTab(input.tab, signal);
+          await ensureActiveTab();
+          const snap = await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false }, signal).catch(() => undefined);
+          session.recordAction({ action: "tab_switch", target: tab.label ?? tab.tabId, url: tab.url, tabId: tab.tabId, at: Date.now(), status: "done" });
+          await emitMergedState(true);
+          return {
+            content: JSON.stringify({
+              activeTab: tab.tabId,
+              label: tab.label,
+              url: tab.url,
+              title: tab.title,
+              tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
+              ...(snap ? { snapshot: snap.snapshot, refCount: snap.refCount } : {}),
+            }, null, 2),
+          };
+        }
+
+        if (input.action === "tab_close") {
+          const res = await session.closeTab(input.tab, signal);
+          if (res.remainingTabs === 0) {
+            session.close();
+            const nextState = buildMergedSessionState(ctx.sessionId) ?? { open: false };
+            ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...nextState });
+            return { content: "Closed the final tab and shut down the browser to save resources." };
+          }
+          const state = await emitMergedState(true);
+          session.recordAction({ action: "tab_close", target: input.tab ?? "active", tabId: state.activeTabId, at: Date.now(), status: "done" });
+          return { content: JSON.stringify({ remainingTabs: res.remainingTabs, activeTab: state.activeTabId, tabs: state.tabs ?? [] }, null, 2) };
+        }
+
+        if (input.action === "request_user") {
+          let tab = await ensureActiveTab();
+          if (url && tab.url !== url.href) {
+            const { errorText } = await session.send("Page.navigate", { url: url.href }, signal, tab.cdpSessionId);
+            if (typeof errorText === "string") throw new Error(errorText);
+            tab = await ensureActiveTab();
+          }
+          session.setAttention(input.reason);
+          session.recordAction({ action: "request_user", target: input.reason, url: tab.url, tabId: tab.tabId, at: Date.now(), status: "done" });
+          const state = await emitMergedState(true);
+          return {
+            content: JSON.stringify({
+              status: "waiting_for_user",
+              reason: input.reason,
+              url: tab.url,
+              tabId: tab.tabId,
+              tabs: state.tabs,
+              instruction: "The operator now sees the Live Browser panel with your prompt. End or pause your turn briefly so the operator can sign in or complete the manual step and click Continue.",
+            }, null, 2),
+          };
+        }
+
+        const tab = await ensureActiveTab();
+
+        if (input.action === "snapshot" || input.action === "inspect") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const snap = await takeSnapshot(
+            session.send,
+            tab.cdpSessionId,
+            tab.refMap,
+            input.action === "snapshot"
+              ? {
+                  interactive: input.interactive,
+                  compact: input.compact,
+                  selector: input.selector,
+                  depth: input.depth,
+                  urls: input.urls,
+                  delta: input.delta,
+                  full: input.full,
+                }
+              : { compact: true, interactive: false },
+            signal,
+          );
+          session.recordAction({
+            action: input.action,
+            target: `${snap.refCount} refs`,
+            url: tab.url,
+            tabId: tab.tabId,
+            at: Date.now(),
+            status: "done",
+          });
+          await emitMergedState(false);
+          if (input.action === "inspect") {
+            const legacy = await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}));
+            return {
+              content: JSON.stringify({
+                ...legacy,
+                activeTab: tab.tabId,
+                tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
+                snapshot: snap.snapshot,
+                refCount: snap.refCount,
+              }, null, 2),
+            };
+          }
+          return {
+            content: JSON.stringify({
+              url: tab.url,
+              title: tab.title,
+              tabId: tab.tabId,
+              mode: snap.mode,
+              revision: snap.revision,
+              refCount: snap.refCount,
+              ...(snap.additions !== undefined ? { additions: snap.additions, removals: snap.removals } : {}),
+              snapshot: snap.snapshot,
+            }, null, 2),
+          };
+        }
+
+        if (input.action === "read") {
+          const maxChars = input.maxChars ?? 16_000;
+          const res = await session.evaluateOnTab<{ url: string; title: string; text: string }>(tab, `(() => { ${pageGuard}
+            const root = ${input.selector ? `document.querySelector(${JSON.stringify(input.selector)})` : 'document.querySelector("main, article, [role=main]") || document.body'};
+            const raw = (root?.innerText || "").replace(/\\n{3,}/g, "\\n\\n").trim();
+            return { url: location.href, title: document.title, text: raw.slice(0, ${maxChars}) };
+          })()`, signal);
+          session.recordAction({ action: "read", target: tab.url, tabId: tab.tabId, at: Date.now(), status: "done" });
+          return { content: JSON.stringify({ ...res, tabId: tab.tabId }, null, 2) };
+        }
+
+        if (input.action === "console_logs") {
+          const logs = session.getConsoleLogs(input.limit ?? 50, Boolean(input.clear));
+          return { content: JSON.stringify({ url: tab.url, tabId: tab.tabId, count: logs.length, logs }, null, 2) };
+        }
+
+        if (input.action === "network_requests") {
+          const requests = session.getNetworkRequests(Boolean(input.failedOnly), input.limit ?? 50);
+          return { content: JSON.stringify({ url: tab.url, tabId: tab.tabId, count: requests.length, requests }, null, 2) };
+        }
+
+        if (input.action === "extract") {
+          const data = await session.evaluateOnTab(tab, `(() => { ${pageGuard}
+            return { url: location.href, items: Array.from(document.querySelectorAll(${JSON.stringify(input.selector)}))
+              .slice(0, ${input.limit ?? 20}).map(el => ({
+                text: (el.innerText || el.textContent || "").trim().slice(0, 1200),
+                href: /^https?:/.test(el.href || "") ? el.href : undefined,
+              })) };
+          })()`, signal);
+          return { content: JSON.stringify(data, null, 2) };
+        }
+
+        if (input.action === "eval") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const result = await session.evaluateOnTab(tab, input.expression, signal);
+          session.recordAction({ action: "eval", tabId: tab.tabId, url: tab.url, at: Date.now(), status: "done" });
+          await emitMergedState(true);
+          return { content: JSON.stringify({ url: tab.url, tabId: tab.tabId, result }, null, 2) };
+        }
+
+        if (input.action === "find") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const findJs = `(() => {
+            const by = ${JSON.stringify(input.by)};
+            const val = ${JSON.stringify(input.value)};
+            const exact = ${JSON.stringify(Boolean(input.exact))};
+            const norm = (s) => (s || '').trim().replace(/\\s+/g, ' ');
+            const match = (cand) => {
+              const c = norm(cand);
+              return exact ? c === val : c.toLowerCase().includes(val.toLowerCase());
+            };
+            const visible = (el) => {
+              if (!el || !el.getClientRects?.().length) return false;
+              const st = getComputedStyle(el);
+              return st.display !== 'none' && st.visibility !== 'hidden';
+            };
+            let found = null;
+            if (by === 'testid') {
+              const list = Array.from(document.querySelectorAll('[data-testid="' + val.replace(/"/g, '\\"') + '"]'));
+              found = list.find(visible) || list[0];
+            } else if (by === 'placeholder') {
+              found = Array.from(document.querySelectorAll('[placeholder]')).find(el => visible(el) && match(el.getAttribute('placeholder')));
+            } else if (by === 'label') {
+              const labels = Array.from(document.querySelectorAll('label')).filter(l => match(l.textContent));
+              for (const l of labels) {
+                const f = l.getAttribute('for') ? document.getElementById(l.getAttribute('for')) : l.querySelector('input,textarea,select,[role=textbox],[contenteditable]');
+                if (f && visible(f)) { found = f; break; }
+              }
+              if (!found) {
+                found = Array.from(document.querySelectorAll('[aria-label]')).find(el => visible(el) && match(el.getAttribute('aria-label')));
+              }
+            } else if (by === 'role') {
+              const roleFilter = val.toLowerCase();
+              const nameFilter = ${JSON.stringify(input.name ?? "")};
+              const tagMap = { button: 'button,[type=submit],[type=button]', link: 'a[href]', textbox: 'input[type=text],input:not([type]),textarea,[contenteditable=""],[contenteditable="true"]', checkbox: 'input[type=checkbox]', radio: 'input[type=radio]', combobox: 'select' };
+              const sel = '[role="' + roleFilter + '"]' + (tagMap[roleFilter] ? ',' + tagMap[roleFilter] : '');
+              found = Array.from(document.querySelectorAll(sel)).find(el => {
+                if (!visible(el)) return false;
+                if (!nameFilter) return true;
+                const txt = el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '';
+                const normTxt = norm(txt);
+                return exact ? normTxt === nameFilter : normTxt.toLowerCase().includes(nameFilter.toLowerCase());
+              });
+            } else {
+              const all = Array.from(document.querySelectorAll('a,button,[role=button],[role=menuitem],[role=tab],input,label,span,div,h1,h2,h3,p'));
+              found = all.find(el => visible(el) && match(el.getAttribute('aria-label') || el.innerText || el.textContent));
+            }
+            return found;
+          })()`;
+          const foundRes = await session.send("Runtime.evaluate", { expression: findJs, returnByValue: false }, signal, tab.cdpSessionId);
+          const objId = (foundRes.result as { objectId?: string } | undefined)?.objectId;
+          if (!objId) throw new Error(`Could not find visible element by ${input.by}='${input.value}'.`);
+          try {
+            const geom = await inspectElementGeometry(session.send, tab.cdpSessionId, objId, signal, { checkOcclusion: input.act === "click" });
+            if (!geom.visible) throw new Error("Matched element is not visible.");
+            actionRect = { x: geom.x, y: geom.y, width: geom.width, height: geom.height, target: `${input.by}:${input.value}` };
+            if (input.act === "get_text") {
+              const txt = await session.send("Runtime.callFunctionOn", {
+                objectId: objId,
+                functionDeclaration: "function() { return (this.value ?? this.innerText ?? this.textContent ?? '').trim(); }",
+                returnByValue: true,
+              }, signal, tab.cdpSessionId);
+              session.recordAction({ action: "find", ...actionRect, url: tab.url, tabId: tab.tabId, at: Date.now(), status: "done" });
+              return { content: JSON.stringify({ text: (txt.result as { value?: string }).value ?? "" }, null, 2) };
+            }
+            if (input.act === "hover") {
+              await session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: geom.cx, y: geom.cy }, signal, tab.cdpSessionId);
+            } else if (input.act === "fill" || input.act === "type") {
+              if (!geom.editable || geom.disabled || geom.readOnly) throw new Error("Matched element is not an editable field.");
+              await clearAndTypeText(session, tab, objId, geom, input.text ?? "", input.act === "fill", signal);
+            } else {
+              if (geom.occludedBy) throw new Error(`Click blocked: covered by <${geom.occludedBy}>.`);
+              await clickAtPoint(session, tab, geom.cx, geom.cy, signal);
+            }
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, objId, signal);
+          }
+          await session.evaluateOnTab(tab, 'document.readyState', signal).catch(() => undefined);
+          await ensureActiveTab();
+          const snap = await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false, updateBaseline: false }, signal);
+          session.recordAction({ action: input.act ?? "find", ...actionRect, url: tab.url, tabId: tab.tabId, at: Date.now(), status: "done" });
+          await emitMergedState(true);
+          return { content: JSON.stringify({ url: tab.url, title: tab.title, tabId: tab.tabId, snapshot: snap.snapshot, refCount: snap.refCount }, null, 2) };
+        }
+
+        if (input.action === "click") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const { resolved, geom } = await resolveAndCheck(session, tab, target, signal, { checkOcclusion: !input.newTab });
+          try {
+            actionRect = { x: geom.x, y: geom.y, width: geom.width, height: geom.height, target: resolved.label };
+            if (input.newTab) {
+              const hrefRes = await session.send("Runtime.callFunctionOn", {
+                objectId: resolved.objectId,
+                functionDeclaration: "function() { const a = this.closest?.('a[href]') || (this.tagName==='A' ? this : null); return a?.href || ''; }",
+                returnByValue: true,
+              }, signal, tab.cdpSessionId);
+              const href = (hrefRes.result as { value?: string }).value;
+              if (!href || !/^https?:/.test(href)) throw new Error("newTab requires a link element with an HTTP(S) href.");
+              const opened = await session.createTab(href, undefined, signal);
+              const snap = await takeSnapshot(session.send, opened.cdpSessionId, opened.refMap, { compact: true, interactive: false }, signal);
+              session.recordAction({ action: "click", target: resolved.label, detail: `new tab ${opened.tabId}`, url: opened.url, tabId: opened.tabId, at: Date.now(), status: "done" });
+              await emitMergedState(true);
+              return { content: JSON.stringify({ openedTab: opened.tabId, url: opened.url, title: opened.title, snapshot: snap.snapshot }, null, 2) };
+            }
+            if (geom.occludedBy) {
+              throw new Error(`Click blocked: ${resolved.label} is covered by <${geom.occludedBy}>. Dismiss the overlay or modal first, then run snapshot.`);
+            }
+            await clickAtPoint(session, tab, geom.cx, geom.cy, signal, {
+              button: input.button,
+              clickCount: input.double ? 2 : 1,
+            });
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "fill" || input.action === "type") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const { resolved, geom } = await resolveAndCheck(session, tab, target, signal);
+          try {
+            if (!geom.editable || geom.readOnly) {
+              throw new Error(`Element ${resolved.label} is not an editable text field.`);
+            }
+            actionRect = {
+              x: geom.x, y: geom.y, width: geom.width, height: geom.height,
+              target: resolved.label,
+              detail: input.text.slice(0, 40),
+            };
+            const shouldClear = input.action === "fill" || Boolean(input.clear);
+            await clearAndTypeText(session, tab, resolved.objectId, geom, input.text, shouldClear, signal);
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "check" || input.action === "uncheck") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const { resolved, geom } = await resolveAndCheck(session, tab, target, signal, { checkOcclusion: true });
+          try {
+            actionRect = { x: geom.x, y: geom.y, width: geom.width, height: geom.height, target: resolved.label };
+            const stateRes = await session.send("Runtime.callFunctionOn", {
+              objectId: resolved.objectId,
+              functionDeclaration: `function() {
+                const inp = this.matches?.('input[type=checkbox],input[type=radio]') ? this : this.querySelector?.('input[type=checkbox],input[type=radio]');
+                if (inp) return Boolean(inp.checked);
+                return this.getAttribute('aria-checked') === 'true';
+              }`,
+              returnByValue: true,
+            }, signal, tab.cdpSessionId);
+            const checkedNow = Boolean((stateRes.result as { value?: unknown }).value);
+            const want = input.action === "check";
+            if (checkedNow !== want) {
+              if (geom.occludedBy) throw new Error(`Action blocked: covered by <${geom.occludedBy}>.`);
+              await clickAtPoint(session, tab, geom.cx, geom.cy, signal);
+            }
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "focus") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const { resolved, geom } = await resolveAndCheck(session, tab, target, signal);
+          try {
+            actionRect = { x: geom.x, y: geom.y, width: geom.width, height: geom.height, target: resolved.label };
+            await session.send("DOM.focus", { objectId: resolved.objectId }, signal, tab.cdpSessionId);
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "upload") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const extraTrusted = [...(ctx.trustedPaths ?? []), ...(ctx.attachmentsDir ? [ctx.attachmentsDir] : [])];
+          const resolvedFiles: string[] = [];
+          for (const rawPath of input.paths) {
+            const abs = resolve(ctx.cwd, rawPath);
+            if (!ctx.permissions.isPathTrusted(abs, ctx.cwd, extraTrusted, ctx.tmpDir)) {
+              throw new Error(`Upload path is outside workspace/trusted folders: ${rawPath}`);
+            }
+            if (!existsSync(abs) || !statSync(abs).isFile()) {
+              throw new Error(`Upload file not found: ${rawPath}`);
+            }
+            resolvedFiles.push(abs);
+          }
+          const resolved = await resolveElementTarget(session.send, tab.cdpSessionId, tab.refMap, target, signal);
+          try {
+            const checkRes = await session.send("Runtime.callFunctionOn", {
+              objectId: resolved.objectId,
+              functionDeclaration: "function() { const f = this.matches?.('input[type=file]') ? this : this.querySelector?.('input[type=file]'); return Boolean(f); }",
+              returnByValue: true,
+            }, signal, tab.cdpSessionId);
+            if (!(checkRes.result as { value?: boolean }).value) {
+              throw new Error(`Element ${resolved.label} is not a file input.`);
+            }
+            await session.send("DOM.setFileInputFiles", { files: resolvedFiles, objectId: resolved.objectId }, signal, tab.cdpSessionId);
+            actionRect = { target: resolved.label, detail: `${resolvedFiles.length} file(s)` };
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "scroll") {
+          let dx = input.x ?? 0;
+          let dy = input.y ?? 0;
+          if (input.direction) {
+            const amt = input.amount ?? 500;
+            if (input.direction === "down") dy = amt;
+            else if (input.direction === "up") dy = -amt;
+            else if (input.direction === "right") dx = amt;
+            else if (input.direction === "left") dx = -amt;
+          }
+          const scTarget = input.ref ?? input.selector;
+          if (scTarget) {
+            const resolved = await resolveElementTarget(session.send, tab.cdpSessionId, tab.refMap, scTarget, signal);
+            try {
+              await session.send("Runtime.callFunctionOn", {
+                objectId: resolved.objectId,
+                functionDeclaration: `function(x, y) {
+                  if (x !== 0 || y !== 0) this.scrollBy(x, y);
+                  else this.scrollIntoView({ block: 'center', inline: 'center' });
+                }`,
+                arguments: [{ value: dx }, { value: dy }],
+                returnByValue: true,
+              }, signal, tab.cdpSessionId);
+            } finally {
+              await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+            }
+          } else {
+            await session.evaluateOnTab(tab, `(() => { ${pageGuard} window.scrollBy(${dx}, ${dy}); })()`, signal);
+          }
+          actionRect = { target: scTarget ?? (input.direction ?? "page"), detail: `${dx},${dy}` };
+        }
+
+        if (input.action === "hover") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const { resolved, geom } = await resolveAndCheck(session, tab, target, signal);
+          try {
+            actionRect = { x: geom.x, y: geom.y, width: geom.width, height: geom.height, target: resolved.label };
+            await session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: geom.cx, y: geom.cy }, signal, tab.cdpSessionId);
+            await Bun.sleep(90);
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "select") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const target = describeTarget(input);
+          const { resolved, geom } = await resolveAndCheck(session, tab, target, signal);
+          try {
+            actionRect = { x: geom.x, y: geom.y, width: geom.width, height: geom.height, target: resolved.label, detail: input.value };
+            await session.send("Runtime.callFunctionOn", {
+              objectId: resolved.objectId,
+              functionDeclaration: `function(want) {
+                if (!(this instanceof HTMLSelectElement) || this.disabled) throw new Error('Element is not an enabled select control.');
+                const opt = Array.from(this.options).find(o => o.value === want)
+                  || Array.from(this.options).find(o => (o.textContent || '').trim() === want);
+                if (!opt) throw new Error('No option matched value: ' + want);
+                this.focus();
+                this.value = opt.value;
+                this.dispatchEvent(new Event('input', { bubbles: true }));
+                this.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+              }`,
+              arguments: [{ value: input.value }],
+              returnByValue: true,
+            }, signal, tab.cdpSessionId);
+          } finally {
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+          }
+        }
+
+        if (input.action === "press_key") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const chord = parseKeyChord(input.key);
+          const k = resolveCdpKey(chord.key);
+          const commands = (chord.modifiers & (2 | 4)) && chord.key.toLowerCase() === "a" ? ["selectAll"] : undefined;
+          await session.send("Input.dispatchKeyEvent", {
+            type: k.text && !chord.modifiers ? "keyDown" : "rawKeyDown",
+            key: k.key,
+            code: k.code,
+            modifiers: chord.modifiers,
+            windowsVirtualKeyCode: k.keyCode,
+            nativeVirtualKeyCode: k.keyCode,
+            ...(k.text && !chord.modifiers ? { text: k.text, unmodifiedText: k.text } : {}),
+            ...(commands ? { commands } : {}),
+          }, signal, tab.cdpSessionId);
+          await session.send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: k.key,
+            code: k.code,
+            modifiers: chord.modifiers,
+            windowsVirtualKeyCode: k.keyCode,
+            nativeVirtualKeyCode: k.keyCode,
+          }, signal, tab.cdpSessionId);
+          actionRect = { target: input.key };
+        }
+
+        if (input.action === "wait_for") {
+          const waitTarget = input.ref ?? input.selector;
+          if (!waitTarget && !input.text && !input.url && !input.fn) {
+            throw new Error("Provide ref, selector, text, url, or fn to wait_for.");
+          }
+          const timeoutMs = Math.min(input.timeoutMs ?? 5000, 20_000);
+          const deadline = performance.now() + timeoutMs;
+          const wantState = input.state ?? "visible";
+          let matched = false;
+          while (performance.now() < deadline) {
+            signal.throwIfAborted();
+            try {
+              let selOk = true;
+              if (waitTarget) {
+                if (isRefTarget(waitTarget)) {
+                  const res = await resolveElementTarget(session.send, tab.cdpSessionId, tab.refMap, waitTarget, signal).catch(() => undefined);
+                  if (res) {
+                    const visRes = await session.send("Runtime.callFunctionOn", {
+                      objectId: res.objectId,
+                      functionDeclaration: "function() { return Boolean(this.getClientRects?.().length); }",
+                      returnByValue: true,
+                    }, signal, tab.cdpSessionId).catch(() => undefined);
+                    await releaseObject(session.send, tab.cdpSessionId, res.objectId, signal);
+                    const vis = Boolean((visRes?.result as { value?: unknown })?.value);
+                    selOk = wantState === "attached" ? true : wantState === "hidden" ? !vis : wantState === "detached" ? false : vis;
+                  } else {
+                    selOk = wantState === "detached" || wantState === "hidden";
+                  }
+                } else {
+                  selOk = await session.evaluateOnTab<boolean>(tab, `(() => {
+                    ${pageGuard}
+                    const el = document.querySelector(${JSON.stringify(waitTarget)});
+                    if (${JSON.stringify(wantState === "detached")}) return !el;
+                    if (${JSON.stringify(wantState === "attached")}) return Boolean(el);
+                    const vis = Boolean(el?.getClientRects().length);
+                    return ${JSON.stringify(wantState === "hidden")} ? !vis : vis;
+                  })()`, signal);
+                }
+              }
+              const txtOk = input.text
+                ? await session.evaluateOnTab<boolean>(tab, `(() => { ${pageGuard} return (document.body?.innerText || "").includes(${JSON.stringify(input.text)}); })()`, signal)
+                : true;
+              const urlOk = input.url
+                ? await session.evaluateOnTab<boolean>(tab, `(() => {
+                    const u = location.href;
+                    const pat = ${JSON.stringify(input.url)};
+                    if (!pat.includes("*")) return u.includes(pat);
+                    const esc = pat.replace(/[.+^$|()\\[\\]\\\\]/g, '\\\\$&').replace(/\\*\\*/g, '.*').replace(/\\*/g, '[^/]*');
+                    return new RegExp('^' + esc).test(u);
+                  })()`, signal)
+                : true;
+              const fnOk = input.fn
+                ? await session.evaluateOnTab<boolean>(tab, `Boolean((() => (${input.fn}))())`, signal)
+                : true;
+              if (selOk && txtOk && urlOk && fnOk) {
+                matched = true;
+                break;
+              }
+            } catch (error) {
+              if (!/context|navigat/i.test(String(error))) throw error;
+            }
+            await Bun.sleep(90);
+          }
+          if (!matched) {
+            throw new Error(`Timed out waiting after ${timeoutMs}ms.`);
+          }
+          actionRect = { target: waitTarget ?? input.text ?? input.url ?? "condition" };
+        }
+
+        if (input.action === "screenshot") {
+          await session.evaluateOnTab(tab, pageGuard, signal);
+          const scTarget = input.ref ?? input.selector;
+          let captureParams: Record<string, unknown> = { format: "png" };
+          if (scTarget) {
+            const { resolved, geom } = await resolveAndCheck(session, tab, scTarget, signal);
+            await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+            captureParams = { format: "png", clip: { x: geom.x, y: geom.y, width: Math.max(1, geom.width), height: Math.max(1, geom.height), scale: 1 } };
+          } else if (input.fullPage) {
+            const metrics = await session.send("Page.getLayoutMetrics", {}, signal, tab.cdpSessionId).catch(() => undefined);
+            const size = (metrics?.cssContentSize ?? metrics?.contentSize) as { width?: number; height?: number } | undefined;
+            if (size?.width && size?.height) {
+              captureParams = { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: Math.min(2000, size.width), height: Math.min(8000, size.height), scale: 1 } };
+            }
+          }
+
+          let data: unknown;
+          let legendText = "";
+          if (input.annotate) {
+            if (tab.refMap.entries().length === 0) {
+              await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { interactive: true, compact: true, updateBaseline: false }, signal);
+            }
+            const res = await withRefAnnotations(session.send, tab.cdpSessionId, tab.refMap, signal, async () => {
+              const shot = await session.send("Page.captureScreenshot", captureParams, signal, tab.cdpSessionId);
+              return shot.data;
+            });
+            data = res.result;
+            if (res.annotations.length > 0) {
+              legendText = "\nAnnotated elements:\n" + res.annotations.slice(0, 40)
+                .map((a) => `- @${a.ref} [${a.role}]${a.name ? ` ${JSON.stringify(a.name)}` : ""}`)
+                .join("\n");
+            }
+          } else {
+            const shot = await session.send("Page.captureScreenshot", captureParams, signal, tab.cdpSessionId);
+            data = shot.data;
+          }
+
+          if (typeof data !== "string" || data.length > 10 * 1024 * 1024) throw new Error("The screenshot is too large.");
+          const directory = join(ctx.attachmentsDir ?? ctx.tmpDir, "screenshots");
+          await mkdir(directory, { recursive: true, mode: 0o700 });
+          const path = join(directory, `browser-${randomUUID()}.png`);
+          await writeFile(path, Buffer.from(data, "base64"), { mode: 0o600 });
+          await ensureActiveTab();
+          session.recordAction({ action: "screenshot", target: input.annotate ? "annotated" : "viewport", url: tab.url, tabId: tab.tabId, at: Date.now(), status: "done" });
+          await emitMergedState(true);
+          const visionNote = ctx.browserVisionCapable === false
+            ? " Note: the active model has no image vision and no vision-bridge model configured; use Browser snapshot/read with @eN refs instead of relying on screenshots."
+            : "";
+          return {
+            content: `Captured the current browser tab.${visionNote}${legendText}`,
+            attachments: [{ kind: "image", path, mediaType: "image/png", label: input.annotate ? "Annotated browser tab" : "Browser tab" }],
+          };
+        }
+
+        // Brief settle wait after state-changing action, then return crisp snapshot + compatible metadata
+        for (let attempt = 0; attempt < 20; attempt++) {
           signal.throwIfAborted();
           try {
-            matched = await browser.evaluate<boolean>(`(() => {
-              ${pageGuard}
-              const selOk = ${input.selector ? `Boolean(document.querySelector(${JSON.stringify(input.selector)})?.getClientRects().length)` : "true"};
-              const txtOk = ${input.text ? `(document.body?.innerText || "").includes(${JSON.stringify(input.text)})` : "true"};
-              return selOk && txtOk;
-            })()`, signal);
-            if (matched) break;
-          } catch (error) {
-            if (!/context|navigat/i.test(String(error))) throw error;
+            if (await session.evaluateOnTab<boolean>(tab, 'location.protocol !== "about:" && document.readyState !== "loading"', signal)) break;
+          } catch {
+            if (attempt === 19) break;
           }
           await Bun.sleep(80);
         }
-        if (!matched) {
-          throw new Error(`Timed out waiting for ${input.selector ? `selector "${input.selector}"` : `text "${input.text}"`} after ${timeoutMs}ms.`);
-        }
+        await ensureActiveTab();
+        const snap = await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false, updateBaseline: false }, signal);
+        const legacy = await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}));
+        session.recordAction({
+          action: input.action,
+          ...actionRect,
+          url: tab.url,
+          tabId: tab.tabId,
+          at: Date.now(),
+          status: "done",
+        });
+        await emitMergedState(true);
+        return {
+          content: JSON.stringify({
+            ...legacy,
+            url: tab.url,
+            title: tab.title,
+            activeTab: tab.tabId,
+            tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
+            snapshot: snap.snapshot,
+            refCount: snap.refCount,
+          }, null, 2),
+        };
+      } catch (err) {
+        session.recordAction({
+          action: input.action,
+          ...actionRect,
+          detail: err instanceof Error ? err.message.slice(0, 100) : String(err),
+          url: session.activeTab?.url,
+          tabId: session.activeTab?.tabId,
+          at: Date.now(),
+          status: "error",
+        });
+        await emitMergedState(false);
+        throw err;
       }
-      if (input.action === "screenshot") {
-        await browser.evaluate(`(() => { ${pageGuard} return true; })()`, signal);
-        const { data } = await browser.page("Page.captureScreenshot", { format: "png" }, signal);
-        if (typeof data !== "string" || data.length > 10 * 1024 * 1024) throw new Error("The screenshot is too large.");
-        const directory = join(ctx.attachmentsDir ?? ctx.tmpDir, "screenshots");
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        const path = join(directory, `browser-${randomUUID()}.png`);
-        await writeFile(path, Buffer.from(data, "base64"), { mode: 0o600 });
-        await syncBrowserState();
-        return { content: "Captured the current browser tab.", attachments: [{ kind: "image", path, mediaType: "image/png", label: "Browser tab" }] };
-      }
-      // Wait briefly for a new document after navigation or a click.
-      for (let attempt = 0; attempt < 25; attempt++) {
-        signal.throwIfAborted();
-        try {
-          if (await browser.evaluate('location.protocol !== "about:" && document.readyState !== "loading"', signal)) break;
-        } catch (error) {
-          if (attempt === 24) throw error;
-        }
-        await Bun.sleep(100);
-      }
-      await syncBrowserState();
-      return { content: JSON.stringify(await browser.evaluate(inspectPage, signal), null, 2) };
     });
   },
 };

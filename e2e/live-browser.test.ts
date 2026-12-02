@@ -173,7 +173,27 @@ describe("Live Built-in Canvas Browser E2E", () => {
     expect(detail.browser?.open).toBe(true);
     expect(detail.browser?.url).toBe(`http://127.0.0.1:${site!.port}/home`);
 
-    // 4. Snap screenshot -> served cleanly by /api/attachment
+    // 4. Multi-tab input & cached JPEG thumbnail route + PNG snap
+    const tab2Res = await api<{ ok: boolean; state: { open: boolean; tabs?: Array<{ tabId: string }> } }>(`/api/sessions/${created.id}/browser/input`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "tab_new", url: loginUrl, label: "second" }),
+    });
+    expect(tab2Res.ok).toBe(true);
+    expect(tab2Res.state.tabs?.length).toBe(2);
+
+    const thumbRes = await fetch(`${BASE}/api/sessions/${created.id}/browser/thumb`);
+    expect(thumbRes.status).toBe(200);
+    expect(thumbRes.headers.get("content-type")).toBe("image/jpeg");
+    expect((await thumbRes.arrayBuffer()).byteLength).toBeGreaterThan(200);
+
+    await api(`/api/sessions/${created.id}/browser/input`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "tab_close", tabId: "t2" }),
+    });
+
+    // 5. Snap screenshot -> served cleanly by /api/attachment
     const snap = await api<{ ok: boolean; screenshotPath?: string }>(`/api/sessions/${created.id}/browser/input`, {
       method: "POST",
       headers: { "content-type": "application/json" },

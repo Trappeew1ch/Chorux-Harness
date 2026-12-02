@@ -595,6 +595,46 @@ export interface AskRequest {
   multiple?: boolean;
 }
 
+export interface BrowserTabInfo {
+  tabId: string;
+  label?: string;
+  url?: string;
+  title?: string;
+  active: boolean;
+  browserId?: string;
+  profileLabel?: string;
+  working?: boolean;
+}
+
+export interface BrowserActionInfo {
+  action: string;
+  target?: string;
+  detail?: string;
+  url?: string;
+  tabId?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  at: number;
+  status?: "running" | "done" | "error";
+}
+
+export interface BrowserLiveState {
+  open: boolean;
+  url?: string;
+  title?: string;
+  profileLabel?: string;
+  tabs?: BrowserTabInfo[];
+  activeTabId?: string;
+  activeBrowserId?: string;
+  browserCount?: number;
+  lastAction?: BrowserActionInfo;
+  recentActions?: BrowserActionInfo[];
+  thumbAt?: number;
+  attentionReason?: string;
+}
+
 export type ChoruxEvent =
   | { type: "extensions.updated"; cwd: string }
   | { type: "run.progress"; sessionId: string; progress: RunProgress }
@@ -615,7 +655,7 @@ export type ChoruxEvent =
   | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html"; live?: false }
   | { type: "preview.close"; sessionId: string; url?: string }
   | { type: "preview.file"; sessionId: string; path: string }
-  | { type: "browser.state"; sessionId: string; open: boolean; url?: string; title?: string; profileLabel?: string }
+  | ({ type: "browser.state"; sessionId: string } & BrowserLiveState)
   | { type: "background.changed"; sessionId: string }
   | { type: "preview.console"; sessionId: string; level: "error" | "warn" | "log"; text: string; url?: string }
   | { type: "provider.retry"; sessionId: string; attempt: number; attempts: number; waitMs: number; status?: number; reason?: string }

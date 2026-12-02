@@ -117,15 +117,21 @@
 
 .sidebar-footer {
   margin-top: auto;
-  padding: 8px 10px 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 6px 10px 10px;
+  border-top: 0;
   flex: 0 0 auto;
 }
 
 .bots-sidebar .bot-roster:not(.compact) {
   flex: 1 1 0;
-  padding: 2px 8px 12px;
+  padding: 2px 8px 0;
   border-top: 0;
+}
+
+.bots-sidebar .bot-roster:not(.compact) .bot-roster-list {
+  padding-bottom: 34px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 36px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 36px), transparent 100%);
 }
 
 .bot-workspace-host {
@@ -440,6 +446,7 @@
 
 .bot-badge-icon.chief { color: var(--muted); }
 .bot-badge-icon.private { color: var(--dim); }
+.bot-badge-icon.browser { color: #6ee7a8; }
 
 .bot-card-meta {
   display: flex;

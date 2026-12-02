@@ -78,6 +78,7 @@ export interface EngineDeps {
   onPersistTrustedPath?: (session: Session, dirPath: string) => void;
   connectorsForSession?: (session: Session) => ConnectorBridge | undefined;
   browserProfilesForSession?: (session: Session) => BrowserVaultProfile[] | undefined;
+  defaultBrowserProfileDirForSession?: (session: Session) => string | undefined;
   botRuntimeForSession?: (session: Session, signal: AbortSignal) => BotToolRuntime | undefined;
   desktopNotify?: (session: Session, payload: { title: string; message: string; subtitle?: string; sound?: string }) => boolean | Promise<boolean>;
 }
@@ -177,6 +178,8 @@ interface Runtime {
   dirtyScan: boolean;
   /** This run only inspects (Chat): writes and commands are refused. */
   readOnlyRun?: boolean;
+  /** True when the active model or configured vision bridge can inspect screenshot images. */
+  browserVisionCapable?: boolean;
 }
 
 interface PendingAsk {
@@ -810,6 +813,10 @@ export class QueryEngine {
         this.saveContext(sessionId, { tokens: compacted.after, at: rt.contextAt, window, autoAt, through });
         if (compacted.layer === "auto" && through) this.saveCompaction(sessionId, rt, compacted, "auto", through);
         const supportsImages = this.providerSupportsImages(activeProvider);
+        const visionProviders = !supportsImages
+          ? (this.deps.visionProvidersForSession?.(session, { excludeScope: activeProvider.profile?.scope }) ?? [])
+          : [];
+        rt.browserVisionCapable = supportsImages || visionProviders.length > 0;
         const visionAnalyses = !supportsImages
           ? await this.analyzeImagesForSession(session, compacted.messages, activeProvider, abort.signal)
           : undefined;
@@ -1517,6 +1524,8 @@ export class QueryEngine {
       integrationReady: this.deps.integrationReady ? (id) => this.deps.integrationReady!(session, id) : undefined,
       connectors: this.deps.connectorsForSession?.(session),
       browserProfiles: this.deps.browserProfilesForSession?.(session),
+      defaultBrowserProfileDir: this.deps.defaultBrowserProfileDirForSession?.(session),
+      browserVisionCapable: rt.browserVisionCapable,
       botRuntime: this.deps.botRuntimeForSession?.(session, signal),
       spawnAgent: this.spawner
         ? (spec) => this.spawner!(spec, { sessionId: session.id })

@@ -25,6 +25,7 @@ import { ChatViews, rememberChat, rememberedChat } from "./chat-view";
 import { Settings, NAV_ITEMS, type SettingsSection } from "./Settings";
 import { Preview, type PreviewEntry, type PreviewSnapPayload } from "./Preview";
 import { PreviewWorkspace } from "./PreviewWorkspace";
+import { LiveBrowserMiniCard } from "./LiveBrowserMiniCard";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { CanvasHome } from "./CanvasHome";
@@ -274,6 +275,7 @@ export default function App() {
   const [showBotChat, setShowBotChat] = useState(false);
   const [bots, setBots] = useState<BotProfile[] | null>(null);
   const [botGroups, setBotGroups] = useState<BotGroup[]>([]);
+  const [botBrowsers, setBotBrowsers] = useState<Record<string, BrowserLiveState>>({});
   const [botLoadError, setBotLoadError] = useState<string>();
   const [selectedBotId, setSelectedBotId] = useState<string>();
   const [selectedGroupId, setSelectedGroupId] = useState<string>();
@@ -284,12 +286,14 @@ export default function App() {
 
   const refreshBots = useCallback(async () => {
     try {
-      const [nextBots, nextGroups] = await Promise.all([
+      const [nextBots, nextGroups, nextBrowsers] = await Promise.all([
         api.bots(),
         api.botGroups().catch(() => [] as BotGroup[]),
+        api.botBrowsers().catch(() => ({ browsers: {} as Record<string, BrowserLiveState> })),
       ]);
       setBots(nextBots);
       setBotGroups(nextGroups);
+      setBotBrowsers(nextBrowsers.browsers ?? {});
       setBotLoadError(undefined);
     } catch (err) {
       setBotLoadError(err instanceof Error ? err.message : String(err));
@@ -1154,9 +1158,26 @@ export default function App() {
           url: event.url,
           title: event.title,
           profileLabel: event.profileLabel,
+          tabs: event.tabs,
+          activeTabId: event.activeTabId,
+          activeBrowserId: event.activeBrowserId,
+          browserCount: event.browserCount,
+          lastAction: event.lastAction,
+          recentActions: event.recentActions,
+          thumbAt: event.thumbAt,
+          attentionReason: event.attentionReason,
         };
         setBrowserState(nextBrowser);
-        if (event.open) {
+        setBotBrowsers((prev) => {
+          if (!event.open) {
+            if (!(event.sessionId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[event.sessionId];
+            return copy;
+          }
+          return { ...prev, [event.sessionId]: nextBrowser };
+        });
+        if (event.open && event.attentionReason) {
           setRightTab("browser");
           setRightOpen(true);
         }
@@ -1475,6 +1496,7 @@ export default function App() {
     activeId: (creatingBot || creatingGroup || selectedGroupId) ? undefined : selectedBot?.id,
     activeGroupId: creatingGroup ? undefined : selectedGroupId,
     sessions,
+    activeBrowsers: botBrowsers,
     loadError: botLoadError,
     defaultModel: config?.model,
     onSelect: selectBot,
@@ -2321,6 +2343,28 @@ export default function App() {
   );
   const chatComposer = isSubagent || workspaceMode === "bots" ? null : (
     <div className={classNames("composer-dock", queued.length > 0 && "has-queue")}>
+      {browserState?.open && (!rightOpen || rightTab !== "browser") && (
+        <LiveBrowserMiniCard
+          sessionId={activeId}
+          state={browserState}
+          running={running}
+          onOpenLive={() => {
+            setRightTab("browser");
+            setRightOpen(true);
+          }}
+          onStateChange={setBrowserState}
+          onContinue={() => {
+            if (!activeId || running) return;
+            void send({
+              text: browserState?.url
+                ? `I finished in the built-in browser (${browserState.url}) — inspect the current tab and continue.`
+                : "I'm ready in the built-in browser — inspect the current tab and continue.",
+              attachments: [],
+              effort: composerEffort,
+            });
+          }}
+        />
+      )}
       <QueueTray
         items={queued}
         running={running}

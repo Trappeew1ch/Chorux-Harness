@@ -104,12 +104,51 @@ const TOOL_VERBS: Record<string, [string, string]> = {
   Skill: ["Loaded skill", "Loading skill"],
   ToolSearch: ["Loaded tools", "Loading tools"],
   InspectVideoFrames: ["Inspected video", "Inspecting video"],
+  Browser: ["Used browser", "Browsing"],
   EnterPlanMode: ["Entered plan mode", "Entering plan mode"],
   ExitPlanMode: ["Proposed plan", "Proposing"],
   Wait: ["Waited (0 tok)", "Waiting (0 tok)"],
 };
 
-export function toolVerb(name: string, live = false): string {
+const BROWSER_ACTION_VERBS: Record<string, [string, string]> = {
+  open: ["Opened", "Opening"],
+  snapshot: ["Scanned page", "Scanning page"],
+  inspect: ["Inspected page", "Inspecting page"],
+  read: ["Read page", "Reading page"],
+  tab_new: ["Opened tab", "Opening tab"],
+  tab_list: ["Listed tabs", "Listing tabs"],
+  tab_switch: ["Switched tab", "Switching tab"],
+  tab_close: ["Closed tab", "Closing tab"],
+  find: ["Located", "Locating"],
+  click: ["Clicked", "Clicking"],
+  fill: ["Filled", "Filling"],
+  type: ["Typed into", "Typing into"],
+  check: ["Checked", "Checking"],
+  uncheck: ["Unchecked", "Unchecking"],
+  focus: ["Focused", "Focusing"],
+  hover: ["Hovered", "Hovering"],
+  select: ["Selected", "Selecting"],
+  upload: ["Uploaded media", "Uploading media"],
+  scroll: ["Scrolled", "Scrolling"],
+  press_key: ["Pressed key", "Pressing key"],
+  wait_for: ["Waited on page", "Waiting on page"],
+  eval: ["Ran page script", "Running page script"],
+  request_user: ["Requested sign-in", "Waiting for sign-in"],
+  screenshot: ["Captured tab", "Capturing tab"],
+  close: ["Closed browser", "Closing browser"],
+};
+
+export function browserActionVerb(input: unknown, live = false): string {
+  const act = typeof (input as { action?: unknown } | undefined)?.action === "string"
+    ? (input as { action: string }).action
+    : "";
+  const pair = BROWSER_ACTION_VERBS[act];
+  if (!pair) return live ? "Browsing" : "Used browser";
+  return live ? pair[1] : pair[0];
+}
+
+export function toolVerb(name: string, live = false, input?: unknown): string {
+  if (name === "Browser" && input) return browserActionVerb(input, live);
   const pair = TOOL_VERBS[name];
   if (!pair) return name;
   return live ? pair[1] : pair[0];
@@ -118,6 +157,18 @@ export function toolVerb(name: string, live = false): string {
 export function toolSubject(name: string, input: unknown): string {
   const i = input as Record<string, unknown> | undefined;
   if (!i) return "";
+  if (name === "Browser") {
+    if (typeof i.url === "string") return i.url;
+    if (typeof i.tab === "string") return i.tab;
+    if (typeof i.label === "string") return i.label;
+    if (typeof i.ref === "string") return i.ref;
+    if (typeof i.selector === "string") return i.selector;
+    if (typeof i.value === "string") return i.value;
+    if (typeof i.reason === "string") return i.reason;
+    if (typeof i.key === "string") return i.key;
+    if (typeof i.direction === "string") return i.direction;
+    if (typeof i.text === "string") return i.text.slice(0, 60);
+  }
   if (typeof i.file_path === "string") return i.file_path;
   if (typeof i.notebook_path === "string") return i.notebook_path;
   if (typeof i.command === "string") return i.command.length > 120 ? i.command.slice(0, 120) + "…" : i.command;

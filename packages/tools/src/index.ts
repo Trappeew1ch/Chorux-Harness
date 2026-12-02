@@ -113,6 +113,10 @@ export interface ToolContext {
   /** Local bot connectors bridge (GitHub, Apple Mail, Telegram) and authorized browser vault profiles. */
   connectors?: ConnectorBridge;
   browserProfiles?: BrowserVaultProfile[];
+  /** Persistent Chrome user-data base dir for this session/bot when no site vault connector overrides it. */
+  defaultBrowserProfileDir?: string;
+  /** Whether the active model (directly or via vision bridge) can inspect screenshot images. */
+  browserVisionCapable?: boolean;
   /** Registry used by Task/ToolSearch (set by the harness). */
   registry?: ToolRegistry;
   /** Effective tool allowlist for this run; ToolSearch only offers these. */
@@ -836,16 +840,21 @@ export * from "./plan";
 export * from "./collab";
 export * from "./skills";
 export {
+  BrowserTool,
   browserSmoke,
   closeBrowsers,
   getSessionBrowser,
   getSessionBrowserState,
+  getSessionBrowserThumb,
+  listActiveBrowserSessions,
   openSessionBrowser,
   probeBrowser,
   readBrowserSmoke,
+  switchSessionBrowserSlotOrTab,
   type BrowserInputCommand,
   type BrowserLiveState,
   type BrowserViewerEvent,
+  type BrowserViewerMode,
 } from "./browser";
 export { ConnectorTool } from "./connectors";
 export * from "./search";
