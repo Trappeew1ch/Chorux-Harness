@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Archive, Bot, ChevronDown, ChevronRight, GitBranch, Terminal, MoreHorizontal, PanelLeft, Plus, Search, Settings, SquarePen,
+  Archive, Bot, ChevronDown, ChevronRight, GitBranch, Terminal, MoreHorizontal, PanelLeft, Plus, Search, Settings, SquarePen, Users,
 } from "lucide-react";
 import type { Config, Session, SessionStatus, Stats } from "./types";
 import { api } from "./api";
@@ -18,6 +18,7 @@ interface Props {
   onSelect: (id: string) => void;
   onCreate: (cwd?: string, title?: string) => Promise<void>;
   onNewBot?: () => void;
+  onNewGroup?: () => void;
   onDelete: (id: string) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onArchive: (id: string) => Promise<void>;
@@ -269,36 +270,61 @@ export function Sidebar(props: Props) {
 
       <div className="sidebar-actions">
         {props.workspaceMode === "bots" ? (
-          <button
-            className="side-action sidebar-new-session"
-            onClick={() => props.onNewBot?.()}
-            disabled={busy}
-            title="New bot"
-          >
-            <SquarePen size={15} />
-            <span>New bot</span>
-          </button>
+          <>
+            <div className="sidebar-bots-cta-row">
+              <button
+                className="side-action sidebar-new-session"
+                onClick={() => props.onNewBot?.()}
+                disabled={busy}
+                title="New bot"
+              >
+                <SquarePen size={14} />
+                <span>New chat</span>
+              </button>
+              {props.onNewGroup && (
+                <button
+                  type="button"
+                  className="side-action sidebar-new-group"
+                  onClick={props.onNewGroup}
+                  disabled={busy}
+                  title="New group chat"
+                  aria-label="New group chat"
+                >
+                  <Users size={14} />
+                </button>
+              )}
+            </div>
+            <button
+              className="side-action"
+              onClick={props.onOpenSearch}
+              title="Search chats (⌘K)"
+            >
+              <Search size={14} /> <span>Search chats</span>
+            </button>
+          </>
         ) : (
-          <button
-            className="side-action sidebar-new-session"
-            onClick={() => void create(lastProject)}
-            disabled={busy}
-            title="New session"
-          >
-            <SquarePen size={15} />
-            <span>New session</span>
-          </button>
+          <>
+            <button
+              className="side-action sidebar-new-session"
+              onClick={() => void create(lastProject)}
+              disabled={busy}
+              title="New session"
+            >
+              <SquarePen size={15} />
+              <span>New session</span>
+            </button>
+            <button
+              className="side-action"
+              onClick={props.onOpenSearch}
+              title="Command palette (⌘K)"
+            >
+              <Search size={15} /> <span>Search or run a command</span>
+            </button>
+            <button className="side-action" onClick={props.onOpenSettings} title="Settings">
+              <Settings size={15} /> <span>Settings</span>
+            </button>
+          </>
         )}
-        <button
-          className="side-action"
-          onClick={props.onOpenSearch}
-          title="Command palette (⌘K)"
-        >
-          <Search size={15} /> <span>Search or run a command</span>
-        </button>
-        <button className="side-action" onClick={props.onOpenSettings} title="Settings">
-          <Settings size={15} /> <span>Settings</span>
-        </button>
       </div>
 
       {!props.botRoster && props.worktreeProgress && (
@@ -448,6 +474,13 @@ export function Sidebar(props: Props) {
               <button className="primary-mini" onClick={() => setInfo(null)}>Done</button>
             </div>
           </div>
+        </div>
+      )}
+      {props.workspaceMode === "bots" && (
+        <div className="sidebar-footer">
+          <button className="side-action" onClick={props.onOpenSettings} title="Settings">
+            <Settings size={14} /> <span>Settings</span>
+          </button>
         </div>
       )}
     </aside>

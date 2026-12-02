@@ -1,28 +1,29 @@
 import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ArrowRight, ArrowUp, AtSign, Brain, Check, ChevronRight, Clock3, Crown, FolderOpen, Globe2, ListTodo,
-  LoaderCircle, PanelLeft, Paperclip, Plus, Settings2, Square, Trash2, Users, Wrench, X,
+  ArrowUp, Check, ChevronRight, Crown, FolderOpen, Globe2,
+  Loader2, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
 import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import {
-  BotSkippedCard, BotTopAvatarStrip, BotTurnActivityCard, WorkerTraceInspector, bubbleClusterPos, type BotTraceStep,
+  BotSkippedCard, BotTopAvatarStrip, BotTurnActivityCard, bubbleClusterPos, type BotTraceStep,
 } from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
-import { BotFace, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
+import { BotFace, GroupAvatarCluster, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
 import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
-import type { BrowserLiveState } from "./LiveBrowserPanel";
+import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
 import type {
   Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
   LiveRunUsage, RunProgress, Session, SessionDetail,
 } from "./types";
-import { baseName, classNames, fmtDuration } from "./util";
+import { baseName, classNames } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
-type GroupInspectorTab = "workspace" | "members" | "todos" | "memory";
+type GroupInspectorTab = "browser" | "details";
+type GroupDetailsTab = "overview" | "todos" | "memory" | "workspace";
 
 interface GroupCreateInput {
   name?: string;
@@ -325,12 +326,12 @@ function ActiveGroupRoom({
   const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
   const [working, setWorking] = useState(Boolean(group.workingBotIds?.length));
   const [inspector, setInspector] = useState<GroupInspectorTab | null>(null);
-  const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("browser");
+  const [detailsTab, setDetailsTab] = useState<GroupDetailsTab>("overview");
+  const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("files");
   const [inspectorWidth, setInspectorWidth] = useState(420);
   const [liveBrowser, setLiveBrowser] = useState<BrowserLiveState | undefined>(undefined);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [collapsedRounds, setCollapsedRounds] = useState<Set<string>>(() => new Set());
-  const [openWorkerLogs, setOpenWorkerLogs] = useState<Set<string>>(() => new Set());
 
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -440,8 +441,7 @@ function ActiveGroupRoom({
           profileLabel: ev.profileLabel,
         });
         if (ev.open) {
-          setWorkspaceTab("browser");
-          setInspector("workspace");
+          setInspector("browser");
         }
       }
     };
@@ -630,6 +630,10 @@ function ActiveGroupRoom({
     return out;
   }, [visibleMessages]);
   const openTodosCount = group.todos.filter((t) => !t.done).length;
+  function openDetails(tab: GroupDetailsTab = "overview") {
+    setDetailsTab(tab);
+    setInspector("details");
+  }
 
   return (
     <div className="bot-room bot-group-room">
@@ -651,63 +655,52 @@ function ActiveGroupRoom({
               <PanelLeft size={16} />
             </button>
           )}
-          <div className="bot-group-avatar-stack" aria-hidden="true">
-            {memberBots.slice(0, 3).map((b) => (
-              <span key={b.id} className="bot-group-stack-item">
-                <BotFace appearance={botAppearance(b)} working={working} size={22} />
+          <button
+            type="button"
+            className="bot-head-identity"
+            onClick={() => openDetails("overview")}
+            title={`${group.name} · Open details`}
+          >
+            <GroupAvatarCluster bots={memberBots} size={28} working={working} />
+            <span className="bot-head-identity-text">
+              <span className="bot-head-title-row">
+                <h2 className="bot-head-title">{group.name}</h2>
               </span>
-            ))}
-          </div>
-          <h2 className="bot-head-title">{group.name}</h2>
-          <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />
+              <span className={classNames("bot-head-sub", working && "working")}>
+                {working ? (progress?.detail || "Collaborating…") : `${memberBots.length} members`}
+              </span>
+            </span>
+          </button>
+          {working && <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />}
         </div>
 
         <div className="bot-head-actions">
-          <div className="bot-segmented" role="tablist" aria-label="Group inspector panels">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspector === "workspace"}
-              className={classNames("bot-seg-btn", inspector === "workspace" && "active")}
-              onClick={() => setInspector((c) => (c === "workspace" ? null : "workspace"))}
-              title="Browser, files & terminal"
-            >
-              <Globe2 size={13} />
-              <span>Workspace</span>
-              {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspector === "members"}
-              className={classNames("bot-seg-btn", inspector === "members" && "active")}
-              onClick={() => setInspector((c) => (c === "members" ? null : "members"))}
-            >
-              <Users size={13} />
-              <span>Members</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspector === "todos"}
-              className={classNames("bot-seg-btn", inspector === "todos" && "active")}
-              onClick={() => setInspector((c) => (c === "todos" ? null : "todos"))}
-            >
-              <ListTodo size={13} />
-              <span>Todos</span>
-              {openTodosCount > 0 && <em className="bot-seg-count">{openTodosCount}</em>}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={inspector === "memory"}
-              className={classNames("bot-seg-btn", inspector === "memory" && "active")}
-              onClick={() => setInspector((c) => (c === "memory" ? null : "memory"))}
-            >
-              <Brain size={13} />
-              <span>Memory</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            className={classNames(
+              "bot-head-icon-btn",
+              inspector === "browser" && "active",
+              (liveBrowser?.open || detail?.browser?.open) && "live",
+            )}
+            onClick={() => setInspector((c) => (c === "browser" ? null : "browser"))}
+            title="Live browser"
+            aria-label="Live browser"
+            aria-pressed={inspector === "browser"}
+          >
+            <Globe2 size={15} />
+            {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
+          </button>
+          <button
+            type="button"
+            className={classNames("bot-head-icon-btn", inspector === "details" && "active")}
+            onClick={() => setInspector((c) => (c === "details" ? null : "details"))}
+            title="Group details, checklist & memory"
+            aria-label="Group details"
+            aria-pressed={inspector === "details"}
+          >
+            <SlidersHorizontal size={15} />
+            {openTodosCount > 0 && <span className="bot-head-dot-count">{openTodosCount}</span>}
+          </button>
         </div>
       </header>
 
@@ -737,47 +730,33 @@ function ActiveGroupRoom({
             if (e.dataTransfer) void filesFromDataTransfer(e.dataTransfer).then(uploadFiles);
           }}
         >
-          {group.notice && (
-            <div className="bot-group-notice">
-              <Settings2 size={12} />
-              <span>{group.notice}</span>
-            </div>
-          )}
-
+          <div className="bot-stage-backdrop" aria-hidden="true" />
           {visibleMessages.length === 0 ? (
-            <div className="bot-stage">
-              <div className="bot-stage-identity">
-                <div className="bot-group-stage-faces">
-                  {memberBots.slice(0, 5).map((b) => (
-                    <div key={b.id} className="bot-group-stage-member" style={portraitColor(botAppearance(b))}>
-                      <BotFace appearance={botAppearance(b)} size={42} />
-                      <span>{b.name}</span>
-                    </div>
-                  ))}
+            <div className="bot-empty">
+              <div className="bot-empty-stage">
+                <div className="bot-empty-halo">
+                  <GroupAvatarCluster bots={memberBots} size={58} working={working} />
                 </div>
                 <h3>{group.name}</h3>
                 <p>
                   {group.mode === "admin"
-                    ? `${adminBot?.name ?? "The group admin"} handles open messages automatically. Mention @BotName or @all anytime to bring teammates directly into the conversation.`
-                    : "Everyone mode is active — all group bots hear each message and pass cleanly with [PASS] when nothing needs their input."}
+                    ? `${adminBot?.name ?? "The group coordinator"} routes requests automatically — or @mention any bot directly.`
+                    : `${memberBots.length} bots listen together and join only when needed.`}
                 </p>
               </div>
-              <div className="bot-starter-grid">
+              <div className="bot-starter-pills" aria-label="Group starter suggestions">
                 {[
-                  { title: "Ask the whole room", prompt: "@all Introduce your role cleanly in 2 lines and say how you can help on this project." },
-                  { title: "Assign via admin", prompt: `Coordinate with the best specialists here to plan our next 3 concrete milestones and add them to shared todos.` },
+                  { title: "Brainstorm with the group", prompt: "@all Introduce how you can help in 2 crisp lines." },
+                  { title: "Plan next milestones", prompt: "Coordinate together to outline our next 3 concrete milestones and add them to shared checklist." },
                 ].map((starter) => (
                   <button
                     key={starter.title}
                     type="button"
-                    className="bot-starter-card"
+                    className="bot-starter-pill"
                     onClick={() => { setDraft(starter.prompt); composerRef.current?.focus(); }}
                   >
-                    <div className="bot-starter-head">
-                      <strong>{starter.title}</strong>
-                      <ArrowRight size={13} className="bot-starter-arrow" />
-                    </div>
-                    <span>{starter.prompt}</span>
+                    <Sparkles size={13} />
+                    <span>{starter.title}</span>
                   </button>
                 ))}
               </div>
@@ -903,7 +882,18 @@ function ActiveGroupRoom({
                         isError: t.isError,
                         durationMs: t.durationMs,
                       }));
-                      const fullLogOpen = openWorkerLogs.has(msg.id);
+                      const syntheticSubagent = traceSteps.length === 0 && workerSessionId && (toolCount > 0 || durationMs != null)
+                        ? [{
+                            id: `${msg.id}-trace`,
+                            label: speakerName,
+                            bot: speakerBot,
+                            role: speakerRole,
+                            status: "done" as const,
+                            durationMs,
+                            toolCount,
+                            sessionId: workerSessionId,
+                          }]
+                        : [];
                       const curBotKey = String(msg.meta?.botId ?? speakerName);
                       const prevItem = msgIdx > 0 ? items[msgIdx - 1] : undefined;
                       const nextItem = msgIdx + 1 < items.length ? items[msgIdx + 1] : undefined;
@@ -928,10 +918,11 @@ function ActiveGroupRoom({
                             {showAvatar && <BotFace appearance={app} size={28} />}
                           </div>
                           <div className="bot-assistant-block">
-                            {traceSteps.length > 0 && (
+                            {(traceSteps.length > 0 || syntheticSubagent.length > 0) && (
                               <BotTurnActivityCard
                                 sessionId={workerSessionId}
                                 tools={traceSteps}
+                                subagents={syntheticSubagent}
                                 onOpenThread={onOpenChat}
                               />
                             )}
@@ -940,37 +931,12 @@ function ActiveGroupRoom({
                                 <div className="bot-group-speaker-head">
                                   <strong>{speakerName}</strong>
                                   {speakerRole && <span>{speakerRole}</span>}
-                                  {durationMs != null && durationMs > 0 && (
-                                    <span className="bot-speaker-stat"><Clock3 size={10} /> {fmtDuration(durationMs)}</span>
-                                  )}
-                                  {toolCount > 0 && (
-                                    <span className="bot-speaker-stat"><Wrench size={10} /> {toolCount}</span>
-                                  )}
                                 </div>
                               )}
                               <div className="bot-assistant-body">
                                 <Markdown text={messageText(msg)} />
                               </div>
                               {showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(msg.createdAt)}</time>}
-                              {workerSessionId && (toolCount > 0 || rawTools.length === 0) && (
-                                <div className="bot-group-trace-row">
-                                  <button
-                                    type="button"
-                                    className="bot-subagent-inspect-btn"
-                                    onClick={() => setOpenWorkerLogs((cur) => {
-                                      const next = new Set(cur);
-                                      if (next.has(msg.id)) next.delete(msg.id);
-                                      else next.add(msg.id);
-                                      return next;
-                                    })}
-                                  >
-                                    <Wrench size={11} />
-                                    <span>{fullLogOpen ? "Hide detailed steps" : "Inspect full step trace"}</span>
-                                    <ChevronRight size={11} className={classNames(fullLogOpen && "rotated")} />
-                                  </button>
-                                  {fullLogOpen && <WorkerTraceInspector sessionId={workerSessionId} onOpenThread={onOpenChat} />}
-                                </div>
-                              )}
                             </div>
                           </div>
                         </div>
@@ -981,9 +947,14 @@ function ActiveGroupRoom({
               })}
 
               {working && (
-                <div className="bot-group-working-pill" role="status">
-                  <LoaderCircle size={13} className="spin" />
-                  <span>{progress?.detail || "Group bots are collaborating…"}</span>
+                <div className="bot-typing-row" role="status">
+                  <GroupAvatarCluster bots={memberBots} size={20} working />
+                  <div className="bot-typing-pill">
+                    <span className="bot-typing-dots" aria-hidden="true">
+                      <i /><i /><i />
+                    </span>
+                    <span className="bot-typing-label">{progress?.detail || "Collaborating…"}</span>
+                  </div>
                 </div>
               )}
             </div>
@@ -1038,37 +1009,21 @@ function ActiveGroupRoom({
                 value={draft}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={onComposerKeyDown}
-                placeholder={`Message ${group.name}… Use @BotName or @all to pull members in`}
+                placeholder={`Message ${group.name}…`}
               />
 
               <div className="bot-composer-bar">
                 <div className="bot-composer-tools">
                   <button
                     type="button"
-                    className="bot-tool-btn"
+                    className="bot-attach-trigger"
                     disabled={uploading}
                     onClick={() => attachFileRef.current?.click()}
+                    aria-label="Attach files"
+                    title="Attach files"
                   >
-                    <Paperclip size={12} /> <span>Attach</span>
+                    {uploading ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
                   </button>
-                  <button
-                    type="button"
-                    className="bot-tool-btn"
-                    onClick={() => updateDraft(`${draft ? `${draft.trimEnd()} ` : ""}@all `)}
-                    title="Invite all group members to respond"
-                  >
-                    <AtSign size={12} /> <span>@all</span>
-                  </button>
-                  {memberBots.slice(0, 3).map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      className="bot-team-pill"
-                      onClick={() => updateDraft(`${draft ? `${draft.trimEnd()} ` : ""}@${b.name} `)}
-                    >
-                      @{b.name}
-                    </button>
-                  ))}
                 </div>
 
                 <div className="bot-composer-send">
@@ -1108,215 +1063,266 @@ function ActiveGroupRoom({
           <aside className="bot-inspector" style={{ width: inspectorWidth, flex: `0 0 ${inspectorWidth}px` }}>
             <BotInspectorResize width={inspectorWidth} onWidthChange={setInspectorWidth} />
             <div className="bot-inspector-head">
-              <strong>
-                {inspector === "workspace" && `${group.name} · Workspace`}
-                {inspector === "members" && "Group Members & Rules"}
-                {inspector === "todos" && "Shared Checklist"}
-                {inspector === "memory" && "Group & Team Memory"}
-              </strong>
+              <strong>{inspector === "browser" ? `${group.name} · Browser` : group.name}</strong>
               <button type="button" className="icon-btn" onClick={() => setInspector(null)} aria-label="Close panel">
                 <X size={14} />
               </button>
             </div>
 
-            {inspector === "workspace" && (
-              <BotWorkspacePanel
-                sessionId={sessionId}
-                cwd={group.cwd}
-                browserState={liveBrowser ?? detail?.browser}
-                working={working}
-                tab={workspaceTab}
-                onTabChange={setWorkspaceTab}
-                onEnsureSession={resolveUploadSid}
-                onBrowserStateChange={setLiveBrowser}
-                onContinueBrowser={() => {
-                  if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
-                }}
-                onSnapBrowserToChat={(screenshotPath) => {
-                  setAttachments((prev) => [
-                    ...prev,
-                    { id: `snap-${Date.now()}`, kind: "image", name: baseName(screenshotPath), path: screenshotPath },
-                  ]);
-                  composerRef.current?.focus();
-                }}
-              />
-            )}
-
-            {inspector === "members" && (
-              <form className="bot-profile-form bot-inspector-content" onSubmit={(e) => void saveGroupSettings(e)}>
-                <label>
-                  <span>Group name</span>
-                  <input type="text" value={gName} onChange={(e) => setGName(e.target.value)} />
-                </label>
-
-                <div className="bot-field">
-                  <span>Reply mode</span>
-                  <div className="bot-mode-group">
-                    <button
-                      type="button"
-                      className={classNames("bot-mode-btn", gMode === "admin" && "active")}
-                      onClick={() => setGMode("admin")}
-                    >
-                      Admin triages
-                    </button>
-                    <button
-                      type="button"
-                      className={classNames("bot-mode-btn", gMode === "everyone" && "active")}
-                      onClick={() => setGMode("everyone")}
-                    >
-                      Everyone
-                    </button>
-                  </div>
-                </div>
-
-                <label>
-                  <span>Group Admin</span>
-                  <select value={gAdminId} onChange={(e) => setGAdminId(e.target.value)}>
-                    {nonIsolatedBots.filter((b) => gMembers.includes(b.id)).map((b) => (
-                      <option key={b.id} value={b.id}>{b.name}</option>
-                    ))}
-                  </select>
-                </label>
-
-                <div className="bot-field">
-                  <span>Members</span>
-                  <div className="bot-group-member-grid">
-                    {nonIsolatedBots.map((b) => {
-                      const active = gMembers.includes(b.id);
-                      return (
-                        <button
-                          key={b.id}
-                          type="button"
-                          className={classNames("bot-group-member-chip", active && "active")}
-                          onClick={() => {
-                            if (active && gMembers.length <= 1) return;
-                            setGMembers((cur) => (active ? cur.filter((id) => id !== b.id) : [...cur, b.id]));
-                          }}
-                        >
-                          <span>{b.name}</span>
-                          {active && <Check size={11} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <label>
-                  <span>Workspace folder</span>
-                  <div className="bot-folder-row">
-                    <input
-                      type="text"
-                      value={gCwd}
-                      onChange={(e) => setGCwd(e.target.value)}
-                      placeholder="Default workspace"
-                    />
-                    <button
-                      type="button"
-                      className="bot-folder-pick"
-                      onClick={() => void chooseWorkspaceFolder("Choose group workspace").then((dir) => { if (dir) setGCwd(dir); })}
-                    >
-                      <FolderOpen size={12} />
-                    </button>
-                  </div>
-                  {gCwd && <small>{baseName(gCwd)}</small>}
-                </label>
-
-                <label>
-                  <span>Room notice / rules</span>
-                  <textarea rows={3} value={gNotice} onChange={(e) => setGNotice(e.target.value)} />
-                </label>
-
-                <div className="bot-profile-actions">
-                  <button type="submit" className="bot-button" disabled={savingMeta}>
-                    {savingMeta ? "Saving…" : "Save changes"}
-                  </button>
-                  {!confirmDelete ? (
-                    <button type="button" className="bot-danger" onClick={() => setConfirmDelete(true)}>
-                      Delete group
-                    </button>
-                  ) : (
-                    <span className="bot-confirm-delete">
-                      <button type="button" className="bot-danger solid" onClick={() => void onDelete(group.id)}>
-                        <Trash2 size={11} /> Confirm
-                      </button>
-                      <button type="button" className="bot-text-action" onClick={() => setConfirmDelete(false)}>
-                        Cancel
-                      </button>
-                    </span>
-                  )}
-                </div>
-              </form>
-            )}
-
-            {inspector === "todos" && (
-              <div className="bot-inspector-content">
-                <form
-                  className="bot-mem-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (newTodoText.trim()) void mutateTodo({ action: "add", text: newTodoText.trim() });
+            {inspector === "browser" && (
+              <div className="bot-inspector-stage">
+                <LiveBrowserPanel
+                  sessionId={sessionId}
+                  state={liveBrowser ?? detail?.browser}
+                  running={working}
+                  onEnsureSession={resolveUploadSid}
+                  onStateChange={setLiveBrowser}
+                  onContinueInChat={() => {
+                    if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
                   }}
-                >
-                  <div className="bot-mem-form-row">
-                    <input
-                      type="text"
-                      value={newTodoText}
-                      onChange={(e) => setNewTodoText(e.target.value)}
-                      placeholder="Add shared task for the group…"
-                      disabled={todoBusy}
-                    />
-                    <button type="submit" className="bot-button" disabled={todoBusy || !newTodoText.trim()}>
-                      <Plus size={12} /> Add
-                    </button>
-                  </div>
-                </form>
-
-                {group.todos.some((t) => t.done) && (
-                  <div className="bot-section-head">
-                    <span>{openTodosCount} open · {group.todos.length - openTodosCount} done</span>
-                    <button type="button" className="bot-text-action" onClick={() => void mutateTodo({ action: "clear" })}>
-                      Clear done
-                    </button>
-                  </div>
-                )}
-
-                {group.todos.length === 0 ? (
-                  <p className="bot-panel-empty">
-                    No shared tasks yet. Bots can also update this list directly with the GroupTodo tool.
-                  </p>
-                ) : (
-                  <ul className="bot-group-todo-list">
-                    {group.todos.map((t) => (
-                      <li key={t.id} className={classNames("bot-group-todo-item", t.done && "done")}>
-                        <label>
-                          <input
-                            type="checkbox"
-                            checked={t.done}
-                            disabled={todoBusy}
-                            onChange={(e) => void mutateTodo({ action: "check", id: t.id, done: e.target.checked })}
-                          />
-                          <span>{t.text}</span>
-                        </label>
-                        <button
-                          type="button"
-                          className="bot-mem-forget"
-                          onClick={() => void mutateTodo({ action: "remove", id: t.id })}
-                          aria-label="Remove todo"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                  onSnapToChat={(screenshotPath) => {
+                    setAttachments((prev) => [
+                      ...prev,
+                      { id: `snap-${Date.now()}`, kind: "image", name: baseName(screenshotPath), path: screenshotPath },
+                    ]);
+                    composerRef.current?.focus();
+                  }}
+                />
               </div>
             )}
 
-            {inspector === "memory" && (
-              <BotMemoryPanel
-                target={{ kind: "group", groupId: group.id, groupName: group.name }}
-                refreshToken={memoryRefresh}
-              />
+            {inspector === "details" && (
+              <>
+                <div className="bot-details-tabs" role="tablist" aria-label="Group details sections">
+                  {([
+                    ["overview", "Overview"],
+                    ["todos", openTodosCount > 0 ? `Checklist (${openTodosCount})` : "Checklist"],
+                    ["memory", "Memory"],
+                    ["workspace", "Workspace"],
+                  ] as const).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={detailsTab === id}
+                      className={classNames("bot-details-tab", detailsTab === id && "active")}
+                      onClick={() => setDetailsTab(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {detailsTab === "overview" && (
+                  <form className="bot-profile-form bot-inspector-content" onSubmit={(e) => void saveGroupSettings(e)}>
+                    <div className="bot-overview-hero">
+                      <GroupAvatarCluster bots={memberBots} size={40} working={working} />
+                      <div className="bot-overview-copy">
+                        <strong>{group.name}</strong>
+                        <span>{memberBots.length} members · {gMode === "admin" ? "Coordinator triage" : "Open room"}</span>
+                      </div>
+                      <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} compact />
+                    </div>
+
+                    <label>
+                      <span>Group name</span>
+                      <input type="text" value={gName} onChange={(e) => setGName(e.target.value)} />
+                    </label>
+
+                    <div className="bot-field">
+                      <span>Reply mode</span>
+                      <div className="bot-mode-group">
+                        <button
+                          type="button"
+                          className={classNames("bot-mode-btn", gMode === "admin" && "active")}
+                          onClick={() => setGMode("admin")}
+                        >
+                          Admin triages
+                        </button>
+                        <button
+                          type="button"
+                          className={classNames("bot-mode-btn", gMode === "everyone" && "active")}
+                          onClick={() => setGMode("everyone")}
+                        >
+                          Everyone
+                        </button>
+                      </div>
+                    </div>
+
+                    <label>
+                      <span>Group Admin</span>
+                      <select value={gAdminId} onChange={(e) => setGAdminId(e.target.value)}>
+                        {nonIsolatedBots.filter((b) => gMembers.includes(b.id)).map((b) => (
+                          <option key={b.id} value={b.id}>{b.name}</option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="bot-field">
+                      <span>Members</span>
+                      <div className="bot-group-member-grid">
+                        {nonIsolatedBots.map((b) => {
+                          const active = gMembers.includes(b.id);
+                          return (
+                            <button
+                              key={b.id}
+                              type="button"
+                              className={classNames("bot-group-member-chip", active && "active")}
+                              onClick={() => {
+                                if (active && gMembers.length <= 1) return;
+                                setGMembers((cur) => (active ? cur.filter((id) => id !== b.id) : [...cur, b.id]));
+                              }}
+                            >
+                              <span>{b.name}</span>
+                              {active && <Check size={11} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <label>
+                      <span>Workspace folder</span>
+                      <div className="bot-folder-row">
+                        <input
+                          type="text"
+                          value={gCwd}
+                          onChange={(e) => setGCwd(e.target.value)}
+                          placeholder="Default workspace"
+                        />
+                        <button
+                          type="button"
+                          className="bot-folder-pick"
+                          onClick={() => void chooseWorkspaceFolder("Choose group workspace").then((dir) => { if (dir) setGCwd(dir); })}
+                        >
+                          <FolderOpen size={12} />
+                        </button>
+                      </div>
+                      {gCwd && <small>{baseName(gCwd)}</small>}
+                    </label>
+
+                    <label>
+                      <span>Room instructions</span>
+                      <textarea rows={3} value={gNotice} onChange={(e) => setGNotice(e.target.value)} />
+                    </label>
+
+                    <div className="bot-profile-actions">
+                      <button type="submit" className="bot-button" disabled={savingMeta}>
+                        {savingMeta ? "Saving…" : "Save changes"}
+                      </button>
+                      {!confirmDelete ? (
+                        <button type="button" className="bot-danger" onClick={() => setConfirmDelete(true)}>
+                          Delete group
+                        </button>
+                      ) : (
+                        <span className="bot-confirm-delete">
+                          <button type="button" className="bot-danger solid" onClick={() => void onDelete(group.id)}>
+                            <Trash2 size={11} /> Confirm
+                          </button>
+                          <button type="button" className="bot-text-action" onClick={() => setConfirmDelete(false)}>
+                            Cancel
+                          </button>
+                        </span>
+                      )}
+                    </div>
+                  </form>
+                )}
+
+                {detailsTab === "todos" && (
+                  <div className="bot-inspector-content">
+                    <form
+                      className="bot-mem-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (newTodoText.trim()) void mutateTodo({ action: "add", text: newTodoText.trim() });
+                      }}
+                    >
+                      <div className="bot-mem-form-row">
+                        <input
+                          type="text"
+                          value={newTodoText}
+                          onChange={(e) => setNewTodoText(e.target.value)}
+                          placeholder="Add shared task for the group…"
+                          disabled={todoBusy}
+                        />
+                        <button type="submit" className="bot-button" disabled={todoBusy || !newTodoText.trim()}>
+                          <Plus size={12} /> Add
+                        </button>
+                      </div>
+                    </form>
+
+                    {group.todos.some((t) => t.done) && (
+                      <div className="bot-section-head">
+                        <span>{openTodosCount} open · {group.todos.length - openTodosCount} done</span>
+                        <button type="button" className="bot-text-action" onClick={() => void mutateTodo({ action: "clear" })}>
+                          Clear done
+                        </button>
+                      </div>
+                    )}
+
+                    {group.todos.length === 0 ? (
+                      <p className="bot-panel-empty">
+                        No shared tasks yet. Bots can also update this list directly.
+                      </p>
+                    ) : (
+                      <ul className="bot-group-todo-list">
+                        {group.todos.map((t) => (
+                          <li key={t.id} className={classNames("bot-group-todo-item", t.done && "done")}>
+                            <label>
+                              <input
+                                type="checkbox"
+                                checked={t.done}
+                                disabled={todoBusy}
+                                onChange={(e) => void mutateTodo({ action: "check", id: t.id, done: e.target.checked })}
+                              />
+                              <span>{t.text}</span>
+                            </label>
+                            <button
+                              type="button"
+                              className="bot-mem-forget"
+                              onClick={() => void mutateTodo({ action: "remove", id: t.id })}
+                              aria-label="Remove todo"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {detailsTab === "memory" && (
+                  <BotMemoryPanel
+                    target={{ kind: "group", groupId: group.id, groupName: group.name }}
+                    refreshToken={memoryRefresh}
+                  />
+                )}
+
+                {detailsTab === "workspace" && (
+                  <BotWorkspacePanel
+                    sessionId={sessionId}
+                    cwd={group.cwd}
+                    browserState={liveBrowser ?? detail?.browser}
+                    working={working}
+                    hideBrowserTab
+                    tab={workspaceTab === "browser" ? "files" : workspaceTab}
+                    onTabChange={setWorkspaceTab}
+                    onEnsureSession={resolveUploadSid}
+                    onBrowserStateChange={setLiveBrowser}
+                    onContinueBrowser={() => {
+                      if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                    }}
+                    onSnapBrowserToChat={(screenshotPath) => {
+                      setAttachments((prev) => [
+                        ...prev,
+                        { id: `snap-${Date.now()}`, kind: "image", name: baseName(screenshotPath), path: screenshotPath },
+                      ]);
+                      composerRef.current?.focus();
+                    }}
+                  />
+                )}
+              </>
             )}
           </aside>
         )}

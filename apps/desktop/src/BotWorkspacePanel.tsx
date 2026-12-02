@@ -53,10 +53,11 @@ interface Props {
   onSnapBrowserToChat?: (path: string, url?: string) => void;
   onExpandBrowser?: () => void;
   runsCount?: number;
+  hideBrowserTab?: boolean;
   renderRuns?: () => ReactNode;
 }
 
-/** Right-side live Workspace drawer shared by single Bots and Group rooms (Browser, Files, Terminal, active Runs). */
+/** Right-side live Workspace drawer shared by single Bots and Group rooms (Files, Terminal, Runs, or Browser). */
 export function BotWorkspacePanel({
   sessionId,
   cwd,
@@ -70,10 +71,12 @@ export function BotWorkspacePanel({
   onSnapBrowserToChat,
   onExpandBrowser,
   runsCount = 0,
+  hideBrowserTab = false,
   renderRuns,
 }: Props) {
   const ensuringRef = useRef(false);
-  const effectiveTab: BotWorkspaceTab = tab === "runs" && runsCount === 0 ? "browser" : tab;
+  let effectiveTab: BotWorkspaceTab = tab === "runs" && runsCount === 0 ? "files" : tab;
+  if (hideBrowserTab && effectiveTab === "browser") effectiveTab = "files";
 
   useEffect(() => {
     if (sessionId || ensuringRef.current) return;
@@ -87,17 +90,19 @@ export function BotWorkspacePanel({
   return (
     <div className="bot-workspace-panel">
       <div className="bot-workspace-bar" role="tablist" aria-label="Workspace tools">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={effectiveTab === "browser"}
-          className={classNames("bot-workspace-tab", effectiveTab === "browser" && "active")}
-          onClick={() => onTabChange("browser")}
-        >
-          <Globe2 size={12} />
-          <span>Browser</span>
-          {browserState?.open && <span className="browser-live-dot" aria-label="Browser active" />}
-        </button>
+        {!hideBrowserTab && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveTab === "browser"}
+            className={classNames("bot-workspace-tab", effectiveTab === "browser" && "active")}
+            onClick={() => onTabChange("browser")}
+          >
+            <Globe2 size={12} />
+            <span>Browser</span>
+            {browserState?.open && <span className="browser-live-dot" aria-label="Browser active" />}
+          </button>
+        )}
 
         <button
           type="button"

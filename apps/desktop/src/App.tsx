@@ -2224,19 +2224,22 @@ export default function App() {
   const paletteActions: PaletteAction[] = searchOpen ? [
     ...(workspaceMode === "bots"
       ? [
-          { id: "new-bot", title: "New bot", description: "Create a new bot", kind: "action" as const, run: () => {
+          { id: "new-bot", title: "New chat", description: "Create a new bot", kind: "action" as const, run: () => {
             setSettingsOpen(false); openCreateBot();
           } },
-          { id: "new-group", title: "New group chat", description: "Start a multi-bot group room", kind: "action" as const, run: () => {
+          { id: "new-group", title: "New group chat", description: "Start a multi-bot group chat", kind: "action" as const, run: () => {
             setSettingsOpen(false); openCreateGroup();
           } },
           ...(bots ?? []).map((b): PaletteAction => ({
-            id: `bot-${b.id}`, title: b.name, description: `Switch to bot · ${b.role}`, kind: "action",
+            id: `bot-${b.id}`, title: b.name, description: b.role, kind: "action",
             run: () => { setSettingsOpen(false); selectBot(b.id); },
           })),
           ...botGroups.map((g): PaletteAction => ({
-            id: `group-${g.id}`, title: g.name, description: `Open group (${g.members.length} members)`, kind: "action",
+            id: `group-${g.id}`, title: g.name, description: `Group · ${g.members.length} bots`, kind: "action",
             run: () => { setSettingsOpen(false); selectGroup(g.id); },
+          })),
+          ...NAV_ITEMS.map((item): PaletteAction => ({
+            id: "settings-" + item.id, title: item.label, description: "Settings", kind: "action", run: () => openSettings(item.id),
           })),
         ]
       : [
@@ -2245,25 +2248,25 @@ export default function App() {
           } },
           { id: "session-import", title: "Import a conversation",
             description: "Continue a Codex, Claude Code or OpenCode chat", kind: "action" as const, run: openSessionImport },
+          { id: "preview", title: "Open Canvas", description: "Launcher & preview", kind: "action" as const, run: () => openCanvas("home") },
+          { id: "diff", title: "Open changes", description: "Canvas diff", kind: "action" as const, run: () => openCanvas("diff") },
+          ...(running ? [{ id: "stop", title: "Stop agent", description: "Stop the active run", kind: "action" as const, run: stopActiveRun }] : []),
+          ...(work && !running && !workCompleted(work.state) ? [{ id: "resume", title: "Resume work", description: "Continue the saved plan",
+            kind: "action" as const, run: () => { setSettingsOpen(false); void resumeWork(); } }] : []),
+          ...[...new Map([...workspaceSessions].sort((a, b) => a.updatedAt - b.updatedAt).map((session) => [session.cwd, session])).values()]
+            .map((session): PaletteAction => ({
+              id: "project-" + session.cwd, title: baseName(session.cwd), description: "Open project", kind: "action" as const,
+              run: () => { setSettingsOpen(false); selectSession(session.id); },
+            })),
+          ...NAV_ITEMS.map((item): PaletteAction => ({
+            id: "settings-" + item.id, title: item.label, description: "Settings", kind: "action" as const, run: () => openSettings(item.id),
+          })),
+          ...(activeId && detail?.session.id === activeId ? (config?.connections ?? []).flatMap((entry) => entry.models.map((model): PaletteAction => ({
+            id: entry.id + ":" + model, title: entry.catalog?.find((item) => item.id === model)?.label ?? model,
+            description: entry.label, kind: "model" as const,
+            run: () => { setSettingsOpen(false); void updateModelChoice({ model, providerId: entry.id }); },
+          }))) : []),
         ]),
-    { id: "preview", title: "Open Canvas", description: "Launcher & preview", kind: "action", run: () => openCanvas("home") },
-    { id: "diff", title: "Open changes", description: "Canvas diff", kind: "action", run: () => openCanvas("diff") },
-    ...(running ? [{ id: "stop", title: "Stop agent", description: "Stop the active run", kind: "action" as const, run: stopActiveRun }] : []),
-    ...(work && !running && !workCompleted(work.state) ? [{ id: "resume", title: "Resume work", description: "Continue the saved plan",
-      kind: "action" as const, run: () => { setSettingsOpen(false); void resumeWork(); } }] : []),
-    ...[...new Map([...workspaceSessions].sort((a, b) => a.updatedAt - b.updatedAt).map((session) => [session.cwd, session])).values()]
-      .map((session): PaletteAction => ({
-        id: "project-" + session.cwd, title: baseName(session.cwd), description: "Open project", kind: "action",
-        run: () => { setSettingsOpen(false); selectSession(session.id); },
-      })),
-    ...NAV_ITEMS.map((item): PaletteAction => ({
-      id: "settings-" + item.id, title: item.label, description: "Settings", kind: "action", run: () => openSettings(item.id),
-    })),
-    ...(activeId && detail?.session.id === activeId ? (config?.connections ?? []).flatMap((entry) => entry.models.map((model): PaletteAction => ({
-      id: entry.id + ":" + model, title: entry.catalog?.find((item) => item.id === model)?.label ?? model,
-      description: entry.label, kind: "model",
-      run: () => { setSettingsOpen(false); void updateModelChoice({ model, providerId: entry.id }); },
-    }))) : []),
   ] : [];
 
   const connectionFailure = summary?.failure?.origin === "provider" && summary.failure.recovery === "connection"
@@ -2508,6 +2511,10 @@ export default function App() {
             onNewBot={() => {
               setSettingsOpen(false);
               openCreateBot();
+            }}
+            onNewGroup={() => {
+              setSettingsOpen(false);
+              openCreateGroup();
             }}
             onCreate={async (cwd, title) => {
               if (workspaceMode === "bots") {

@@ -1,16 +1,16 @@
 import { botAppearance } from "../../../packages/core/src/bot-identity";
 import { useEffect, useState } from "react";
 import {
-  ArrowRight, Check, ChevronRight, CircleAlert, Clock3, Cpu, LoaderCircle, Minus,
-  PlayCircle, Users, Wrench,
+  ArrowRight, Bot, Check, ChevronRight, CircleAlert, FileText, Globe2, Loader2, Minus,
+  PlayCircle, Search, Sparkles, Terminal, Users, Wrench,
 } from "lucide-react";
 import { api } from "./api";
-import { BotFace, portraitColor } from "./BotsShell";
+import { BotFace, GroupAvatarCluster, portraitColor } from "./BotsShell";
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
 import type { AttachmentRef, ToolResultLike } from "./tool-types";
 import type { BotGroup, BotProfile, BotSessionTrace, BotWorkItem, Session } from "./types";
-import { classNames, fmtDuration } from "./util";
+import { baseName, classNames, fmtDuration, toolSubject, toolVerb } from "./util";
 
 export type BubbleClusterPos = "solo" | "first" | "middle" | "last";
 
@@ -124,15 +124,7 @@ export function BotTopAvatarStrip({
             aria-label={`Switch to group ${g.name}`}
             aria-current={active ? "true" : undefined}
           >
-            <span className="bot-top-group-mosaic">
-              {memberFaces.length > 0 ? (
-                memberFaces.map((m) => (
-                  <BotFace key={m.id} appearance={botAppearance(m)} working={busy} size={12} />
-                ))
-              ) : (
-                <Users size={15} />
-              )}
-            </span>
+            <GroupAvatarCluster bots={memberFaces} size={22} working={busy} />
             {busy && <span className="bot-top-badge live">•</span>}
           </button>
         );
@@ -173,7 +165,7 @@ export function WorkerTraceInspector({
   if (loading) {
     return (
       <div className="bot-trace-box loading" role="status">
-        <LoaderCircle size={12} className="spin" /> <span>Loading execution log…</span>
+        <Loader2 size={12} className="spin" /> <span>Loading execution log…</span>
       </div>
     );
   }
@@ -188,7 +180,7 @@ export function WorkerTraceInspector({
   return (
     <div className="bot-trace-box">
       <div className="bot-trace-stats">
-        <span><Clock3 size={11} /> {fmtDuration(trace.durationMs)}</span>
+        <span>{fmtDuration(trace.durationMs)}</span>
         <span><Wrench size={11} /> {trace.toolCalls.length} {trace.toolCalls.length === 1 ? "tool" : "tools"}</span>
         {totalTokens > 0 && <span>{totalTokens.toLocaleString()} tok</span>}
         {onOpenThread && (
@@ -241,7 +233,68 @@ export function WorkerTraceInspector({
   );
 }
 
-/** Inline activity strip rendered between a user message and the bot's answer. */
+function briefStepIcon(name: string) {
+  const n = name.toLowerCase();
+  if (n.includes("browser") || n === "webfetch") return <Globe2 size={12} />;
+  if (n === "websearch" || n === "grep" || n === "glob" || n.includes("search")) return <Search size={12} />;
+  if (n === "read" || n === "write" || n === "edit" || n === "notebookedit") return <FileText size={12} />;
+  if (n === "bash") return <Terminal size={12} />;
+  if (n === "task" || n === "sendmessage" || n.includes("team")) return <Bot size={12} />;
+  return <Sparkles size={12} />;
+}
+
+function conciseStepSubject(name: string, input: unknown): string {
+  const raw = toolSubject(name, input).trim();
+  if (!raw) return "";
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      return `${u.hostname.replace(/^www\./, "")}${u.pathname && u.pathname !== "/" ? u.pathname.slice(0, 26) : ""}`;
+    } catch { /* fallback below */ }
+  }
+  if (raw.startsWith("/") && !raw.includes(" ")) return baseName(raw);
+  return raw.length > 54 ? `${raw.slice(0, 54)}…` : raw;
+}
+
+function summarizeWorkHeadline(
+  tools: BotTraceStep[],
+  subagents: BotSubagentEntry[],
+  running: boolean,
+  summaryTitle?: string,
+): string {
+  if (running) {
+    const liveTool = tools.find((t) => t.live);
+    if (liveTool) {
+      const subj = conciseStepSubject(liveTool.name, liveTool.input);
+      return `${toolVerb(liveTool.name, true)}${subj ? ` ${subj}` : ""}…`;
+    }
+    const activeSub = subagents.find((s) => s.status === "running" || s.status === "queued");
+    if (activeSub) return `Collaborating with @${activeSub.label}…`;
+  }
+
+  const webCount = tools.filter((t) => {
+    const n = t.name.toLowerCase();
+    return n === "webfetch" || n === "websearch" || n.includes("browser");
+  }).length;
+  const readCount = tools.filter((t) => t.name === "Read" || t.name === "Grep" || t.name === "Glob").length;
+  const writeCount = tools.filter((t) => t.name === "Write" || t.name === "Edit" || t.name === "NotebookEdit").length;
+  const otherCount = tools.length - webCount - readCount - writeCount;
+
+  const parts: string[] = [];
+  if (webCount > 0) parts.push(`Checked ${webCount} ${webCount === 1 ? "source" : "sources"}`);
+  if (readCount > 0) parts.push(`Read ${readCount} ${readCount === 1 ? "file" : "files"}`);
+  if (writeCount > 0) parts.push(`Updated ${writeCount} ${writeCount === 1 ? "file" : "files"}`);
+  if (otherCount > 0 && parts.length === 0) parts.push(`${otherCount} ${otherCount === 1 ? "step" : "steps"}`);
+  else if (otherCount > 0) parts.push(`+${otherCount} ${otherCount === 1 ? "action" : "actions"}`);
+
+  if (subagents.length > 0) {
+    parts.push(`${subagents.length} ${subagents.length === 1 ? "teammate" : "teammates"}`);
+  }
+  if (parts.length > 0) return parts.join(" · ");
+  return summaryTitle?.trim().slice(0, 56) || "Completed actions";
+}
+
+/** Single collapsed messenger summary capsule per turn, expanding to human brief + optional raw log. */
 export function BotTurnActivityCard({
   sessionId,
   summaryTitle,
@@ -261,23 +314,20 @@ export function BotTurnActivityCard({
   onOpenFile?: (path: string, mediaType?: string) => void;
   onOpenThread?: (sessionId: string) => void;
 }) {
-  const [toolsOpen, setToolsOpen] = useState(defaultToolsOpen || tools.some((t) => t.isError));
-  const [subagentsOpen, setSubagentsOpen] = useState(false);
+  const [open, setOpen] = useState(defaultToolsOpen);
+  const [rawOpen, setRawOpen] = useState(false);
   const [openTraceIds, setOpenTraceIds] = useState<Set<string>>(() => new Set());
 
   if (!tools.length && !subagents.length) return null;
 
   const doneTools = tools.filter((t) => !t.live).length;
   const errTools = tools.filter((t) => t.isError).length;
-  const uniqueNames = Array.from(new Set(tools.map((t) => t.name)));
-  const toolsTitle = summaryTitle?.trim()
-    ? summaryTitle.trim().slice(0, 62) + (summaryTitle.trim().length > 62 ? "…" : "")
-    : `${uniqueNames.slice(0, 3).join(", ")}${uniqueNames.length > 3 ? ` +${uniqueNames.length - 3}` : ""}`;
-
-  const doneSubs = subagents.filter((s) => s.status === "done").length;
-  const activeSubs = subagents.filter((s) => s.status === "running" || s.status === "queued" || s.status === "waiting").length;
   const errSubs = subagents.filter((s) => s.status === "failed" || s.status === "error").length;
-  const totalSubDur = subagents.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+  const totalErrors = errTools + errSubs;
+  const isLive = running && (doneTools < tools.length || subagents.some((s) => s.status === "running" || s.status === "queued"));
+  const totalDur = tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0)
+    || subagents.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+  const headline = summarizeWorkHeadline(tools, subagents, isLive, summaryTitle);
 
   function toggleTrace(key: string) {
     setOpenTraceIds((cur) => {
@@ -290,141 +340,132 @@ export function BotTurnActivityCard({
 
   return (
     <div className="bot-turn-activity">
-      {tools.length > 0 && (
-        <div className="bot-activity-block">
-          <button
-            type="button"
-            className={classNames("bot-activity-bar", toolsOpen && "open", errTools > 0 && "has-error")}
-            onClick={() => setToolsOpen((v) => !v)}
-            aria-expanded={toolsOpen}
-          >
-            <span className={classNames("bot-activity-icon", running && doneTools < tools.length && "live", errTools > 0 && "error", !running && errTools === 0 && "ok")}>
-              {running && doneTools < tools.length ? (
-                <LoaderCircle size={12} className="spin" />
-              ) : errTools > 0 ? (
-                <CircleAlert size={12} />
-              ) : (
-                <Check size={12} />
-              )}
-            </span>
-            <span className="bot-activity-title">
-              <strong>{toolsTitle}</strong>
-              {!summaryTitle && <em>· {uniqueNames.length} {uniqueNames.length === 1 ? "tool" : "tools"}</em>}
-            </span>
-            <span className="bot-activity-meta">
-              <span className="bot-activity-ratio">{doneTools}/{tools.length}</span>
-              <ChevronRight size={13} className="bot-activity-chevron" />
-            </span>
-          </button>
-
-          {toolsOpen && (
-            <div className="bot-activity-drawer">
-              {tools.map((step) => {
-                const resLike: ToolResultLike | undefined = step.live
-                  ? undefined
-                  : {
-                      content: step.content ?? "",
-                      isError: step.isError,
-                      attachments: step.attachments,
-                      metadata: step.metadata,
-                    };
-                const loadOutput = sessionId && step.deferred && step.messageId
-                  ? (signal: AbortSignal) => api.toolOutput(sessionId, step.messageId!, step.id, signal)
-                  : undefined;
-                return (
-                  <ToolCard
-                    key={`${step.messageId ?? "live"}:${step.id}`}
-                    name={step.name}
-                    input={step.input}
-                    result={resLike}
-                    durationMs={step.durationMs}
-                    live={step.live}
-                    startedAt={step.startedAt}
-                    defaultOpen={Boolean(step.isError)}
-                    loadOutput={loadOutput}
-                    onOpenFile={onOpenFile}
-                    sessionId={sessionId}
-                  />
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {subagents.length > 0 && (
-        <div className="bot-activity-block">
-          <button
-            type="button"
-            className={classNames("bot-subagent-bar", subagentsOpen && "open")}
-            onClick={() => setSubagentsOpen((v) => !v)}
-            aria-expanded={subagentsOpen}
-          >
-            <Cpu size={13} className="bot-subagent-lead-icon" />
-            <span className="bot-subagent-label">
-              Launched {subagents.length} {subagents.length === 1 ? "subagent" : "subagents"}
-            </span>
-            <span className={classNames("bot-subagent-pill", activeSubs > 0 && "running", errSubs > 0 && "error")}>
-              {activeSubs > 0
-                ? `${activeSubs} running`
-                : errSubs > 0
-                  ? `${doneSubs} done · ${errSubs} err`
-                  : `${doneSubs} done`}
-            </span>
-            {totalSubDur > 0 && <span className="bot-subagent-dur">{fmtDuration(totalSubDur)}</span>}
+      <div className="bot-activity-block">
+        <button
+          type="button"
+          className={classNames("bot-activity-capsule", open && "open", isLive && "live", totalErrors > 0 && "has-error")}
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+        >
+          <span className={classNames("bot-activity-icon", isLive && "live", totalErrors > 0 && "error", !isLive && totalErrors === 0 && "ok")}>
+            {isLive ? (
+              <Loader2 size={12} className="spin" />
+            ) : totalErrors > 0 ? (
+              <CircleAlert size={12} />
+            ) : (
+              <Sparkles size={11} />
+            )}
+          </span>
+          <span className="bot-activity-headline">{headline}</span>
+          <span className="bot-activity-meta">
+            {totalErrors > 0 && <span className="bot-activity-err-pill">{totalErrors} issue{totalErrors > 1 ? "s" : ""}</span>}
+            {totalDur > 0 && <span className="bot-activity-dur">{fmtDuration(totalDur)}</span>}
             <ChevronRight size={13} className="bot-activity-chevron" />
-          </button>
+          </span>
+        </button>
 
-          {subagentsOpen && (
-            <div className="bot-subagent-drawer">
-              {subagents.map((sub) => {
-                const traceOpen = openTraceIds.has(sub.id);
-                const app = sub.bot ? botAppearance(sub.bot) : undefined;
+        {open && (
+          <div className="bot-summary-drawer">
+            <ul className="bot-summary-list">
+              {tools.map((step) => {
+                const subj = conciseStepSubject(step.name, step.input);
                 return (
-                  <div key={sub.id} className={classNames("bot-subagent-card", `status-${sub.status}`)}>
-                    <div className="bot-subagent-card-head">
-                      <div className="bot-subagent-who">
-                        {app ? <BotFace appearance={app} working={sub.status === "running"} size={20} /> : <PlayCircle size={14} />}
-                        <strong>{sub.label}</strong>
-                        {sub.workRef && <span className="bot-work-ref">#{sub.workRef}</span>}
-                        {sub.role && <span className="bot-subagent-role">{sub.role}</span>}
-                      </div>
-                      <div className="bot-subagent-right">
-                        {sub.toolCount != null && sub.toolCount > 0 && (
-                          <span className="bot-subagent-stat">{sub.toolCount} tools</span>
-                        )}
-                        {sub.durationMs != null && sub.durationMs > 0 && (
-                          <span className="bot-subagent-stat">{fmtDuration(sub.durationMs)}</span>
-                        )}
-                        <span className={classNames("bot-work-status", sub.status)}>{sub.status}</span>
-                      </div>
-                    </div>
-                    {sub.goal && <p className="bot-subagent-goal">{sub.goal}</p>}
-                    {sub.question && <p className="bot-work-question">Asked: {sub.question}</p>}
-                    {sub.summary && !traceOpen && (
-                      <p className="bot-subagent-summary">{sub.summary.slice(0, 220)}{sub.summary.length > 220 ? "…" : ""}</p>
+                  <li key={`${step.messageId ?? "live"}:${step.id}`} className={classNames("bot-summary-item", step.isError && "error")}>
+                    <span className="bot-summary-item-icon">
+                      {step.live ? <Loader2 size={12} className="spin" /> : step.isError ? <CircleAlert size={12} /> : briefStepIcon(step.name)}
+                    </span>
+                    <span className="bot-summary-item-text">
+                      <strong>{toolVerb(step.name, step.live)}</strong>
+                      {subj && <span>{subj}</span>}
+                    </span>
+                    {step.durationMs != null && step.durationMs > 0 && (
+                      <time className="bot-summary-item-dur">{fmtDuration(step.durationMs)}</time>
                     )}
-                    {sub.sessionId && (
-                      <button
-                        type="button"
-                        className="bot-subagent-inspect-btn"
-                        onClick={() => toggleTrace(sub.id)}
-                      >
-                        <Wrench size={11} />
-                        <span>{traceOpen ? "Hide detailed steps" : "Inspect tools & steps"}</span>
-                        <ChevronRight size={12} className={classNames(traceOpen && "rotated")} />
-                      </button>
-                    )}
-                    {traceOpen && sub.sessionId && (
-                      <WorkerTraceInspector sessionId={sub.sessionId} onOpenThread={onOpenThread} />
-                    )}
-                  </div>
+                  </li>
                 );
               })}
-            </div>
-          )}
-        </div>
-      )}
+
+              {subagents.map((sub) => {
+                const app = sub.bot ? botAppearance(sub.bot) : undefined;
+                const traceOpen = openTraceIds.has(sub.id);
+                return (
+                  <li key={sub.id} className={classNames("bot-summary-item subagent", `status-${sub.status}`)}>
+                    <span className="bot-summary-item-icon">
+                      {app ? <BotFace appearance={app} working={sub.status === "running"} size={14} /> : <PlayCircle size={12} />}
+                    </span>
+                    <div className="bot-summary-sub-body">
+                      <div className="bot-summary-sub-line">
+                        <strong>@{sub.label}</strong>
+                        <span>{sub.summary || sub.goal || sub.role || sub.status}</span>
+                        {sub.durationMs != null && sub.durationMs > 0 && (
+                          <time className="bot-summary-item-dur">{fmtDuration(sub.durationMs)}</time>
+                        )}
+                      </div>
+                      {sub.sessionId && (rawOpen || subagents.length > 0) && (
+                        <button
+                          type="button"
+                          className="bot-subagent-inspect-btn"
+                          onClick={() => toggleTrace(sub.id)}
+                        >
+                          <Wrench size={11} />
+                          <span>{traceOpen ? "Hide transcript" : "Transcript"}</span>
+                          <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
+                        </button>
+                      )}
+                      {traceOpen && sub.sessionId && (
+                        <WorkerTraceInspector sessionId={sub.sessionId} onOpenThread={onOpenThread} />
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {tools.length > 0 && (
+              <div className="bot-summary-footer">
+                <button type="button" className="bot-summary-raw-btn" onClick={() => setRawOpen((v) => !v)}>
+                  <Wrench size={11} />
+                  <span>{rawOpen ? "Hide technical log" : "Technical log"}</span>
+                  <ChevronRight size={11} className={classNames(rawOpen && "rotated")} />
+                </button>
+              </div>
+            )}
+
+            {rawOpen && tools.length > 0 && (
+              <div className="bot-activity-drawer">
+                {tools.map((step) => {
+                  const resLike: ToolResultLike | undefined = step.live
+                    ? undefined
+                    : {
+                        content: step.content ?? "",
+                        isError: step.isError,
+                        attachments: step.attachments,
+                        metadata: step.metadata,
+                      };
+                  const loadOutput = sessionId && step.deferred && step.messageId
+                    ? (signal: AbortSignal) => api.toolOutput(sessionId, step.messageId!, step.id, signal)
+                    : undefined;
+                  return (
+                    <ToolCard
+                      key={`${step.messageId ?? "live"}:${step.id}`}
+                      name={step.name}
+                      input={step.input}
+                      result={resLike}
+                      durationMs={step.durationMs}
+                      live={step.live}
+                      startedAt={step.startedAt}
+                      defaultOpen={Boolean(step.isError)}
+                      loadOutput={loadOutput}
+                      onOpenFile={onOpenFile}
+                      sessionId={sessionId}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
