@@ -797,8 +797,10 @@ function ActiveGroupRoom({
                               </span>
                             );
                           })}
-                          {showTime && <time className="bot-bubble-inline-time user">{formatThreadTime(msg.createdAt)}</time>}
                         </div>
+                        {showTime && (
+                          <time className="bot-user-outer-time">{formatThreadTime(msg.createdAt)}</time>
+                        )}
                       </div>
                     </div>
                   );

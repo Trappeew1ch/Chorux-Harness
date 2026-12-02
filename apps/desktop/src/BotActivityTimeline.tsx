@@ -97,7 +97,7 @@ export function BotTopAvatarStrip({
             aria-label={`Switch to ${b.name}`}
             aria-current={active ? "true" : undefined}
           >
-            <BotFace appearance={app} working={isWorking} size={28} />
+            <BotFace appearance={app} working={isWorking} size={24} />
             {(isUnread || isWorking) && (
               <span className={classNames("bot-top-badge", isWorking && "live")}>
                 {isWorking ? "•" : "1"}
@@ -127,7 +127,7 @@ export function BotTopAvatarStrip({
             <span className="bot-top-group-mosaic">
               {memberFaces.length > 0 ? (
                 memberFaces.map((m) => (
-                  <BotFace key={m.id} appearance={botAppearance(m)} working={busy} size={13} />
+                  <BotFace key={m.id} appearance={botAppearance(m)} working={busy} size={12} />
                 ))
               ) : (
                 <Users size={15} />

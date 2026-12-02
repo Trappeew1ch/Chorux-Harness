@@ -27,7 +27,9 @@ export function identityHue(id: string) {
 }
 
 export function botAppearance(bot: { id: string; name: string; role: string; appearance?: BotAppearance }): BotAppearance {
-  if (bot.appearance) return bot.appearance;
+  if (bot.appearance) {
+    return { ...bot.appearance, hue: snapSafeHue(bot.appearance.hue) };
+  }
   if (bot.name === "Chief" && bot.role === "chief") return { hue: 32, shape: "diamond", gaze: "focused" };
   if (bot.name === "Research" && bot.role === "research") return { hue: 214, shape: "round", gaze: "calm" };
   const hash = identityHash(bot.id);

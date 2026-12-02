@@ -533,9 +533,9 @@ export function BotFace({ appearance, working = false, size = 36 }: { appearance
       width={size} height={size} aria-hidden="true" data-shape={shape} data-gaze={gaze} data-hue={hue.toFixed(2)}>
       <defs>
         <radialGradient id={gradient} cx=".32" cy=".19" r=".86">
-          <stop stopColor={`hsl(${hue} 82% 88%)`} />
-          <stop offset=".53" stopColor={`hsl(${hue} 68% 66%)`} />
-          <stop offset="1" stopColor={`hsl(${hue} 52% 45%)`} />
+          <stop stopColor={`hsl(${hue} 58% 82%)`} />
+          <stop offset=".53" stopColor={`hsl(${hue} 48% 58%)`} />
+          <stop offset="1" stopColor={`hsl(${hue} 40% 38%)`} />
         </radialGradient>
         <linearGradient id={shine} x2=".7" y2="1">
           <stop stopColor="#fff" stopOpacity=".6" />
@@ -2373,7 +2373,9 @@ function BotConversation({
                 const prev = idx > 0 ? timelineTurns[idx - 1] : undefined;
                 const entryCreatedAt = entry.kind === "user" ? entry.message.createdAt : entry.createdAt;
                 const prevCreatedAt = prev ? (prev.kind === "user" ? prev.message.createdAt : prev.createdAt) : 0;
-                const showStamp = !prev || (entryCreatedAt - prevCreatedAt) > 5 * 60_000;
+                const prevDay = prev ? new Date(prevCreatedAt).toDateString() : "";
+                const curDay = new Date(entryCreatedAt).toDateString();
+                const showStamp = Boolean(!prev || prevDay !== curDay || (entryCreatedAt - prevCreatedAt) > 30 * 60_000);
 
                 if (entry.kind === "user") {
                   const { message, attachments: msgAttachments, text } = entry;
@@ -2388,7 +2390,7 @@ function BotConversation({
                     && next.attachments.length === 0,
                   );
                   const uPos = bubbleClusterPos(prevSameUser, nextSameUser);
-                  const showUserTime = uPos === "solo" || uPos === "last";
+                  const showUserTime = !showStamp && (uPos === "solo" || uPos === "last");
                   return (
                     <article
                       key={message.id}
@@ -2420,8 +2422,10 @@ function BotConversation({
                         {text && (
                           <div className={classNames("bot-user-bubble", `cluster-${uPos}`)}>
                             <div className="bot-user-text">{formatMentionParts(text)}</div>
-                            {showUserTime && <time className="bot-bubble-inline-time user">{formatThreadTime(message.createdAt)}</time>}
                           </div>
+                        )}
+                        {showUserTime && (
+                          <time className="bot-user-outer-time">{formatThreadTime(message.createdAt)}</time>
                         )}
                       </div>
                     </article>
@@ -2488,6 +2492,7 @@ function BotConversation({
                                     <BotFace appearance={appearance} size={18} />
                                     <strong>{bot.name}</strong>
                                     <span>{binding.modelLabel}</span>
+                                    <time>{formatThreadTime(message.createdAt)}</time>
                                   </div>
                                 )}
                                 <div className="bot-assistant-body">
@@ -2497,7 +2502,7 @@ function BotConversation({
                                     onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
                                   />
                                 </div>
-                                {showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(message.createdAt)}</time>}
+                                {!showHead && showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(message.createdAt)}</time>}
                               </div>
                             )}
                             {failure && (
