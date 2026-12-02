@@ -2,6 +2,14 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.6
+
+### Bot Timeline Polish, Telegram Bubble Clustering & Taste-System UI Refactor
+- Added unified inline execution timelines (`BotActivityTimeline` + `BotTurnActivityCard`) inside both direct Bot conversations (`BotsShell`) and Group Chats (`BotGroupRoom`): fixed hidden `tool_results` turn grouping so every tool call, parameter object, full deferred output, error, diff, and live streaming `tool.start`/`tool.end` step appears cleanly between user prompts and bot answers (`[✓] Actions X/Y >`).
+- Added expandable subagent & `#W` delegation tracking (`Launched N subagents · [M done] · duration >`), persisted `workerSessionId`, `durationMs`, and `toolCount` on `bot_works`, and added `GET /api/bots/sessions/:sessionId/trace` + `WorkerTraceInspector` so every subagent, `#W` work, group speaker turn, and `[PASS]` skip (`[-] Skipped` card) can be expanded to inspect every internal tool call and output.
+- Added Telegram-style consecutive message clustering (`solo` / `first` / `middle` / `last` asymmetric radii, tight stacked spacing, grouped inline timestamps, high-contrast amber/graphite bubbles, top avatar/group switcher strip `BotTopAvatarStrip`, and collapsible multi-agent group round headers).
+- Completed a full UI design-system refactor (`Leonxlnx/taste-skill`) across Chorux Desktop and Bots: unified spacing/radius/motion tokens in `styles.css`, eliminated all violet/lavender accents in favor of sapphire-cobalt and warm copper-amber palettes (`#4c8ef7` / `#e47d29`, safe HSL hue range outside `228°–336°`, `Amber` theme preset replacing `Lavender`), flattened 3-level nested subagent/inspector borders into hairline rails, lifted readable contrast & micro-text floors, restored keyboard `:focus-visible` outlines, and centered the Group Chat empty stage layout.
+
 ## 0.2.5
 
 ### DS-Bot Team Orchestration, Multi-Bot Group Chats, Structured Memory & Two-Way Telegram Bridge

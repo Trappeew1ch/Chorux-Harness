@@ -110,7 +110,11 @@ export const api = {
       .then((r) => json<{
         works: import("./types").BotWorkItem[];
         notes: Array<{ id: string; fromName: string; kind: string; workRef?: string; text: string; createdAt: number }>;
+        subSessions?: import("./types").BotSubSessionSummary[];
       }>(r)),
+  botSessionTrace: (sessionId: string, signal?: AbortSignal) =>
+    fetch(`/api/bots/sessions/${encodeURIComponent(sessionId)}/trace`, { signal })
+      .then((r) => json<import("./types").BotSessionTrace>(r)),
   botGroups: (signal?: AbortSignal) =>
     fetch("/api/bots/groups", { signal })
       .then((r) => json<{ groups: import("./types").BotGroup[] }>(r)).then((res) => res.groups),

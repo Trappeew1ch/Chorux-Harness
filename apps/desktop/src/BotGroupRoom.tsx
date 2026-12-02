@@ -1,20 +1,23 @@
 import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ArrowRight, ArrowUp, AtSign, Brain, Check, Crown, FolderOpen, ListTodo,
-  LoaderCircle, PanelLeft, Paperclip, Plus, Settings2, Square, Trash2, Users, X,
+  ArrowRight, ArrowUp, AtSign, Brain, Check, ChevronRight, Clock3, Crown, FolderOpen, ListTodo,
+  LoaderCircle, PanelLeft, Paperclip, Plus, Settings2, Square, Trash2, Users, Wrench, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
 import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
+import {
+  BotSkippedCard, BotTopAvatarStrip, BotTurnActivityCard, WorkerTraceInspector, bubbleClusterPos, type BotTraceStep,
+} from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotFace, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
 import { Markdown } from "./Markdown";
 import type {
   Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
-  LiveRunUsage, RunProgress, SessionDetail,
+  LiveRunUsage, RunProgress, Session, SessionDetail,
 } from "./types";
-import { baseName, classNames } from "./util";
+import { baseName, classNames, fmtDuration } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 type GroupInspectorTab = "members" | "todos" | "memory";
@@ -215,18 +218,24 @@ function CreateGroupView({
 export function BotGroupRoom({
   group,
   bots,
+  groups = [],
+  sessions = [],
   creating,
   onCreate,
   onCloseCreate,
   onPatch,
   onDelete,
   onGroupUpdated,
+  onSelectBot,
+  onSelectGroup,
   onShowSidebar,
   onOpenChat,
   onSessionChange,
 }: {
   group?: BotGroup;
   bots: BotProfile[];
+  groups?: BotGroup[];
+  sessions?: Session[];
   creating: boolean;
   onCreate: (input: GroupCreateInput) => Promise<void>;
   onCloseCreate: () => void;
@@ -240,6 +249,8 @@ export function BotGroupRoom({
   }) => Promise<BotGroup>;
   onDelete: (groupId: string) => Promise<void>;
   onGroupUpdated: (group: BotGroup) => void;
+  onSelectBot?: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onSessionChange?: () => void;
@@ -257,9 +268,13 @@ export function BotGroupRoom({
       key={group.id}
       group={group}
       bots={bots}
+      groups={groups}
+      sessions={sessions}
       onPatch={onPatch}
       onDelete={onDelete}
       onGroupUpdated={onGroupUpdated}
+      onSelectBot={onSelectBot}
+      onSelectGroup={onSelectGroup}
       onShowSidebar={onShowSidebar}
       onOpenChat={onOpenChat}
       onSessionChange={onSessionChange}
@@ -270,15 +285,21 @@ export function BotGroupRoom({
 function ActiveGroupRoom({
   group,
   bots,
+  groups = [],
+  sessions = [],
   onPatch,
   onDelete,
   onGroupUpdated,
+  onSelectBot,
+  onSelectGroup,
   onShowSidebar,
   onOpenChat,
   onSessionChange,
 }: {
   group: BotGroup;
   bots: BotProfile[];
+  groups?: BotGroup[];
+  sessions?: Session[];
   onPatch: (groupId: string, patch: {
     name?: string;
     notice?: string | null;
@@ -289,6 +310,8 @@ function ActiveGroupRoom({
   }) => Promise<BotGroup>;
   onDelete: (groupId: string) => Promise<void>;
   onGroupUpdated: (group: BotGroup) => void;
+  onSelectBot?: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onSessionChange?: () => void;
@@ -301,6 +324,8 @@ function ActiveGroupRoom({
   const [working, setWorking] = useState(Boolean(group.workingBotIds?.length));
   const [inspector, setInspector] = useState<GroupInspectorTab | null>(null);
   const [memoryRefresh, setMemoryRefresh] = useState(0);
+  const [collapsedRounds, setCollapsedRounds] = useState<Set<string>>(() => new Set());
+  const [openWorkerLogs, setOpenWorkerLogs] = useState<Set<string>>(() => new Set());
 
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -566,10 +591,41 @@ function ActiveGroupRoom({
     () => messages.filter((m) => !m.meta?.hidden && m.meta?.kind !== "tool_results"),
     [messages],
   );
+  const groupTimeline = useMemo(() => {
+    type TimelineItem =
+      | { kind: "user"; msg: ChatMessage }
+      | { kind: "round"; key: string; createdAt: number; items: ChatMessage[] };
+    const out: TimelineItem[] = [];
+    for (const msg of visibleMessages) {
+      if (msg.role === "user") {
+        out.push({ kind: "user", msg });
+        continue;
+      }
+      const turnKey = typeof msg.meta?.turnId === "string" ? String(msg.meta.turnId) : undefined;
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === "round" && (!turnKey || prev.key === turnKey || prev.key.startsWith("round-"))) {
+        if (!turnKey || prev.key === turnKey) {
+          prev.items.push(msg);
+          continue;
+        }
+      }
+      out.push({ kind: "round", key: turnKey || `round-${msg.id}`, createdAt: msg.createdAt, items: [msg] });
+    }
+    return out;
+  }, [visibleMessages]);
   const openTodosCount = group.todos.filter((t) => !t.done).length;
 
   return (
     <div className="bot-room bot-group-room">
+      <BotTopAvatarStrip
+        bots={bots}
+        groups={groups}
+        sessions={sessions}
+        activeGroupId={group.id}
+        onSelectBot={onSelectBot}
+        onSelectGroup={onSelectGroup}
+      />
+
       <header className="bot-head">
         <div className="bot-head-left">
           {onShowSidebar && (
@@ -713,46 +769,196 @@ function ActiveGroupRoom({
             </div>
           ) : (
             <div className="bot-thread" ref={threadRef}>
-              {visibleMessages.map((msg) => {
-                if (msg.role === "user") {
+              {groupTimeline.map((entry, entryIdx) => {
+                if (entry.kind === "user") {
+                  const msg = entry.msg;
                   const fromBot = typeof msg.meta?.fromBotName === "string" ? String(msg.meta.fromBotName) : undefined;
+                  const prevEntry = entryIdx > 0 ? groupTimeline[entryIdx - 1] : undefined;
+                  const nextEntry = entryIdx + 1 < groupTimeline.length ? groupTimeline[entryIdx + 1] : undefined;
+                  const prevSameUser = Boolean(
+                    prevEntry?.kind === "user" && !fromBot && !prevEntry.msg.meta?.fromBotName && (msg.createdAt - prevEntry.msg.createdAt) <= 5 * 60_000,
+                  );
+                  const nextSameUser = Boolean(
+                    nextEntry?.kind === "user" && !fromBot && !nextEntry.msg.meta?.fromBotName && (nextEntry.msg.createdAt - msg.createdAt) <= 5 * 60_000,
+                  );
+                  const uPos = bubbleClusterPos(prevSameUser, nextSameUser);
+                  const showTime = uPos === "solo" || uPos === "last";
                   return (
-                    <div key={msg.id} className="bot-msg user">
-                      <div className="bot-bubble user">
-                        {fromBot && <div className="bot-group-sender-tag">Posted by @{fromBot}</div>}
-                        <p>{formatMentionParts(messageText(msg))}</p>
-                        {msg.parts.filter((p) => p.type === "attachment").map((p, i) => {
-                          const att = (p as { attachment: Attachment }).attachment;
-                          return (
-                            <span key={i} className="bot-att-chip">
-                              <Paperclip size={11} /> {att.name}
-                            </span>
-                          );
-                        })}
-                        <time className="bot-msg-time">{formatThreadTime(msg.createdAt)}</time>
+                    <div key={msg.id} className={classNames("bot-msg user", `cluster-${uPos}`, prevSameUser && "cluster-cont")}>
+                      <div className="bot-user-wrap">
+                        <div className={classNames("bot-user-bubble", `cluster-${uPos}`)}>
+                          {fromBot && <div className="bot-group-sender-tag">Posted by @{fromBot}</div>}
+                          <div className="bot-user-text">{formatMentionParts(messageText(msg))}</div>
+                          {msg.parts.filter((p) => p.type === "attachment").map((p, i) => {
+                            const att = (p as { attachment: Attachment }).attachment;
+                            return (
+                              <span key={i} className="bot-att-chip">
+                                <Paperclip size={11} /> {att.name}
+                              </span>
+                            );
+                          })}
+                          {showTime && <time className="bot-bubble-inline-time user">{formatThreadTime(msg.createdAt)}</time>}
+                        </div>
                       </div>
                     </div>
                   );
                 }
 
-                const speakerBot = bots.find((b) => b.id === msg.meta?.botId);
-                const app = (msg.meta?.appearance as BotAppearance | undefined)
-                  ?? (speakerBot ? botAppearance(speakerBot) : botAppearance({ id: "group", name: String(msg.meta?.botName ?? "Bot"), role: String(msg.meta?.botRole ?? "assistant") }));
-                const speakerName = String(msg.meta?.botName ?? speakerBot?.name ?? "Bot");
-                const speakerRole = String(msg.meta?.botRole ?? speakerBot?.role ?? "");
+                const { key: roundKey, createdAt: roundAt, items } = entry;
+                const repliesOnly = items.filter((m) => m.meta?.kind !== "group-skip");
+                const skippedOnly = items.filter((m) => m.meta?.kind === "group-skip");
+                const participantApps: Array<{ id: string; name: string; app: BotAppearance }> = [];
+                const seenP = new Set<string>();
+                for (const m of items) {
+                  const bid = String(m.meta?.botId ?? m.meta?.botName ?? m.id);
+                  if (seenP.has(bid)) continue;
+                  seenP.add(bid);
+                  const b = bots.find((x) => x.id === m.meta?.botId);
+                  const app = (m.meta?.appearance as BotAppearance | undefined)
+                    ?? (b ? botAppearance(b) : botAppearance({ id: bid, name: String(m.meta?.botName ?? "Bot"), role: String(m.meta?.botRole ?? "assistant") }));
+                  participantApps.push({ id: bid, name: String(m.meta?.botName ?? b?.name ?? "Bot"), app });
+                }
+                const showFoldBar = items.length > 1 || skippedOnly.length > 0;
+                const isCollapsed = collapsedRounds.has(roundKey);
+
                 return (
-                  <div key={msg.id} className="bot-msg assistant group" style={portraitColor(app)}>
-                    <div className="bot-msg-avatar">
-                      <BotFace appearance={app} size={28} />
-                    </div>
-                    <div className="bot-bubble assistant">
-                      <div className="bot-group-speaker-head">
-                        <strong>{speakerName}</strong>
-                        {speakerRole && <span>{speakerRole}</span>}
-                        <time>{formatThreadTime(msg.createdAt)}</time>
-                      </div>
-                      <Markdown text={messageText(msg)} />
-                    </div>
+                  <div key={roundKey} className="bot-group-round">
+                    {showFoldBar && (
+                      <button
+                        type="button"
+                        className={classNames("bot-group-round-bar", !isCollapsed && "open")}
+                        onClick={() => setCollapsedRounds((cur) => {
+                          const next = new Set(cur);
+                          if (next.has(roundKey)) next.delete(roundKey);
+                          else next.add(roundKey);
+                          return next;
+                        })}
+                        aria-expanded={!isCollapsed}
+                      >
+                        <span className="bot-group-round-count">
+                          {repliesOnly.length} {repliesOnly.length === 1 ? "reply" : "replies"}
+                          {skippedOnly.length > 0 ? ` · ${skippedOnly.length} skipped` : ""}, participants:
+                        </span>
+                        <span className="bot-group-round-faces">
+                          {participantApps.slice(0, 5).map((p) => (
+                            <span key={p.id} className="bot-group-round-face" title={p.name}>
+                              <BotFace appearance={p.app} size={16} />
+                            </span>
+                          ))}
+                        </span>
+                        <strong>{participantApps.length} {participantApps.length === 1 ? "agent" : "agents"}</strong>
+                        <time>{formatThreadTime(roundAt)}</time>
+                        <ChevronRight size={13} className={classNames(!isCollapsed && "rotated")} />
+                      </button>
+                    )}
+
+                    {!isCollapsed && items.map((msg, msgIdx) => {
+                      const speakerBot = bots.find((b) => b.id === msg.meta?.botId);
+                      const app = (msg.meta?.appearance as BotAppearance | undefined)
+                        ?? (speakerBot ? botAppearance(speakerBot) : botAppearance({ id: "group", name: String(msg.meta?.botName ?? "Bot"), role: String(msg.meta?.botRole ?? "assistant") }));
+                      const speakerName = String(msg.meta?.botName ?? speakerBot?.name ?? "Bot");
+                      const speakerRole = String(msg.meta?.botRole ?? speakerBot?.role ?? "");
+                      const workerSessionId = typeof msg.meta?.workerSessionId === "string" ? String(msg.meta.workerSessionId) : undefined;
+                      const toolCount = typeof msg.meta?.toolCount === "number" ? Number(msg.meta.toolCount) : 0;
+                      const durationMs = typeof msg.meta?.durationMs === "number" ? Number(msg.meta.durationMs) : undefined;
+
+                      if (msg.meta?.kind === "group-skip") {
+                        return (
+                          <BotSkippedCard
+                            key={msg.id}
+                            botName={speakerName}
+                            appearance={app}
+                            toolCount={toolCount}
+                            durationMs={durationMs}
+                            workerSessionId={workerSessionId}
+                            onOpenThread={onOpenChat}
+                          />
+                        );
+                      }
+
+                      const rawTools = Array.isArray(msg.meta?.tools)
+                        ? (msg.meta?.tools as Array<{ id: string; name: string; input?: unknown; isError?: boolean; durationMs?: number }>)
+                        : [];
+                      const traceSteps: BotTraceStep[] = rawTools.map((t) => ({
+                        id: t.id,
+                        name: t.name,
+                        input: t.input,
+                        isError: t.isError,
+                        durationMs: t.durationMs,
+                      }));
+                      const fullLogOpen = openWorkerLogs.has(msg.id);
+                      const curBotKey = String(msg.meta?.botId ?? speakerName);
+                      const prevItem = msgIdx > 0 ? items[msgIdx - 1] : undefined;
+                      const nextItem = msgIdx + 1 < items.length ? items[msgIdx + 1] : undefined;
+                      const prevSameBot = Boolean(
+                        prevItem && prevItem.meta?.kind !== "group-skip" && String(prevItem.meta?.botId ?? prevItem.meta?.botName ?? "") === curBotKey,
+                      );
+                      const nextSameBot = Boolean(
+                        nextItem && nextItem.meta?.kind !== "group-skip" && String(nextItem.meta?.botId ?? nextItem.meta?.botName ?? "") === curBotKey,
+                      );
+                      const gPos = bubbleClusterPos(prevSameBot, nextSameBot);
+                      const showSpeakerHead = gPos === "solo" || gPos === "first";
+                      const showAvatar = gPos === "solo" || gPos === "last";
+                      const showFoot = gPos === "solo" || gPos === "last";
+
+                      return (
+                        <div
+                          key={msg.id}
+                          className={classNames("bot-msg assistant group", `cluster-${gPos}`, prevSameBot && "cluster-tight")}
+                          style={portraitColor(app)}
+                        >
+                          <div className={classNames("bot-msg-avatar", !showAvatar && "spacer")}>
+                            {showAvatar && <BotFace appearance={app} size={28} />}
+                          </div>
+                          <div className="bot-assistant-block">
+                            {traceSteps.length > 0 && (
+                              <BotTurnActivityCard
+                                sessionId={workerSessionId}
+                                tools={traceSteps}
+                                onOpenThread={onOpenChat}
+                              />
+                            )}
+                            <div className={classNames("bot-assistant-bubble", `cluster-${gPos}`)}>
+                              {showSpeakerHead && (
+                                <div className="bot-group-speaker-head">
+                                  <strong>{speakerName}</strong>
+                                  {speakerRole && <span>{speakerRole}</span>}
+                                  {durationMs != null && durationMs > 0 && (
+                                    <span className="bot-speaker-stat"><Clock3 size={10} /> {fmtDuration(durationMs)}</span>
+                                  )}
+                                  {toolCount > 0 && (
+                                    <span className="bot-speaker-stat"><Wrench size={10} /> {toolCount}</span>
+                                  )}
+                                </div>
+                              )}
+                              <div className="bot-assistant-body">
+                                <Markdown text={messageText(msg)} />
+                              </div>
+                              {showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(msg.createdAt)}</time>}
+                              {workerSessionId && (toolCount > 0 || rawTools.length === 0) && (
+                                <div className="bot-group-trace-row">
+                                  <button
+                                    type="button"
+                                    className="bot-subagent-inspect-btn"
+                                    onClick={() => setOpenWorkerLogs((cur) => {
+                                      const next = new Set(cur);
+                                      if (next.has(msg.id)) next.delete(msg.id);
+                                      else next.add(msg.id);
+                                      return next;
+                                    })}
+                                  >
+                                    <Wrench size={11} />
+                                    <span>{fullLogOpen ? "Hide detailed steps" : "Inspect full step trace"}</span>
+                                    <ChevronRight size={11} className={classNames(fullLogOpen && "rotated")} />
+                                  </button>
+                                  {fullLogOpen && <WorkerTraceInspector sessionId={workerSessionId} onOpenThread={onOpenChat} />}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 );
               })}

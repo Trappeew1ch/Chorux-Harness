@@ -568,9 +568,11 @@ export class BotTeamService {
     });
 
     const replies: Array<{ botId: string; botName: string; text: string }> = [];
+    const turnId = id("gturn");
     try {
-      const executeMemberTurn = async (bot: BotProfile): Promise<{ bot: BotProfile; text: string } | null> => {
+      const executeMemberTurn = async (bot: BotProfile) => {
         if (abort.aborted) return null;
+        const startedAt = Date.now();
         const transcript = this.recentGroupTranscript(groupSession.id, 14);
         const workspace = group.cwd && existsSync(group.cwd)
           ? group.cwd
@@ -596,7 +598,7 @@ export class BotTeamService {
           "Respond cleanly to the group as yourself (short conversational turns; mention @Teammate or use DelegateWork only when needed, or reply `[PASS]` if nothing needs your contribution).",
         ].join("\n\n");
         const conns = this.deps.botConnectors.grantedForBot(bot.id);
-        await this.deps.engine.run(worker.id, prompt, {
+        const outcome = await this.deps.engine.run(worker.id, prompt, {
           provider: this.deps.sessionProvider(botSession),
           effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
           systemContext: this.systemContextForBot(bot, messageText, group),
@@ -608,42 +610,88 @@ export class BotTeamService {
           signal: abort,
         });
         const text = extractAssistantReplyText(this.deps.storage.listMessages(worker.id));
+        const toolCalls = this.deps.storage.listToolCalls(worker.id);
+        const usage = this.deps.storage.sessionUsage(worker.id);
+        const durationMs = Math.max(1, Date.now() - startedAt);
         runState.workingBotIds.delete(bot.id);
-        if (!text || /^\[PASS\]$/i.test(text.trim())) return null;
-        return { bot, text };
+        const remainingNames = [...runState.workingBotIds]
+          .map((bid) => memberBots.find((b) => b.id === bid)?.name)
+          .filter(Boolean);
+        this.deps.broadcast({
+          type: "run.progress",
+          sessionId: groupSession.id,
+          progress: {
+            phase: "thinking",
+            since: now(),
+            startedAt,
+            detail: remainingNames.length > 0
+              ? `${remainingNames.join(", ")} responding (${bot.name} finished)`
+              : `${bot.name} finished`,
+          },
+        });
+        const toolsDigest = toolCalls.slice(-24).map((tc) => ({
+          id: tc.id,
+          name: tc.name,
+          input: tc.input,
+          status: tc.status,
+          isError: tc.status === "error" || tc.status === "denied",
+          durationMs: tc.endedAt && tc.startedAt ? Math.max(0, tc.endedAt - tc.startedAt) : undefined,
+        }));
+        const skipped = !text || /^\[PASS\]$/i.test(text.trim());
+        const failed = skipped && outcome.reason === "error";
+        return {
+          bot,
+          text,
+          status: failed ? ("error" as const) : skipped ? ("skipped" as const) : ("replied" as const),
+          workerSessionId: worker.id,
+          durationMs,
+          toolCount: toolCalls.length,
+          tools: toolsDigest,
+          usage,
+          ...(failed && outcome.error ? { error: outcome.error } : {}),
+        };
       };
 
-      const appendBotReply = (bot: BotProfile, text: string) => {
-        replies.push({ botId: bot.id, botName: bot.name, text });
-        const replyMsg: ChatMessage = {
+      const appendMemberOutcome = (out: NonNullable<Awaited<ReturnType<typeof executeMemberTurn>>>) => {
+        if (out.status === "replied") {
+          replies.push({ botId: out.bot.id, botName: out.bot.name, text: out.text });
+        }
+        const msg: ChatMessage = {
           id: id("msg"),
           sessionId: groupSession.id,
           role: "assistant",
           createdAt: now(),
-          parts: [{ type: "text", text }],
+          parts: [{ type: "text", text: out.status === "replied" ? out.text : (out.error || "[PASS]") }],
           meta: {
-            kind: "group-bot",
+            kind: out.status === "replied" ? "group-bot" : "group-skip",
+            turnId,
             groupId: group.id,
-            botId: bot.id,
-            botName: bot.name,
-            botRole: bot.role,
-            appearance: bot.appearance,
+            botId: out.bot.id,
+            botName: out.bot.name,
+            botRole: out.bot.role,
+            appearance: out.bot.appearance,
+            workerSessionId: out.workerSessionId,
+            durationMs: out.durationMs,
+            toolCount: out.toolCount,
+            tools: out.tools,
+            usage: out.usage,
+            status: out.status,
           },
         };
-        this.deps.storage.appendMessage(replyMsg);
-        this.deps.broadcast({ type: "message.start", sessionId: groupSession.id, message: replyMsg });
-        this.deps.broadcast({ type: "message.end", sessionId: groupSession.id, message: replyMsg });
+        this.deps.storage.appendMessage(msg);
+        this.deps.broadcast({ type: "message.start", sessionId: groupSession.id, message: msg });
+        this.deps.broadcast({ type: "message.end", sessionId: groupSession.id, message: msg });
       };
 
       if (invite.ordered && targets.length > 1) {
         for (const bot of targets) {
           const out = await executeMemberTurn(bot);
-          if (out) appendBotReply(out.bot, out.text);
+          if (out) appendMemberOutcome(out);
         }
       } else {
         const results = await Promise.all(targets.map((bot) => executeMemberTurn(bot)));
         for (const out of results) {
-          if (out) appendBotReply(out.bot, out.text);
+          if (out) appendMemberOutcome(out);
         }
       }
 
@@ -805,6 +853,7 @@ export class BotTeamService {
           : `[Work #${work.workRef} from ${me.name} · reply closes work; call AskBack if blocked]\n\n${input.goal}`;
 
         const runWorker = async (): Promise<string> => {
+          const startedAt = Date.now();
           const workerSess = deliverTo === "user"
             ? targetMain
             : this.deps.storage.createSession({
@@ -820,6 +869,7 @@ export class BotTeamService {
                   ...(target.providerId ? { providerId: target.providerId } : {}),
                 },
               });
+          this.coord.attachWorkerSession(work.workId, workerSess.id);
           this.activeWorkIdsBySession.set(workerSess.id, work.workId);
           try {
             if (deliverTo === "user") {
@@ -846,16 +896,18 @@ export class BotTeamService {
               signal,
             });
             const reply = extractAssistantReplyText(this.deps.storage.listMessages(workerSess.id));
+            const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
+            const durationMs = Math.max(1, Date.now() - startedAt);
             const latestWork = this.coord.getWork(work.workId);
             if (latestWork?.status === "waiting" && latestWork.question) {
               return `[Work #${work.workRef} paused · ${target.name} asked via AskBack]: ${latestWork.question}\nCall AnswerWork(work_id: "${work.workRef}", answer: "...") to unblock or CancelWork(target: "${work.workRef}") to cancel.`;
             }
             if (outcome.reason === "done" && reply) {
-              this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000) });
+              this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
               return `[Work #${work.workRef} completed by ${target.name}]\n\n${reply}`;
             }
             const err = outcome.error || `Stopped (${outcome.reason})`;
-            this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err });
+            this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err, durationMs, toolCount });
             return `[Work #${work.workRef} failed (${target.name})]: ${err}`;
           } finally {
             this.activeWorkIdsBySession.delete(workerSess.id);
@@ -903,6 +955,8 @@ export class BotTeamService {
             ...(target.providerId ? { providerId: target.providerId } : {}),
           },
         });
+        const startedAt = Date.now();
+        this.coord.attachWorkerSession(updated.workId, workerSess.id);
         this.activeWorkIdsBySession.set(workerSess.id, updated.workId);
         try {
           const prompt = `[Work #${updated.workRef} answered by caller]\nOriginal goal: ${updated.goal}\nAnswer: ${input.answer.trim()}\nContinue and complete #${updated.workRef}.`;
@@ -917,11 +971,13 @@ export class BotTeamService {
             signal,
           });
           const reply = extractAssistantReplyText(this.deps.storage.listMessages(workerSess.id));
+          const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
+          const durationMs = Math.max(1, Date.now() - startedAt);
           if (outcome.reason === "done" && reply) {
-            this.coord.settleWork(updated.workId, "done", { summary: reply.slice(0, 4000) });
+            this.coord.settleWork(updated.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
             return { content: `[Work #${updated.workRef} completed by ${target.name}]\n\n${reply}` };
           }
-          this.coord.settleWork(updated.workId, "failed", { error: outcome.error ?? outcome.reason });
+          this.coord.settleWork(updated.workId, "failed", { error: outcome.error ?? outcome.reason, durationMs, toolCount });
           return { content: `Work #${updated.workRef} ended with ${outcome.reason}`, isError: true };
         } finally {
           this.activeWorkIdsBySession.delete(workerSess.id);

@@ -73,7 +73,7 @@ const ACCENTS = [
   { color: "#b9bec8", label: "Silver" },
   { color: "#7da9dc", label: "Blue" },
   { color: "#6fbf8f", label: "Green" },
-  { color: "#b9a2ff", label: "Lavender" },
+  { color: "#e49b4f", label: "Amber" },
   { color: "#dd7c7c", label: "Rose" },
 ];
 

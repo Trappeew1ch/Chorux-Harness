@@ -2818,9 +2818,61 @@ app.delete("/api/bots/:botId/memory", async (c) => {
 app.get("/api/bots/:botId/works", (c) => {
   const bot = botStore.getBot(c.req.param("botId"));
   if (!bot) return c.json({ error: "Bot not found." }, 404);
-  const works = botTeamService.coord.listWorks({ botId: bot.id, limit: 30 });
+  const works = botTeamService.coord.listWorks({ botId: bot.id, includeCaller: true, limit: 40 });
   const notes = botTeamService.coord.peekUnreadNotes(bot.id);
-  return c.json({ works, notes });
+  const sess = ownedBotSession(bot);
+  const subSessions = sess
+    ? storage.listSessions(200)
+      .filter((s) => s.meta?.parentSessionId === sess.id)
+      .slice(0, 24)
+      .map((s) => ({
+        id: s.id,
+        title: s.title,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        role: String(s.meta?.workerRole ?? s.meta?.kind ?? "subagent"),
+        toolCount: storage.listToolCalls(s.id).length,
+      }))
+    : [];
+  return c.json({ works, notes, subSessions });
+});
+
+app.get("/api/bots/sessions/:sessionId/trace", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found." }, 404);
+  const isBotRelated = typeof session.meta?.botId === "string"
+    || typeof session.meta?.groupId === "string"
+    || typeof session.meta?.parentSessionId === "string";
+  if (!isBotRelated) return c.json({ error: "Not a bot or worker session." }, 403);
+  const toolCalls = storage.listToolCalls(session.id).map((call) => ({
+    id: call.id,
+    name: call.name,
+    input: call.input,
+    status: call.status,
+    output: typeof call.output === "string" ? call.output.slice(0, 12_000) : call.output,
+    startedAt: call.startedAt,
+    endedAt: call.endedAt,
+  }));
+  const messages = storage.listMessages(session.id)
+    .filter((m) => m.meta?.kind !== "tool_results" && !(m.meta?.hidden && m.role === "user"))
+    .map((m) => ({
+      id: m.id,
+      role: m.role,
+      createdAt: m.createdAt,
+      text: m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n").trim(),
+    }))
+    .filter((m) => m.text);
+  const firstStart = toolCalls[0]?.startedAt ?? session.createdAt;
+  const lastEnd = toolCalls.reduce((max, t) => Math.max(max, t.endedAt ?? t.startedAt), session.updatedAt);
+  const botId = typeof session.meta?.botId === "string" ? session.meta.botId : undefined;
+  return c.json({
+    session: sessionView(session),
+    usage: storage.sessionUsage(session.id),
+    durationMs: Math.max(0, lastEnd - firstStart),
+    toolCalls,
+    messages,
+    works: botId ? botTeamService.coord.listWorks({ botId, includeCaller: true, limit: 20 }) : [],
+  });
 });
 
 app.post("/api/bots/:botId/session", (c) => {

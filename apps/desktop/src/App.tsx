@@ -2515,6 +2515,8 @@ export default function App() {
               <BotGroupRoom
                 group={selectedGroup}
                 bots={bots ?? []}
+                groups={botGroups}
+                sessions={sessions}
                 creating={creatingGroup}
                 onCreate={createBotGroup}
                 onCloseCreate={() => setCreatingGroup(false)}
@@ -2523,6 +2525,8 @@ export default function App() {
                 onGroupUpdated={(updated) => {
                   setBotGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
                 }}
+                onSelectBot={selectBot}
+                onSelectGroup={selectGroup}
                 onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
                 onOpenChat={openBotChat}
                 onSessionChange={() => void refreshSessions()}
@@ -2531,6 +2535,8 @@ export default function App() {
               <BotsShell
                 bot={selectedBot}
                 bots={bots ?? []}
+                groups={botGroups}
+                sessions={sessions}
                 config={config}
                 session={selectedBot ? sessions.find((session) => session.id === selectedBot.sessionId)
                   ?? sessions.find((session) => session.meta.kind === "bot" && session.meta.botId === selectedBot.id) : undefined}
@@ -2541,6 +2547,8 @@ export default function App() {
                 onSave={saveBotNotes}
                 onPatch={patchBotProfile}
                 onRemove={removeBotProfile}
+                onSelectBot={selectBot}
+                onSelectGroup={selectGroup}
                 onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
                 onOpenChat={openBotChat}
                 onOpenSettings={() => openSettings("providers")}

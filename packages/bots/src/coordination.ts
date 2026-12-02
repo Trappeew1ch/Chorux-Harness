@@ -26,6 +26,9 @@ export interface BotWorkRecord {
   question?: string;
   resultSummary?: string;
   error?: string;
+  workerSessionId?: string;
+  durationMs?: number;
+  toolCount?: number;
   createdAt: number;
   updatedAt: number;
   finishedAt?: number;
@@ -72,6 +75,9 @@ export class BotCoordinationDb implements OpenCallGraph {
         question TEXT,
         result_summary TEXT,
         error TEXT,
+        worker_session_id TEXT,
+        duration_ms INTEGER,
+        tool_count INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         finished_at INTEGER
@@ -117,6 +123,13 @@ export class BotCoordinationDb implements OpenCallGraph {
         value INTEGER NOT NULL
       );
     `);
+
+    const cols = new Set(
+      this.db.query<{ name: string }, []>(`PRAGMA table_info(bot_works)`).all().map((c) => c.name),
+    );
+    if (!cols.has("worker_session_id")) this.db.exec(`ALTER TABLE bot_works ADD COLUMN worker_session_id TEXT`);
+    if (!cols.has("duration_ms")) this.db.exec(`ALTER TABLE bot_works ADD COLUMN duration_ms INTEGER`);
+    if (!cols.has("tool_count")) this.db.exec(`ALTER TABLE bot_works ADD COLUMN tool_count INTEGER`);
   }
 
   private nextWorkRef(): string {
@@ -144,6 +157,9 @@ export class BotCoordinationDb implements OpenCallGraph {
       ...(row.question ? { question: String(row.question) } : {}),
       ...(row.result_summary ? { resultSummary: String(row.result_summary) } : {}),
       ...(row.error ? { error: String(row.error) } : {}),
+      ...(row.worker_session_id ? { workerSessionId: String(row.worker_session_id) } : {}),
+      ...(row.duration_ms != null ? { durationMs: Number(row.duration_ms) } : {}),
+      ...(row.tool_count != null ? { toolCount: Number(row.tool_count) } : {}),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       ...(row.finished_at != null ? { finishedAt: Number(row.finished_at) } : {}),
@@ -237,10 +253,18 @@ export class BotCoordinationDb implements OpenCallGraph {
     return this.mapWork(row);
   }
 
-  listWorks(opts: { botId?: string; roomId?: string; activeOnly?: boolean; limit?: number } = {}): BotWorkRecord[] {
+  listWorks(opts: { botId?: string; roomId?: string; activeOnly?: boolean; includeCaller?: boolean; limit?: number } = {}): BotWorkRecord[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
-    if (opts.botId) { clauses.push("bot_id = ?"); params.push(opts.botId); }
+    if (opts.botId) {
+      if (opts.includeCaller) {
+        clauses.push("(bot_id = ? OR caller_bot_id = ?)");
+        params.push(opts.botId, opts.botId);
+      } else {
+        clauses.push("bot_id = ?");
+        params.push(opts.botId);
+      }
+    }
     if (opts.roomId) { clauses.push("room_id = ?"); params.push(opts.roomId); }
     if (opts.activeOnly) { clauses.push("status IN ('queued', 'running', 'waiting')"); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -249,6 +273,14 @@ export class BotCoordinationDb implements OpenCallGraph {
       `SELECT * FROM bot_works ${where} ORDER BY created_at DESC LIMIT ?`,
     ).all(...params, limit);
     return rows.map((r) => this.mapWork(r)!);
+  }
+
+  attachWorkerSession(idOrRef: string, workerSessionId: string): void {
+    const work = this.getWork(idOrRef);
+    if (!work) return;
+    this.db.query(
+      `UPDATE bot_works SET worker_session_id = ?, updated_at = ? WHERE work_id = ?`,
+    ).run(workerSessionId, Date.now(), work.workId);
   }
 
   askBack(idOrRef: string, question: string): BotWorkRecord | undefined {
@@ -278,14 +310,29 @@ export class BotCoordinationDb implements OpenCallGraph {
     return this.getWork(work.workId);
   }
 
-  settleWork(idOrRef: string, status: "done" | "failed" | "stopped", opts: { summary?: string; error?: string } = {}): BotWorkRecord | undefined {
+  settleWork(
+    idOrRef: string,
+    status: "done" | "failed" | "stopped",
+    opts: { summary?: string; error?: string; durationMs?: number; toolCount?: number } = {},
+  ): BotWorkRecord | undefined {
     const work = this.getWork(idOrRef);
     if (!work) return undefined;
     const now = Date.now();
     this.db.transaction(() => {
       this.db.query(
-        `UPDATE bot_works SET status = ?, result_summary = ?, error = ?, updated_at = ?, finished_at = ? WHERE work_id = ?`,
-      ).run(status, opts.summary ?? null, opts.error ?? null, now, now, work.workId);
+        `UPDATE bot_works
+         SET status = ?, result_summary = ?, error = ?, duration_ms = COALESCE(?, duration_ms), tool_count = COALESCE(?, tool_count), updated_at = ?, finished_at = ?
+         WHERE work_id = ?`,
+      ).run(
+        status,
+        opts.summary ?? null,
+        opts.error ?? null,
+        opts.durationMs ?? null,
+        opts.toolCount ?? null,
+        now,
+        now,
+        work.workId,
+      );
       this.db.query(
         `UPDATE bot_calls SET status = ?, settled_at = ? WHERE child_work_id = ? AND status = 'open'`,
       ).run(status, now, work.workId);

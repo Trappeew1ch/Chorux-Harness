@@ -3,13 +3,17 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, AtSign, BookOpen, BookmarkCheck, BookmarkPlus,
-  Brain, CalendarClock, Check, CheckCircle2, ChevronDown, CircleAlert, Clock3, Compass, Copy, Crown,
+  Brain, CalendarClock, Check, CheckCircle2, ChevronDown, ChevronRight, CircleAlert, Clock3, Compass, Copy, Crown,
   FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Image, Link2, Loader2, LoaderCircle,
   Lock, Monitor, PanelLeft, Paperclip, PauseCircle, Plug, Plus, Radar, RotateCcw, Search,
-  Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, X,
+  Settings2, ShieldCheck, Sparkles, Square, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
 import { api, attachmentUrl, eventSource } from "./api";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
+import {
+  BotTopAvatarStrip, BotTurnActivityCard, WorkerTraceInspector, bubbleClusterPos, workToSubagent,
+  type BotSubagentEntry, type BotTraceStep, type BubbleClusterPos,
+} from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
@@ -17,10 +21,11 @@ import { ConnectorsPanel } from "./ConnectorsPanel";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
+import type { AttachmentRef } from "./tool-types";
 import type {
   Attachment, Automation, BotApprovalPolicy, BotCapability, BotConnectorPublic, BotGroup, BotProfile,
-  BotWatch, BotWeeklySummary, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage, ModelConnection, NewBotProfile, Part,
-  RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
+  BotSubSessionSummary, BotWatch, BotWeeklySummary, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage,
+  ModelConnection, NewBotProfile, Part, RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
@@ -112,6 +117,8 @@ interface RosterProps {
 interface Props {
   bot?: BotProfile;
   bots: BotProfile[];
+  groups?: BotGroup[];
+  sessions?: Session[];
   config?: Config | null;
   session?: Session;
   compactRoster?: React.ReactNode;
@@ -121,6 +128,8 @@ interface Props {
   onSave: (id: string, notes: string) => Promise<void>;
   onPatch?: (id: string, patch: BotPatchPayload) => Promise<BotProfile | void>;
   onRemove: (id: string) => Promise<void>;
+  onSelectBot?: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenSettings?: () => void;
@@ -150,7 +159,7 @@ const TEMPLATES: RoleTemplate[] = [
     capabilities: ["web", "browser", "files", "terminal", "delegate"],
     effort: "high",
     isChief: true,
-    appearance: { hue: 264, shape: "diamond", gaze: "focused" },
+    appearance: { hue: 218, shape: "diamond", gaze: "focused" },
     starters: [
       { title: "Run cross-bot briefing", prompt: "Audit our highest-priority topic today, pull any helpful perspective from teammates with @mentions, and synthesize a decision brief." },
       { title: "Inspect local workspace", prompt: "Inspect the workspace status, recent changes, and open TODOs, then recommend the next 3 concrete improvements." },
@@ -230,7 +239,7 @@ const TEMPLATES: RoleTemplate[] = [
     notes: "",
     capabilities: ["web", "browser", "files"],
     effort: "auto",
-    appearance: { hue: 332, shape: "diamond", gaze: "calm" },
+    appearance: { hue: 344, shape: "diamond", gaze: "calm" },
     starters: [
       { title: "Define operating persona", prompt: "Help me refine your permanent memory notes, goals, and preferred report format." },
       { title: "Set proactive routine", prompt: "Set up a recurring morning check or web page monitor for my workflow.", kind: "routine" },
@@ -1183,50 +1192,251 @@ function CreateBot({
   );
 }
 
-function MessageToolTrail({ tools }: { tools: Array<{ id: string; name: string; input: unknown; isError?: boolean }> }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!tools.length) return null;
-  const uniqueNames = Array.from(new Set(tools.map((t) => t.name)));
-  const summary = uniqueNames.slice(0, 3).join(", ") + (uniqueNames.length > 3 ? ` +${uniqueNames.length - 3}` : "");
+type BotTimelineEntry =
+  | {
+      kind: "user";
+      message: ChatMessage;
+      attachments: Attachment[];
+      text: string;
+    }
+  | {
+      kind: "turn";
+      key: string;
+      promptSummary?: string;
+      tools: BotTraceStep[];
+      subagents: BotSubagentEntry[];
+      replies: Array<{
+        message: ChatMessage;
+        text: string;
+        attachments: Attachment[];
+      }>;
+      createdAt: number;
+      running?: boolean;
+    };
 
-  return (
-    <div className="bot-tool-trail">
-      <button
-        type="button"
-        className={classNames("bot-tool-summary", expanded && "open")}
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-      >
-        <SlidersHorizontal size={11} />
-        <span>Used {tools.length} {tools.length === 1 ? "tool" : "tools"} · {summary}</span>
-        <ChevronDown size={11} className="bot-tool-caret" />
-      </button>
-      {expanded && (
-        <ul className="bot-tool-list">
-          {tools.map((tool) => {
-            const subject = toolSubject(tool.name, tool.input);
-            return (
-              <li key={tool.id} className={classNames("bot-tool-item", tool.isError && "error")}>
-                <span className="bot-tool-verb">{toolVerb(tool.name)}</span>
-                {subject && <span className="bot-tool-subj">{subject}</span>}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </div>
-  );
+function buildBotTimelineTurns(params: {
+  messages: ChatMessage[];
+  workers: SwarmWorker[];
+  works: BotWorkItem[];
+  subSessions: BotSubSessionSummary[];
+  bots: BotProfile[];
+  liveTools: Record<string, BotTraceStep>;
+  working: boolean;
+  toolAttachmentsByReply: Map<string, Attachment[]>;
+}): BotTimelineEntry[] {
+  const { messages, workers, works, subSessions, bots, liveTools, working, toolAttachmentsByReply } = params;
+  const userIndices: number[] = [];
+  messages.forEach((m, i) => {
+    if (m.role === "user" && m.meta?.kind !== "tool_results" && !m.meta?.hidden) userIndices.push(i);
+  });
+
+  const timeline: BotTimelineEntry[] = [];
+  const consumedWorkIds = new Set<string>();
+  const consumedSubIds = new Set<string>();
+
+  const buildTurnBetween = (
+    startIdx: number,
+    endIdx: number,
+    promptCreatedAt: number,
+    nextPromptAt: number,
+    promptSummary: string | undefined,
+    isLast: boolean,
+  ): Extract<BotTimelineEntry, { kind: "turn" }> | null => {
+    const slice = messages.slice(startIdx, endIdx);
+    const stepMap = new Map<string, BotTraceStep>();
+    const stepOrder: string[] = [];
+    const replies: Array<{ message: ChatMessage; text: string; attachments: Attachment[] }> = [];
+
+    for (const msg of slice) {
+      if (msg.meta?.hidden && msg.meta?.kind !== "tool_results") continue;
+      for (const part of msg.parts) {
+        if (part.type === "tool_call") {
+          const existing = stepMap.get(part.id);
+          if (existing) {
+            existing.input = existing.input ?? part.input;
+          } else {
+            stepOrder.push(part.id);
+            stepMap.set(part.id, {
+              id: part.id,
+              messageId: msg.id,
+              name: part.name,
+              input: part.input,
+              live: isLast && working,
+              startedAt: msg.createdAt,
+            });
+          }
+        } else if (part.type === "tool_result") {
+          const meta = (part.metadata ?? {}) as Record<string, unknown>;
+          const existing = stepMap.get(part.id);
+          if (existing) {
+            existing.content = part.content;
+            existing.isError = part.isError;
+            existing.attachments = part.attachments as AttachmentRef[] | undefined;
+            existing.metadata = meta;
+            existing.deferred = Boolean(meta.deferred);
+            existing.messageId = typeof meta.messageId === "string" ? meta.messageId : msg.id;
+            existing.input = existing.input ?? meta.toolInput;
+            existing.live = false;
+          } else {
+            stepOrder.push(part.id);
+            stepMap.set(part.id, {
+              id: part.id,
+              messageId: typeof meta.messageId === "string" ? meta.messageId : msg.id,
+              deferred: Boolean(meta.deferred),
+              name: part.name,
+              input: meta.toolInput,
+              content: part.content,
+              isError: part.isError,
+              attachments: part.attachments as AttachmentRef[] | undefined,
+              metadata: meta,
+              live: false,
+            });
+          }
+        }
+      }
+
+      if (msg.role === "assistant" && !msg.meta?.hidden) {
+        const text = messageText(msg);
+        const directAtts = messageAttachments(msg);
+        const turnShots = toolAttachmentsByReply.get(msg.id) ?? [];
+        const combinedAtts = [...directAtts, ...turnShots.filter((s) => !directAtts.some((m) => m.path === s.path))];
+        if (text.trim() || combinedAtts.length > 0) {
+          replies.push({ message: msg, text, attachments: combinedAtts });
+        }
+      }
+    }
+
+    if (isLast && working) {
+      for (const live of Object.values(liveTools)) {
+        const existing = stepMap.get(live.id);
+        if (existing) {
+          existing.live = live.live;
+          existing.startedAt = existing.startedAt ?? live.startedAt;
+          if (!existing.content && live.content) existing.content = live.content;
+          if (live.durationMs != null) existing.durationMs = live.durationMs;
+          if (live.isError !== undefined) existing.isError = live.isError;
+        } else {
+          stepOrder.push(live.id);
+          stepMap.set(live.id, live);
+        }
+      }
+    }
+
+    const tools = stepOrder.map((id) => stepMap.get(id)!);
+    const subagents: BotSubagentEntry[] = [];
+
+    // Match explicit #W works referenced in DelegateWork / AskBack outputs OR in time window
+    const mentionedRefs = new Set<string>();
+    for (const t of tools) {
+      if (t.name === "DelegateWork" || t.name === "AskBack" || t.name === "AnswerWork") {
+        const match = String(t.content ?? "").match(/#(W\d+)/g);
+        if (match) match.forEach((m) => mentionedRefs.add(m.slice(1).toUpperCase()));
+      }
+    }
+    for (const w of works) {
+      const inWindow = w.createdAt >= promptCreatedAt - 2000 && w.createdAt < nextPromptAt;
+      if ((mentionedRefs.has(w.workRef.toUpperCase()) || inWindow) && !consumedWorkIds.has(w.workId)) {
+        consumedWorkIds.add(w.workId);
+        if (w.workerSessionId) consumedSubIds.add(w.workerSessionId);
+        subagents.push(workToSubagent(w, bots));
+      }
+    }
+
+    // Match hidden sub-sessions (Agent / internal workers) created during this turn
+    for (const sub of subSessions) {
+      if (consumedSubIds.has(sub.id)) continue;
+      if (sub.createdAt >= promptCreatedAt - 2000 && sub.createdAt < nextPromptAt) {
+        consumedSubIds.add(sub.id);
+        subagents.push({
+          id: sub.id,
+          label: sub.title.replace(/^(?:work #\w+:\s*|group-turn:\s*)/i, ""),
+          role: sub.role,
+          status: "done",
+          toolCount: sub.toolCount,
+          durationMs: Math.max(0, sub.updatedAt - sub.createdAt),
+          sessionId: sub.id,
+        });
+      }
+    }
+
+    // Attach latest Crew/Swarm workers on the latest turn
+    if (isLast && workers.length > 0) {
+      for (const w of workers) {
+        if (w.sessionId && consumedSubIds.has(w.sessionId)) continue;
+        if (w.sessionId) consumedSubIds.add(w.sessionId);
+        subagents.push({
+          id: `swarm:${w.id}`,
+          label: w.label,
+          role: w.role,
+          status: w.state === "running" || w.state === "queued" ? w.state : w.state === "done" ? "done" : "failed",
+          goal: w.progress,
+          sessionId: w.sessionId,
+        });
+      }
+    }
+
+    if (!tools.length && !subagents.length && !replies.length) return null;
+    return {
+      kind: "turn",
+      key: slice[0]?.id ?? `turn-${startIdx}`,
+      promptSummary,
+      tools,
+      subagents,
+      replies,
+      createdAt: replies[0]?.message.createdAt ?? slice[0]?.createdAt ?? promptCreatedAt,
+      running: isLast && working,
+    };
+  };
+
+  if (userIndices.length === 0) {
+    const headTurn = buildTurnBetween(0, messages.length, 0, Infinity, undefined, true);
+    if (headTurn) timeline.push(headTurn);
+    return timeline;
+  }
+
+  if (userIndices[0] > 0) {
+    const pre = buildTurnBetween(0, userIndices[0], 0, messages[userIndices[0]].createdAt, undefined, false);
+    if (pre) timeline.push(pre);
+  }
+
+  for (let u = 0; u < userIndices.length; u++) {
+    const idx = userIndices[u];
+    const userMsg = messages[idx];
+    const uText = messageText(userMsg);
+    timeline.push({
+      kind: "user",
+      message: userMsg,
+      attachments: messageAttachments(userMsg),
+      text: uText,
+    });
+    const nextIdx = u + 1 < userIndices.length ? userIndices[u + 1] : messages.length;
+    const nextCreatedAt = u + 1 < userIndices.length ? messages[nextIdx].createdAt : Infinity;
+    const turn = buildTurnBetween(
+      idx + 1,
+      nextIdx,
+      userMsg.createdAt,
+      nextCreatedAt,
+      uText,
+      u === userIndices.length - 1,
+    );
+    if (turn) timeline.push(turn);
+  }
+  return timeline;
 }
 
 function BotConversation({
   bot,
   bots,
+  groups = [],
+  sessions = [],
   config,
   session,
   compactRoster,
   onSave,
   onPatch,
   onRemove,
+  onSelectBot,
+  onSelectGroup,
   onShowSidebar,
   onOpenChat,
   onOpenSettings,
@@ -1234,12 +1444,16 @@ function BotConversation({
 }: {
   bot: BotProfile;
   bots: BotProfile[];
+  groups?: BotGroup[];
+  sessions?: Session[];
   config?: Config | null;
   session?: Session;
   compactRoster?: React.ReactNode;
   onSave: (id: string, notes: string) => Promise<void>;
   onPatch?: (id: string, patch: BotPatchPayload) => Promise<BotProfile | void>;
   onRemove: (id: string) => Promise<void>;
+  onSelectBot?: (id: string) => void;
+  onSelectGroup?: (id: string) => void;
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenSettings?: () => void;
@@ -1278,6 +1492,9 @@ function BotConversation({
   const [summary, setSummary] = useState<BotWeeklySummary | null>(null);
   const [works, setWorks] = useState<BotWorkItem[]>([]);
   const [workNotes, setWorkNotes] = useState<Array<{ id: string; fromName: string; text: string; createdAt: number }>>([]);
+  const [subSessions, setSubSessions] = useState<BotSubSessionSummary[]>([]);
+  const [liveTools, setLiveTools] = useState<Record<string, BotTraceStep>>({});
+  const [openWorkTraces, setOpenWorkTraces] = useState<Set<string>>(() => new Set());
   const [memoryRefresh, setMemoryRefresh] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedSkillMsgId, setSavedSkillMsgId] = useState<string | null>(null);
@@ -1375,7 +1592,7 @@ function BotConversation({
         api.botRoutines(bot.id).catch(() => []),
         api.connectors().then((r) => r.connectors).catch(() => []),
         api.botSummary(bot.id).catch(() => null),
-        api.botWorks(bot.id).catch(() => ({ works: [], notes: [] })),
+        api.botWorks(bot.id).catch(() => ({ works: [], notes: [], subSessions: [] })),
       ]);
       setWatch(nextWatch);
       setRoutines(nextRoutines);
@@ -1383,6 +1600,7 @@ function BotConversation({
       setSummary(nextSummary);
       setWorks(nextWorks.works);
       setWorkNotes(nextWorks.notes);
+      setSubSessions(nextWorks.subSessions ?? []);
     } catch { /* ignore */ }
   }, [bot.id]);
 
@@ -1408,6 +1626,7 @@ function BotConversation({
     setLiveBrowser(undefined);
     setLiveUsage(null);
     setLiveProgress(null);
+    setLiveTools({});
     setFollowBottom(true);
   }, [sessionId]);
 
@@ -1422,6 +1641,17 @@ function BotConversation({
         setDetail(next);
         setLiveUsage(next.liveUsage ?? null);
         setLiveProgress(next.progress ?? null);
+        if (next.activeTools?.length) {
+          setLiveTools((prev) => {
+            const copy = { ...prev };
+            for (const t of next.activeTools ?? []) {
+              if (!copy[t.id]) {
+                copy[t.id] = { id: t.id, name: t.name, input: t.input, live: true, startedAt: t.startedAt };
+              }
+            }
+            return copy;
+          });
+        }
         if (next.browser) setLiveBrowser(next.browser);
         if (!botOlderExhaustedRef.current) {
           setOlderCursor((prev) => prev ?? next.before);
@@ -1481,14 +1711,48 @@ function BotConversation({
           profileLabel?: string;
           usage?: LiveRunUsage;
           progress?: RunProgress;
+          callId?: string;
+          name?: string;
+          input?: unknown;
+          result?: { content: string; isError?: boolean };
+          durationMs?: number;
         };
         if (parsed.type === "run.usage" && parsed.usage) {
           setLiveUsage(parsed.usage);
         } else if (parsed.type === "run.progress" && parsed.progress) {
           setLiveProgress(parsed.progress);
+        } else if (parsed.type === "tool.start" && parsed.callId && parsed.name) {
+          setLiveTools((prev) => ({
+            ...prev,
+            [parsed.callId!]: {
+              id: parsed.callId!,
+              name: parsed.name!,
+              input: parsed.input,
+              live: true,
+              startedAt: Date.now(),
+            },
+          }));
+        } else if (parsed.type === "tool.end" && parsed.callId) {
+          setLiveTools((prev) => {
+            const cur = prev[parsed.callId!];
+            return {
+              ...prev,
+              [parsed.callId!]: {
+                id: parsed.callId!,
+                name: cur?.name ?? parsed.name ?? "Tool",
+                input: cur?.input,
+                content: parsed.result?.content ?? "",
+                isError: parsed.result?.isError,
+                live: false,
+                startedAt: cur?.startedAt,
+                durationMs: parsed.durationMs,
+              },
+            };
+          });
         } else if (parsed.type === "turn.end") {
           setLiveUsage(null);
           setLiveProgress(null);
+          setLiveTools({});
           setMemoryRefresh((n) => n + 1);
           void loadMonitorMeta();
         } else if (parsed.type === "browser.state") {
@@ -1799,6 +2063,19 @@ function BotConversation({
   }
 
   const workers = detail?.swarm?.workers ?? [];
+  const timelineTurns = useMemo(
+    () => buildBotTimelineTurns({
+      messages,
+      workers,
+      works,
+      subSessions,
+      bots,
+      liveTools,
+      working,
+      toolAttachmentsByReply,
+    }),
+    [messages, workers, works, subSessions, bots, liveTools, working, toolAttachmentsByReply],
+  );
   const activeRoutineCount = routines.filter((r) => r.enabled).length;
   const enabledProactiveCount = activeRoutineCount + (watch?.enabled ? 1 : 0);
   const grantedConnectors = useMemo(
@@ -1807,7 +2084,7 @@ function BotConversation({
   );
   const suggestions = (!working && detail?.suggestions?.length) ? detail.suggestions : [];
   const activeTool = detail?.activeTools?.[0];
-  const latestUserPrompt = [...messages].reverse().find((m) => m.role === "user");
+  const latestUserPrompt = [...messages].reverse().find((m) => m.role === "user" && m.meta?.kind !== "tool_results" && !m.meta?.hidden);
 
   const profileDirty =
     pName.trim() !== bot.name
@@ -1822,6 +2099,15 @@ function BotConversation({
   return (
     <div className="bot-room" style={portraitColor(appearance)}>
       {compactRoster}
+
+      <BotTopAvatarStrip
+        bots={bots}
+        groups={groups}
+        sessions={sessions}
+        activeBotId={bot.id}
+        onSelectBot={onSelectBot}
+        onSelectGroup={onSelectGroup}
+      />
 
       <header className="bot-head">
         <div className="bot-head-left">
@@ -2083,46 +2369,39 @@ function BotConversation({
                   {loadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
                 </button>
               )}
-              {messages.map((message, index) => {
-                if (message.meta?.kind === "tool_results" || message.meta?.hidden) return null;
-                const text = messageText(message);
-                const msgAttachments = messageAttachments(message);
-                const tools = messageTools(message);
-                const isUser = message.role === "user";
-                const failure = !isUser ? detectProviderFailure(text) : null;
-                const isLast = index === messages.length - 1;
-                const prev = index > 0 ? messages[index - 1] : undefined;
-                const showStamp = !prev || (message.createdAt - prev.createdAt) > 5 * 60_000;
-                const turnToolShots = !isUser ? (toolAttachmentsByReply.get(message.id) ?? []) : [];
-                const combinedAttachments = [...msgAttachments, ...turnToolShots.filter((s) => !msgAttachments.some((m) => m.path === s.path))];
-                if (!text && !tools.length && !combinedAttachments.length && !isUser) return null;
+              {timelineTurns.map((entry, idx) => {
+                const prev = idx > 0 ? timelineTurns[idx - 1] : undefined;
+                const entryCreatedAt = entry.kind === "user" ? entry.message.createdAt : entry.createdAt;
+                const prevCreatedAt = prev ? (prev.kind === "user" ? prev.message.createdAt : prev.createdAt) : 0;
+                const showStamp = !prev || (entryCreatedAt - prevCreatedAt) > 5 * 60_000;
 
-                return (
-                  <article
-                    key={message.id}
-                    className={classNames("bot-msg", isUser ? "user" : "assistant", isLast && "latest")}
-                  >
-                    {showStamp && (
-                      <div className="bot-thread-stamp">
-                        <span>{formatThreadTime(message.createdAt)}</span>
-                      </div>
-                    )}
-                    {isUser ? (
+                if (entry.kind === "user") {
+                  const { message, attachments: msgAttachments, text } = entry;
+                  const next = idx + 1 < timelineTurns.length ? timelineTurns[idx + 1] : undefined;
+                  const prevSameUser = Boolean(
+                    !showStamp && prev?.kind === "user" && msgAttachments.length === 0 && prev.attachments.length === 0,
+                  );
+                  const nextSameUser = Boolean(
+                    next?.kind === "user"
+                    && (next.message.createdAt - message.createdAt) <= 5 * 60_000
+                    && msgAttachments.length === 0
+                    && next.attachments.length === 0,
+                  );
+                  const uPos = bubbleClusterPos(prevSameUser, nextSameUser);
+                  const showUserTime = uPos === "solo" || uPos === "last";
+                  return (
+                    <article
+                      key={message.id}
+                      className={classNames("bot-msg user", `cluster-${uPos}`, prevSameUser && "cluster-cont")}
+                    >
+                      {showStamp && (
+                        <div className="bot-thread-stamp">
+                          <span>{formatThreadTime(message.createdAt)}</span>
+                        </div>
+                      )}
                       <div className="bot-user-wrap">
-                        {msgAttachments.length > 0 && (
-                          <BotMessageAttachments
-                            attachments={msgAttachments}
-                            onOpenUrl={openExternalLink}
-                            onInspectImage={setLightbox}
-                          />
-                        )}
                         {text && (
-                          <div className="bot-user-bubble">
-                            <div className="bot-user-text">{formatMentionParts(text)}</div>
-                          </div>
-                        )}
-                        {text && (
-                          <div className="bot-msg-actions user">
+                          <div className="bot-msg-actions user top">
                             <button type="button" onClick={() => void handleCopy(message.id, text)} title="Copy prompt">
                               {copiedId === message.id ? <Check size={11} /> : <Copy size={11} />}
                             </button>
@@ -2131,77 +2410,144 @@ function BotConversation({
                             </button>
                           </div>
                         )}
-                      </div>
-                    ) : (
-                      <div className="bot-assistant-block">
-                        {tools.length > 0 && <MessageToolTrail tools={tools} />}
-                        {combinedAttachments.length > 0 && (
+                        {msgAttachments.length > 0 && (
                           <BotMessageAttachments
-                            attachments={combinedAttachments}
+                            attachments={msgAttachments}
                             onOpenUrl={openExternalLink}
                             onInspectImage={setLightbox}
                           />
                         )}
-
                         {text && (
-                          <div className="bot-assistant-bubble">
-                            <div className="bot-assistant-body">
-                              <Markdown
-                                text={text}
-                                onLink={openExternalLink}
-                                onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
-                              />
-                            </div>
-                          </div>
-                        )}
-
-                        {failure && (
-                          <div className="bot-recovery-card" role="alert">
-                            <div className="bot-recovery-copy">
-                              <CircleAlert size={14} />
-                              <span>{failure}</span>
-                            </div>
-                            <div className="bot-recovery-actions">
-                              <button
-                                type="button"
-                                className="bot-recovery-btn"
-                                onClick={() => setModelSignal((n) => n + 1)}
-                              >
-                                Switch model
-                              </button>
-                              {latestUserPrompt && (
-                                <button
-                                  type="button"
-                                  className="bot-recovery-btn primary"
-                                  onClick={() => retryLastPrompt(message.id)}
-                                >
-                                  <RotateCcw size={12} /> Retry
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        )}
-
-                        {text && (
-                          <div className="bot-msg-actions assistant">
-                            <button type="button" onClick={() => void handleCopy(message.id, text)}>
-                              {copiedId === message.id ? <><Check size={11} /> Copied</> : <><Copy size={11} /> Copy</>}
-                            </button>
-                            <button type="button" onClick={() => openRoutineFromPrompt(`Continue & track: ${text.slice(0, 220)}`)}>
-                              <CalendarClock size={11} /> Routine
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void saveMessageAsSkill(message.id, latestUserPrompt ? `${messageText(latestUserPrompt)}\n\nExpected workflow & format:\n${text}` : text)}
-                            >
-                              {savedSkillMsgId === message.id
-                                ? <><BookmarkCheck size={11} /> Saved skill</>
-                                : <><BookmarkPlus size={11} /> Save skill</>}
-                            </button>
+                          <div className={classNames("bot-user-bubble", `cluster-${uPos}`)}>
+                            <div className="bot-user-text">{formatMentionParts(text)}</div>
+                            {showUserTime && <time className="bot-bubble-inline-time user">{formatThreadTime(message.createdAt)}</time>}
                           </div>
                         )}
                       </div>
+                    </article>
+                  );
+                }
+
+                const isLast = idx === timelineTurns.length - 1;
+                const hasActivity = entry.tools.length > 0 || entry.subagents.length > 0;
+                const prevBareTurn = Boolean(
+                  !showStamp
+                  && !hasActivity
+                  && prev?.kind === "turn"
+                  && prev.replies.length > 0,
+                );
+                const nextEntry = idx + 1 < timelineTurns.length ? timelineTurns[idx + 1] : undefined;
+                const nextBareTurn = Boolean(
+                  nextEntry?.kind === "turn"
+                  && nextEntry.tools.length === 0
+                  && nextEntry.subagents.length === 0
+                  && nextEntry.replies.length > 0
+                  && (nextEntry.createdAt - entry.createdAt) <= 5 * 60_000,
+                );
+                return (
+                  <article
+                    key={entry.key}
+                    className={classNames("bot-msg assistant turn-group", isLast && "latest", prevBareTurn && "cluster-cont")}
+                  >
+                    {showStamp && entry.replies.length === 0 && (
+                      <div className="bot-thread-stamp">
+                        <span>{formatThreadTime(entry.createdAt)}</span>
+                      </div>
                     )}
+                    <div className="bot-assistant-block">
+                      <BotTurnActivityCard
+                        sessionId={sessionId}
+                        summaryTitle={entry.promptSummary}
+                        tools={entry.tools}
+                        subagents={entry.subagents}
+                        running={entry.running}
+                        onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
+                        onOpenThread={onOpenChat}
+                      />
+
+                      {entry.replies.map(({ message, text, attachments: combinedAttachments }, rIdx) => {
+                        const failure = detectProviderFailure(text);
+                        const prevSameBot = rIdx > 0 || prevBareTurn;
+                        const nextSameBot = rIdx < entry.replies.length - 1 || nextBareTurn;
+                        const rPos: BubbleClusterPos = bubbleClusterPos(prevSameBot, nextSameBot);
+                        const showHead = rPos === "solo" || rPos === "first";
+                        const showFoot = rPos === "solo" || rPos === "last";
+                        return (
+                          <div key={message.id} className={classNames("bot-reply-item", `cluster-${rPos}`, prevSameBot && "cluster-tight")}>
+                            {combinedAttachments.length > 0 && (
+                              <BotMessageAttachments
+                                attachments={combinedAttachments}
+                                onOpenUrl={openExternalLink}
+                                onInspectImage={setLightbox}
+                              />
+                            )}
+                            {text && (
+                              <div className={classNames("bot-assistant-bubble", `cluster-${rPos}`)}>
+                                {showHead && (
+                                  <div className="bot-reply-head">
+                                    <BotFace appearance={appearance} size={18} />
+                                    <strong>{bot.name}</strong>
+                                    <span>{binding.modelLabel}</span>
+                                  </div>
+                                )}
+                                <div className="bot-assistant-body">
+                                  <Markdown
+                                    text={text}
+                                    onLink={openExternalLink}
+                                    onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
+                                  />
+                                </div>
+                                {showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(message.createdAt)}</time>}
+                              </div>
+                            )}
+                            {failure && (
+                              <div className="bot-recovery-card" role="alert">
+                                <div className="bot-recovery-copy">
+                                  <CircleAlert size={14} />
+                                  <span>{failure}</span>
+                                </div>
+                                <div className="bot-recovery-actions">
+                                  <button
+                                    type="button"
+                                    className="bot-recovery-btn"
+                                    onClick={() => setModelSignal((n) => n + 1)}
+                                  >
+                                    Switch model
+                                  </button>
+                                  {latestUserPrompt && (
+                                    <button
+                                      type="button"
+                                      className="bot-recovery-btn primary"
+                                      onClick={() => retryLastPrompt(message.id)}
+                                    >
+                                      <RotateCcw size={12} /> Retry
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                            {text && (
+                              <div className="bot-msg-actions assistant">
+                                <button type="button" onClick={() => void handleCopy(message.id, text)}>
+                                  {copiedId === message.id ? <><Check size={11} /> Copied</> : <><Copy size={11} /> Copy</>}
+                                </button>
+                                <button type="button" onClick={() => openRoutineFromPrompt(`Continue & track: ${text.slice(0, 220)}`)}>
+                                  <CalendarClock size={11} /> Routine
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void saveMessageAsSkill(message.id, latestUserPrompt ? `${messageText(latestUserPrompt)}\n\nExpected workflow & format:\n${text}` : text)}
+                                >
+                                  {savedSkillMsgId === message.id
+                                    ? <><BookmarkCheck size={11} /> Saved skill</>
+                                    : <><BookmarkPlus size={11} /> Save skill</>}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </article>
                 );
               })}
@@ -2742,11 +3088,11 @@ function BotConversation({
                   </ul>
                 )}
 
-                {(works.length > 0 || workNotes.length > 0) && (
+                {(works.length > 0 || workNotes.length > 0 || subSessions.length > 0) && (
                   <div className="bot-works-section">
                     <div className="bot-section-head">
-                      <span>Delegations (#W)</span>
-                      <em>{works.length}</em>
+                      <span>Delegations & Subagents (#W)</span>
+                      <em>{works.length + subSessions.filter((s) => !works.some((w) => w.workerSessionId === s.id)).length}</em>
                     </div>
                     {workNotes.length > 0 && (
                       <div className="bot-work-notes">
@@ -2758,22 +3104,79 @@ function BotConversation({
                       </div>
                     )}
                     <ul className="bot-works-list">
-                      {works.slice(0, 8).map((w) => {
+                      {works.slice(0, 12).map((w) => {
                         const callerName = w.callerBotId ? bots.find((b) => b.id === w.callerBotId)?.name : undefined;
+                        const targetName = bots.find((b) => b.id === w.botId)?.name;
+                        const traceOpen = openWorkTraces.has(w.workId);
                         return (
                           <li key={w.workId} className={classNames("bot-work-row", `status-${w.status}`)}>
                             <div className="bot-work-row-top">
                               <span className="bot-work-ref">#{w.workRef}</span>
                               <span className={classNames("bot-work-status", w.status)}>{w.status}</span>
-                              {callerName && <span className="bot-work-caller">from @{callerName}</span>}
+                              <span className="bot-work-caller">
+                                {callerName ? `@${callerName} → ` : ""}{targetName ? `@${targetName}` : ""}
+                              </span>
+                              {w.toolCount != null && w.toolCount > 0 && (
+                                <span className="bot-subagent-stat">{w.toolCount} tools</span>
+                              )}
                             </div>
                             <p className="bot-work-goal">{w.goal}</p>
                             {w.question && <p className="bot-work-question">Ask: {w.question}</p>}
-                            {w.resultSummary && <p className="bot-work-summary">{w.resultSummary}</p>}
+                            {w.resultSummary && !traceOpen && <p className="bot-work-summary">{w.resultSummary}</p>}
                             {w.error && <p className="bot-work-question">Error: {w.error}</p>}
+                            {w.workerSessionId && (
+                              <button
+                                type="button"
+                                className="bot-subagent-inspect-btn"
+                                onClick={() => setOpenWorkTraces((cur) => {
+                                  const next = new Set(cur);
+                                  if (next.has(w.workId)) next.delete(w.workId);
+                                  else next.add(w.workId);
+                                  return next;
+                                })}
+                              >
+                                <Wrench size={11} />
+                                <span>{traceOpen ? "Hide execution log" : "Inspect tools & output"}</span>
+                                <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
+                              </button>
+                            )}
+                            {traceOpen && w.workerSessionId && (
+                              <WorkerTraceInspector sessionId={w.workerSessionId} onOpenThread={onOpenChat} />
+                            )}
                           </li>
                         );
                       })}
+                      {subSessions
+                        .filter((s) => !works.some((w) => w.workerSessionId === s.id))
+                        .slice(0, 8)
+                        .map((sub) => {
+                          const traceOpen = openWorkTraces.has(sub.id);
+                          return (
+                            <li key={sub.id} className="bot-work-row status-done">
+                              <div className="bot-work-row-top">
+                                <span className="bot-work-ref">{sub.role}</span>
+                                <span className="bot-work-status done">done</span>
+                                {sub.toolCount > 0 && <span className="bot-subagent-stat">{sub.toolCount} tools</span>}
+                              </div>
+                              <p className="bot-work-goal">{sub.title}</p>
+                              <button
+                                type="button"
+                                className="bot-subagent-inspect-btn"
+                                onClick={() => setOpenWorkTraces((cur) => {
+                                  const next = new Set(cur);
+                                  if (next.has(sub.id)) next.delete(sub.id);
+                                  else next.add(sub.id);
+                                  return next;
+                                })}
+                              >
+                                <Wrench size={11} />
+                                <span>{traceOpen ? "Hide execution log" : "Inspect tools & output"}</span>
+                                <ChevronRight size={11} className={classNames(traceOpen && "rotated")} />
+                              </button>
+                              {traceOpen && <WorkerTraceInspector sessionId={sub.id} onOpenThread={onOpenChat} />}
+                            </li>
+                          );
+                        })}
                     </ul>
                   </div>
                 )}
@@ -2987,12 +3390,16 @@ export function BotsShell(props: Props) {
         <BotConversation
           bot={props.bot}
           bots={props.bots}
+          groups={props.groups}
+          sessions={props.sessions}
           config={props.config}
           session={props.session}
           compactRoster={props.compactRoster}
           onSave={props.onSave}
           onPatch={props.onPatch}
           onRemove={props.onRemove}
+          onSelectBot={props.onSelectBot}
+          onSelectGroup={props.onSelectGroup}
           onShowSidebar={props.onShowSidebar}
           onOpenChat={props.onOpenChat}
           onOpenSettings={props.onOpenSettings}

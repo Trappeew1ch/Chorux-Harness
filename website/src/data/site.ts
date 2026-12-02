@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.5",
+  version: "0.2.6",
   channel: "bots beta",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -250,6 +250,16 @@ export const HONEST = [
 ];
 
 export const CHANGELOG = [
+  {
+    version: "0.2.6",
+    date: "2026-12-02",
+    tag: "bots beta",
+    items: [
+      "Full Bot Execution Visibility & Inline Tool Timeline: fixed Bots thread turn grouping across intermediate `tool_results` steps and added live `tool.start`/`tool.end` streaming with expandable `[✓] Actions X/Y >` drawers powered by `ToolCard` (full inputs, lazy outputs, diffs, and errors).",
+      "Subagent, `#W` & Group Worker Trace Inspector: persisted `workerSessionId`, `durationMs`, and `toolCount` on delegated works and group turns, added `GET /api/bots/sessions/:sessionId/trace`, inline `Launched N subagents [done] >` strips, `[-] Skipped` cards for `[PASS]` group turns, and clickable trace logs in both chat and Activity inspector.",
+      "Bots UI Refresh: added top avatar switcher bar (`BotTopAvatarStrip`) with live/unread badges, high-contrast warm user prompt bubbles, speaker headers with durations, and collapsible group round digests.",
+    ],
+  },
   {
     version: "0.2.5",
     date: "2026-12-01",

@@ -372,8 +372,42 @@ export interface BotWorkItem {
   resultSummary?: string;
   question?: string;
   error?: string;
+  workerSessionId?: string;
+  durationMs?: number;
+  toolCount?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface BotSubSessionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  role: string;
+  toolCount: number;
+}
+
+export interface BotSessionTrace {
+  session: Session;
+  usage: { tokensIn: number; tokensOut: number; cachedTokens?: number; costUsd?: number };
+  durationMs: number;
+  toolCalls: Array<{
+    id: string;
+    name: string;
+    input: unknown;
+    status: "running" | "done" | "error" | "denied";
+    output?: unknown;
+    startedAt: number;
+    endedAt?: number;
+  }>;
+  messages: Array<{
+    id: string;
+    role: string;
+    createdAt: number;
+    text: string;
+  }>;
+  works: BotWorkItem[];
 }
 
 export interface TelegramBridgeConfig {

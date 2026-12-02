@@ -183,7 +183,16 @@ describe("DS-Bot SQLite Call & Return coordination", () => {
       expect(inbox.some((n) => n.text.includes("Safari iOS"))).toBe(true);
       expect(coord.consumeUnreadNotes("research")).toHaveLength(0);
 
-      coord.settleWork(work.workId, "done", { summary: "Use exponential backoff + jitter" });
+      coord.attachWorkerSession(work.workId, "ses_worker_123");
+      const settled = coord.settleWork(work.workId, "done", {
+        summary: "Use exponential backoff + jitter",
+        durationMs: 1240,
+        toolCount: 4,
+      });
+      expect(settled?.workerSessionId).toBe("ses_worker_123");
+      expect(settled?.durationMs).toBe(1240);
+      expect(settled?.toolCount).toBe(4);
+      expect(coord.listWorks({ botId: "chief", includeCaller: true })).toHaveLength(1);
       expect(coord.checkCycle("research", "chief")).toBe(false);
 
       coord.recordRequest("chief", "req-1", "research:goalA", "ok:#W1");

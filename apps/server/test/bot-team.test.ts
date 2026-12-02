@@ -177,6 +177,10 @@ describe("BotTeamService (DS-Bot integration)", () => {
       });
       expect(delegated.isError).toBeFalsy();
       expect(delegated.content).toContain("SQLite WAL is enabled");
+      const chiefWorks = service.coord.listWorks({ botId: chief.id, includeCaller: true });
+      expect(chiefWorks).toHaveLength(1);
+      expect(chiefWorks[0].workerSessionId).toBeTruthy();
+      expect(typeof chiefWorks[0].durationMs).toBe("number");
 
       const replay = await chiefRuntime.delegateWork({
         to: "Research",
@@ -202,7 +206,7 @@ describe("BotTeamService (DS-Bot integration)", () => {
 
   test("runGroupTurn routes admin-only, @Name, and @all with [PASS] suppression", async () => {
     const speakers: string[] = [];
-    const { service, botStore, cleanup } = setupTeamEnv((sid, _prompt, s) => {
+    const { service, botStore, storage, cleanup } = setupTeamEnv((sid, _prompt, s) => {
       const sess = s.getSession(sid);
       const botId = String(sess?.meta?.botId ?? "");
       const bot = botStore.getBot(botId);
@@ -228,7 +232,14 @@ describe("BotTeamService (DS-Bot integration)", () => {
       speakers.length = 0;
       const r2 = await service.runGroupTurn(group.id, "@all share status");
       expect(speakers).toHaveLength(2);
-      expect(r2.replies.map((r) => r.botName)).toEqual(["Chief"]); // Research returned [PASS] and was filtered cleanly
+      expect(r2.replies.map((r) => r.botName)).toEqual(["Chief"]); // Research returned [PASS] and was filtered from text replies
+
+      const groupSess = service.groupSession(group);
+      const recordedSkip = storage.listMessages(groupSess.id)
+        .find((m) => m.meta?.kind === "group-skip" && m.meta?.botName === "Research");
+      expect(recordedSkip).toBeDefined();
+      expect(typeof recordedSkip?.meta?.workerSessionId).toBe("string");
+      expect(typeof recordedSkip?.meta?.durationMs).toBe("number");
     } finally {
       cleanup();
     }
