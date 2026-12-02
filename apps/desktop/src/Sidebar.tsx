@@ -17,6 +17,7 @@ interface Props {
   onModeChange: (mode: WorkspaceMode) => void;
   onSelect: (id: string) => void;
   onCreate: (cwd?: string, title?: string) => Promise<void>;
+  onNewBot?: () => void;
   onDelete: (id: string) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onArchive: (id: string) => Promise<void>;
@@ -267,11 +268,27 @@ export function Sidebar(props: Props) {
       </div>
 
       <div className="sidebar-actions">
-        <button className="side-action sidebar-new-session" onClick={() => void create(lastProject)}
-          disabled={busy} title="New session">
-          <SquarePen size={15} />
-          <span>New session</span>
-        </button>
+        {props.workspaceMode === "bots" ? (
+          <button
+            className="side-action sidebar-new-session"
+            onClick={() => props.onNewBot?.()}
+            disabled={busy}
+            title="New bot"
+          >
+            <SquarePen size={15} />
+            <span>New bot</span>
+          </button>
+        ) : (
+          <button
+            className="side-action sidebar-new-session"
+            onClick={() => void create(lastProject)}
+            disabled={busy}
+            title="New session"
+          >
+            <SquarePen size={15} />
+            <span>New session</span>
+          </button>
+        )}
         <button
           className="side-action"
           onClick={props.onOpenSearch}

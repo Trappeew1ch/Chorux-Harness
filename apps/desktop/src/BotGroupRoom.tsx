@@ -617,14 +617,16 @@ function ActiveGroupRoom({
 
   return (
     <div className="bot-room bot-group-room">
-      <BotTopAvatarStrip
-        bots={bots}
-        groups={groups}
-        sessions={sessions}
-        activeGroupId={group.id}
-        onSelectBot={onSelectBot}
-        onSelectGroup={onSelectGroup}
-      />
+      {onShowSidebar && (
+        <BotTopAvatarStrip
+          bots={bots}
+          groups={groups}
+          sessions={sessions}
+          activeGroupId={group.id}
+          onSelectBot={onSelectBot}
+          onSelectGroup={onSelectGroup}
+        />
+      )}
 
       <header className="bot-head">
         <div className="bot-head-left">
@@ -641,9 +643,6 @@ function ActiveGroupRoom({
             ))}
           </div>
           <h2 className="bot-head-title">{group.name}</h2>
-          <span className="bot-group-mode-badge" title={group.mode === "admin" ? "Admin triages open messages unless @Bot or @all is mentioned" : "All members read and respond in turn"}>
-            {group.mode === "admin" ? `Admin: ${adminBot?.name ?? "Auto"}` : "Everyone"}
-          </span>
           <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />
         </div>
 
@@ -658,7 +657,6 @@ function ActiveGroupRoom({
             >
               <Users size={13} />
               <span>Members</span>
-              <em className="bot-seg-count">{memberBots.length}</em>
             </button>
             <button
               type="button"
@@ -669,7 +667,7 @@ function ActiveGroupRoom({
             >
               <ListTodo size={13} />
               <span>Todos</span>
-              {openTodosCount > 0 && <em className="bot-seg-count pulse">{openTodosCount}</em>}
+              {openTodosCount > 0 && <em className="bot-seg-count">{openTodosCount}</em>}
             </button>
             <button
               type="button"
@@ -682,17 +680,6 @@ function ActiveGroupRoom({
               <span>Memory</span>
             </button>
           </div>
-          {sessionId && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => onOpenChat(sessionId)}
-              title="Open full workspace thread"
-              aria-label="Open full thread"
-            >
-              <ArrowRight size={15} />
-            </button>
-          )}
         </div>
       </header>
 

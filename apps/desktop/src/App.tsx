@@ -2222,11 +2222,30 @@ export default function App() {
   const workspaceSessions = sessions.filter((session) => isBotSession(session) === (workspaceMode === "bots"));
 
   const paletteActions: PaletteAction[] = searchOpen ? [
-    { id: "new", title: "New chat", description: "Start a new session", kind: "action", run: () => {
-      setSettingsOpen(false); void createSession();
-    } },
-    ...(workspaceMode === "harness" ? [{ id: "session-import", title: "Import a conversation",
-      description: "Continue a Codex, Claude Code or OpenCode chat", kind: "action" as const, run: openSessionImport }] : []),
+    ...(workspaceMode === "bots"
+      ? [
+          { id: "new-bot", title: "New bot", description: "Create a new bot", kind: "action" as const, run: () => {
+            setSettingsOpen(false); openCreateBot();
+          } },
+          { id: "new-group", title: "New group chat", description: "Start a multi-bot group room", kind: "action" as const, run: () => {
+            setSettingsOpen(false); openCreateGroup();
+          } },
+          ...(bots ?? []).map((b): PaletteAction => ({
+            id: `bot-${b.id}`, title: b.name, description: `Switch to bot · ${b.role}`, kind: "action",
+            run: () => { setSettingsOpen(false); selectBot(b.id); },
+          })),
+          ...botGroups.map((g): PaletteAction => ({
+            id: `group-${g.id}`, title: g.name, description: `Open group (${g.members.length} members)`, kind: "action",
+            run: () => { setSettingsOpen(false); selectGroup(g.id); },
+          })),
+        ]
+      : [
+          { id: "new", title: "New chat", description: "Start a new session", kind: "action" as const, run: () => {
+            setSettingsOpen(false); void createSession();
+          } },
+          { id: "session-import", title: "Import a conversation",
+            description: "Continue a Codex, Claude Code or OpenCode chat", kind: "action" as const, run: openSessionImport },
+        ]),
     { id: "preview", title: "Open Canvas", description: "Launcher & preview", kind: "action", run: () => openCanvas("home") },
     { id: "diff", title: "Open changes", description: "Canvas diff", kind: "action", run: () => openCanvas("diff") },
     ...(running ? [{ id: "stop", title: "Stop agent", description: "Stop the active run", kind: "action" as const, run: stopActiveRun }] : []),
@@ -2486,6 +2505,10 @@ export default function App() {
             onModeChange={changeWorkspaceMode}
             botRoster={workspaceMode === "bots" ? <BotsRoster {...botRosterProps} /> : undefined}
             onSelect={selectSession}
+            onNewBot={() => {
+              setSettingsOpen(false);
+              openCreateBot();
+            }}
             onCreate={async (cwd, title) => {
               if (workspaceMode === "bots") {
                 setHarnessId(undefined);

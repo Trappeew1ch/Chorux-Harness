@@ -79,13 +79,13 @@
 }
 
 .bots-sidebar .sidebar-actions {
-  margin-bottom: 10px;
+  margin-bottom: 4px;
 }
 
 .bots-sidebar .bot-roster:not(.compact) {
   flex: 1 1 0;
-  padding: 12px 12px 14px;
-  border-top: 1px solid var(--line);
+  padding: 2px 8px 12px;
+  border-top: 0;
 }
 
 .bot-workspace-host {
@@ -341,11 +341,11 @@
   position: absolute;
   right: -1px;
   bottom: -1px;
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   border: 1.5px solid var(--bg-soft);
-  background: var(--bot-portrait);
+  background: #e4e4e7;
   animation: bot-dot-pulse 1.3s ease-in-out infinite;
 }
 
@@ -389,7 +389,7 @@
   flex: 0 0 auto;
 }
 
-.bot-badge-icon.chief { color: #e8c768; }
+.bot-badge-icon.chief { color: var(--muted); }
 .bot-badge-icon.private { color: var(--dim); }
 
 .bot-card-meta {
@@ -412,11 +412,32 @@
 
 .bot-unread-pill {
   flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  background: #4f8ff7;
-  box-shadow: 0 0 8px rgba(79, 143, 247, 0.45);
+  background: #f4f4f5;
+  box-shadow: none;
+}
+
+.bot-roster-chief-row {
+  padding: 0 4px 4px;
+}
+
+.bot-group-add-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  color: var(--dim);
+  opacity: 0.7;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.bot-group-add-icon:hover {
+  opacity: 1;
+  color: var(--ink);
+  background: var(--panel-2);
 }
 
 .bot-card.add-compact {

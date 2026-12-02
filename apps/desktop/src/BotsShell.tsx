@@ -774,46 +774,21 @@ export function BotsRoster({
 
   return (
     <div className={classNames("bot-roster", compact && "compact")}>
-      {!compact && (
-        <div className="bot-roster-controls">
-          <div className="bot-roster-head">
-            <div className="bot-roster-title">
-              <span>Bots</span>
-              {bots && <em className="bot-roster-count">{bots.length}</em>}
-            </div>
-            <div className="bot-roster-head-actions">
-              {bots && !hasChief && onEnsureChief && (
-                <button
-                  type="button"
-                  className="bot-chief-cta"
-                  disabled={addingChief}
-                  onClick={() => {
-                    setAddingChief(true);
-                    void Promise.resolve(onEnsureChief()).finally(() => setAddingChief(false));
-                  }}
-                  title="Add Chief Coordinator bot (delegates across your team)"
-                >
-                  <Crown size={11} />
-                  <span>{addingChief ? "Adding…" : "+ Chief"}</span>
-                </button>
-              )}
-              <button className="bot-new-btn" onClick={onCreate} aria-label="New bot" title="Create bot">
-                <Plus size={14} />
-              </button>
-            </div>
-          </div>
-          {bots && (
-            <label className="bot-roster-search">
-              <Search size={12} aria-hidden="true" />
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search bots & groups"
-                aria-label="Search bots and groups"
-              />
-            </label>
-          )}
+      {!compact && bots && !hasChief && onEnsureChief && (
+        <div className="bot-roster-chief-row">
+          <button
+            type="button"
+            className="bot-chief-cta"
+            disabled={addingChief}
+            onClick={() => {
+              setAddingChief(true);
+              void Promise.resolve(onEnsureChief()).finally(() => setAddingChief(false));
+            }}
+            title="Add Chief Coordinator bot (delegates across your team)"
+          >
+            <Crown size={11} />
+            <span>{addingChief ? "Adding…" : "+ Chief coordinator"}</span>
+          </button>
         </div>
       )}
       {bots === null && loadError ? (
@@ -879,15 +854,16 @@ export function BotsRoster({
               {!compact && onSelectGroup && (
                 <div className="bot-roster-groups-section">
                   <div className="bot-roster-subhead">
-                    <span>Groups {groups.length > 0 ? `· ${groups.length}` : ""}</span>
+                    <span>Groups</span>
                     {onCreateGroup && (
                       <button
                         type="button"
-                        className="bot-text-action"
+                        className="bot-group-add-icon"
                         onClick={onCreateGroup}
-                        title="Create group chat"
+                        aria-label="New group"
+                        title="New group chat"
                       >
-                        <Plus size={11} /> New group
+                        <Plus size={13} />
                       </button>
                     )}
                   </div>
@@ -911,11 +887,10 @@ export function BotsRoster({
                         <span className="bot-card-body">
                           <span className="bot-card-top">
                             <strong>{group.name}</strong>
-                            <span className="bot-group-count-pill">{group.members.length}</span>
                           </span>
                           <span className="bot-card-meta">
                             <span className="bot-card-snippet">
-                              {busy ? "Bots replying…" : `${group.mode === "admin" ? "Admin triage" : "Everyone"} · ${group.todos.filter((t) => !t.done).length} open todos`}
+                              {busy ? "Bots replying…" : `${group.members.length} ${group.members.length === 1 ? "member" : "members"}`}
                             </span>
                           </span>
                         </span>
@@ -1483,7 +1458,7 @@ function BotConversation({
   const [runMode, setRunMode] = useState<BotRunMode>("auto");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
-  const [inspector, setInspector] = useState<InspectorTab | null>("activity");
+  const [inspector, setInspector] = useState<InspectorTab | null>(null);
   const [routineDraft, setRoutineDraft] = useState<string | undefined>(undefined);
   const [modelSignal, setModelSignal] = useState(0);
   const [watch, setWatch] = useState<BotWatch | null>(null);
@@ -2098,16 +2073,16 @@ function BotConversation({
 
   return (
     <div className="bot-room" style={portraitColor(appearance)}>
-      {compactRoster}
-
-      <BotTopAvatarStrip
-        bots={bots}
-        groups={groups}
-        sessions={sessions}
-        activeBotId={bot.id}
-        onSelectBot={onSelectBot}
-        onSelectGroup={onSelectGroup}
-      />
+      {onShowSidebar && (
+        <BotTopAvatarStrip
+          bots={bots}
+          groups={groups}
+          sessions={sessions}
+          activeBotId={bot.id}
+          onSelectBot={onSelectBot}
+          onSelectGroup={onSelectGroup}
+        />
+      )}
 
       <header className="bot-head">
         <div className="bot-head-left">
@@ -2116,9 +2091,8 @@ function BotConversation({
               <PanelLeft size={16} />
             </button>
           )}
-          <BotFace appearance={appearance} working={working} size={26} />
+          <BotFace appearance={appearance} working={working} size={24} />
           <h2 className="bot-head-title">{bot.name}</h2>
-          {bot.isChief && <Crown size={12} className="bot-head-flag chief" aria-label="Chief coordinator" />}
           {bot.isolated && <Lock size={12} className="bot-head-flag private" aria-label="Private isolated bot" />}
           {watch?.enabled && (
             <button
@@ -2146,7 +2120,6 @@ function BotConversation({
               aria-label="Screen and telemetry"
             >
               <Monitor size={14} />
-              {workers.length > 0 && <em className="bot-seg-count">{workers.length}</em>}
             </button>
             <button
               type="button"
@@ -2167,7 +2140,6 @@ function BotConversation({
             >
               <CalendarClock size={13} />
               <span>Routines</span>
-              {enabledProactiveCount > 0 && <em className="bot-seg-count pulse">{enabledProactiveCount}</em>}
             </button>
             <button
               type="button"
@@ -2178,7 +2150,6 @@ function BotConversation({
             >
               <Plug size={13} />
               <span>Accounts</span>
-              {grantedConnectors.length > 0 && <em className="bot-seg-count pulse">{grantedConnectors.length}</em>}
             </button>
             <button
               type="button"
@@ -2191,18 +2162,6 @@ function BotConversation({
               <span>Profile</span>
             </button>
           </div>
-
-          {sessionId && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => onOpenChat(sessionId)}
-              title="Open full workspace thread"
-              aria-label="Open full thread"
-            >
-              <ArrowRight size={15} />
-            </button>
-          )}
         </div>
       </header>
 
@@ -2245,63 +2204,10 @@ function BotConversation({
             <div className="bot-empty">
               <div className="bot-empty-stage">
                 <div className="bot-empty-halo">
-                  <BotFace appearance={appearance} working={working} size={74} />
+                  <BotFace appearance={appearance} working={working} size={60} />
                 </div>
-                <h3>{bot.name} is ready</h3>
+                <h3>{bot.name}</h3>
                 <p>{template.description}</p>
-
-                <div className="bot-stage-pills">
-                  {CAPABILITY_META.filter((c) => botCapabilities.includes(c.id)).map((cap) => {
-                    const Icon = cap.icon;
-                    return (
-                      <span key={cap.id} className="bot-stage-pill" title={cap.description}>
-                        <Icon size={11} /> {cap.short}
-                      </span>
-                    );
-                  })}
-                  {bot.isolated && (
-                    <span className="bot-stage-pill private">
-                      <Lock size={11} /> Isolated memory
-                    </span>
-                  )}
-                  {grantedConnectors.map((conn) => (
-                    <button
-                      key={conn.id}
-                      type="button"
-                      className="bot-stage-pill account"
-                      onClick={() => setInspector("accounts")}
-                      title={`${conn.label}${conn.accountLabel ? ` (${conn.accountLabel})` : ""}`}
-                    >
-                      <ConnectorBrandIcon connector={conn} size={12} /> {conn.label}
-                    </button>
-                  ))}
-                  {grantedConnectors.length === 0 && (
-                    <button
-                      type="button"
-                      className="bot-stage-pill connect-cta"
-                      onClick={() => setInspector("accounts")}
-                    >
-                      <Plus size={10} /> Connect GitHub / Mail / X
-                    </button>
-                  )}
-                </div>
-
-                {teammates.length > 0 && (
-                  <div className="bot-team-line">
-                    <Users size={12} />
-                    <span>Can delegate to</span>
-                    {teammates.slice(0, 4).map((mate) => (
-                      <button
-                        key={mate.id}
-                        type="button"
-                        className="bot-team-pill"
-                        onClick={() => updateDraft(`${draft ? `${draft.trimEnd()} ` : ""}@${mate.name} `)}
-                      >
-                        @{mate.name}
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
 
               <div className="bot-starter-grid">
@@ -2321,9 +2227,7 @@ function BotConversation({
                   >
                     <div className="bot-starter-head">
                       <strong>{starter.title}</strong>
-                      {starter.kind === "routine"
-                        ? <span className="bot-starter-tag routine">Routine</span>
-                        : <ArrowRight size={13} className="bot-starter-arrow" />}
+                      <ArrowRight size={13} className="bot-starter-arrow" />
                     </div>
                     <span>{starter.prompt}</span>
                   </button>
