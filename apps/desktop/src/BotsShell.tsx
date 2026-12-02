@@ -5,10 +5,12 @@ import {
   ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BookmarkCheck, BookmarkPlus,
   CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Compass, Copy, Crown,
   FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, Link2, Loader2,
-  Lock, PanelLeft, Paperclip, Plus, Radar, RotateCcw, Search,
+  Lock, Mic, MicOff, PanelLeft, Paperclip, Plus, Radar, RotateCcw, Search,
   Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
-import { api, attachmentUrl, eventSource } from "./api";
+import { api, attachmentUrl } from "./api";
+import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
+import { useVoiceRecorder } from "./useVoiceRecorder";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import {
   BotTopAvatarStrip, BotTurnActivityCard, WorkerTraceInspector, bubbleClusterPos, workToSubagent,
@@ -25,7 +27,7 @@ import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
 import type { AttachmentRef } from "./tool-types";
 import type {
-  Attachment, BotApprovalPolicy, BotCapability, BotGroup, BotProfile,
+  Attachment, BotApprovalPolicy, BotCapability, BotGroup, BotProactiveInterval, BotProfile,
   BotSubSessionSummary, BotWatch, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage,
   ModelConnection, NewBotProfile, Part, RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
@@ -49,6 +51,7 @@ export interface BotPatchPayload {
   isChief?: boolean;
   notes?: string | null;
   sessionId?: string | null;
+  proactive?: { enabled?: boolean; intervalMinutes?: BotProactiveInterval; focus?: string | null };
 }
 
 const APPROVAL_META: Array<{ id: BotApprovalPolicy; label: string; hint: string }> = [
@@ -56,6 +59,17 @@ const APPROVAL_META: Array<{ id: BotApprovalPolicy; label: string; hint: string 
   { id: "auto", label: "Auto Review", hint: "Execute autonomously with cited evidence & boundary checks" },
   { id: "readonly", label: "Read-only", hint: "Inspect sources & prepare drafts only — never modify files or send" },
 ];
+
+const PROACTIVE_INTERVALS: Array<{ minutes: BotProactiveInterval; label: string }> = [
+  { minutes: 15, label: "Every 15m" },
+  { minutes: 30, label: "Every 30m" },
+  { minutes: 60, label: "Every 1h" },
+  { minutes: 180, label: "Every 3h" },
+  { minutes: 360, label: "Every 6h" },
+  { minutes: 720, label: "Every 12h" },
+];
+
+const ONBOARDING_TRIGGERED = new Set<string>();
 
 function formatRosterTime(ts?: number): string {
   if (!ts) return "";
@@ -112,6 +126,7 @@ interface Props {
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenSettings?: () => void;
+  onRefreshBots?: () => void;
   onRunResult: (botId: string, sessionId: string) => void;
 }
 
@@ -1579,6 +1594,7 @@ function BotConversation({
   onShowSidebar,
   onOpenChat,
   onOpenSettings,
+  onRefreshBots,
   onRunResult,
 }: {
   bot: BotProfile;
@@ -1596,8 +1612,12 @@ function BotConversation({
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenSettings?: () => void;
+  onRefreshBots?: () => void;
   onRunResult: (botId: string, sessionId: string) => void;
 }) {
+  const connHealth = useConnectionHealth();
+  const onRefreshBotsRef = useRef(onRefreshBots);
+  onRefreshBotsRef.current = onRefreshBots;
   const appearance = botAppearance(bot);
   const template = templateForRole(bot.role);
   const botCapabilities = bot.capabilities ?? defaultCapsForRole(bot.role);
@@ -1649,9 +1669,22 @@ function BotConversation({
   const [pCwd, setPCwd] = useState(bot.cwd ?? "");
   const [pIsolated, setPIsolated] = useState(Boolean(bot.isolated));
   const [pChief, setPChief] = useState(Boolean(bot.isChief));
+  const [pProactiveEnabled, setPProactiveEnabled] = useState(Boolean(bot.proactive?.enabled));
+  const [pProactiveInterval, setPProactiveInterval] = useState<BotProactiveInterval>(bot.proactive?.intervalMinutes ?? 180);
+  const [pProactiveFocus, setPProactiveFocus] = useState(bot.proactive?.focus ?? "");
+  const [checkingProactive, setCheckingProactive] = useState(false);
+  const [proactiveFeedback, setProactiveFeedback] = useState<string>();
   const [savingProfile, setSavingProfile] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const voice = useVoiceRecorder({
+    onTranscript: (spoken) => {
+      setDraft((cur) => (cur.trimEnd() ? `${cur.trimEnd()} ${spoken}` : spoken));
+      composerRef.current?.focus();
+    },
+    onError: (msg) => setSendError(msg),
+  });
 
   const threadRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -1682,6 +1715,10 @@ function BotConversation({
     setPCwd(bot.cwd ?? "");
     setPIsolated(Boolean(bot.isolated));
     setPChief(Boolean(bot.isChief));
+    setPProactiveEnabled(Boolean(bot.proactive?.enabled));
+    setPProactiveInterval(bot.proactive?.intervalMinutes ?? 180);
+    setPProactiveFocus(bot.proactive?.focus ?? "");
+    setProactiveFeedback(undefined);
     setConfirmRemove(false);
     setSavedNotice(false);
     setSavedSkillMsgId(null);
@@ -1690,7 +1727,10 @@ function BotConversation({
     setAttachments([]);
     setAttachOpen(false);
     setLightbox(null);
-  }, [bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.approvalPolicy, bot.cwd, bot.isolated, bot.isChief]);
+  }, [
+    bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.approvalPolicy, bot.cwd,
+    bot.isolated, bot.isChief, bot.proactive?.enabled, bot.proactive?.intervalMinutes, bot.proactive?.focus,
+  ]);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -1795,6 +1835,24 @@ function BotConversation({
     }
   }, [sessionId]);
 
+  useEffect(() => {
+    if (bot.proactive?.onboardingDoneAt) return;
+    if (ONBOARDING_TRIGGERED.has(bot.id)) return;
+    if (sessionId && (!detail || detail.session.id !== sessionId)) return;
+    if (detail && (detail.messages.length > 0 || detail.running)) return;
+    ONBOARDING_TRIGGERED.add(bot.id);
+    let cancelled = false;
+    void api.triggerBotOnboarding(bot.id).then((res) => {
+      if (cancelled) return;
+      if (res.sessionId) onRunResult(bot.id, res.sessionId);
+      onRefreshBotsRef.current?.();
+      void loadSessionDetail();
+    }).catch(() => {
+      ONBOARDING_TRIGGERED.delete(bot.id);
+    });
+    return () => { cancelled = true; };
+  }, [bot.id, bot.proactive?.onboardingDoneAt, sessionId, detail, onRunResult, loadSessionDetail]);
+
   const loadOlderBotMessages = useCallback(async () => {
     if (!sessionId || !olderCursor || loadingOlder) return;
     if (botHistoryRequestedRef.current === olderCursor) return;
@@ -1825,7 +1883,6 @@ function BotConversation({
     void loadSessionDetail(controller.signal);
     if (!sessionId) return () => controller.abort();
 
-    const source = eventSource(sessionId);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const scheduleRefresh = () => {
       if (timer) return;
@@ -1834,7 +1891,7 @@ function BotConversation({
         void loadSessionDetail(controller.signal);
       }, 280);
     };
-    source.onmessage = (raw) => {
+    const handleFrame = (raw: MessageEvent) => {
       try {
         const parsed = JSON.parse(raw.data) as Partial<BrowserLiveState> & {
           type?: string;
@@ -1884,6 +1941,7 @@ function BotConversation({
           setLiveTools({});
           setMemoryRefresh((n) => n + 1);
           void loadMonitorMeta();
+          onRefreshBotsRef.current?.();
         } else if (parsed.type === "browser.state") {
           setLiveBrowser({
             open: Boolean(parsed.open),
@@ -1906,17 +1964,33 @@ function BotConversation({
       } catch { /* ignore */ }
       scheduleRefresh();
     };
+    const source = openResilientEventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events`, {
+      staleTimeoutMs: 75_000,
+      onOpen: (reconnected) => {
+        if (reconnected) {
+          void loadSessionDetail(controller.signal);
+          void loadMonitorMeta();
+        }
+      },
+      onMessage: handleFrame,
+      events: { chorux: handleFrame },
+    });
+    const offResume = onClientResume(() => {
+      void loadSessionDetail(controller.signal);
+      void loadMonitorMeta();
+    });
     const poll = setInterval(() => {
       void loadSessionDetail(controller.signal);
-    }, 3000);
+    }, 8_000);
 
     return () => {
       controller.abort();
       if (timer) clearTimeout(timer);
       clearInterval(poll);
+      offResume();
       source.close();
     };
-  }, [sessionId, loadSessionDetail]);
+  }, [sessionId, loadSessionDetail, loadMonitorMeta]);
 
   const messages = useMemo(() => {
     const recent = detail?.messages ?? [];
@@ -2184,6 +2258,11 @@ function BotConversation({
           isolated: pIsolated,
           isChief: Boolean(pChief && !pIsolated),
           notes: pNotes,
+          proactive: {
+            enabled: pProactiveEnabled,
+            intervalMinutes: pProactiveInterval,
+            focus: pProactiveFocus.trim() || null,
+          },
         });
       } else {
         await onSave(bot.id, pNotes);
@@ -2192,6 +2271,30 @@ function BotConversation({
       setTimeout(() => setSavedNotice(false), 1800);
     } finally {
       setSavingProfile(false);
+    }
+  }
+
+  async function runProactiveCheckNow() {
+    if (checkingProactive) return;
+    setCheckingProactive(true);
+    setProactiveFeedback(undefined);
+    try {
+      const res = await api.checkBotProactive(bot.id);
+      if (res.outcome === "updated") {
+        setProactiveFeedback("New update posted to thread.");
+      } else if (res.outcome === "nothing_new") {
+        setProactiveFeedback("Checked — nothing urgent right now.");
+      } else if (res.outcome === "skipped") {
+        setProactiveFeedback(res.summary || "Skipped while busy.");
+      } else {
+        setProactiveFeedback(res.summary || "Check failed.");
+      }
+      onRefreshBotsRef.current?.();
+      await loadSessionDetail();
+    } catch (err) {
+      setProactiveFeedback(err instanceof Error ? err.message : "Proactive check failed.");
+    } finally {
+      setCheckingProactive(false);
     }
   }
 
@@ -2236,6 +2339,9 @@ function BotConversation({
     || pApproval !== (bot.approvalPolicy ?? "auto")
     || pIsolated !== Boolean(bot.isolated)
     || pChief !== Boolean(bot.isChief)
+    || pProactiveEnabled !== Boolean(bot.proactive?.enabled)
+    || pProactiveInterval !== (bot.proactive?.intervalMinutes ?? 180)
+    || pProactiveFocus.trim() !== (bot.proactive?.focus ?? "")
     || JSON.stringify([...pCaps].sort()) !== JSON.stringify([...botCapabilities].sort());
 
   return (
@@ -2273,7 +2379,7 @@ function BotConversation({
               <span className={classNames("bot-head-sub", working && "working")}>{statusSubtitle}</span>
             </span>
           </button>
-          {watch?.enabled && (
+          {watch?.enabled ? (
             <button
               type="button"
               className={classNames("bot-head-watch", watch.outcome === "error" && "error")}
@@ -2283,8 +2389,24 @@ function BotConversation({
               <Radar size={11} />
               <span>{watch.outcome === "error" ? "Blocked" : "Watching"}</span>
             </button>
-          )}
+          ) : bot.proactive?.enabled ? (
+            <button
+              type="button"
+              className="bot-head-watch proactive"
+              onClick={() => openDetails("overview")}
+              title="Proactive background check-ins enabled (24/7)"
+            >
+              <Radar size={11} />
+              <span>24/7</span>
+            </button>
+          ) : null}
           {working && <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />}
+          {(!connHealth.online || connHealth.reconnecting) && (
+            <span className={classNames("conn-pill", !connHealth.online ? "offline" : "reconnecting")} role="status">
+              <span className="conn-dot" aria-hidden="true" />
+              <span>{!connHealth.online ? "Offline" : "Reconnecting…"}</span>
+            </span>
+          )}
         </div>
 
         <div className="bot-head-actions">
@@ -2381,6 +2503,16 @@ function BotConversation({
                   </button>
                 ))}
               </div>
+              <button
+                type="button"
+                className="bot-proactive-scan-btn"
+                disabled={checkingProactive || working}
+                onClick={() => void runProactiveCheckNow()}
+              >
+                <Radar size={12} />
+                <span>{checkingProactive ? "Scanning workspace & accounts…" : "Run proactive check"}</span>
+              </button>
+              {proactiveFeedback && <p className="bot-proactive-note">{proactiveFeedback}</p>}
             </div>
           ) : (
             <div
@@ -2843,6 +2975,16 @@ function BotConversation({
                 </div>
 
                 <div className="bot-composer-send">
+                  <button
+                    type="button"
+                    className={classNames("bot-mic-btn", voice.recording && "recording")}
+                    onClick={() => void voice.toggle()}
+                    disabled={voice.transcribing || uploading}
+                    aria-label={voice.recording ? "Stop dictation" : "Voice message"}
+                    title={voice.recording ? "Stop dictation" : "Dictate message"}
+                  >
+                    {voice.transcribing ? <Loader2 size={14} className="spin" /> : voice.recording ? <MicOff size={14} /> : <Mic size={14} />}
+                  </button>
                   {working ? (
                     <button
                       type="button"
@@ -3152,6 +3294,56 @@ function BotConversation({
                       </label>
                     </div>
 
+                    <div className="bot-proactive-box">
+                      <label className="bot-toggle-row">
+                        <span><Radar size={12} /> Proactive check-ins (24/7)</span>
+                        <input
+                          type="checkbox"
+                          checked={pProactiveEnabled}
+                          onChange={(event) => setPProactiveEnabled(event.target.checked)}
+                        />
+                      </label>
+                      <div className="bot-proactive-row">
+                        <div className="bot-watch-field bot-watch-select bot-proactive-select">
+                          <select
+                            aria-label="Proactive cadence"
+                            value={pProactiveInterval}
+                            onChange={(event) => setPProactiveInterval(Number(event.target.value) as BotProactiveInterval)}
+                          >
+                            {PROACTIVE_INTERVALS.map((opt) => (
+                              <option key={opt.minutes} value={opt.minutes}>{opt.label}</option>
+                            ))}
+                          </select>
+                          <ChevronDown size={13} />
+                        </div>
+                        <button
+                          type="button"
+                          className="bot-proactive-check-btn"
+                          disabled={checkingProactive || working}
+                          onClick={() => void runProactiveCheckNow()}
+                        >
+                          <Radar size={12} />
+                          <span>{checkingProactive ? "Checking…" : "Check now"}</span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        aria-label="Proactive focus"
+                        value={pProactiveFocus}
+                        onChange={(event) => setPProactiveFocus(event.target.value)}
+                        placeholder="What to watch proactively (inbox, deploys, mentions…)"
+                      />
+                      {(proactiveFeedback || bot.proactive?.lastCheckedAt) && (
+                        <p className="bot-proactive-meta">
+                          {proactiveFeedback ?? (
+                            bot.proactive?.lastCheckedAt
+                              ? `Last check: ${bot.proactive.lastOutcome === "updated" ? "Posted update" : bot.proactive.lastOutcome === "nothing_new" ? "Nothing urgent" : bot.proactive.lastOutcome ?? "Done"} · ${timeAgo(bot.proactive.lastCheckedAt)}`
+                              : null
+                          )}
+                        </p>
+                      )}
+                    </div>
+
                     <label>
                       <span>Instructions</span>
                       <textarea
@@ -3401,6 +3593,7 @@ export function BotsShell(props: Props) {
           onShowSidebar={props.onShowSidebar}
           onOpenChat={props.onOpenChat}
           onOpenSettings={props.onOpenSettings}
+          onRefreshBots={props.onRefreshBots}
           onRunResult={props.onRunResult}
         />
       ) : (

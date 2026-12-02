@@ -2,10 +2,12 @@ import { botAppearance, type BotAppearance } from "../../../packages/core/src/bo
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, Check, ChevronRight, Crown, FolderOpen, Globe2,
-  Loader2, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
+  Loader2, Mic, MicOff, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
-import { api, attachmentUrl, eventSource } from "./api";
+import { api, attachmentUrl } from "./api";
+import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
+import { useVoiceRecorder } from "./useVoiceRecorder";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
 import {
   BotSkippedCard, BotTopAvatarStrip, BotTurnActivityCard, bubbleClusterPos, type BotTraceStep,
@@ -326,6 +328,7 @@ function ActiveGroupRoom({
   const [progress, setProgress] = useState<RunProgress | null>(null);
   const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
   const [working, setWorking] = useState(Boolean(group.workingBotIds?.length));
+  const connHealth = useConnectionHealth();
   const [inspector, setInspector] = useState<GroupInspectorTab | null>(null);
   const [detailsTab, setDetailsTab] = useState<GroupDetailsTab>("overview");
   const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("files");
@@ -359,6 +362,14 @@ function ActiveGroupRoom({
   const threadRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const attachFileRef = useRef<HTMLInputElement>(null);
+
+  const voice = useVoiceRecorder({
+    onTranscript: (spoken) => {
+      setDraft((cur) => (cur.trimEnd() ? `${cur.trimEnd()} ${spoken}` : spoken));
+      composerRef.current?.focus();
+    },
+    onError: (msg) => setSendError(msg),
+  });
 
   const memberBots = useMemo(
     () => group.members.map((id) => bots.find((b) => b.id === id)).filter((b): b is BotProfile => Boolean(b)),
@@ -411,8 +422,7 @@ function ActiveGroupRoom({
 
   useEffect(() => {
     if (!sessionId) return;
-    const es = eventSource(sessionId);
-    es.onmessage = (e) => {
+    const handleFrame = (e: MessageEvent) => {
       let ev: ChoruxEvent;
       try { ev = JSON.parse(e.data) as ChoruxEvent; } catch { return; }
       if (ev.type === "turn.start") {
@@ -454,7 +464,21 @@ function ActiveGroupRoom({
         }
       }
     };
-    return () => es.close();
+    const es = openResilientEventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events`, {
+      staleTimeoutMs: 75_000,
+      onOpen: (reconnected) => {
+        if (reconnected) void loadSession(sessionId);
+      },
+      onMessage: handleFrame,
+      events: { chorux: handleFrame },
+    });
+    const offResume = onClientResume(() => {
+      void loadSession(sessionId);
+    });
+    return () => {
+      es.close();
+      offResume();
+    };
   }, [sessionId, loadSession, onSessionChange]);
 
   useEffect(() => {
@@ -681,6 +705,12 @@ function ActiveGroupRoom({
             </span>
           </button>
           {working && <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />}
+          {(!connHealth.online || connHealth.reconnecting) && (
+            <span className={classNames("conn-pill", !connHealth.online ? "offline" : "reconnecting")} role="status">
+              <span className="conn-dot" aria-hidden="true" />
+              <span>{!connHealth.online ? "Offline" : "Reconnecting…"}</span>
+            </span>
+          )}
         </div>
 
         <div className="bot-head-actions">
@@ -1049,6 +1079,16 @@ function ActiveGroupRoom({
                 </div>
 
                 <div className="bot-composer-send">
+                  <button
+                    type="button"
+                    className={classNames("bot-mic-btn", voice.recording && "recording")}
+                    onClick={() => void voice.toggle()}
+                    disabled={voice.transcribing || uploading}
+                    aria-label={voice.recording ? "Stop dictation" : "Voice message"}
+                    title={voice.recording ? "Stop dictation" : "Dictate message"}
+                  >
+                    {voice.transcribing ? <Loader2 size={14} className="spin" /> : voice.recording ? <MicOff size={14} /> : <Mic size={14} />}
+                  </button>
                   {working ? (
                     <button type="button" className="bot-stop-btn" onClick={() => void stopRun()}>
                       <Square size={12} /> <span>Stop</span>

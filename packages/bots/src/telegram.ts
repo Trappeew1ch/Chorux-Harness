@@ -3,6 +3,7 @@
  * Copyright 2026 Fei2411 and the DS Bot contributors, Apache License 2.0.
  * Two-way Telegram Bot API long-polling adapter with safe HTML rendering and chunking.
  */
+import { onSystemWake } from "@chorux/core";
 
 const TELEGRAM_API = "https://api.telegram.org";
 const TELEGRAM_TEXT_LIMIT = 4000;
@@ -162,45 +163,58 @@ export class TelegramLongPollBridge {
 
   private async runLoop(): Promise<void> {
     let backoffMs = 2_000;
-    while (!this.stopped) {
-      try {
-        const updates = await this.callApi<Array<{
-          update_id: number;
-          message?: {
-            chat?: { id?: number | string; type?: string };
-            from?: { first_name?: string; last_name?: string; username?: string };
-            text?: string;
-            caption?: string;
-          };
-        }>>("getUpdates", {
-          offset: this.offset,
-          timeout: POLL_TIMEOUT_S,
-          allowed_updates: ["message"],
-        }, (POLL_TIMEOUT_S + 15) * 1000);
-        backoffMs = 2_000;
-        for (const u of updates ?? []) {
-          if (u.update_id >= this.offset) this.offset = u.update_id + 1;
-          const m = u.message;
-          const text = (m?.text ?? m?.caption ?? "").trim();
-          const chatId = m?.chat?.id !== undefined ? String(m.chat.id) : "";
-          if (!text || !chatId) continue;
-          const fromName = [m?.from?.first_name, m?.from?.last_name].filter(Boolean).join(" ").trim()
-            || (m?.from?.username ? `@${m.from.username}` : "Telegram user");
-          await this.onMessage({
-            updateId: u.update_id,
-            chatId,
-            chatType: m?.chat?.type ?? "private",
-            fromName,
-            ...(m?.from?.username ? { fromUsername: m.from.username } : {}),
-            text,
+    let wakeWaiter: (() => void) | undefined;
+    const unsubWake = onSystemWake(() => {
+      backoffMs = 1_500;
+      wakeWaiter?.();
+      try { this.activeAbort?.abort(); } catch { /* ignore */ }
+    });
+    try {
+      while (!this.stopped) {
+        try {
+          const updates = await this.callApi<Array<{
+            update_id: number;
+            message?: {
+              chat?: { id?: number | string; type?: string };
+              from?: { first_name?: string; last_name?: string; username?: string };
+              text?: string;
+              caption?: string;
+            };
+          }>>("getUpdates", {
+            offset: this.offset,
+            timeout: POLL_TIMEOUT_S,
+            allowed_updates: ["message"],
+          }, (POLL_TIMEOUT_S + 15) * 1000);
+          backoffMs = 2_000;
+          for (const u of updates ?? []) {
+            if (u.update_id >= this.offset) this.offset = u.update_id + 1;
+            const m = u.message;
+            const text = (m?.text ?? m?.caption ?? "").trim();
+            const chatId = m?.chat?.id !== undefined ? String(m.chat.id) : "";
+            if (!text || !chatId) continue;
+            const fromName = [m?.from?.first_name, m?.from?.last_name].filter(Boolean).join(" ").trim()
+              || (m?.from?.username ? `@${m.from.username}` : "Telegram user");
+            await this.onMessage({
+              updateId: u.update_id,
+              chatId,
+              chatType: m?.chat?.type ?? "private",
+              fromName,
+              ...(m?.from?.username ? { fromUsername: m.from.username } : {}),
+              text,
+            });
+          }
+        } catch (err) {
+          if (this.stopped) break;
+          this.onError?.(err instanceof Error ? err : new Error(String(err)));
+          await new Promise<void>((r) => {
+            const t = setTimeout(() => { wakeWaiter = undefined; r(); }, backoffMs);
+            wakeWaiter = () => { clearTimeout(t); wakeWaiter = undefined; r(); };
           });
+          backoffMs = Math.min(30_000, backoffMs * 2);
         }
-      } catch (err) {
-        if (this.stopped) break;
-        this.onError?.(err instanceof Error ? err : new Error(String(err)));
-        await new Promise((r) => setTimeout(r, backoffMs));
-        backoffMs = Math.min(30_000, backoffMs * 2);
       }
+    } finally {
+      unsubWake();
     }
   }
 }

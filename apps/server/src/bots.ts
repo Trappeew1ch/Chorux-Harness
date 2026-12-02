@@ -24,6 +24,20 @@ export const BOT_CAPABILITIES = ["web", "browser", "files", "terminal", "delegat
 export type BotCapability = typeof BOT_CAPABILITIES[number];
 export const BOT_APPROVAL_POLICIES = ["ask_external", "auto", "readonly"] as const;
 export type BotApprovalPolicy = typeof BOT_APPROVAL_POLICIES[number];
+export const BOT_PROACTIVE_INTERVALS = [15, 30, 60, 180, 360, 720] as const;
+export type BotProactiveInterval = typeof BOT_PROACTIVE_INTERVALS[number];
+
+export interface BotProactiveConfig {
+  enabled: boolean;
+  intervalMinutes?: BotProactiveInterval;
+  focus?: string;
+  onboardingDoneAt?: number;
+  lastCheckedAt?: number;
+  lastProactiveAt?: number;
+  lastOutcome?: "updated" | "nothing_new" | "skipped" | "error";
+  lastSignalHash?: string;
+  lastError?: string;
+}
 
 export interface BotProfile {
   id: string;
@@ -40,6 +54,7 @@ export interface BotProfile {
   notes?: string;
   sessionId?: string;
   appearance?: BotAppearance;
+  proactive?: BotProactiveConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -62,6 +77,7 @@ export function seedBots(store: BotStore): BotProfile[] {
       role: "chief",
       isChief: true,
       capabilities: ["web", "browser", "files", "terminal", "delegate"],
+      proactive: { enabled: true, intervalMinutes: 180 },
       notes: "Chief of Staff orchestrating the team: creates specialist bots, sets up group chats, delegates tracked #W tasks, and merges verified results.",
       createdAt: now(),
       updatedAt: now(),
@@ -183,6 +199,39 @@ function readApprovalPolicy(value: unknown): BotApprovalPolicy | undefined | nul
   return value as BotApprovalPolicy;
 }
 
+function readProactiveInput(
+  value: unknown,
+  current?: BotProactiveConfig,
+): BotProactiveConfig | undefined | { error: string } {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "proactive settings must be an object." };
+  }
+  const raw = value as { enabled?: unknown; intervalMinutes?: unknown; focus?: unknown };
+  const enabled = typeof raw.enabled === "boolean" ? raw.enabled : (current?.enabled ?? false);
+  let intervalMinutes = current?.intervalMinutes ?? 180;
+  if (raw.intervalMinutes !== undefined) {
+    if (
+      typeof raw.intervalMinutes !== "number"
+      || !(BOT_PROACTIVE_INTERVALS as readonly number[]).includes(raw.intervalMinutes)
+    ) {
+      return { error: "Choose a valid proactive check frequency (15m, 30m, 1h, 3h, 6h, or 12h)." };
+    }
+    intervalMinutes = raw.intervalMinutes as BotProactiveInterval;
+  }
+  const focus = raw.focus === null
+    ? undefined
+    : typeof raw.focus === "string"
+      ? (raw.focus.trim().slice(0, 600) || undefined)
+      : current?.focus;
+  return {
+    ...current,
+    enabled,
+    intervalMinutes,
+    ...(focus ? { focus } : { focus: undefined }),
+  };
+}
+
 export type CleanBotInput = {
   name: string;
   role: string;
@@ -196,12 +245,14 @@ export type CleanBotInput = {
   isChief?: boolean;
   notes?: string;
   sessionId?: string;
+  proactive?: BotProactiveConfig;
 };
 export type CleanBotResult = { error: string } | CleanBotInput;
 
 export function cleanBotInput(input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+  proactive?: unknown;
 }): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
   if (!name) return { error: "Name is required." };
@@ -218,6 +269,8 @@ export function cleanBotInput(input: {
   if (capabilities && !Array.isArray(capabilities)) return capabilities;
   const approvalPolicy = readApprovalPolicy(input.approvalPolicy);
   if (approvalPolicy && typeof approvalPolicy === "object") return approvalPolicy;
+  const proactive = readProactiveInput(input.proactive);
+  if (proactive && "error" in proactive) return proactive;
   const notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
   const sessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim().slice(0, 60) : undefined;
   return {
@@ -228,6 +281,7 @@ export function cleanBotInput(input: {
     ...(approvalPolicy ? { approvalPolicy } : {}),
     ...(input.isolated === true ? { isolated: true } : {}),
     ...(input.isChief === true || role === "chief" ? { isChief: true } : {}),
+    ...(proactive ? { proactive } : role === "chief" ? { proactive: { enabled: true, intervalMinutes: 180 } } : {}),
     notes, sessionId,
   };
 }
@@ -245,6 +299,7 @@ function readAppearance(value: unknown): BotAppearance | undefined {
 export function createBotProfile(store: BotStore, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
+  proactive?: unknown;
 }): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
   if ("error" in cleaned) return { error: cleaned.error };
@@ -258,6 +313,7 @@ export function createBotProfile(store: BotStore, input: {
     ...(cleaned.approvalPolicy ? { approvalPolicy: cleaned.approvalPolicy } : {}),
     ...(cleaned.isolated ? { isolated: true } : {}),
     ...(cleaned.isChief ? { isChief: true } : {}),
+    ...(cleaned.proactive ? { proactive: cleaned.proactive } : {}),
     ...(cleaned.notes ? { notes: cleaned.notes } : {}),
     createdAt: now(), updatedAt: now(),
   };
@@ -270,6 +326,7 @@ export function createBotProfile(store: BotStore, input: {
 export function patchBotProfile(store: BotStore, botId: string, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+  proactive?: unknown;
 }): BotProfile | { error: string } {
   const bot = store.getBot(botId);
   if (!bot) return { error: "Bot not found." };
@@ -299,6 +356,9 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
   const approvalPolicy = readApprovalPolicy(input.approvalPolicy);
   if (approvalPolicy && typeof approvalPolicy === "object") return approvalPolicy;
   if (approvalPolicy !== undefined) bot.approvalPolicy = approvalPolicy ?? undefined;
+  const proactive = readProactiveInput(input.proactive, bot.proactive);
+  if (proactive && "error" in proactive) return proactive;
+  if (proactive !== undefined) bot.proactive = proactive;
   if (typeof input.isolated === "boolean") bot.isolated = input.isolated || undefined;
   if (typeof input.isChief === "boolean") bot.isChief = input.isChief || undefined;
   if (input.notes !== undefined) bot.notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
@@ -356,8 +416,14 @@ export function botSystemContext(
     "- Response structure (critical): during multi-step tool execution, do NOT output long intermediate narrative updates before each tool call — either invoke tools silently or write at most one crisp status line. At the end of your work, deliver ONE clean, well-structured final report (lead conclusion, key verified facts/URLs, and 1-2 concrete next steps).",
     "- Browser & social automation (agent-browser model): when automating websites or accounts without an API connector, use Browser with the snapshot-and-ref loop (open -> snapshot -> act with @eN refs / find -> snapshot(delta:true)). @eN refs capture buttons, links, contenteditable composers (Threads, X, Instagram, LinkedIn), and icon hints cleanly without needing vision. Use tab_new (with labels like 'threads', 'ig', 'x'), tab_switch, and tab_close to drive multiple sites concurrently and close finished tabs to save memory. Use screenshot(annotate:true) only when you must inspect images or layout; if blocked by sign-in or 2FA, call Browser request_user so the user sees the Live Browser and takes over cleanly.",
     "- If operating in a Group Chat and nothing needs saying from your role, reply with exactly `[PASS]` to stay silent cleanly.",
+    "- Proactive companion & async hand-off (Dots standard): do not wait passively when the operator gives you access to accounts or a workspace. Think ahead, notice urgent inbox/GitHub/social items, open blockers, or overdue priorities, store useful context with BotRemember, and recommend concrete starting points. When the user asks you to look into something asynchronously ('посмотри и напиши как закончишь', 'следи 24/7', 'keep checking'), use background subagents / Wait / Automations or delegate cleanly, then deliver ONE high-signal report with clear next steps.",
     "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps, and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
   ];
+  if (bot.proactive?.enabled) {
+    lines.push(
+      `Proactive autopilot: enabled (every ${bot.proactive.intervalMinutes ?? 180}m).${bot.proactive.focus ? ` Focus: ${bot.proactive.focus}` : ""}`,
+    );
+  }
   if (bot.isChief) {
     lines.push(
       "## Main Bot (Chief of Staff) powers",

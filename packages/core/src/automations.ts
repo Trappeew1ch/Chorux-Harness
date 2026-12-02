@@ -280,6 +280,20 @@ export interface AutomationRunnerDeps {
 /** Above this many context tokens a reused session is abandoned for a fresh one. */
 export const AUTOMATION_REUSE_CONTEXT_LIMIT = 150_000;
 
+const TRANSIENT_OFFLINE_ERROR_RE =
+  /\b(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|socket hang up|fetch failed|network connection lost|lost connection|offline|timed out|unavailable)\b/i;
+
+function isTransientOfflineError(error: string | null | undefined): boolean {
+  return Boolean(error && TRANSIENT_OFFLINE_ERROR_RE.test(error));
+}
+
+function sameLocalDay(aMs: number, bMs: number): boolean {
+  if (!aMs || !bMs) return false;
+  const a = new Date(aMs);
+  const b = new Date(bMs);
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
 /**
  * Drives scheduled runs. The class owns no timers: the server calls
  * tick() on an interval, and every state change goes through storage.
@@ -296,20 +310,59 @@ export class AutomationRunner {
   }
 
   /** One scheduler sweep: run every enabled automation whose moment has come. */
-  async tick(): Promise<void> {
+  async tick(opts: { wokeFromSleep?: boolean } = {}): Promise<void> {
+    const nowMs = this.now();
     for (const a of this.deps.storage.listAutomations()) {
       if (!a.enabled) continue;
       try {
-        const decision = shouldRun(a, this.now());
+        // Recover failed runs whose error was pure offline/network loss after sleep once connectivity settles.
+        if (
+          a.lastOutcome === "failed"
+          && isTransientOfflineError(a.lastError)
+          && nowMs - a.lastRunAt >= 60_000
+          && nowMs - a.lastRunAt <= 12 * 60 * 60_000
+        ) {
+          await this.execute(a);
+          continue;
+        }
+        const decision = shouldRun(a, nowMs);
+        const isDailyOrWeekly = a.scheduleKind === "daily" || a.scheduleKind === "weekdays" || a.scheduleKind === "weekly";
         if (decision.reason === "missed") {
+          // If MacBook slept past a daily/weekdays/weekly routine and woke the same day (<12h late), catch up cleanly once.
+          const due = nextDue(a, a.lastRunAt || a.createdAt);
+          const canCatchUp = opts.wokeFromSleep
+            && isDailyOrWeekly
+            && sameLocalDay(due, nowMs)
+            && !sameLocalDay(a.lastRunAt, nowMs)
+            && nowMs - due <= 12 * 60 * 60_000;
+          if (canCatchUp) {
+            await this.execute(a);
+            continue;
+          }
           // The window elapsed unclaimed — record the skip so the next due
           // time is computed from now instead of lingering in the past.
           this.deps.storage.updateAutomationState(a.id, {
-            lastRunAt: this.now(),
+            lastRunAt: nowMs,
             lastOutcome: "skipped",
             lastError: "missed schedule window",
           });
           continue;
+        }
+        if (
+          opts.wokeFromSleep
+          && isDailyOrWeekly
+          && decision.reason === "idle"
+          && a.lastOutcome === "skipped"
+          && a.lastError === "missed schedule window"
+          && sameLocalDay(a.lastRunAt, nowMs)
+        ) {
+          const dayStartAnchor = new Date(nowMs);
+          dayStartAnchor.setHours(0, 0, 0, 0);
+          const todayDue = nextDue(a, dayStartAnchor.getTime() - 1);
+          if (sameLocalDay(todayDue, nowMs) && todayDue <= nowMs && nowMs - todayDue <= 12 * 60 * 60_000) {
+            await this.execute(a);
+            continue;
+          }
         }
         if (!decision.run) continue;
         await this.execute(a);

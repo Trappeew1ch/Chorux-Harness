@@ -137,6 +137,7 @@ export interface ConnectorManagerDeps {
   spawnBrowserLogin?: (executable: string, profileDir: string, loginUrl: string) => ChildProcess;
   platform?: NodeJS.Platform;
   hostsYmlPath?: string;
+  onConnected?: (connectorId: string) => void;
 }
 
 function defaultExec(file: string, args: string[], opts?: { env?: NodeJS.ProcessEnv; timeout?: number }) {
@@ -532,6 +533,7 @@ export class BotConnectorsManager {
           };
           finalized = this.applyBotGrantOnConnect(finalized, body.botId, bots, body.access);
           this.saveRecord(finalized);
+          this.deps.onConnected?.(id);
         }
       });
       const connecting: StoredConnectorRecord = { ...existing, status: "connecting", error: undefined, updatedAt: Date.now() };

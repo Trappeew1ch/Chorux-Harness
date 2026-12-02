@@ -11,7 +11,8 @@ import type {
   Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, LiveRunUsage, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
-import { api, eventSource, attachmentUrl } from "./api";
+import { api, attachmentUrl } from "./api";
+import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
 import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar, type WorkspaceMode } from "./Sidebar";
@@ -299,6 +300,10 @@ export default function App() {
       setBotLoadError(err instanceof Error ? err.message : String(err));
     }
   }, []);
+  const refreshBotsRef = useRef(refreshBots);
+  refreshBotsRef.current = refreshBots;
+  const connHealth = useConnectionHealth();
+
   useEffect(() => {
     if (workspaceMode === "bots") void refreshBots();
   }, [workspaceMode, refreshBots]);
@@ -582,62 +587,74 @@ export default function App() {
       const saved = rememberedChat();
       const ordinary = list.filter((session) => !isBotSession(session) && !session.meta?.hidden);
       setActiveId((id) => id ?? ordinary.find((session) => session.id === saved)?.id ?? ordinary[0]?.id);
-    }).catch((err) => toast(`Cannot reach Chorux server: ${err instanceof Error ? err.message : String(err)}`, "error"));
-    const feed = new EventSource("/api/session-events");
-    feed.addEventListener("chorux", (raw) => {
-      const event = JSON.parse((raw as MessageEvent).data) as ChoruxEvent;
-      if (event.type === "desktop.notify") {
-        void sendChoruxNotification({
-          title: event.title,
-          body: event.message,
-          subtitle: event.subtitle,
-          sound: event.sound,
-          dedupeKey: `tool:${event.sessionId ?? "global"}:${event.title}:${event.message}`,
-          allowWhenFocused: true,
-        });
-        return;
+    }).catch((err) => {
+      if (typeof navigator === "undefined" || navigator.onLine) {
+        toast(`Cannot reach Chorux server: ${err instanceof Error ? err.message : String(err)}`, "error");
       }
-      if (event.type !== "session.updated" || event.session.meta?.hidden) return;
-      const next = event.session;
-      const prev = sessionStatesRef.current.get(next.id);
-      const finishedAt = typeof next.meta?.lastFinishedAt === "number" ? next.meta.lastFinishedAt : undefined;
-      sessionStatesRef.current.set(next.id, { status: next.status, lastFinishedAt: finishedAt });
-
-      const isActiveFocused = isWindowFocused() && (
-        isBotSession(next)
-          ? workspaceModeRef.current === "bots" && showBotChatRef.current && next.id === activeIdRef.current
-          : workspaceModeRef.current === "harness" && next.id === activeIdRef.current
-      );
-      const justFinished = next.unread && next.status === "done" && (
-        prev?.status === "working"
-        || (finishedAt !== undefined && finishedAt !== prev?.lastFinishedAt)
-      );
-      if (justFinished && (!isActiveFocused || next.meta?.lastStatus === "watch_update")) {
-        const isWatch = next.meta?.lastStatus === "watch_update";
-        const label = next.title?.trim() || (isBotSession(next) ? "Bot" : "Chat");
-        void sendChoruxNotification({
-          title: isBotSession(next) ? `Chorux · ${label}` : "Chorux · Turn finished",
-          body: isBotSession(next)
-            ? (isWatch ? "Proactive watch update is ready to review." : "Bot task completed.")
-            : `${label} is ready for review.`,
-          dedupeKey: `done:${next.id}`,
-          allowWhenFocused: isWatch && !isActiveFocused,
-        });
-      } else if (next.status === "attention" && prev?.status !== "attention" && !isActiveFocused) {
-        void sendChoruxNotification({
-          title: "Chorux · Needs attention",
-          body: next.title?.trim() || "Approval or answer requested.",
-          dedupeKey: `attention:${next.id}`,
-        });
-      }
-
-      setSessions((previous) => next.archived
-        ? previous.filter((session) => session.id !== next.id)
-        : previous.some((session) => session.id === next.id)
-          ? previous.map((session) => session.id === next.id ? next : session)
-          : [...previous, next]);
     });
-    feed.addEventListener("open", () => void refreshSessions());
+    const feed = openResilientEventSource("/api/session-events", {
+      staleTimeoutMs: 90_000,
+      onOpen: () => {
+        void refreshConfig();
+        void refreshSessions();
+        if (workspaceModeRef.current === "bots") void refreshBotsRef.current();
+      },
+      events: {
+        chorux: (raw) => {
+          const event = JSON.parse(raw.data) as ChoruxEvent;
+          if (event.type === "desktop.notify") {
+            void sendChoruxNotification({
+              title: event.title,
+              body: event.message,
+              subtitle: event.subtitle,
+              sound: event.sound,
+              dedupeKey: `tool:${event.sessionId ?? "global"}:${event.title}:${event.message}`,
+              allowWhenFocused: true,
+            });
+            return;
+          }
+          if (event.type !== "session.updated" || event.session.meta?.hidden) return;
+          const next = event.session;
+          const prev = sessionStatesRef.current.get(next.id);
+          const finishedAt = typeof next.meta?.lastFinishedAt === "number" ? next.meta.lastFinishedAt : undefined;
+          sessionStatesRef.current.set(next.id, { status: next.status, lastFinishedAt: finishedAt });
+
+          const isActiveFocused = isWindowFocused() && (
+            isBotSession(next)
+              ? workspaceModeRef.current === "bots" && showBotChatRef.current && next.id === activeIdRef.current
+              : workspaceModeRef.current === "harness" && next.id === activeIdRef.current
+          );
+          const justFinished = next.unread && next.status === "done" && (
+            prev?.status === "working"
+            || (finishedAt !== undefined && finishedAt !== prev?.lastFinishedAt)
+          );
+          if (justFinished && (!isActiveFocused || next.meta?.lastStatus === "watch_update")) {
+            const isWatch = next.meta?.lastStatus === "watch_update";
+            const label = next.title?.trim() || (isBotSession(next) ? "Bot" : "Chat");
+            void sendChoruxNotification({
+              title: isBotSession(next) ? `Chorux · ${label}` : "Chorux · Turn finished",
+              body: isBotSession(next)
+                ? (isWatch ? "Proactive watch update is ready to review." : "Bot task completed.")
+                : `${label} is ready for review.`,
+              dedupeKey: `done:${next.id}`,
+              allowWhenFocused: isWatch && !isActiveFocused,
+            });
+          } else if (next.status === "attention" && prev?.status !== "attention" && !isActiveFocused) {
+            void sendChoruxNotification({
+              title: "Chorux · Needs attention",
+              body: next.title?.trim() || "Approval or answer requested.",
+              dedupeKey: `attention:${next.id}`,
+            });
+          }
+
+          setSessions((previous) => next.archived
+            ? previous.filter((session) => session.id !== next.id)
+            : previous.some((session) => session.id === next.id)
+              ? previous.map((session) => session.id === next.id ? next : session)
+              : [...previous, next]);
+        },
+      },
+    });
     return () => feed.close();
   }, [refreshConfig, refreshSessions, loadStats, toast]);
 
@@ -668,11 +685,22 @@ export default function App() {
   useEffect(() => {
     const onVis = () => {
       setTabVisible(!document.hidden);
-      if (!document.hidden) void refreshDetail();
     };
     document.addEventListener("visibilitychange", onVis);
-    return () => document.removeEventListener("visibilitychange", onVis);
-  }, [refreshDetail]);
+    const offResume = onClientResume((reason) => {
+      setTabVisible(!document.hidden);
+      void refreshConfig();
+      void refreshSessions();
+      void refreshDetail();
+      if (workspaceModeRef.current === "bots" || reason === "wake") {
+        void refreshBotsRef.current();
+      }
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      offResume();
+    };
+  }, [refreshConfig, refreshDetail, refreshSessions]);
 
   useLayoutEffect(() => {
     const cached = activeId ? chatCache.current.get(activeId) : undefined;
@@ -772,7 +800,6 @@ export default function App() {
     if (!activeId) return;
     const abort = new AbortController();
     const id = activeId;
-    const source = eventSource(id);
     let started = false;
     let hasSnapshot = false;
     let streamOpened = false;
@@ -922,23 +949,27 @@ export default function App() {
     }
     refreshTranscript.current = () => void load();
     const fallback = window.setTimeout(() => { if (!started) void load(); }, 150);
-    source.addEventListener("error", () => {
-      if (streamOpened && !abort.signal.aborted) reconnectStarted ??= performance.now();
-    });
-    source.addEventListener("open", () => {
-      streamOpened = true;
-      if (started) void refreshExtensions();
-      void load();
-    });
-    source.addEventListener("chorux", (raw) => {
-      if (activeIdRef.current !== id) return;
-      try {
-        const message = raw as MessageEvent;
-        const event = JSON.parse(message.data) as ChoruxEvent;
-        const sequence = Number(message.lastEventId);
-        if (buffered) buffered.push({ sequence, event });
-        else applyAfterCursor(sequence, event);
-      } catch { /* ignore malformed frames */ }
+    const source = openResilientEventSource(`/api/sessions/${encodeURIComponent(id)}/events`, {
+      staleTimeoutMs: 75_000,
+      onOpen: () => {
+        streamOpened = true;
+        if (started) void refreshExtensions();
+        void load();
+      },
+      onError: () => {
+        if (streamOpened && !abort.signal.aborted) reconnectStarted ??= performance.now();
+      },
+      events: {
+        chorux: (raw) => {
+          if (activeIdRef.current !== id) return;
+          try {
+            const event = JSON.parse(raw.data) as ChoruxEvent;
+            const sequence = Number(raw.lastEventId);
+            if (buffered) buffered.push({ sequence, event });
+            else applyAfterCursor(sequence, event);
+          } catch { /* ignore malformed frames */ }
+        },
+      },
     });
     return () => {
       abort.abort();
@@ -1477,6 +1508,7 @@ export default function App() {
       name?: string; role?: string; model?: string | null; providerId?: string | null; effort?: string | null;
       cwd?: string | null; capabilities?: import("./types").BotCapability[]; isolated?: boolean; isChief?: boolean;
       notes?: string | null;
+      proactive?: { enabled?: boolean; intervalMinutes?: import("./types").BotProactiveInterval; focus?: string | null };
     },
   ) {
     const updated = await api.patchBot(id, patch);
@@ -2578,6 +2610,7 @@ export default function App() {
                 onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
                 onOpenChat={openBotChat}
                 onOpenSettings={() => openSettings("providers")}
+                onRefreshBots={() => void refreshBots()}
                 onRunResult={(id, sessionId) => {
                   setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, sessionId } : bot) ?? previous);
                   void refreshSessions();
@@ -2606,6 +2639,12 @@ export default function App() {
             <span className="crumb-sep">/</span>
             <span className="crumb-session">{sessionTitle}</span>
             <div className="chat-head-right">
+              {(!connHealth.online || connHealth.reconnecting) && (
+                <span className={classNames("conn-pill", !connHealth.online ? "offline" : "reconnecting")} role="status">
+                  <span className="conn-dot" aria-hidden="true" />
+                  <span>{!connHealth.online ? "Offline" : "Reconnecting…"}</span>
+                </span>
+              )}
               {goal && (
                 <span className={classNames("goal-pill", goal.state)} title={goal.condition}>
                   <Target size={12} />

@@ -1,4 +1,4 @@
-import { normalizeObjectToolSchema, type Effort, type TextPart, type ThinkingPart, type ToolCallPart } from "@chorux/core";
+import { lastSystemWakeAt, normalizeObjectToolSchema, onSystemWake, type Effort, type TextPart, type ThinkingPart, type ToolCallPart } from "@chorux/core";
 import { GeminiProvider, GEMINI_API_BASE } from "./gemini";
 import { geminiAccountScope } from "./model-profile";
 import type { ChatGptModel, ChatGptReasoning } from "./chatgpt-models";
@@ -133,17 +133,43 @@ function defaultStreamIdleMs(): number {
   return Number.isFinite(envIdle) && envIdle >= 0 ? envIdle : 240_000;
 }
 
+function wakeGraceMs(): number {
+  const env = Number(process.env.CHORUX_WAKE_GRACE_MS);
+  return Number.isFinite(env) && env >= 50 ? env : 4_000;
+}
+
 async function readStreamChunk(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   idleTimeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ done: boolean; value?: Uint8Array }> {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError();
-  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return reader.read();
   return new Promise((resolve, reject) => {
     let settled = false;
+    let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubWake = onSystemWake(() => {
+      if (settled || wakeTimer) return;
+      // Half-open TCP sockets after MacBook sleep freeze indefinitely until timed out;
+      // give the socket a brief grace period to deliver bytes after wake, then fail over cleanly.
+      wakeTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new ProviderFailure("timeout", "The model stream stalled across system sleep; reconnecting."));
+      }, wakeGraceMs());
+    });
+    const timer = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ProviderFailure("timeout", `The model stream stalled for ${Math.round(idleTimeoutMs / 1000)}s without receiving data.`));
+        }, idleTimeoutMs)
+      : undefined;
     const cleanup = () => {
       if (timer) clearTimeout(timer);
+      if (wakeTimer) clearTimeout(wakeTimer);
+      unsubWake();
       signal?.removeEventListener("abort", onAbort);
     };
     const onAbort = () => {
@@ -152,12 +178,6 @@ async function readStreamChunk(
       cleanup();
       reject(signal?.reason instanceof Error ? signal.reason : abortError());
     };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new ProviderFailure("timeout", `The model stream stalled for ${Math.round(idleTimeoutMs / 1000)}s without receiving data.`));
-    }, idleTimeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     reader.read().then(
       (chunk) => {
@@ -364,12 +384,14 @@ function retryAfterMs(res: Response, capMs = 120_000): number | undefined {
   return retryAfterValue(res.headers.get("retry-after") ?? undefined, Date.now(), capMs);
 }
 
-/** Abortable sleep; clears its timer and every listener on resolve or abort. */
-function sleep(ms: number, signals: Array<AbortSignal | undefined>): Promise<void> {
+/** Abortable sleep; clears its timer and resolves early on OS wake when wakeEarly is true. */
+function sleep(ms: number, signals: Array<AbortSignal | undefined>, wakeEarly = false): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const unsubWake = wakeEarly ? onSystemWake(() => { clearTimeout(timer); cleanup(); resolve(); }) : undefined;
     const onAbort = () => { clearTimeout(timer); cleanup(); reject(abortError()); };
     const cleanup = () => {
+      unsubWake?.();
       for (const s of signals) s?.removeEventListener("abort", onAbort);
     };
     for (const s of signals) s?.addEventListener("abort", onAbort, { once: true });
@@ -406,7 +428,16 @@ export async function fetchWithRetry(
     let res: Response;
     const attemptAc = headersTimeoutMs > 0 ? new AbortController() : undefined;
     let headersTimer: ReturnType<typeof setTimeout> | undefined;
+    let wakeTimer: ReturnType<typeof setTimeout> | undefined;
     const onOuterAbort = () => attemptAc?.abort(signal?.reason ?? abortError());
+    const unsubWake = attemptAc
+      ? onSystemWake(() => {
+          if (wakeTimer) return;
+          wakeTimer = setTimeout(() => {
+            attemptAc.abort(new DOMException("Model request stalled across system sleep.", "TimeoutError"));
+          }, wakeGraceMs());
+        })
+      : undefined;
     if (attemptAc) {
       if (signal?.aborted) onOuterAbort();
       else signal?.addEventListener("abort", onOuterAbort, { once: true });
@@ -421,18 +452,23 @@ export async function fetchWithRetry(
     } catch (err) {
       if (isAbortError(err, signal)) throw err;
       const failure = normalizeProviderFailure(err, attemptAc?.signal ?? signal);
-      if (failure.code === "connection_refused") throw failure;
-      if (failure.code !== "timeout" && !isRetryableError(err)) throw err;
+      const recentWake = Date.now() - lastSystemWakeAt() < 25_000;
+      if (failure.code === "connection_refused" && !recentWake) throw failure;
+      if (failure.code !== "timeout" && failure.code !== "connection_refused" && !isRetryableError(err)) throw err;
       if (attempt === attempts - 1) {
-        throw failure.code === "timeout" ? failure : new ProviderFailure("unavailable", "Could not reach the model endpoint.");
+        throw failure.code === "timeout" || failure.code === "connection_refused"
+          ? failure
+          : new ProviderFailure("unavailable", "Could not reach the model endpoint.");
       }
       console.warn(`[llm] transient request failure, retrying (${attempt + 1}/${attempts}): ${err instanceof Error ? err.message : String(err)}`);
       const waitMs = backoff(attempt);
       opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, reason: failure.message });
-      await sleep(waitMs, signals);
+      await sleep(waitMs, signals, true);
       continue;
     } finally {
       if (headersTimer) clearTimeout(headersTimer);
+      if (wakeTimer) clearTimeout(wakeTimer);
+      unsubWake?.();
       signal?.removeEventListener("abort", onOuterAbort);
     }
 
@@ -447,7 +483,7 @@ export async function fetchWithRetry(
     const waitMs = retryAfterMs(res) ?? backoff(attempt);
     console.warn(`[llm] ${res.status} from provider, retrying in ${Math.round(waitMs)}ms (${attempt + 1}/${attempts})`);
     opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, status: res.status });
-    await sleep(waitMs, signals);
+    await sleep(waitMs, signals, true);
   }
 
   throw new Error("fetchWithRetry: attempts exhausted");
@@ -1519,3 +1555,4 @@ export * from "./chatgpt-models";
 
 export * from "./model-profile";
 export * from "./provider-error";
+export { lastSystemWakeAt, notifySystemWake, onSystemWake } from "@chorux/core";

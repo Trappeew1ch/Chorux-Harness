@@ -4,6 +4,7 @@ import {
   Activity, ArrowLeft, ArrowRight, Camera, Check, ExternalLink, Globe2, Lock, Maximize2, Play, Plus, RefreshCw, ShieldAlert, X,
 } from "lucide-react";
 import { api, browserStreamUrl } from "./api";
+import { openResilientEventSource } from "./resilience";
 import type { BrowserActionInfo, BrowserLiveState, BrowserTabInfo } from "./types";
 import { classNames } from "./util";
 
@@ -134,49 +135,52 @@ export function LiveBrowserPanel({
 
   useEffect(() => {
     if (!sessionId || !liveState.open) return;
-    const source = new EventSource(browserStreamUrl(sessionId, "live"));
-    source.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data) as
-          | { type: "frame"; data: string; width: number; height: number }
-          | { type: "thumb"; data: string }
-          | { type: "action"; action: BrowserActionInfo }
-          | ({ type: "state" } & BrowserLiveState);
-        if (msg.type === "frame") {
-          setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
-          return;
-        }
-        if (msg.type === "action") {
-          showLiveAction(msg.action);
-          return;
-        }
-        if (msg.type === "state") {
-          const next: BrowserLiveState = {
-            open: msg.open,
-            url: msg.url,
-            title: msg.title,
-            profileLabel: msg.profileLabel,
-            tabs: msg.tabs,
-            activeTabId: msg.activeTabId,
-            activeBrowserId: msg.activeBrowserId,
-            browserCount: msg.browserCount,
-            lastAction: msg.lastAction,
-            recentActions: msg.recentActions,
-            thumbAt: msg.thumbAt,
-            attentionReason: msg.attentionReason,
-          };
-          setLiveState(next);
-          if (msg.url !== undefined) setAddress(msg.url ?? "");
-          if (msg.recentActions) setActions(msg.recentActions);
-          if (msg.lastAction) showLiveAction(msg.lastAction);
-          if (!msg.open) {
-            setFrameSrc(null);
-            setOverlayAction(null);
+    const source = openResilientEventSource(browserStreamUrl(sessionId, "live"), {
+      staleTimeoutMs: 50_000,
+      trackHealth: false,
+      onMessage: (event) => {
+        try {
+          const msg = JSON.parse(event.data) as
+            | { type: "frame"; data: string; width: number; height: number }
+            | { type: "thumb"; data: string }
+            | { type: "action"; action: BrowserActionInfo }
+            | ({ type: "state" } & BrowserLiveState);
+          if (msg.type === "frame") {
+            setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
+            return;
           }
-          stateRef.current?.(next);
-        }
-      } catch { /* ignore malformed SSE */ }
-    };
+          if (msg.type === "action") {
+            showLiveAction(msg.action);
+            return;
+          }
+          if (msg.type === "state") {
+            const next: BrowserLiveState = {
+              open: msg.open,
+              url: msg.url,
+              title: msg.title,
+              profileLabel: msg.profileLabel,
+              tabs: msg.tabs,
+              activeTabId: msg.activeTabId,
+              activeBrowserId: msg.activeBrowserId,
+              browserCount: msg.browserCount,
+              lastAction: msg.lastAction,
+              recentActions: msg.recentActions,
+              thumbAt: msg.thumbAt,
+              attentionReason: msg.attentionReason,
+            };
+            setLiveState(next);
+            if (msg.url !== undefined) setAddress(msg.url ?? "");
+            if (msg.recentActions) setActions(msg.recentActions);
+            if (msg.lastAction) showLiveAction(msg.lastAction);
+            if (!msg.open) {
+              setFrameSrc(null);
+              setOverlayAction(null);
+            }
+            stateRef.current?.(next);
+          }
+        } catch { /* ignore malformed SSE */ }
+      },
+    });
     return () => {
       source.close();
     };

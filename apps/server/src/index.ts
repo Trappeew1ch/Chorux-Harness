@@ -15,7 +15,7 @@ import {
   type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
   type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunPhase, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
-  consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, sha256, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
+  consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, onSystemWake, sha256, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
 import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
@@ -58,6 +58,7 @@ import {
   type BotProfile,
 } from "./bots";
 import { BotTeamService } from "./bot-team-service";
+import { BotProactiveCoordinator } from "./bot-proactive";
 import { fetchPublicBotSource } from "./public-bot-source";
 import { BotWatchRunner, configureBotWatch, publicBotWatch, type BotWatch, type WatchChangeContext } from "./bot-watch";
 import { createExternalChatRoutes } from "./external-chats";
@@ -157,7 +158,12 @@ function sessionProvider(session: Session) {
 
 const registry: ToolRegistry = createToolRegistry();
 const integrations = new Integrations(storage, extensionsChanged);
-const botConnectors = new BotConnectorsManager({ storage, dataDir: dataDir() });
+let botProactive!: BotProactiveCoordinator;
+const botConnectors = new BotConnectorsManager({
+  storage,
+  dataDir: dataDir(),
+  onConnected: (connectorId) => botProactive?.onConnectorReady(connectorId, { newlyConnected: true }),
+});
 const mcpManager = new McpManager();
 const ptyManager = new PtyManager();
 const lspManagers = new Map<string, LspManager>();
@@ -888,8 +894,10 @@ function startLoop(
     nextAt: 0,
     deadline: opts?.deadline !== undefined ? opts.deadline : (request.forever ? null : (now() + 7 * 24 * 60 * 60_000)),
   };
+  let transientErrors = 0;
   loops.set(sessionId, loop);
   const schedule = (delay: number) => {
+    clearTimeout(loop.timer);
     loop.nextAt = now() + delay;
     if (!shuttingDown) {
       saveInFlightLoop(storage, {
@@ -930,6 +938,13 @@ function startLoop(
       });
       if (loops.get(sessionId) !== loop || shuttingDown) return;
       loop.running = undefined;
+      if (outcome.reason === "error" && loop.forever) {
+        transientErrors++;
+        const retryWaitMs = Math.min(15 * 60_000, Math.max(15_000, request.intervalMs) * 2 ** Math.min(transientErrors - 1, 3));
+        schedule(retryWaitMs);
+        return;
+      }
+      transientErrors = 0;
       if (outcome.reason !== "done" || (!loop.forever && loop.remaining === 0)) {
         stopLoop(sessionId);
         emitAssistant(sessionId, outcome.reason === "done" ? "Loop complete." : "Loop stopped after an incomplete iteration.");
@@ -938,6 +953,12 @@ function startLoop(
       }
     } catch (err) {
       if (loops.get(sessionId) !== loop || shuttingDown) return;
+      loop.running = undefined;
+      if (loop.forever) {
+        transientErrors++;
+        schedule(Math.min(15 * 60_000, Math.max(15_000, request.intervalMs)));
+        return;
+      }
       stopLoop(sessionId);
       emitAssistant(sessionId, "Loop stopped: " + (err instanceof Error ? err.message : String(err)));
     }
@@ -2593,6 +2614,25 @@ botTeamService = new BotTeamService({
 });
 botTeamService.ensureStarterGroup();
 
+botProactive = new BotProactiveCoordinator({
+  storage,
+  botStore,
+  botConnectors,
+  botTeamService,
+  engine,
+  defaultCwd,
+  sessionProvider,
+  botConversation,
+  allowedToolsForBot,
+  sessionRunning,
+  isOfflineDemo: () => activeProviderInfo().mock,
+  emitAssistant,
+  markFinished,
+  broadcast,
+  now,
+  disableBackgroundLlm: () => ephemeralRunner || process.env.CHORUX_DISABLE_PROACTIVE === "1",
+});
+
 const withGroupState = (g: ReturnType<BotTeamService["listGroups"]>[number]) => ({
   ...g,
   workingBotIds: botTeamService.groupWorkingBots(g.id),
@@ -2886,6 +2926,24 @@ app.post("/api/bots/:botId/session", (c) => {
   return c.json({ sessionId: session.id });
 });
 
+app.post("/api/bots/:botId/proactive/onboarding", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { force?: boolean; skipLlm?: boolean };
+  const result = botProactive.triggerOnboarding(bot.id, {
+    force: Boolean(body.force),
+    skipLlm: Boolean(body.skipLlm),
+  });
+  return c.json({ ...result, bot: botStore.getBot(bot.id) ?? bot });
+});
+
+app.post("/api/bots/:botId/proactive/check", async (c) => {
+  const bot = botStore.getBot(c.req.param("botId"));
+  if (!bot) return c.json({ error: "Bot not found." }, 404);
+  const res = await botProactive.runManualCheck(bot.id);
+  return c.json({ ...res, bot: botStore.getBot(bot.id) ?? bot });
+});
+
 app.get("/api/bots/:botId/summary", async (c) => {
   const bot = botStore.getBot(c.req.param("botId"));
   if (!bot) return c.json({ error: "Bot not found." }, 404);
@@ -2987,6 +3045,12 @@ app.post("/api/connectors/:id/connect", localIntegrationRequest, async (c) => {
     if (id === "telegram") {
       await botTeamService.restartTelegramBridge().catch(() => undefined);
     }
+    if (connector.status === "connected") {
+      botProactive.onConnectorReady(id, {
+        newlyConnected: true,
+        ...(typeof body.botId === "string" && body.botId.trim() ? { grantedBotIds: [body.botId.trim()] } : {}),
+      });
+    }
     return c.json({ connector });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Could not connect account." }, 400);
@@ -3000,6 +3064,9 @@ app.patch("/api/connectors/:id", localIntegrationRequest, async (c) => {
   if (!body) return c.json({ error: "Invalid request body." }, 400);
   try {
     const connector = botConnectors.patchConnector(c.req.param("id"), body);
+    if (connector.status === "connected" && typeof body.botId === "string" && (body.access === "read" || body.access === "act")) {
+      botProactive.onConnectorReady(connector.id, { grantedBotIds: [body.botId] });
+    }
     return c.json({ connector });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Could not update connector." }, 400);
@@ -3221,6 +3288,7 @@ app.post("/api/bots/:botId/runs", async (c) => {
   const workspace = url ? resolveRunWorkspace(url, cwd) : { cwd };
   if ("error" in workspace) return c.json({ error: workspace.error }, 400);
 
+  botProactive.abortForBot(bot.id);
   const before = ownedBotSession(bot);
   if (before && sessionRunning(before.id)) return c.json({ error: "This bot already has an active run." }, 409);
   if (botFetches.has(bot.id)) return c.json({ error: "This bot is already fetching its source." }, 409);
@@ -5954,12 +6022,17 @@ if (!visibleSessions().some((session) => session.meta.kind !== "bot" && typeof s
 
 // Scheduled agent runs: the interval only nudges the runner; runs are
 // awaited inside tick so a slow automation never overlaps mid-sweep.
+let lastAutomationTickAt = Date.now();
 const automationTimer = setInterval(() => {
   if (ephemeralRunner) return;
-  void automationRunner.tick().catch(() => undefined);
+  const nowTick = Date.now();
+  const wokeByGap = nowTick - lastAutomationTickAt > 75_000;
+  lastAutomationTickAt = nowTick;
+  void automationRunner.tick(wokeByGap ? { wokeFromSleep: true } : {}).catch(() => undefined);
   for (const bot of botStore.listBots()) {
     void botWatchRunner.check(bot.id).catch((err) => console.error("Bot watch failed:", err));
   }
+  void botProactive.tick(wokeByGap ? { wokeFromSleep: true } : {}).catch((err) => console.error("Bot proactive tick failed:", err));
   const lastTidy = storage.getKV<number>("memory:tidy:last", 0);
   if (Date.now() - lastTidy < 24 * 60 * 60_000) return;
   try {
@@ -5985,6 +6058,26 @@ const stallTimer = setInterval(() => {
   }
 }, 15_000);
 stallTimer.unref?.();
+
+if (!ephemeralRunner) {
+  onSystemWake((gapMs) => {
+    if (shuttingDown) return;
+    // Shift session activity baselines by the sleep gap so waking hours later never triggers false stall banners.
+    for (const [sid, lastAt] of lastSessionActivity.entries()) {
+      lastSessionActivity.set(sid, lastAt + gapMs);
+      stalledSessions.delete(sid);
+    }
+    const settle = setTimeout(() => {
+      if (shuttingDown) return;
+      void automationRunner.tick({ wokeFromSleep: true }).catch(() => undefined);
+      for (const bot of botStore.listBots()) {
+        void botWatchRunner.check(bot.id).catch(() => undefined);
+      }
+      void botProactive.tick({ wokeFromSleep: true }).catch(() => undefined);
+    }, 3_500);
+    settle.unref?.();
+  });
+}
 
 if (!ephemeralRunner && process.env.CHORUX_DISABLE_AUTO_RESUME !== "1") {
   const recoveryDelayMs = Number(process.env.CHORUX_RECOVERY_DELAY_MS ?? 1_200);

@@ -6,12 +6,13 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import type {
-  BrowserActionInfo,
-  BrowserTabInfo,
-  BrowserVaultProfile,
-  ChoruxEvent,
-  ToolResult,
+import {
+  onSystemWake,
+  type BrowserActionInfo,
+  type BrowserTabInfo,
+  type BrowserVaultProfile,
+  type ChoruxEvent,
+  type ToolResult,
 } from "@chorux/core";
 import type { ToolContext, ToolDefinition } from "./index";
 import { screenshotBrowser } from "./screenshots";
@@ -381,6 +382,7 @@ class BrowserSession {
   private readonly downloadDir?: string;
   private readonly captureTelemetry: boolean;
   private readonly observe?: (event: ProtocolResult) => void;
+  private readonly unsubWake: () => void;
   lastActivityAt = Date.now();
   closed = false;
 
@@ -395,6 +397,12 @@ class BrowserSession {
     this.downloadDir = opts.downloadDir;
     this.captureTelemetry = Boolean(opts.captureTelemetry);
     this.observe = opts.observe;
+    this.unsubWake = onSystemWake(() => {
+      if (this.closed) return;
+      // Do not reap open bot/operator Chrome tabs simply because the MacBook lid closed overnight.
+      this.lastActivityAt = Date.now();
+      this.scheduleIdle();
+    });
     this.input = child.stdio[3] as Writable;
     this.output = child.stdio[4] as Readable;
     this.output.on("data", (chunk: Buffer) => this.receive(chunk));
@@ -1114,6 +1122,7 @@ class BrowserSession {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.unsubWake();
     this.screencastActive = false;
     this.screencastTabCdp = undefined;
     clearTimeout(this.idle);

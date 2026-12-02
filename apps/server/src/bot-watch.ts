@@ -158,9 +158,13 @@ export class BotWatchRunner {
       const current = this.deps.get(botId);
       if (current?.revision !== watch.revision) return current;
       const checkedAt = time();
+      const isOfflineErr = update.outcome === "error" && Boolean(update.error && TRANSIENT_FETCH_RE.test(update.error));
+      const nextDelayMs = isOfflineErr
+        ? Math.min(current.intervalMinutes * 60_000, 60_000)
+        : current.intervalMinutes * 60_000;
       const updated = {
         ...current, ...update, lastCheckedAt: checkedAt,
-        nextCheckAt: checkedAt + current.intervalMinutes * 60_000,
+        nextCheckAt: checkedAt + nextDelayMs,
       };
       this.deps.commit(updated, report, change);
       return updated;

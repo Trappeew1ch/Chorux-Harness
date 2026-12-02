@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ClipboardEvent as ReactClipboardEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
 import { CornerDownLeft, Eraser, RotateCw, Square, Terminal } from "lucide-react";
+import { openResilientEventSource } from "./resilience";
 import { baseName, classNames } from "./util";
 
 export interface TerminalPanelProps {
@@ -558,7 +559,7 @@ export function TerminalPanel({ sessionId, cwd }: TerminalPanelProps) {
   // Start PTY session & connect SSE stream
   useEffect(() => {
     let cancelled = false;
-    let es: EventSource | null = null;
+    let es: { close: () => void } | null = null;
     let startedId: string | null = null;
 
     termRef.current = createInitialTermState(sizeRef.current.rows);
@@ -607,7 +608,6 @@ export function TerminalPanel({ sessionId, cwd }: TerminalPanelProps) {
         setPtyId(id);
         setStatus("running");
 
-        es = new EventSource(`/api/pty/${encodeURIComponent(id)}/stream`);
         const handlePayload = (raw: string) => {
           let parsed: unknown = null;
           try { parsed = JSON.parse(raw); } catch {
@@ -647,35 +647,36 @@ export function TerminalPanel({ sessionId, cwd }: TerminalPanelProps) {
           }
         };
 
-        es.onmessage = (event) => handlePayload(event.data);
-        for (const eventName of ["data", "output", "pty", "snapshot", "ready"]) {
-          es.addEventListener(eventName, (event) => {
-            if (event instanceof MessageEvent) handlePayload(event.data);
-          });
-        }
-        es.addEventListener("exit", (event) => {
-          if (event instanceof MessageEvent) {
-            try {
-              const parsed = JSON.parse(event.data) as { exit?: unknown; exitCode?: unknown; code?: unknown };
-              const code = typeof parsed.exit === "number"
-                ? parsed.exit
-                : typeof parsed.exitCode === "number"
-                  ? parsed.exitCode
-                  : typeof parsed.code === "number"
-                    ? parsed.code
-                    : 0;
-              setExitCode(code);
-            } catch {
-              setExitCode(0);
-            }
-          }
-          setStatus("exited");
-          es?.close();
+        const handleEvent = (event: MessageEvent) => handlePayload(event.data);
+        es = openResilientEventSource(`/api/pty/${encodeURIComponent(id)}/stream`, {
+          staleTimeoutMs: 0,
+          trackHealth: false,
+          onMessage: handleEvent,
+          events: {
+            data: handleEvent,
+            output: handleEvent,
+            pty: handleEvent,
+            snapshot: handleEvent,
+            ready: handleEvent,
+            exit: (event) => {
+              try {
+                const parsed = JSON.parse(event.data) as { exit?: unknown; exitCode?: unknown; code?: unknown };
+                const code = typeof parsed.exit === "number"
+                  ? parsed.exit
+                  : typeof parsed.exitCode === "number"
+                    ? parsed.exitCode
+                    : typeof parsed.code === "number"
+                      ? parsed.code
+                      : 0;
+                setExitCode(code);
+              } catch {
+                setExitCode(0);
+              }
+              setStatus("exited");
+              es?.close();
+            },
+          },
         });
-        es.onerror = () => {
-          if (cancelled) return;
-          // EventSource auto-reconnects unless closed; if already exited, keep exited state.
-        };
       } catch (reason) {
         if (cancelled) return;
         setStatus("error");

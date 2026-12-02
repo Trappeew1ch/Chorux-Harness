@@ -196,6 +196,24 @@ export function normalizeProviderFailure(error: unknown, signal?: AbortSignal): 
   return new ProviderFailure("unknown", error instanceof Error ? error.message : String(error));
 }
 
+export function isNetworkConnectivityFailure(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof ProviderFailure) {
+    if (error.code === "unavailable" && /offline|enotfound|eai_again|enetunreach|ehostunreach|econn|socket|fetch failed|lost connection|network/i.test(error.message)) {
+      return true;
+    }
+    if (error.code === "timeout" && /timed out|connection stalled|system sleep|etimedout/i.test(error.message)) {
+      return true;
+    }
+    return false;
+  }
+  const failure = error as { code?: string; message?: string; cause?: { code?: string; message?: string } } | null;
+  const codes = [failure?.code, failure?.cause?.code].filter((c): c is string => typeof c === "string");
+  if (codes.some((c) => NETWORK_TIMEOUT_CODES.has(c) || NETWORK_UNAVAILABLE_CODES.has(c))) return true;
+  const msg = `${failure?.message ?? (error instanceof Error ? error.message : String(error))} ${failure?.cause?.message ?? ""}`;
+  return TRANSIENT_NETWORK_RE.test(msg);
+}
+
 export function mayRetryOnAnotherConnection(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return false;
   return error instanceof ProviderFailure

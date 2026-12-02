@@ -263,6 +263,20 @@ export interface PermissionsInfo {
 export type BotCapability = "web" | "browser" | "files" | "terminal" | "delegate";
 export type BotApprovalPolicy = "ask_external" | "auto" | "readonly";
 
+export type BotProactiveInterval = 15 | 30 | 60 | 180 | 360 | 720;
+
+export interface BotProactiveConfig {
+  enabled: boolean;
+  intervalMinutes?: BotProactiveInterval;
+  focus?: string;
+  onboardingDoneAt?: number;
+  lastCheckedAt?: number;
+  lastProactiveAt?: number;
+  lastOutcome?: "updated" | "nothing_new" | "skipped" | "error";
+  lastSignalHash?: string;
+  lastError?: string;
+}
+
 export interface BotProfile {
   id: string;
   name: string;
@@ -278,6 +292,7 @@ export interface BotProfile {
   notes?: string;
   sessionId?: string;
   appearance?: BotAppearance;
+  proactive?: BotProactiveConfig;
   createdAt: number;
   updatedAt: number;
 }

@@ -5207,3 +5207,137 @@ button.bot-msg-doc-card:hover {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.bot-composer-send {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bot-mic-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  transition: color 130ms ease, background 130ms ease, border-color 130ms ease;
+}
+
+.bot-mic-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.bot-mic-btn.recording {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.34);
+  animation: connPulse 1.2s ease-in-out infinite;
+}
+
+.bot-proactive-scan-btn {
+  margin-top: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 12px;
+  transition: color 130ms ease, background 130ms ease, border-color 130ms ease;
+}
+
+.bot-proactive-scan-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.bot-proactive-note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.bot-proactive-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bot-proactive-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bot-proactive-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+}
+
+.bot-proactive-select select {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.bot-proactive-check-btn {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: background 130ms ease, border-color 130ms ease;
+}
+
+.bot-proactive-check-btn:hover:not(:disabled) {
+  background: var(--panel-2);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.bot-proactive-check-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.bot-head-watch.proactive {
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.bot-head-watch.proactive:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.bot-proactive-meta {
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.4;
+}

@@ -80,9 +80,19 @@ export const api = {
     name?: string; role?: string; model?: string | null; providerId?: string | null; effort?: string | null;
     cwd?: string | null; capabilities?: import("./types").BotCapability[]; isolated?: boolean; isChief?: boolean;
     notes?: string | null; sessionId?: string | null;
+    proactive?: { enabled?: boolean; intervalMinutes?: import("./types").BotProactiveInterval; focus?: string | null };
   }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
+  triggerBotOnboarding: (botId: string, opts?: { force?: boolean; skipLlm?: boolean }) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/proactive/onboarding`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(opts ?? {}),
+    }).then((r) => json<{ started: boolean; greeted: boolean; sessionId?: string; bot: BotProfile }>(r)),
+  checkBotProactive: (botId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/proactive/check`, { method: "POST" })
+      .then((r) => json<{ outcome: "updated" | "nothing_new" | "skipped" | "error"; summary: string; bot: BotProfile }>(r)),
   deleteBot: (botId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
   ensureBotSession: (botId: string) =>

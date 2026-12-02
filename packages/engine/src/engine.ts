@@ -11,7 +11,7 @@ import {
   type AskUserPayload, type BotToolRuntime, type InstallSkillRequest, type McpRegistry, type PlanModeState, type SkillInfo, type ToolContext, type ToolRegistry,
   BackgroundProcesses, FileStateTracker, PermissionGate, PersistentShell, canConnect, createToolRegistry, invalidateSearchIndex, operationRisk, projectToolDenial,
 } from "@chorux/tools";
-import { CHATGPT_REASONING_SIGNATURE, isContextLengthFailure, MalformedToolArguments, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
+import { CHATGPT_REASONING_SIGNATURE, isContextLengthFailure, isNetworkConnectivityFailure, lastSystemWakeAt, MalformedToolArguments, onSystemWake, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
 import { autoCompactAt, COMPACTION_PROMPT, Compactor, contextTextTokens, totalTokens, type CompactContext, type LayerResult, type Summarize } from "./compaction";
 
 import { SteeringQueue } from "./h2a";
@@ -846,7 +846,14 @@ export class QueryEngine {
         const maxTotalRetryWaitMs = retryBaseMs === 0
           ? 0
           : Number.isFinite(envMaxRetryWait) && envMaxRetryWait >= 0 ? envMaxRetryWait : 4 * 60 * 60_000;
+        const envOfflineMaxWait = Number(process.env.CHORUX_OFFLINE_WAIT_MS);
+        const maxOfflineWaitMs = retryBaseMs === 0
+          ? 0
+          : Number.isFinite(envOfflineMaxWait) && envOfflineMaxWait >= 0 ? envOfflineMaxWait : 12 * 60 * 60_000;
+        const maxOfflineRetries = retryBaseMs === 0 ? 5 : 1440;
         let turnRetries = 0;
+        let offlineRetries = 0;
+        let offlineWaitMs = 0;
         let repairHint = "";
         let retriedWithoutImages = false;
         let retriedWithCompaction = false;
@@ -1063,12 +1070,16 @@ export class QueryEngine {
                 // Fall through if emergency compaction fails or produces no reduction.
               }
             }
-            const isRetryableFailure = failure instanceof ProviderFailure && (
+            const postWake = now() - lastSystemWakeAt() < 30_000;
+            const isOffline = isNetworkConnectivityFailure(err)
+              || isNetworkConnectivityFailure(failure)
+              || (failure.code === "connection_refused" && postWake);
+            const isRetryableFailure = isOffline || (failure instanceof ProviderFailure && (
               failure.code === "rate_limit"
               || failure.code === "unavailable"
               || failure.code === "timeout"
               || (failure.code === "partial_response" && (!terminal || terminal === "incomplete"))
-            );
+            ));
             const rateResetHint = failure.code === "rate_limit" && latestRateLimit
               ? Math.max(
                 latestRateLimit.retryAfterMs ?? 0,
@@ -1079,36 +1090,62 @@ export class QueryEngine {
             const remainingResetMs = rateResetHint > 0
               ? Math.max(0, (latestRateLimitAt + rateResetHint) - now()) + 1_000
               : 0;
-            const expWait = retryBaseMs === 0 ? 0 : Math.min(180_000, retryBaseMs * 2 ** Math.min(turnRetries, 5));
+            const expWait = retryBaseMs === 0
+              ? 0
+              : isOffline
+                ? Math.min(30_000, retryBaseMs * 2 ** Math.min(offlineRetries, 2))
+                : Math.min(180_000, retryBaseMs * 2 ** Math.min(turnRetries, 5));
             const waitMs = retryBaseMs === 0
               ? 0
               : remainingResetMs > expWait
                 ? Math.min(15 * 60_000, remainingResetMs)
                 : expWait;
             const canRetryStream = !abort.signal.aborted
-              && turnRetries < maxTurnRetries
               && isRetryableFailure
-              && (retryBaseMs === 0 || metrics.retryWaitMs + waitMs <= maxTotalRetryWaitMs);
+              && (isOffline
+                ? (offlineRetries < maxOfflineRetries && (retryBaseMs === 0 || offlineWaitMs + waitMs <= maxOfflineWaitMs))
+                : (turnRetries < maxTurnRetries && (retryBaseMs === 0 || metrics.retryWaitMs + waitMs <= maxTotalRetryWaitMs)));
             if (canRetryStream) {
-              turnRetries++;
+              if (isOffline) {
+                offlineRetries++;
+                offlineWaitMs += waitMs;
+              } else {
+                turnRetries++;
+              }
               metrics.retryCount++;
               metrics.retryWaitMs += waitMs;
               this.phase(sessionId, rt, "retrying");
-              this.emit({ type: "provider.retry", sessionId, attempt: turnRetries, attempts: maxTurnRetries, waitMs, status: failure.status, reason: failure.message });
+              this.emit({
+                type: "provider.retry",
+                sessionId,
+                attempt: isOffline ? offlineRetries : turnRetries,
+                attempts: isOffline ? maxOfflineRetries : maxTurnRetries,
+                waitMs,
+                status: failure.status,
+                reason: isOffline ? `Connection offline or reset (${failure.message}) — waiting to reconnect.` : failure.message,
+              });
               if (waitMs > 0) {
                 await new Promise<void>((resolveWait) => {
                   const heartbeat = waitMs > 15_000
                     ? setInterval(() => this.phase(sessionId, rt, "retrying"), 15_000)
                     : undefined;
                   const timer = setTimeout(() => {
-                    if (heartbeat) clearInterval(heartbeat);
-                    abort.signal.removeEventListener("abort", onAbort);
+                    cleanup();
                     resolveWait();
                   }, waitMs);
+                  const unsubWake = onSystemWake(() => {
+                    cleanup();
+                    resolveWait();
+                  });
                   const onAbort = () => {
+                    cleanup();
+                    resolveWait();
+                  };
+                  const cleanup = () => {
                     if (heartbeat) clearInterval(heartbeat);
                     clearTimeout(timer);
-                    resolveWait();
+                    unsubWake();
+                    abort.signal.removeEventListener("abort", onAbort);
                   };
                   abort.signal.addEventListener("abort", onAbort, { once: true });
                 });

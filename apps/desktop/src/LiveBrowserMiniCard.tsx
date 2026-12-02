@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, Globe2, Maximize2, Play, ShieldAlert, X } from "lucide-react";
 import { api, browserStreamUrl, browserThumbUrl } from "./api";
+import { openResilientEventSource } from "./resilience";
 import type { BrowserActionInfo, BrowserLiveState } from "./types";
 import { classNames } from "./util";
 
@@ -95,25 +96,28 @@ export function LiveBrowserMiniCard({
       return;
     }
     setThumbSrc(browserThumbUrl(sessionId, state.thumbAt ?? Date.now()));
-    const source = new EventSource(browserStreamUrl(sessionId, "thumb"));
-    source.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data) as
-          | { type: "thumb"; data: string; at: number }
-          | { type: "action"; action: BrowserActionInfo }
-          | ({ type: "state" } & BrowserLiveState);
-        if (msg.type === "thumb") {
-          setThumbSrc(`data:image/jpeg;base64,${msg.data}`);
-        } else if (msg.type === "action") {
-          setLiveAction(msg.action);
-        } else if (msg.type === "state") {
-          if (msg.lastAction) setLiveAction(msg.lastAction);
-          onStateChange?.(msg);
+    const source = openResilientEventSource(browserStreamUrl(sessionId, "thumb"), {
+      staleTimeoutMs: 50_000,
+      trackHealth: false,
+      onMessage: (event) => {
+        try {
+          const msg = JSON.parse(event.data) as
+            | { type: "thumb"; data: string; at: number }
+            | { type: "action"; action: BrowserActionInfo }
+            | ({ type: "state" } & BrowserLiveState);
+          if (msg.type === "thumb") {
+            setThumbSrc(`data:image/jpeg;base64,${msg.data}`);
+          } else if (msg.type === "action") {
+            setLiveAction(msg.action);
+          } else if (msg.type === "state") {
+            if (msg.lastAction) setLiveAction(msg.lastAction);
+            onStateChange?.(msg);
+          }
+        } catch {
+          /* ignore malformed SSE */
         }
-      } catch {
-        /* ignore malformed SSE */
-      }
-    };
+      },
+    });
     return () => {
       source.close();
     };
