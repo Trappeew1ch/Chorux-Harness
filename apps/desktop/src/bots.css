@@ -3373,6 +3373,16 @@ button.bot-msg-doc-card:hover {
   );
 }
 
+.bot-conn-card.connected.unverified,
+.bot-conn-card.profile-created {
+  border-color: rgba(245, 196, 81, 0.34);
+  background: linear-gradient(
+    180deg,
+    rgba(245, 196, 81, 0.05) 0%,
+    var(--panel) 100%
+  );
+}
+
 .bot-conn-card.connecting {
   border-color: rgba(255, 255, 255, 0.18);
 }
@@ -3440,6 +3450,11 @@ button.bot-msg-doc-card:hover {
 .bot-conn-status.on {
   background: rgba(110, 231, 168, 0.14);
   color: var(--green);
+}
+
+.bot-conn-status.warn {
+  background: rgba(245, 196, 81, 0.14);
+  color: #f5c451;
 }
 
 .bot-conn-status.wait {
@@ -3536,6 +3551,17 @@ button.bot-msg-doc-card:hover {
   border-radius: 7px;
   background: rgba(110, 231, 168, 0.1);
   color: var(--green);
+  font-size: 11.5px;
+}
+
+.bot-conn-test-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(245, 196, 81, 0.12);
+  color: #f5c451;
   font-size: 11.5px;
 }
 

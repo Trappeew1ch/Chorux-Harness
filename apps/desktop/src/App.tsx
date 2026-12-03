@@ -352,6 +352,7 @@ export default function App() {
   const [stalledIdleMs, setStalledIdleMs] = useState<number | null>(null);
   const [worktreeProgress, setWorktreeProgress] = useState<{ jobId: string; message: string; phase: string } | null>(null);
   const [messageQueue, setMessageQueue] = useState<QueuedMessage[]>([]);
+  const loadedQueuesRef = useRef(new Set<string>());
   const dispatching = useRef(new Set<string>());
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const [selectorSignal, setSelectorSignal] = useState(0);
@@ -493,22 +494,40 @@ export default function App() {
     } catch { /* session may have been deleted */ }
   }, []);
 
-  // The queue is explicit: items stay until you send or cancel them.
+  // The queue is explicit: items stay until you send or cancel them, persisted per sessionId.
   // Ordered top -> bottom so the bottom-most row sits closest to the composer and sends next.
+  function updateSessionQueue(sessionId: string, updater: (cur: QueuedMessage[]) => QueuedMessage[]) {
+    loadedQueuesRef.current.add(sessionId);
+    setMessageQueue((prev) => {
+      const others = prev.filter((m) => m.sessionId !== sessionId);
+      const current = prev.filter((m) => m.sessionId === sessionId);
+      const nextForSession = updater(current);
+      chatViews.setQueue(sessionId, nextForSession);
+      return [...others, ...nextForSession];
+    });
+  }
+
   function queueMessage(payload: { text: string; attachments: Attachment[]; effort: Effort }) {
     if (!activeId) return;
-    setMessageQueue((prev) => [{
+    const item: QueuedMessage = {
       id: Math.random().toString(36).slice(2),
       sessionId: activeId,
       text: payload.text,
       attachments: payload.attachments,
       effort: payload.effort,
-    }, ...prev]);
+    };
+    updateSessionQueue(activeId, (cur) => [item, ...cur]);
+    if (payload.effort === "ultracode") {
+      setArmedUltracode((cur) => (cur === activeId ? undefined : cur));
+      if (detail?.session.id === activeId && detail.session.meta?.ultracodeArmed) {
+        void api.patchSession(activeId, { meta: { ultracodeArmed: false } }).catch(() => undefined);
+      }
+    }
   }
 
   function reorderQueued(fromId: string, toId: string) {
-    if (fromId === toId) return;
-    setMessageQueue((prev) => {
+    if (fromId === toId || !activeId) return;
+    updateSessionQueue(activeId, (prev) => {
       const fromIndex = prev.findIndex((m) => m.id === fromId);
       const toIndex = prev.findIndex((m) => m.id === toId);
       if (fromIndex < 0 || toIndex < 0) return prev;
@@ -537,7 +556,8 @@ export default function App() {
     if (readySession.current !== item.sessionId) return;
     if (running && queuedCommand(item.text)) return;
     dispatching.current.add(id);
-    setMessageQueue((prev) => prev.filter((m) => m.id !== id));
+    const previousIdx = messageQueue.filter((m) => m.sessionId === item.sessionId).findIndex((m) => m.id === id);
+    updateSessionQueue(item.sessionId, (cur) => cur.filter((m) => m.id !== id));
     try {
       if (running) {
         await api.steer(item.sessionId, item.text, item.attachments);
@@ -545,7 +565,13 @@ export default function App() {
         await send({ text: item.text, attachments: item.attachments, effort: item.effort }, item.sessionId);
       }
     } catch (err) {
-      setMessageQueue((prev) => [...prev, item]);
+      updateSessionQueue(item.sessionId, (cur) => {
+        if (cur.some((m) => m.id === item.id)) return cur;
+        const copy = [...cur];
+        const insertAt = previousIdx >= 0 ? Math.min(previousIdx, copy.length) : copy.length;
+        copy.splice(insertAt, 0, item);
+        return copy;
+      });
       if (activeIdRef.current === item.sessionId) toast(err instanceof Error ? err.message : String(err), "error");
     } finally { dispatching.current.delete(id); }
   }
@@ -750,9 +776,19 @@ export default function App() {
     setModelRoutes(cached?.detail.modelRoutes ?? []);
     setWork(cached?.detail.work ?? null);
     setCheckOutput(null);
-    // Ultracode is sticky per session: switching chats does not disarm it,
-    // and returning to the session keeps the fleet mode on.
-    if (cached?.detail.session.meta?.ultracodeArmed === true) setArmedUltracode(activeId);
+    // Restore persisted queued messages for this session after reload/switch.
+    if (activeId && !loadedQueuesRef.current.has(activeId)) {
+      loadedQueuesRef.current.add(activeId);
+      const savedQueue = chatViews.queue(activeId);
+      if (savedQueue.length > 0) {
+        setMessageQueue((prev) => {
+          const others = prev.filter((m) => m.sessionId !== activeId);
+          const existing = prev.filter((m) => m.sessionId === activeId);
+          return existing.length ? prev : [...others, ...savedQueue];
+        });
+      }
+    }
+    setArmedUltracode((cur) => cur && cur === activeId ? cur : (cached?.detail.session.meta?.ultracodeArmed === true ? activeId : undefined));
     setEffort(cached?.detail.session.effort === "ultracode" ? "high" : cached?.detail.session.effort ?? "auto");
     setInspectContext(null);
     setBackground(cached?.background ?? []);
@@ -1348,9 +1384,6 @@ export default function App() {
     setRunning(true);
     setSuggestions([]);
     try {
-      if (detail?.session.id === sessionId && detail.session.meta?.mode === "chat") {
-        await api.patchSession(sessionId, { mode: "build" }).catch(() => undefined);
-      }
       const response = await api.send(sessionId, {
         text: payload.text,
         attachments: payload.attachments,
@@ -1362,9 +1395,13 @@ export default function App() {
         setProgress(null);
         setMessages((previous) => previous.filter((message) => message.id !== optimistic.id));
       }
-      // Ultracode stays armed: the operator chose a fleet mode, so follow-up
-      // prompts keep running with the fleet instead of silently dropping it.
-      if (wantsUltra) void api.patchSession(sessionId, { meta: { ultracodeArmed: true } }).catch(() => undefined);
+      // Ultracode applies to one message only: clear the toggle once accepted by the server.
+      if (wantsUltra && response.started !== false) {
+        setArmedUltracode((cur) => (cur === sessionId ? undefined : cur));
+        if (detail?.session.id === sessionId && detail.session.meta?.ultracodeArmed) {
+          void api.patchSession(sessionId, { meta: { ultracodeArmed: false } }).catch(() => undefined);
+        }
+      }
     } catch (err) {
       if (activeIdRef.current === sessionId) {
         setMessages((prev) => prev.filter((m) => m.id !== optimistic.id));
@@ -1835,6 +1872,7 @@ export default function App() {
       const remaining = sessions.filter((s) => s.id !== id);
       chatCache.current.delete(id);
       chatViews.forget(id);
+      loadedQueuesRef.current.delete(id);
       if (rememberedChat() === id) rememberChat(undefined);
       canvasViews.current.delete(id);
       setMessageQueue((previous) => previous.filter((item) => item.sessionId !== id));
@@ -2405,7 +2443,7 @@ export default function App() {
         syncing={syncingSession}
         isCommand={queuedCommand}
         onSendNow={(id) => void sendQueued(id)}
-        onRemove={(id) => setMessageQueue((prev) => prev.filter((x) => x.id !== id))}
+        onRemove={(id) => { if (activeId) updateSessionQueue(activeId, (cur) => cur.filter((x) => x.id !== id)); }}
         onReorder={reorderQueued}
         onStep={stepQueued}
       />
@@ -2449,7 +2487,9 @@ export default function App() {
         onRefreshModels={() => void refreshModels()}
         onEffort={(next) => {
           setArmedUltracode(next === "ultracode" ? activeId : undefined);
-          if (activeId) void api.patchSession(activeId, { meta: { ultracodeArmed: next === "ultracode" } }).catch(() => undefined);
+          if (activeId && next !== "ultracode" && detail?.session.meta?.ultracodeArmed) {
+            void api.patchSession(activeId, { meta: { ultracodeArmed: false } }).catch(() => undefined);
+          }
           if (next === "ultracode" || next === effort) return;
           setEffort(next);
           if (activeId) void api.patchSession(activeId, { effort: next }).catch(() => undefined);

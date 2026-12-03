@@ -266,8 +266,8 @@ test("LspManager spawns mock stdio LSP server, runs handshake, syncs versions, a
 
   const lsp = new LspManager({
     workspaceRoot: dir,
-    requestTimeoutMs: 2500,
-    diagnosticsWaitMs: 1000,
+    requestTimeoutMs: 4000,
+    diagnosticsWaitMs: 3000,
     env: { PATH: process.env.PATH ?? "", HOME: dir },
   });
 

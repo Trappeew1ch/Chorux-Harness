@@ -21,7 +21,7 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string>();
-  const [testResults, setTestResults] = useState<Record<string, string>>({});
+  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; verified?: boolean; summary: string }>>({});
   const [tgBridge, setTgBridge] = useState<TelegramBridgeConfig | null>(null);
   const [tgBots, setTgBots] = useState<BotProfile[]>([]);
   const [tgGroups, setTgGroups] = useState<BotGroup[]>([]);
@@ -95,6 +95,12 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
         setTokenInput((cur) => ({ ...cur, [id]: "" }));
         setTokenModeFor((cur) => (cur === id ? null : cur));
       }
+      setTestResults((cur) => {
+        if (!(id in cur)) return cur;
+        const copy = { ...cur };
+        delete copy[id];
+        return copy;
+      });
       await load();
       onChanged?.();
     } catch (err) {
@@ -124,7 +130,7 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
     setError(undefined);
     try {
       const res = await api.testConnector(id);
-      setTestResults((cur) => ({ ...cur, [id]: res.summary }));
+      setTestResults((cur) => ({ ...cur, [id]: { ok: res.ok, verified: res.verified, summary: res.summary } }));
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Check failed.");
@@ -222,11 +228,23 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
             const botAccess = botId ? c.botGrants?.[botId] : undefined;
             const connected = c.status === "connected";
             const connecting = c.status === "connecting";
+            const profileCreated = !connected && !connecting && c.authType === "browser-vault" && c.sessionState === "profile_created";
+            const unverified = connected && c.authType === "browser-vault" && c.verified !== true;
             const showTokenForm = tokenModeFor === c.id || (c.id === "github" && !c.autoDetected && !connected);
             const needsTelegramChat = c.id === "telegram" && connected && c.accountLabel?.includes("Detect chat");
+            const testResult = testResults[c.id];
 
             return (
-              <li key={c.id} className={classNames("bot-conn-card", connected && "connected", connecting && "connecting")}>
+              <li
+                key={c.id}
+                className={classNames(
+                  "bot-conn-card",
+                  connected && "connected",
+                  unverified && "unverified",
+                  profileCreated && "profile-created",
+                  connecting && "connecting",
+                )}
+              >
                 <div className="bot-conn-top">
                   <span className="bot-conn-icon" style={connectorBrandStyle(c)}>
                     <ConnectorBrandIcon connector={c} size={16} />
@@ -234,27 +252,38 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
                   <div className="bot-conn-title">
                     <div className="bot-conn-name-row">
                       <strong>{c.label}</strong>
-                      {connected && (
+                      {connected && !unverified && (
                         <span className="bot-conn-status on">
                           <Check size={10} /> Connected
                         </span>
                       )}
+                      {connected && unverified && (
+                        <span className="bot-conn-status warn">
+                          <ShieldAlert size={10} /> Session saved · Unverified
+                        </span>
+                      )}
                       {connecting && (
                         <span className="bot-conn-status wait">
-                          <LoaderCircle size={10} className="spin" /> Signing in…
+                          <LoaderCircle size={10} className="spin" /> {c.sessionState === "profile_created" ? "Profile created · Signing in…" : "Signing in…"}
+                        </span>
+                      )}
+                      {profileCreated && (
+                        <span className="bot-conn-status warn">
+                          <ShieldAlert size={10} /> Profile created · Not signed in
                         </span>
                       )}
                     </div>
                     <span className="bot-conn-sub">
-                      {c.accountLabel || c.description}
+                      {c.verificationNote || c.accountLabel || c.description}
                     </span>
                   </div>
                 </div>
 
                 {c.error && <p className="bot-error">{c.error}</p>}
-                {testResults[c.id] && (
-                  <div className="bot-conn-test-ok">
-                    <Check size={11} /> {testResults[c.id]}
+                {testResult && (
+                  <div className={testResult.ok && testResult.verified !== false ? "bot-conn-test-ok" : testResult.ok ? "bot-conn-test-warn" : "bot-error"}>
+                    {testResult.ok && testResult.verified !== false ? <Check size={11} /> : <ShieldAlert size={11} />}
+                    <span>{testResult.summary}</span>
                   </div>
                 )}
 
@@ -498,8 +527,13 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
                             }
                           }}
                         >
-                          {busy ? "Opening browser…" : browserAvailable ? "Sign in in Browser" : "Install Chrome/Chromium"}
+                          {busy ? "Opening browser…" : !browserAvailable ? "Install Chrome/Chromium" : profileCreated ? "Continue sign-in in Browser" : "Sign in in Browser"}
                         </button>
+                        {profileCreated && (
+                          <button type="button" className="bot-text-action" disabled={busy} onClick={() => void handleDisconnect(c.id)}>
+                            Reset profile
+                          </button>
+                        )}
                         {c.custom && (
                           <button type="button" className="bot-danger" disabled={busy} onClick={() => void handleDeleteCustom(c.id)}>
                             Remove

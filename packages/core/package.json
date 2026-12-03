@@ -2,7 +2,10 @@
   "name": "@chorux/core",
   "version": "0.1.0",
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./session-kind": "./src/session-kind.ts"
+  },
   "dependencies": {
     "zod": "^4.1.13"
   }

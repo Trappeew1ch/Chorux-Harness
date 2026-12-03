@@ -6,6 +6,13 @@ export type BotConnectorAccess = "read" | "act";
 
 export type BotConnectorStatus = "available" | "connecting" | "connected" | "error";
 
+export type BotConnectorSessionState =
+  | "none"
+  | "profile_created"
+  | "session_saved"
+  | "verified"
+  | "unverified";
+
 export interface BotConnectorPublic {
   id: string;
   kind: string;
@@ -14,6 +21,9 @@ export interface BotConnectorPublic {
   category: BotConnectorCategory;
   authType: BotConnectorAuthType;
   status: BotConnectorStatus;
+  sessionState?: BotConnectorSessionState;
+  verified?: boolean;
+  verificationNote?: string;
   accountLabel?: string;
   loginUrl?: string;
   domains?: string[];

@@ -238,7 +238,7 @@ export const api = {
     }).then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
   testConnector: (id: string) =>
     fetch(`/api/connectors/${encodeURIComponent(id)}/test`, { method: "POST", headers: integrationHeaders })
-      .then((r) => json<{ ok: boolean; summary: string; connector: import("./types").BotConnectorPublic }>(r)),
+      .then((r) => json<{ ok: boolean; verified?: boolean; summary: string; connector: import("./types").BotConnectorPublic }>(r)),
   disconnectConnector: (id: string) =>
     fetch(`/api/connectors/${encodeURIComponent(id)}/disconnect`, { method: "POST", headers: integrationHeaders })
       .then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),

@@ -780,6 +780,7 @@ export * from "./persona";
 export * from "./automations";
 export * from "./connectors";
 export * from "./sleep-wake";
+export * from "./session-kind";
 export * from "./dsml";
 export * from "./process-group";
 

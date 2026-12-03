@@ -1400,11 +1400,27 @@ export class MockProvider implements LlmProvider {
   reset(): void { this.call = 0; }
 }
 
-/** Deterministic offline demo: builds a small dashboard, serves it, then reports. */
-function demoTurn(req: LlmRequest, call: number): MockTurn {
-  const lastUser = [...req.messages].reverse().find((m) => m.role === "user" && m.content.some((b) => b.type === "text"));
+/** Deterministic offline demo: handles scoped demo/verifier flows without fabricating unrelated results. */
+function demoTurn(req: LlmRequest, _call: number): MockTurn {
+  let lastPromptIndex = -1;
+  for (let i = req.messages.length - 1; i >= 0; i--) {
+    const m = req.messages[i];
+    if (m.role === "user" && m.content.some((b) => b.type === "text")) {
+      lastPromptIndex = i;
+      break;
+    }
+  }
+  const lastUser = lastPromptIndex >= 0 ? req.messages[lastPromptIndex] : undefined;
   const text = lastUser?.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n") ?? "";
-  const toolResults = req.messages.flatMap((m) => m.content.filter((b) => b.type === "tool_result")) as Array<{ type: "tool_result"; name: string; content: string }>;
+  const turnToolResults = (lastPromptIndex >= 0 ? req.messages.slice(lastPromptIndex + 1) : req.messages)
+    .flatMap((m) => m.content.filter((b) => b.type === "tool_result")) as Array<{
+    type: "tool_result";
+    name: string;
+    content: string;
+    isError?: boolean;
+  }>;
+  const succeededTools = turnToolResults.filter((t) => !t.isError);
+  const failedTools = turnToolResults.filter((t) => Boolean(t.isError));
 
   if (/GOAL MODE/i.test(text)) {
     return {
@@ -1413,17 +1429,54 @@ function demoTurn(req: LlmRequest, call: number): MockTurn {
     };
   }
   if (/independent adversarial verifier/i.test(text)) {
+    const hasRecordedFailure = /Recorded failing check:/i.test(text) || failedTools.length > 0;
+    const hasEmptyDiff = /Diff:\s*\n?\s*\(empty\)/i.test(text);
+    const isReadOnlySurvey = /survey|reconnaissance|read-only|research|audit/i.test(text);
     if (/return a single JSON object with verdict pass, findings, or inconclusive/i.test(text)) {
+      if (hasRecordedFailure) {
+        return {
+          text: JSON.stringify({
+            verdict: "findings",
+            findings: [{ severity: "major", title: "Recorded checks or tool steps failed", detail: "Offline mock verifier observed failed checks or tool errors." }],
+          }),
+          usage: { inputTokens: 900, outputTokens: 45 },
+        };
+      }
+      if (hasEmptyDiff && !isReadOnlySurvey) {
+        return {
+          text: JSON.stringify({
+            verdict: "inconclusive",
+            findings: [{ severity: "minor", title: "No diff supplied in offline demo", detail: "Connect a real provider in Settings -> Providers to verify live changes." }],
+          }),
+          usage: { inputTokens: 900, outputTokens: 45 },
+        };
+      }
       return { text: JSON.stringify({ verdict: "pass", findings: [] }), usage: { inputTokens: 900, outputTokens: 30 } };
     }
-    return { text: "VERDICT: PASS\n\nNo BLOCKER or MAJOR findings in the supplied diff. Imports resolve, edge cases are covered, and the change stays inside the requested scope.", usage: { inputTokens: 900, outputTokens: 90 } };
+    if (hasRecordedFailure) {
+      return {
+        text: "VERDICT: FAIL\n\nRecorded project checks or tool executions failed, so verification cannot pass in offline demo mode.",
+        usage: { inputTokens: 900, outputTokens: 70 },
+      };
+    }
+    if (hasEmptyDiff && !isReadOnlySurvey) {
+      return {
+        text: "VERDICT: FAIL\n\nDiff is empty (`Diff: (empty)`), so offline demo mode cannot verify unrecorded changes. Run actual changes or connect a real AI provider in Settings -> Providers.",
+        usage: { inputTokens: 900, outputTokens: 80 },
+      };
+    }
+    return {
+      text: "VERDICT: PASS\n\nScoped verification completed with no recorded failing checks.",
+      usage: { inputTokens: 900, outputTokens: 70 },
+    };
   }
   if (/read-only reconnaissance|map the directory|survey the repository|probe module/i.test(text)) {
     return { text: "Reconnaissance report: entry points and modules mapped; conventions noted; no writes performed.", usage: { inputTokens: 700, outputTokens: 60 } };
   }
 
   const demoPort = process.env.CHORUX_DEMO_PORT ?? "4173";
-  if (/dashboard|дашборд|лендинг|website|сайт/i.test(text) && !toolResults.length) {
+  const wantsDashboardDemo = /dashboard|дашборд|лендинг|website|сайт/i.test(text);
+  if (wantsDashboardDemo && !turnToolResults.length) {
     return {
       text: "I'll build the dashboard as static files, then serve it so the Live Preview opens automatically.",
       toolCalls: [
@@ -1453,16 +1506,52 @@ function demoTurn(req: LlmRequest, call: number): MockTurn {
     };
   }
 
-  if (toolResults.length && !toolResults.some((t) => t.name === "Bash")) {
+  if (wantsDashboardDemo && turnToolResults.length > 0 && !turnToolResults.some((t) => t.name === "Bash")) {
+    const wroteFiles = succeededTools.some((t) => t.name === "Write");
+    if (wroteFiles) {
+      return {
+        text: "Files are written. Starting a local server so you can see it live.",
+        toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
+      };
+    }
+    const reason = failedTools.map((t) => `${t.name}: ${t.content.slice(0, 120)}`).join("; ");
     return {
-      text: "Files are written. Starting a local server so you can see it live.",
-      toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
+      text: `Offline demo could not write the sample files${reason ? ` (${reason})` : ""}. No preview server was started.`,
+      usage: { inputTokens: 900, outputTokens: 80 },
+    };
+  }
+
+  if (wantsDashboardDemo && turnToolResults.length > 0) {
+    const wroteOk = succeededTools.some((t) => t.name === "Write");
+    const bashOk = succeededTools.some((t) => t.name === "Bash");
+    if (wroteOk && bashOk && !failedTools.length) {
+      return {
+        text: `Done. Verified ${succeededTools.length} tool step(s).\n\nThe dashboard is generated with a responsive layout, a canvas chart and a refresh action. The Live Preview pane should be showing it now.`,
+        usage: { inputTokens: 1800, outputTokens: 260 },
+      };
+    }
+    return {
+      text: `Completed ${succeededTools.length} step(s)${failedTools.length ? `, with ${failedTools.length} failed step(s): ${failedTools.map((t) => t.name).join(", ")}` : ""}. Preview status could not be confirmed.`,
+      usage: { inputTokens: 1200, outputTokens: 120 },
+    };
+  }
+
+  if (turnToolResults.length > 0) {
+    return {
+      text: `Offline demo ran ${succeededTools.length} tool step(s)${failedTools.length ? ` (${failedTools.length} failed: ${failedTools.map((t) => t.name).join(", ")})` : ""}. Connect a real AI model in Settings → Providers for full reasoning.`,
+      usage: { inputTokens: 900, outputTokens: 90 },
     };
   }
 
   return {
-    text: `Done. ${toolResults.length ? `Verified ${toolResults.length} tool step(s).` : ""}\n\nThe dashboard is generated with a responsive layout, a canvas chart and a refresh action. The Live Preview pane should be showing it now.`,
-    usage: { inputTokens: 1800, outputTokens: 260 },
+    text: [
+      "**Offline demo (`mock-chorux-1`)** — no live AI model provider is connected yet, so general prompts and questions are not answered with a real model.",
+      "",
+      "Available offline right now: `/help`, `/chat`, `/clear`, local shell commands (`! <cmd>`), or the built-in static demo.",
+      "",
+      "To enable real answers and coding assistance, open **Settings → Providers** and connect OpenAI, Anthropic, Gemini, DeepSeek, ChatGPT Plus/Pro, OpenCode, or Ollama.",
+    ].join("\n"),
+    usage: { inputTokens: Math.max(120, Math.ceil(text.length / 4)), outputTokens: 95 },
   };
 }
 

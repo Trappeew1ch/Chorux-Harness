@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -193,6 +194,14 @@ describe("BotConnectorsManager", () => {
 
       const finished = await mgr.connect(custom.id, { mode: "browser-finish", botId: "bot_social" }, bots);
       expect(finished.status).toBe("connected");
+      expect(finished.sessionState).toBe("unverified");
+      expect(finished.verified).toBe(false);
+      expect(finished.accountLabel).toContain("unverified");
+
+      const tested = await mgr.testConnector(custom.id);
+      expect(tested.ok).toBe(true);
+      expect(tested.verified).toBe(false);
+      expect(tested.summary).toContain("unverified");
 
       const profiles = mgr.browserProfilesForBot("bot_social");
       expect(profiles).toHaveLength(1);
@@ -202,6 +211,85 @@ describe("BotConnectorsManager", () => {
       await mgr.disconnect(custom.id);
       expect(mgr.browserProfilesForBot("bot_social")).toHaveLength(0);
       expect(existsSync(profiles[0].dir)).toBe(false);
+    } finally {
+      mgr.close();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Browser Vault separates Chromium profile creation from saved sign-in and never auto-connects on close or cancel", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chorux-bv-states-"));
+    const storage = new Storage(join(dir, "test.db"));
+    const { store: secrets } = memSecrets();
+    const bots = [makeBot("bot_social", "Social")];
+    let lastProc: (EventEmitter & ChildProcess) | undefined;
+
+    const mgr = new BotConnectorsManager({
+      storage,
+      dataDir: dir,
+      secretStore: secrets,
+      hostsYmlPath: join(dir, "missing"),
+      findBrowser: async () => "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      spawnBrowserLogin: (_exe, profileDir) => {
+        mkdirSync(join(profileDir, "Default"), { recursive: true });
+        writeFileSync(join(profileDir, "Local State"), "{}");
+        const fake = new EventEmitter() as EventEmitter & ChildProcess;
+        fake.kill = () => true;
+        lastProc = fake;
+        return fake;
+      },
+    });
+
+    try {
+      const custom = mgr.createCustomWebConnector({ label: "Example", loginUrl: "https://example.com/login", botId: "bot_social" }, bots);
+      expect(custom.sessionState).toBe("none");
+
+      // Closing external login window without clicking Save session keeps status available + profile_created.
+      await mgr.connect(custom.id, { mode: "browser-start", botId: "bot_social" }, bots);
+      lastProc?.emit("exit", 0);
+      const afterExit = (await mgr.listPublic()).connectors.find((c) => c.id === custom.id)!;
+      expect(afterExit.status).toBe("available");
+      expect(afterExit.sessionState).toBe("profile_created");
+      expect(afterExit.verified).toBe(false);
+      expect(mgr.browserProfilesForBot("bot_social")).toHaveLength(0);
+      await expect(mgr.testConnector(custom.id)).rejects.toThrow("unsaved Chromium profile");
+
+      // In-app browser flow stays connecting even when Default + Local State exist on disk, and cancel drops to available.
+      const inApp = await mgr.connect(custom.id, { mode: "browser-inapp", botId: "bot_social" }, bots);
+      expect(inApp.status).toBe("connecting");
+      expect(inApp.sessionState).toBe("profile_created");
+      const polled = (await mgr.listPublic()).connectors.find((c) => c.id === custom.id)!;
+      expect(polled.status).toBe("connecting");
+
+      const canceled = await mgr.connect(custom.id, { mode: "browser-cancel" }, bots);
+      expect(canceled.status).toBe("available");
+      expect(canceled.sessionState).toBe("profile_created");
+      expect(mgr.browserProfilesForBot("bot_social")).toHaveLength(0);
+
+      // Explicit save checks Chromium Cookies SQLite without falsely claiming verified sign-in.
+      const profileDir = mgr.browserProfileById(custom.id)!.dir;
+      const cookiesDb = new Database(join(profileDir, "Default", "Cookies"));
+      cookiesDb.exec("CREATE TABLE cookies (host_key TEXT NOT NULL); INSERT INTO cookies (host_key) VALUES ('.other.org');");
+      cookiesDb.close();
+
+      await mgr.connect(custom.id, { mode: "browser-inapp" }, bots);
+      const savedNoMatch = await mgr.connect(custom.id, { mode: "browser-finish", botId: "bot_social" }, bots);
+      expect(savedNoMatch.status).toBe("connected");
+      expect(savedNoMatch.sessionState).toBe("unverified");
+      expect(savedNoMatch.verified).toBe(false);
+      const testedNoMatch = await mgr.testConnector(custom.id);
+      expect(testedNoMatch.ok).toBe(false);
+      expect(testedNoMatch.verified).toBe(false);
+
+      const cookiesDb2 = new Database(join(profileDir, "Default", "Cookies"));
+      cookiesDb2.exec("INSERT INTO cookies (host_key) VALUES ('.example.com');");
+      cookiesDb2.close();
+      const testedWithCookie = await mgr.testConnector(custom.id);
+      expect(testedWithCookie.ok).toBe(true);
+      expect(testedWithCookie.verified).toBe(false);
+      expect(testedWithCookie.summary).toContain("1 cookie");
+      expect(testedWithCookie.summary).toContain("unverified");
     } finally {
       mgr.close();
       storage.close();

@@ -311,4 +311,242 @@ describe("Chorux UI Live Browser Dogfooding", () => {
       db.close();
     }
   }, 20_000);
+
+  test("preserves /chat mode, resets one-shot Ultracode, persists queue with attachments on reload, keeps Team Room out of Chorux chats, and avoids fake offline demo claims", async () => {
+    // 1. Clean startup: Team Room exists in bots/groups while Chorux still seeds and opens on an ordinary starter chat.
+    const groupsRes = await (await fetch(`${BASE}/api/bots/groups`)).json() as { groups: Array<{ id: string; name: string }> };
+    expect(groupsRes.groups.some((g) => g.name === "Team Room")).toBe(true);
+    const sessionsBefore = await (await fetch(`${BASE}/api/sessions`)).json() as Array<{ id: string; title: string; meta: Record<string, unknown> }>;
+    const starterChat = sessionsBefore.find((s) => s.meta?.kind !== "bot" && s.meta?.kind !== "bot-group" && typeof s.meta?.botId !== "string" && typeof s.meta?.groupId !== "string");
+    expect(starterChat).toBeTruthy();
+
+    const db = new Storage(":memory:");
+    const dummy = db.createSession({ cwd: workspace, title: "qa regression" });
+    const ctx: ToolContext = {
+      sessionId: dummy.id,
+      cwd: workspace,
+      storage: db,
+      emit: () => {},
+      signal: new AbortController().signal,
+      permissions: new PermissionGate("yolo"),
+      planMode: { active: false },
+      fileState: new FileStateTracker(db, dummy.id),
+      shell: new PersistentShell(workspace),
+      background: new BackgroundProcesses(tmpdir()),
+      tmpDir: tmpdir(),
+      attachmentsDir: tmpdir(),
+    };
+    const browserTool = createToolRegistry().get("Browser")!;
+    const callBrowser = async (input: Record<string, unknown>) =>
+      browserTool.execute(input as never, ctx);
+    const mustBrowser = async (input: Record<string, unknown>) => {
+      const res = await callBrowser(input);
+      if (res.isError) throw new Error(`Browser ${String(input.action)} failed: ${res.content}`);
+      return res;
+    };
+    const evalJson = async <T,>(expression: string): Promise<T> => {
+      const res = await mustBrowser({ action: "eval", expression });
+      return (JSON.parse(res.content) as { result: T }).result;
+    };
+
+    try {
+      const openRes = await callBrowser({ action: "open", url: BASE });
+      if (openRes.isError && /not found|not installed|launch/i.test(openRes.content)) {
+        console.warn("[ui-dogfood] Skipping live Chrome checks:", openRes.content);
+        return;
+      }
+      expect(openRes.isError).toBeFalsy();
+      await mustBrowser({ action: "wait_for", selector: ".composer textarea", timeoutMs: 10_000 });
+
+      // Cold browser launch should land on ordinary chat, never Team Room in Chorux sidebar.
+      await mustBrowser({ action: "eval", expression: "localStorage.clear()" });
+      await mustBrowser({ action: "open", url: BASE });
+      await mustBrowser({ action: "wait_for", selector: ".session-row", timeoutMs: 10_000 });
+      const sidebarText = await mustBrowser({ action: "extract", selector: ".sidebar" });
+      expect(sidebarText.content).not.toContain("Team Room");
+
+      // Create an isolated QA session via API and open it in UI so prior dogfood turns don't mix.
+      const created = await (await fetch(`${BASE}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cwd: workspace, title: "QA UI Regressions" }),
+      })).json() as { id: string };
+      await mustBrowser({
+        action: "eval",
+        expression: `localStorage.setItem("chorux:chat:v1:active", JSON.stringify(${JSON.stringify(created.id)}))`,
+      });
+      await mustBrowser({ action: "open", url: BASE });
+      await mustBrowser({ action: "wait_for", selector: ".composer textarea", timeoutMs: 10_000 });
+      await waitUntil(async () => {
+        const res = await mustBrowser({ action: "extract", selector: ".session-row.active" });
+        return res.content.includes("QA UI Regressions") ? true : undefined;
+      }, 6_000, "active QA session selected");
+
+      // Switch to /chat first, then install fetch spy.
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "/chat" });
+      await mustBrowser({ action: "click", selector: ".send-btn" });
+      await waitUntil(async () => {
+        const d = await (await fetch(`${BASE}/api/sessions/${created.id}?view=meta`)).json() as { session: { meta: Record<string, unknown> } };
+        return d.session.meta?.mode === "chat" ? true : undefined;
+      }, 6_000, "session switched to chat mode");
+
+      await mustBrowser({
+        action: "eval",
+        expression: `(() => {
+          window.__qaRequests = [];
+          window.__holdNextPostMessage = false;
+          window.__releaseHeldMessage = null;
+          const origFetch = window.fetch.bind(window);
+          window.fetch = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+            const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+            let body = null;
+            if (typeof init?.body === "string") {
+              try { body = JSON.parse(init.body); } catch { body = init.body; }
+            }
+            if (url.includes("/api/sessions/") && (method === "PATCH" || method === "POST")) {
+              window.__qaRequests.push({ method, url, body });
+            }
+            if (method === "POST" && /\\/api\\/sessions\\/[^/]+\\/messages$/.test(url) && window.__holdNextPostMessage) {
+              window.__holdNextPostMessage = false;
+              await new Promise((resolve) => { window.__releaseHeldMessage = resolve; });
+            }
+            return origFetch(input, init);
+          };
+          return true;
+        })()`,
+      });
+
+      // 2. Plain question inside /chat must NOT force PATCH { mode: "build" } and must NOT fabricate dashboard output.
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "What is 2 + 2? Answer briefly." });
+      await mustBrowser({ action: "press_key", key: "Enter" });
+      let lastPlainSnapshot = "";
+      const plainDetail = await waitUntil(async () => {
+        const d = await (await fetch(`${BASE}/api/sessions/${created.id}?view=recent`)).json() as {
+          running: boolean;
+          session: { meta: Record<string, unknown> };
+          messages: Array<{ role: string; parts: Array<{ type: string; text?: string }> }>;
+        };
+        lastPlainSnapshot = JSON.stringify({ running: d.running, mode: d.session.meta?.mode, messages: d.messages });
+        const hasAnswer = d.messages.some((m) => m.role === "assistant" && m.parts.some((p) => (p.text ?? "").includes("Offline demo")));
+        return !d.running && hasAnswer ? d : undefined;
+      }, 8_000, "plain chat answer").catch((err) => {
+        throw new Error(`${err instanceof Error ? err.message : String(err)}\nSnapshot: ${lastPlainSnapshot}`);
+      });
+      expect(plainDetail.session.meta.mode).toBe("chat");
+      const allAssistantText = plainDetail.messages
+        .filter((m) => m.role === "assistant")
+        .flatMap((m) => m.parts.map((p) => p.text ?? ""))
+        .join("\n");
+      expect(allAssistantText).toContain("Offline demo");
+      expect(allAssistantText).toContain("Settings → Providers");
+      expect(allAssistantText).not.toContain("dashboard is generated");
+      expect(allAssistantText).not.toContain("Live Preview");
+
+      const reqsAfterChat = await evalJson<Array<{ method: string; url: string; body: Record<string, unknown> | null }>>("window.__qaRequests");
+      expect(reqsAfterChat.some((r) => r.method === "PATCH" && r.body?.mode === "build")).toBe(false);
+
+      // 3. Arm Ultracode, send task #1, then send follow-up #2 -> only #1 sends ultracode: true + effort: "high".
+      await mustBrowser({ action: "eval", expression: "window.__qaRequests = []; true;" });
+      await mustBrowser({ action: "click", selector: ".reasoning-trigger" });
+      await mustBrowser({ action: "wait_for", selector: '[role="slider"][aria-label="Reasoning level"]', timeoutMs: 4_000 });
+      await mustBrowser({ action: "focus", selector: '[role="slider"][aria-label="Reasoning level"]' });
+      await mustBrowser({ action: "press_key", key: "End" });
+      await mustBrowser({ action: "wait_for", selector: ".ultra-modal-enable", timeoutMs: 4_000 });
+      await mustBrowser({ action: "click", selector: ".ultra-modal-enable" });
+
+      const armedLabel = await mustBrowser({ action: "extract", selector: ".reasoning-trigger-effort" });
+      expect(armedLabel.content).toContain("Ultracode");
+
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "Summarize recent file changes" });
+      await mustBrowser({ action: "press_key", key: "Enter" });
+      await waitUntil(async () => {
+        const d = await (await fetch(`${BASE}/api/sessions/${created.id}?view=recent`)).json() as {
+          running: boolean;
+          messages: Array<{ role: string; parts: Array<{ text?: string }> }>;
+        };
+        return !d.running && d.messages.some((m) => m.role === "user" && m.parts.some((p) => p.text === "Summarize recent file changes")) ? true : undefined;
+      }, 15_000, "first ultracode turn done");
+
+      const resetLabel = await waitUntil(async () => {
+        const res = await mustBrowser({ action: "extract", selector: ".reasoning-trigger-effort" });
+        return res.content && !res.content.includes("Ultracode") ? res.content : undefined;
+      }, 5_000, "ultracode toggle reset in UI");
+      expect(resetLabel).not.toContain("Ultracode");
+
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "Could you explain that?" });
+      await mustBrowser({ action: "press_key", key: "Enter" });
+      await waitUntil(async () => {
+        const d = await (await fetch(`${BASE}/api/sessions/${created.id}?view=recent`)).json() as {
+          running: boolean;
+          messages: Array<{ role: string; parts: Array<{ text?: string }> }>;
+        };
+        return !d.running && d.messages.some((m) => m.role === "user" && m.parts.some((p) => p.text === "Could you explain that?")) ? true : undefined;
+      }, 15_000, "follow-up non-ultracode turn done");
+
+      const postMsgs = (await evalJson<Array<{ method: string; url: string; body: Record<string, unknown> | null }>>("window.__qaRequests"))
+        .filter((r) => r.method === "POST" && r.url.endsWith("/messages"));
+      expect(postMsgs.length).toBeGreaterThanOrEqual(2);
+      expect(postMsgs[0].body?.ultracode).toBe(true);
+      expect(postMsgs[0].body?.effort).toBe("high");
+      expect(postMsgs[1].body?.ultracode).toBeUndefined();
+      expect(postMsgs[1].body?.effort).toBe("auto");
+
+      // 4. Queue two messages (first with a file attachment) while active turn runs, then reload page and verify full restoration.
+      const attachPath = join(workspace, "queue-note.txt");
+      writeFileSync(attachPath, "queued attachment content\n");
+      await mustBrowser({ action: "eval", expression: "window.__holdNextPostMessage = true; true;" });
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "Active turn while queueing" });
+      await mustBrowser({ action: "press_key", key: "Enter" });
+      await mustBrowser({ action: "wait_for", selector: ".stop-btn", timeoutMs: 5_000 });
+
+      await mustBrowser({ action: "upload", selector: 'input[type="file"]:not([accept])', paths: [attachPath] });
+      await mustBrowser({ action: "wait_for", selector: ".attach-chip", timeoutMs: 5_000 });
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "Queued message one" });
+      await mustBrowser({ action: "click", selector: ".queue-btn" });
+      await mustBrowser({ action: "wait_for", selector: ".queue-tray", timeoutMs: 5_000 });
+
+      await mustBrowser({ action: "fill", selector: ".composer textarea", text: "Queued message two" });
+      await mustBrowser({ action: "click", selector: ".queue-btn" });
+
+      await waitUntil(async () => {
+        const res = await mustBrowser({ action: "extract", selector: ".queue-tray" });
+        return res.content.includes("Queued message one") && res.content.includes("Queued message two") ? res.content : undefined;
+      }, 5_000, "both queued items rendered");
+
+      const beforeRows = await evalJson<string[]>(
+        `Array.from(document.querySelectorAll('.queue-tray .queue-row')).map((el) => el.textContent ?? '')`,
+      );
+      expect(beforeRows).toHaveLength(2);
+
+      await mustBrowser({ action: "eval", expression: "window.__releaseHeldMessage?.(); true;" });
+      await waitUntil(async () => {
+        const d = await (await fetch(`${BASE}/api/sessions/${created.id}?view=recent`)).json() as { running: boolean };
+        return !d.running ? true : undefined;
+      }, 8_000, "held turn completed");
+
+      await mustBrowser({ action: "open", url: BASE });
+      await mustBrowser({ action: "wait_for", selector: ".queue-tray", timeoutMs: 10_000 });
+      const restoredRows = await evalJson<string[]>(
+        `Array.from(document.querySelectorAll('.queue-tray .queue-row')).map((el) => el.textContent ?? '')`,
+      );
+      expect(restoredRows).toEqual(beforeRows);
+      expect(restoredRows[0]).toContain("Queued message two");
+      expect(restoredRows[1]).toContain("Queued message one");
+      expect(restoredRows[1]).toContain("1");
+      const savedQueue = await evalJson<Array<{ text: string; attachments: Array<{ name: string }> }>>(
+        `JSON.parse(localStorage.getItem("chorux:chat:v1:queue:" + ${JSON.stringify(created.id)}) || "[]")`,
+      );
+      expect(savedQueue).toHaveLength(2);
+      expect(savedQueue[0].text).toBe("Queued message two");
+      expect(savedQueue[1].text).toBe("Queued message one");
+      expect(savedQueue[1].attachments.map((a) => a.name)).toContain("queue-note.txt");
+
+      await callBrowser({ action: "close" });
+    } finally {
+      ctx.shell.dispose();
+      ctx.background.disposeAll();
+      db.close();
+    }
+  }, 60_000);
 });

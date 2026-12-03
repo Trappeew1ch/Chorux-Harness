@@ -120,6 +120,10 @@ export function ReasoningControl(props: Props) {
   function requestEffort(next: Effort) {
     if (next === props.effort) return;
     if (next === "ultracode" && !ultraConfirmed()) { setConfirmUltra(true); return; }
+    if (next === "ultracode") {
+      setOpen(false);
+      closePicker();
+    }
     props.onChangeEffort(next);
   }
 
@@ -300,6 +304,8 @@ export function ReasoningControl(props: Props) {
                 onClick={() => {
                   try { localStorage.setItem("chorux:ultra-consent-v1", "1"); } catch { /* private mode */ }
                   setConfirmUltra(false);
+                  setOpen(false);
+                  closePicker();
                   props.onChangeEffort("ultracode");
                   triggerRef.current?.focus();
                 }}

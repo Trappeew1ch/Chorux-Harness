@@ -15,7 +15,7 @@ import {
   type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
   type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunPhase, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
-  consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, onSystemWake, redact, redactUrl, redactUserPaths, sha256, sliceSafeUtf16, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
+  consolidateMemory, detectBuildIntent, estimateTokens, id, isStandardChatSession, now, normalizeSessionMode, onSystemWake, redact, redactUrl, redactUserPaths, sha256, sliceSafeUtf16, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
 import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
@@ -3618,7 +3618,7 @@ function newSessionDefaults(requestedEffort?: Effort, requestedMode?: string) {
     ? permissions.default : "auto";
   // A new session inherits the workspace, model and reasoning level of the
   // session the user was last in, so restarts and new chats feel continuous.
-  const last = [...storage.listSessions(50)].find((x) => !x.meta?.hidden && !x.meta?.archived);
+  const last = [...storage.listSessions(50)].find((x) => isStandardChatSession(x));
   const resolvedMode = sessionMode(requestedMode, "build");
   const inheritedEffort = resolvedMode === "chat" ? "auto" : (last?.effort === "ultracode" ? "high" : last?.effort);
   const validEffort = requestedEffort && requestedEffort !== "ultracode" && EFFORTS.includes(requestedEffort)
@@ -4357,12 +4357,21 @@ app.post("/api/sessions/:sessionId/messages", async (c) => {
   // change, switch the session to Build once and say so, rather than refusing
   // an edit the person clearly wants.
   let runMode = normalizeSessionMode(session.meta);
+  let nextMeta = session.meta ?? {};
+  let metaChanged = false;
   if (runMode === "chat" && text && detectBuildIntent(text)) {
-    const switched = storage.updateSession(session.id, { meta: { ...session.meta, mode: "build" } });
-    if (switched) {
-      runMode = "build";
-      broadcast({ type: "session.updated", session: switched });
-    }
+    nextMeta = { ...nextMeta, mode: "build" };
+    runMode = "build";
+    metaChanged = true;
+  }
+  if (nextMeta.ultracodeArmed) {
+    const { ultracodeArmed: _cleared, ...restMeta } = nextMeta;
+    nextMeta = restMeta;
+    metaChanged = true;
+  }
+  if (metaChanged) {
+    const switched = storage.updateSession(session.id, { meta: nextMeta });
+    if (switched) broadcast({ type: "session.updated", session: switched });
   }
   if (wantsUltracode) {
     let useSwarm = Boolean(body.script);
@@ -6139,7 +6148,7 @@ if (!ephemeralRunner) {
     console.error("[chorux] telegram bridge startup failed:", err instanceof Error ? err.message : err);
   });
 }
-if (!visibleSessions().some((session) => session.meta.kind !== "bot" && typeof session.meta.botId !== "string")) {
+if (!visibleSessions().some((session) => isStandardChatSession(session))) {
   storage.createSession({ cwd: defaultCwd(), title: "New session", meta: { mode: ephemeralRunner ? "build" : "chat" } });
 }
 

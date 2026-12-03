@@ -1,6 +1,13 @@
-import type { Attachment } from "./types";
+import type { Attachment, Effort } from "./types";
 
 export interface ComposerDraft { text: string; attachments: Attachment[] }
+export interface StoredQueuedMessage {
+  id: string;
+  sessionId: string;
+  text: string;
+  attachments: Attachment[];
+  effort: Effort;
+}
 export interface ChatScrollPosition {
   top: number;
   atBottom: boolean;
@@ -35,6 +42,7 @@ export function rememberChat(id: string | undefined): void {
 
 export class ChatViews {
   private drafts = new Map<string, ComposerDraft>();
+  private queues = new Map<string, StoredQueuedMessage[]>();
   private positions = new Map<string, ChatScrollPosition>();
   private pending = new Map<string, ComposerDraft | ChatScrollPosition | undefined>();
   private timer?: number;
@@ -58,6 +66,34 @@ export class ChatViews {
     this.schedule(prefix + "draft:" + id, draft.text || draft.attachments.length ? draft : undefined);
   }
 
+  queue(id: string): StoredQueuedMessage[] {
+    if (!this.queues.has(id)) {
+      const key = prefix + "queue:" + id;
+      const saved = read<unknown>(key);
+      const valid = Array.isArray(saved)
+        ? saved.filter((item): item is StoredQueuedMessage => Boolean(
+            item
+            && typeof item === "object"
+            && typeof (item as StoredQueuedMessage).id === "string"
+            && typeof (item as StoredQueuedMessage).sessionId === "string"
+            && typeof (item as StoredQueuedMessage).text === "string"
+            && Array.isArray((item as StoredQueuedMessage).attachments)
+            && typeof (item as StoredQueuedMessage).effort === "string",
+          ))
+        : [];
+      this.queues.set(id, valid);
+    }
+    return this.queues.get(id)!;
+  }
+
+  setQueue(id: string, items: StoredQueuedMessage[]): void {
+    if (this.removed.has(id)) return;
+    const normalized = items.filter((item) => item.sessionId === id);
+    this.queues.set(id, normalized);
+    // Queue mutations are discrete user actions and must survive an immediate reload.
+    write(prefix + "queue:" + id, normalized.length ? normalized : undefined);
+  }
+
   scroll(id: string): ChatScrollPosition | undefined {
     const cached = this.positions.get(id);
     if (cached) return cached;
@@ -77,8 +113,9 @@ export class ChatViews {
   forget(id: string): void {
     this.removed.add(id);
     this.drafts.delete(id);
+    this.queues.delete(id);
     this.positions.delete(id);
-    for (const key of [prefix + "draft:" + id, prefix + "scroll:" + id]) {
+    for (const key of [prefix + "draft:" + id, prefix + "queue:" + id, prefix + "scroll:" + id]) {
       this.pending.delete(key);
       write(key, undefined);
     }

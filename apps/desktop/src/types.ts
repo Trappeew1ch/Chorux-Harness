@@ -1,11 +1,11 @@
 import type {
   BotAppearance, BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic,
-  BotConnectorStatus, LiveRunUsage, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
+  BotConnectorSessionState, BotConnectorStatus, LiveRunUsage, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
 } from "@chorux/core";
 import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type {
-  BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic, BotConnectorStatus,
+  BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic, BotConnectorSessionState, BotConnectorStatus,
   LiveRunUsage, ModelRouteUse, RunProgress, RunSummary, WorkRun,
 } from "@chorux/core";
 

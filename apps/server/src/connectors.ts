@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
@@ -6,7 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type {
   BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic,
-  BotConnectorStatus, BrowserVaultProfile, ConnectorBridge, ConnectorToolCall,
+  BotConnectorSessionState, BotConnectorStatus, BrowserVaultProfile, ConnectorBridge, ConnectorToolCall,
 } from "@chorux/core";
 import { createSecretStore, type SecretStore } from "@chorux/security";
 import type { Storage } from "@chorux/storage";
@@ -114,6 +115,10 @@ interface StoredConnectorRecord {
   category: BotConnectorCategory;
   authType: BotConnectorAuthType;
   status: BotConnectorStatus;
+  sessionState?: BotConnectorSessionState;
+  verified?: boolean;
+  verificationNote?: string;
+  restoreOnCancel?: boolean;
   accountLabel?: string;
   authMethod?: "gh-cli" | "token" | "os-native" | "browser-vault" | "bot-token";
   loginUrl?: string;
@@ -175,8 +180,106 @@ function parseGhHostsUser(hostsPath: string): string | undefined {
   }
 }
 
+interface BrowserVaultInspection {
+  hasProfile: boolean;
+  hasCookieDb: boolean;
+  domainCookieCount: number;
+}
+
 function hasBrowserProfileData(dir: string): boolean {
   return existsSync(join(dir, "Default")) || existsSync(join(dir, "Local State"));
+}
+
+function domainMatchesCookieHost(hostKey: string, domains: string[]): boolean {
+  const host = hostKey.trim().toLowerCase().replace(/^\./, "");
+  if (!host) return false;
+  return domains.some((raw) => {
+    const d = raw.trim().toLowerCase().replace(/^\./, "");
+    return Boolean(d) && (host === d || host.endsWith(`.${d}`));
+  });
+}
+
+/**
+ * Inspect Chromium profile files on disk without claiming authenticated login.
+ * Profile folders (`Default`/`Local State`) only indicate browser initialization;
+ * Cookies SQLite gives a best-effort count of stored cookies for the site domain.
+ */
+function inspectBrowserVaultProfile(dir: string, domains: string[] = []): BrowserVaultInspection {
+  const hasProfile = hasBrowserProfileData(dir);
+  const cookiesPath = join(dir, "Default", "Cookies");
+  if (!hasProfile || !existsSync(cookiesPath)) {
+    return { hasProfile, hasCookieDb: false, domainCookieCount: 0 };
+  }
+  let db: Database | null = null;
+  try {
+    db = new Database(cookiesPath, { readonly: true });
+    const rows = db.query("SELECT host_key FROM cookies").all() as Array<{ host_key?: unknown }>;
+    const normalizedDomains = domains.filter((d) => Boolean(d.trim()));
+    const domainCookieCount = normalizedDomains.length
+      ? rows.filter((r) => typeof r.host_key === "string" && domainMatchesCookieHost(r.host_key, normalizedDomains)).length
+      : rows.length;
+    return { hasProfile, hasCookieDb: true, domainCookieCount };
+  } catch {
+    return { hasProfile, hasCookieDb: true, domainCookieCount: 0 };
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+function browserVaultDetails(
+  rec: StoredConnectorRecord,
+  status: BotConnectorStatus,
+  info: BrowserVaultInspection,
+): {
+  sessionState: BotConnectorSessionState;
+  verified: boolean;
+  verificationNote?: string;
+  accountLabel?: string;
+} {
+  const domain = rec.domains?.[0] ?? rec.label;
+  if (status === "connected") {
+    if (rec.verified === true && rec.sessionState === "verified") {
+      return {
+        sessionState: "verified",
+        verified: true,
+        accountLabel: rec.accountLabel || `Signed in verified (${domain})`,
+        verificationNote: rec.verificationNote || `Sign-in verified for ${domain}.`,
+      };
+    }
+    const label = info.hasCookieDb && info.domainCookieCount === 0
+      ? `Session saved · no cookies for ${domain}`
+      : `Session saved · sign-in unverified (${domain})`;
+    const note = info.hasCookieDb
+      ? (info.domainCookieCount > 0
+        ? `Chromium profile and ${info.domainCookieCount} cookie(s) for ${domain} saved; account sign-in is unverified.`
+        : `Chromium profile saved, but no cookies for ${domain} were detected; account sign-in is unverified.`)
+      : `Chromium profile saved for ${domain}; account sign-in cannot be verified without opening the site.`;
+    return {
+      sessionState: "unverified",
+      verified: false,
+      accountLabel: label,
+      verificationNote: note,
+    };
+  }
+  if (status === "connecting") {
+    return {
+      sessionState: info.hasProfile ? "profile_created" : "none",
+      verified: false,
+      accountLabel: info.hasProfile ? `Profile created · awaiting save (${domain})` : rec.accountLabel,
+      verificationNote: info.hasProfile
+        ? "Chromium profile created on disk. Finish signing in, then click Save session."
+        : undefined,
+    };
+  }
+  if (info.hasProfile) {
+    return {
+      sessionState: "profile_created",
+      verified: false,
+      accountLabel: `Profile created · sign-in not saved (${domain})`,
+      verificationNote: "Browser profile exists on disk, but no signed-in session has been saved or verified.",
+    };
+  }
+  return { sessionState: "none", verified: false };
 }
 
 function normalizeCustomWebUrl(raw: string): { loginUrl: string; domains: string[] } {
@@ -254,15 +357,22 @@ export class BotConnectorsManager {
   }
 
   private recordToPublic(rec: StoredConnectorRecord, ghUser?: string): BotConnectorPublic {
-    const isConnecting = this.loginWindows.has(rec.id) || rec.status === "connecting";
-    const status: BotConnectorStatus = this.loginWindows.has(rec.id)
-      ? "connecting"
-      : rec.status === "connecting"
-        ? (rec.authType === "browser-vault" && hasBrowserProfileData(this.profileDirFor(rec.id)) ? "connected" : "available")
-        : rec.status;
+    const status: BotConnectorStatus = this.loginWindows.has(rec.id) ? "connecting" : rec.status;
     let autoDetected: string | undefined;
     if (rec.id === "github" && ghUser) autoDetected = `@${ghUser}`;
     else if (rec.id === "apple-mail" && this.platform === "darwin") autoDetected = "Mail.app";
+    let sessionState: BotConnectorSessionState | undefined = status === "connected" ? "verified" : "none";
+    let verified: boolean | undefined = status === "connected" ? true : undefined;
+    let verificationNote = rec.verificationNote;
+    let accountLabel = rec.accountLabel;
+    if (rec.authType === "browser-vault") {
+      const info = inspectBrowserVaultProfile(this.profileDirFor(rec.id), rec.domains ?? []);
+      const details = browserVaultDetails(rec, status, info);
+      sessionState = details.sessionState;
+      verified = details.verified;
+      verificationNote = details.verificationNote;
+      accountLabel = details.accountLabel;
+    }
     return {
       id: rec.id,
       kind: rec.kind,
@@ -271,7 +381,10 @@ export class BotConnectorsManager {
       category: rec.category,
       authType: rec.authType,
       status,
-      accountLabel: rec.accountLabel,
+      ...(sessionState ? { sessionState } : {}),
+      ...(verified !== undefined ? { verified } : {}),
+      ...(verificationNote ? { verificationNote } : {}),
+      accountLabel,
       loginUrl: rec.loginUrl,
       domains: rec.domains,
       defaultAccess: rec.defaultAccess,
@@ -476,26 +589,38 @@ export class BotConnectorsManager {
           await Bun.sleep(250);
         }
         const profileDir = this.profileDirFor(id);
-        if (!hasBrowserProfileData(profileDir)) {
+        const info = inspectBrowserVaultProfile(profileDir, existing.domains ?? []);
+        if (!info.hasProfile) {
           const failed: StoredConnectorRecord = {
             ...existing,
             status: "available",
+            sessionState: "none",
+            verified: false,
+            verificationNote: undefined,
+            accountLabel: undefined,
+            restoreOnCancel: undefined,
             error: "No browser session was saved. Sign in inside the Browser tab, then click Save session.",
             updatedAt: Date.now(),
           };
           this.saveRecord(failed);
           return this.recordToPublic(failed);
         }
+        const details = browserVaultDetails({ ...existing, verified: false, sessionState: "unverified" }, "connected", info);
         let next: StoredConnectorRecord = {
           ...existing,
           status: "connected",
           authMethod: "browser-vault",
-          accountLabel: `Signed in (${existing.domains?.[0] ?? "browser"})`,
+          sessionState: details.sessionState,
+          verified: details.verified,
+          verificationNote: details.verificationNote,
+          accountLabel: details.accountLabel,
+          restoreOnCancel: undefined,
           error: undefined,
           updatedAt: Date.now(),
         };
         next = this.applyBotGrantOnConnect(next, body.botId, bots, body.access);
         this.saveRecord(next);
+        this.deps.onConnected?.(id);
         return this.recordToPublic(next);
       }
 
@@ -506,9 +631,18 @@ export class BotConnectorsManager {
           try { proc.kill("SIGTERM"); } catch { /* ignore */ }
         }
         this.deps.onCloseProfileBrowser?.(id);
+        const info = inspectBrowserVaultProfile(this.profileDirFor(id), existing.domains ?? []);
+        const restoreConnected = Boolean(existing.restoreOnCancel && info.hasProfile);
+        const restoredStatus: BotConnectorStatus = restoreConnected ? "connected" : "available";
+        const details = browserVaultDetails(existing, restoredStatus, info);
         const reset: StoredConnectorRecord = {
           ...existing,
-          status: hasBrowserProfileData(this.profileDirFor(id)) && existing.accountLabel ? "connected" : "available",
+          status: restoredStatus,
+          sessionState: details.sessionState,
+          verified: details.verified,
+          verificationNote: details.verificationNote,
+          accountLabel: details.accountLabel,
+          restoreOnCancel: undefined,
           error: undefined,
           updatedAt: Date.now(),
         };
@@ -516,8 +650,16 @@ export class BotConnectorsManager {
         return this.recordToPublic(reset);
       }
 
+      const restoreOnCancel = existing.status === "connected" || Boolean(existing.restoreOnCancel);
       if (mode === "browser-inapp") {
-        const connecting: StoredConnectorRecord = { ...existing, status: "connecting", error: undefined, updatedAt: Date.now() };
+        const connecting: StoredConnectorRecord = {
+          ...existing,
+          status: "connecting",
+          sessionState: existing.status === "connected" ? existing.sessionState : undefined,
+          restoreOnCancel,
+          error: undefined,
+          updatedAt: Date.now(),
+        };
         this.saveRecord(connecting);
         return this.recordToPublic(connecting);
       }
@@ -534,21 +676,33 @@ export class BotConnectorsManager {
       child.once("exit", () => {
         this.loginWindows.delete(id);
         const cur = this.getRecord(id);
-        if (cur && cur.status === "connecting" && hasBrowserProfileData(profileDir)) {
-          let finalized: StoredConnectorRecord = {
+        if (cur && cur.status === "connecting") {
+          const info = inspectBrowserVaultProfile(profileDir, cur.domains ?? []);
+          const restoredStatus: BotConnectorStatus = cur.restoreOnCancel && info.hasProfile ? "connected" : "available";
+          const details = browserVaultDetails(cur, restoredStatus, info);
+          this.saveRecord({
             ...cur,
-            status: "connected",
-            authMethod: "browser-vault",
-            accountLabel: cur.accountLabel || `Signed in (${cur.domains?.[0] ?? "browser"})`,
+            status: restoredStatus,
+            authMethod: restoredStatus === "connected" ? "browser-vault" : undefined,
+            sessionState: details.sessionState,
+            verified: details.verified,
+            verificationNote: restoredStatus === "available" && info.hasProfile
+              ? "Sign-in window closed before saving session. Chromium profile exists on disk, not signed in."
+              : details.verificationNote,
+            accountLabel: details.accountLabel,
+            restoreOnCancel: undefined,
             error: undefined,
             updatedAt: Date.now(),
-          };
-          finalized = this.applyBotGrantOnConnect(finalized, body.botId, bots, body.access);
-          this.saveRecord(finalized);
-          this.deps.onConnected?.(id);
+          });
         }
       });
-      const connecting: StoredConnectorRecord = { ...existing, status: "connecting", error: undefined, updatedAt: Date.now() };
+      const connecting: StoredConnectorRecord = {
+        ...existing,
+        status: "connecting",
+        restoreOnCancel,
+        error: undefined,
+        updatedAt: Date.now(),
+      };
       this.saveRecord(connecting);
       return this.recordToPublic(connecting);
     }
@@ -574,10 +728,15 @@ export class BotConnectorsManager {
     return this.recordToPublic(next, parseGhHostsUser(this.hostsYmlPath));
   }
 
-  async testConnector(id: string): Promise<{ ok: boolean; summary: string; connector: BotConnectorPublic }> {
+  async testConnector(id: string): Promise<{ ok: boolean; verified?: boolean; summary: string; connector: BotConnectorPublic }> {
     const rec = this.getRecord(id);
     if (!rec) throw new Error("Connector not found.");
-    if (rec.status !== "connected") throw new Error(`${rec.label} is not connected yet.`);
+    if (rec.status !== "connected") {
+      if (rec.authType === "browser-vault" && hasBrowserProfileData(this.profileDirFor(id))) {
+        throw new Error(`${rec.label} has an unsaved Chromium profile on disk. Sign in and click Save session first.`);
+      }
+      throw new Error(`${rec.label} is not connected yet.`);
+    }
     if (id === "github") {
       const token = await this.secrets.get(this.secretKey(id));
       if (!token) throw new Error("Saved GitHub token is missing. Reconnect GitHub.");
@@ -585,24 +744,47 @@ export class BotConnectorsManager {
       const notifs = await this.githubRequest<unknown[]>("/notifications?per_page=10", token).catch(() => []);
       return {
         ok: true,
+        verified: true,
         summary: `@${user.login ?? "github"} verified · ${notifs.length} unread notification(s)`,
         connector: this.recordToPublic(rec, parseGhHostsUser(this.hostsYmlPath)),
       };
     }
     if (id === "apple-mail") {
       const summary = await this.runAppleMail("ping", {});
-      return { ok: true, summary, connector: this.recordToPublic(rec) };
+      return { ok: true, verified: true, summary, connector: this.recordToPublic(rec) };
     }
     if (id === "telegram") {
       const token = await this.secrets.get(this.secretKey(id));
       if (!token) throw new Error("Saved Telegram bot token is missing.");
       const me = await this.telegramRequest<{ username?: string }>(token, "getMe");
       const bound = rec.telegramChatId ? `chat ${rec.telegramChatId} linked` : "awaiting /start chat link";
-      return { ok: true, summary: `@${me.username ?? "bot"} online · ${bound}`, connector: this.recordToPublic(rec) };
+      return { ok: true, verified: true, summary: `@${me.username ?? "bot"} online · ${bound}`, connector: this.recordToPublic(rec) };
     }
     const profileDir = this.profileDirFor(id);
-    if (!hasBrowserProfileData(profileDir)) throw new Error("Browser Vault profile not found. Reconnect this site.");
-    return { ok: true, summary: `Browser session ready (${rec.domains?.join(", ")})`, connector: this.recordToPublic(rec) };
+    const domains = rec.domains ?? [];
+    const domainLabel = domains.join(", ") || rec.label;
+    const info = inspectBrowserVaultProfile(profileDir, domains);
+    if (!info.hasProfile) throw new Error("Browser Vault profile not found. Reconnect this site.");
+    const connector = this.recordToPublic(rec);
+    if (rec.verified && rec.sessionState === "verified") {
+      return { ok: true, verified: true, summary: `Sign-in verified (${domainLabel})`, connector };
+    }
+    if (info.hasCookieDb && info.domainCookieCount === 0) {
+      return {
+        ok: false,
+        verified: false,
+        summary: `Chromium profile exists, but 0 cookies matched ${domainLabel}. Account sign-in is not verified.`,
+        connector,
+      };
+    }
+    return {
+      ok: true,
+      verified: false,
+      summary: info.hasCookieDb
+        ? `Session profile saved (${info.domainCookieCount} cookie(s) for ${domainLabel}), but account sign-in is unverified.`
+        : `Browser profile saved (${domainLabel}), but account sign-in is unverified on arbitrary sites.`,
+      connector,
+    };
   }
 
   async disconnect(id: string): Promise<BotConnectorPublic> {
@@ -619,6 +801,10 @@ export class BotConnectorsManager {
       ...existing,
       status: "available",
       authMethod: undefined,
+      sessionState: undefined,
+      verified: undefined,
+      verificationNote: undefined,
+      restoreOnCancel: undefined,
       accountLabel: undefined,
       telegramChatId: undefined,
       telegramBotUsername: undefined,

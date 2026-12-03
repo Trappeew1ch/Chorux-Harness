@@ -221,3 +221,59 @@ describe("rate-limit metadata", () => {
     expect(params.properties.url).toEqual({ type: "string" });
   });
 });
+
+describe("MockProvider offline demo behavior", () => {
+  test("does not fabricate dashboard or preview results on unrelated questions", async () => {
+    const provider = new MockProvider();
+    const events = await collect(provider, {
+      ...request,
+      messages: [{ role: "user", content: [{ type: "text", text: "What is 2 + 2? Answer briefly." }] }],
+    });
+    const text = events.filter((e) => e.type === "text_delta").map((e) => e.text).join("");
+    expect(events.some((e) => e.type === "tool_call")).toBe(false);
+    expect(text).toContain("Offline demo");
+    expect(text).toContain("Settings → Providers");
+    expect(text).not.toContain("dashboard is generated");
+    expect(text).not.toContain("Live Preview");
+  });
+
+  test("only claims dashboard/preview success when Write and Bash succeeded in the current turn", async () => {
+    const provider = new MockProvider();
+    const afterFailedWrite = await collect(provider, {
+      ...request,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Build an interactive dashboard and start a live preview." }] },
+        { role: "assistant", content: [{ type: "tool_call", id: "c1", name: "Write", input: { file_path: "dashboard/index.html" } }] },
+        { role: "user", content: [{ type: "tool_result", id: "c1", name: "Write", content: "Read-only session", isError: true }] },
+      ],
+    });
+    const failText = afterFailedWrite.filter((e) => e.type === "text_delta").map((e) => e.text).join("");
+    expect(afterFailedWrite.some((e) => e.type === "tool_call")).toBe(false);
+    expect(failText).not.toContain("dashboard is generated");
+    expect(failText).toContain("could not write");
+  });
+
+  test("verifier does not blindly return PASS on empty diff or failed checks", async () => {
+    const provider = new MockProvider();
+    const emptyDiffEvents = await collect(provider, {
+      ...request,
+      messages: [{ role: "user", content: [{ type: "text", text: "independent adversarial verifier\nTask: Implement dark mode\nDiff:\n(empty)" }] }],
+    });
+    const emptyDiffText = emptyDiffEvents.filter((e) => e.type === "text_delta").map((e) => e.text).join("");
+    expect(emptyDiffText).toContain("VERDICT: FAIL");
+
+    const jsonEmptyDiff = await collect(provider, {
+      ...request,
+      messages: [{ role: "user", content: [{ type: "text", text: "independent adversarial verifier\nreturn a single JSON object with verdict pass, findings, or inconclusive\nTask: Fix login\nDiff:\n(empty)" }] }],
+    });
+    expect(JSON.parse(jsonEmptyDiff.filter((e) => e.type === "text_delta").map((e) => e.text).join(""))).toMatchObject({
+      verdict: "inconclusive",
+    });
+
+    const surveyEvents = await collect(provider, {
+      ...request,
+      messages: [{ role: "user", content: [{ type: "text", text: "independent adversarial verifier\nTask: Survey every module for the acceptance test\nDiff:\n(empty)" }] }],
+    });
+    expect(surveyEvents.filter((e) => e.type === "text_delta").map((e) => e.text).join("")).toContain("VERDICT: PASS");
+  });
+});

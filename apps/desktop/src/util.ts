@@ -1,4 +1,5 @@
 import type { Effort } from "./types";
+import { isBotOrGroupSession } from "@chorux/core/session-kind";
 
 export const EFFORT_INFO: Record<Effort, { label: string; short: string; description: string }> = {
   auto: { label: "Auto", short: "Auto", description: "Harness picks the thinking budget from the request." },
@@ -202,7 +203,7 @@ export function formatDateTime(ts: number): string {
 
 
 export function isBotSession(session: { meta: Record<string, unknown> }) {
-  return session.meta?.kind === "bot" || typeof session.meta?.botId === "string";
+  return isBotOrGroupSession(session);
 }
 
 /** Smoothly expand composer textareas up to CSS max-height when prompts grow multiline. */

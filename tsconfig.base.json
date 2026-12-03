@@ -16,6 +16,7 @@
     "baseUrl": ".",
     "paths": {
       "@chorux/core": ["packages/core/src/index.ts"],
+      "@chorux/core/*": ["packages/core/src/*.ts"],
       "@chorux/bots": ["packages/bots/src/index.ts"],
       "@chorux/storage": ["packages/storage/src/index.ts"],
       "@chorux/tools": ["packages/tools/src/index.ts"],
