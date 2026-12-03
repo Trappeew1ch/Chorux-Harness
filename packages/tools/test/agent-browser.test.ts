@@ -15,6 +15,7 @@ import {
   screenshotBrowser,
   type ToolContext,
 } from "../src";
+import { BROWSER_SESSION_COOKIE_TTL_SECONDS, collectPersistentCookieUpgrades } from "../src/browser";
 
 const hasChrome = Boolean(await screenshotBrowser());
 
@@ -196,4 +197,15 @@ describe("agent-browser CDP engine", () => {
       rmSync(cwd, { force: true, recursive: true });
     }
   }, 60_000);
+
+  test("collectPersistentCookieUpgrades extends session cookies by 30 days while leaving persistent cookies untouched", () => {
+    const nowMs = 1_700_000_000_000;
+    const upgrades = collectPersistentCookieUpgrades([
+      { name: "sid", value: "abc", domain: ".example.com", path: "/", session: true, httpOnly: true, secure: true },
+      { name: "pref", value: "dark", domain: ".example.com", path: "/", session: false, expires: 1_750_000_000 },
+    ], nowMs);
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0].name).toBe("sid");
+    expect(upgrades[0].expires).toBe(Math.floor(nowMs / 1000) + BROWSER_SESSION_COOKIE_TTL_SECONDS);
+  });
 });

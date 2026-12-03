@@ -153,6 +153,7 @@ interface Runtime {
   previewTaskId?: string;
   compactor: Compactor;
   compacted?: CompactBoundary;
+  historyCache?: { compactAt?: number; through?: string; messages: ChatMessage[] };
   manualCompact?: AbortController;
   contextTokens?: number;
   contextAt?: number;
@@ -852,6 +853,7 @@ export class QueryEngine {
           : Number.isFinite(envOfflineMaxWait) && envOfflineMaxWait >= 0 ? envOfflineMaxWait : 12 * 60 * 60_000;
         const maxOfflineRetries = retryBaseMs === 0 ? 5 : 1440;
         let turnRetries = 0;
+        let emptyRetries = 0;
         let offlineRetries = 0;
         let offlineWaitMs = 0;
         let repairHint = "";
@@ -991,6 +993,29 @@ export class QueryEngine {
               fallback = { provider: usedProvider, connection: usedConnection, connectionId: usedConnectionId };
             }
             if (strippedImagesForProvider) this.markVisionUnsupported(strippedImagesForProvider);
+            if (!abort.signal.aborted && !sawAnything && emptyRetries < 2) {
+              emptyRetries++;
+              metrics.retryCount++;
+              const emptyWaitMs = retryBaseMs === 0 ? 0 : Math.round((300 + emptyRetries * 250) * (0.8 + Math.random() * 0.4));
+              metrics.retryWaitMs += emptyWaitMs;
+              this.phase(sessionId, rt, "retrying");
+              this.emit({
+                type: "provider.retry",
+                sessionId,
+                attempt: emptyRetries,
+                attempts: 2,
+                waitMs: emptyWaitMs,
+                reason: "The model returned an empty response — retrying.",
+              });
+              if (emptyWaitMs > 0) {
+                await new Promise<void>((r) => { const t = setTimeout(r, emptyWaitMs); t.unref?.(); });
+              }
+              if (!abort.signal.aborted) {
+                assistantMessage.parts = [];
+                this.emit({ type: "message.start", sessionId, message: assistantMessage });
+                continue;
+              }
+            }
             break;
           } catch (err) {
             if (sawAnything && !hasUsage && !usageChecked) accounting.missing(compacted.after, modelOutputLimit);
@@ -1088,13 +1113,16 @@ export class QueryEngine {
               )
               : 0;
             const remainingResetMs = rateResetHint > 0
-              ? Math.max(0, (latestRateLimitAt + rateResetHint) - now()) + 1_000
+              ? Math.max(0, (latestRateLimitAt + rateResetHint) - now()) + Math.round(500 + Math.random() * 1_500)
               : 0;
-            const expWait = retryBaseMs === 0
+            const rawExpWait = retryBaseMs === 0
               ? 0
               : isOffline
                 ? Math.min(30_000, retryBaseMs * 2 ** Math.min(offlineRetries, 2))
                 : Math.min(180_000, retryBaseMs * 2 ** Math.min(turnRetries, 5));
+            const expWait = rawExpWait > 0
+              ? Math.max(50, Math.round(rawExpWait * (0.8 + Math.random() * 0.4)))
+              : 0;
             const waitMs = retryBaseMs === 0
               ? 0
               : remainingResetMs > expWait
@@ -1434,13 +1462,29 @@ export class QueryEngine {
 
   private loadHistory(sessionId: string, rt?: Runtime): ChatMessage[] {
     const boundary = rt?.compacted ?? this.storage.getKV<CompactBoundary | null>(`compact:${sessionId}`, null);
+    const lastId = this.storage.lastMessageId(sessionId);
+    if (rt?.historyCache && rt.historyCache.compactAt === boundary?.at) {
+      if (rt.historyCache.through === lastId) return rt.historyCache.messages;
+      if (rt.historyCache.through) {
+        const delta = this.storage.listMessagesAfter(sessionId, rt.historyCache.through);
+        if (delta) {
+          const next = delta.length ? [...rt.historyCache.messages, ...delta] : rt.historyCache.messages;
+          rt.historyCache = { compactAt: boundary?.at, through: lastId, messages: next };
+          return next;
+        }
+      }
+    }
+    let result: ChatMessage[];
     if (boundary) {
       const tail = boundary.through
         ? this.storage.listMessagesAfter(sessionId, boundary.through)
         : this.storage.listMessagesSince(sessionId, boundary.at);
-      if (tail) return [...boundary.messages, ...tail];
+      result = tail ? [...boundary.messages, ...tail] : this.storage.listMessages(sessionId, -1);
+    } else {
+      result = this.storage.listMessages(sessionId, -1);
     }
-    return this.storage.listMessages(sessionId, -1);
+    if (rt) rt.historyCache = { compactAt: boundary?.at, through: lastId, messages: result };
+    return result;
   }
 
   private legacyHistory(sessionId: string, rt: Runtime): (() => ChatMessage[]) | undefined {
@@ -1477,6 +1521,7 @@ export class QueryEngine {
     if (rt) {
       rt.manualCompact?.abort();
       rt.compacted = undefined;
+      rt.historyCache = undefined;
       rt.contextTokens = undefined;
       rt.contextAt = undefined;
       rt.compactor.reset();
@@ -1897,7 +1942,28 @@ export class QueryEngine {
           if (reason) return deny(reason, "policy_blocked");
         }
         dispatch();
-        result = await ctx.mcp.call(call.name, call.input, ctx.signal, ctx.attachmentsDir);
+        const mcpTimeoutMs = Math.max(0, Number(process.env.CHORUX_MCP_TIMEOUT_MS || 30 * 60_000) || 30 * 60_000);
+        const mcpTimeoutController = new AbortController();
+        const mcpSignal = AbortSignal.any([ctx.signal, mcpTimeoutController.signal]);
+        let mcpTimer: ReturnType<typeof setTimeout> | undefined;
+        const mcpCallPromise = ctx.mcp.call(call.name, call.input, mcpSignal, ctx.attachmentsDir);
+        const mcpTimeoutPromise = mcpTimeoutMs > 0
+          ? new Promise<never>((_, reject) => {
+              mcpTimer = setTimeout(() => {
+                const err = new Error(`MCP tool "${call.name}" timed out after ${Math.round(mcpTimeoutMs / 1000)}s`);
+                mcpTimeoutController.abort(err);
+                reject(err);
+              }, mcpTimeoutMs);
+              mcpTimer.unref?.();
+            })
+          : undefined;
+        try {
+          result = mcpTimeoutPromise
+            ? await Promise.race([mcpCallPromise, mcpTimeoutPromise])
+            : await mcpCallPromise;
+        } finally {
+          if (mcpTimer) clearTimeout(mcpTimer);
+        }
         status = result.isError ? "error" : "ok";
       } catch (err) {
         result = { content: `MCP tool ${call.name} failed: ${err instanceof Error ? err.message : String(err)}`, isError: true,
@@ -2284,6 +2350,7 @@ ${request.transcript}`;
     const boundary = { messages: result.messages, at: now(), through };
     this.storage.setKV(`compact:${sessionId}`, boundary);
     rt.compacted = boundary;
+    rt.historyCache = undefined;
     rt.compactor.reset();
     this.emit({ type: "compaction", sessionId, layer, before: result.before, after: result.after });
   }
@@ -2309,12 +2376,15 @@ ${request.transcript}`;
       if (result.layer && through) {
         const mode = normalizeSessionMode(session.meta);
         const autoAt = autoCompactAt(Math.min(window, provider.profile?.maxInput ?? Infinity), this.deps.maxTokens);
-        const mcp = this.deps.mcpForSession?.(session) ?? this.deps.mcp;
+        const [mcp, git] = [
+          this.deps.mcpForSession?.(session) ?? this.deps.mcp,
+          await readGitPromptInfo(session.cwd, controller.signal),
+        ];
         const dynamic = buildDynamicPrompt({
           session, storage: this.storage, registry: this.registry, mode,
           mcpStubs: mcp?.stubs().map((s) => ({ name: s.name, server: s.server, description: s.description, risk: s.managedRisk })),
           goal: this.storage.activeGoal(session.id),
-          previewUrl: rt.previewUrl, contextWindow: window,
+          previewUrl: rt.previewUrl, git, contextWindow: window,
         });
         const staticPrompt = mode === "chat"
           ? CHAT_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")

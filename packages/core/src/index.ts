@@ -675,12 +675,105 @@ export function matchGlob(path: string, pattern: string): boolean {
 }
 
 /* ------------------------------------------------------------------ */
-/* Redaction for secrets in logs                                       */
+/* Redaction for secrets, URLs, and home paths in logs                */
 /* ------------------------------------------------------------------ */
 
-const SECRET_RE = /((?:sk|pk|api|key|token|secret|password)[_-]?[A-Za-z0-9]*\s*[:=]\s*["']?)([A-Za-z0-9_\-]{12,})/gi;
+const SECRET_RE = /((?:sk|pk|api|key|token|secret|password|authorization|cookie|set-cookie)[_-]?[A-Za-z0-9]*\s*[:=]\s*["']?)([A-Za-z0-9_.\-\/+=]{10,})/gi;
+const BEARER_RE = /(Bearer\s+|Basic\s+)([A-Za-z0-9._\-+/=]{8,})/gi;
+const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|gh[pours]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g;
+const URL_CREDS_RE = /(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
+const URL_QUERY_SECRET_RE = /([?&#](?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|auth|code|session|sig|signature|credential)=)([^&#\s"']+)/gi;
+
+const REGISTERED_SECRETS = new Set<string>();
+const IGNORED_LITERALS = new Set(["true", "false", "null", "none", "undefined", "localhost", "127.0.0.1"]);
+
+/** Register an actual secret token/header/env value so it is redacted anywhere in logs or tool outputs. */
+export function registerSecretValue(value: string | undefined | null): void {
+  if (typeof value !== "string") return;
+  const trimmed = value.trim();
+  if (trimmed.length < 8 || IGNORED_LITERALS.has(trimmed.toLowerCase())) return;
+  if (typeof process !== "undefined" && process.env) {
+    for (const k of ["HOME", "USER", "PATH", "TMPDIR", "SHELL", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]) {
+      if (process.env[k] === trimmed) return;
+    }
+  }
+  REGISTERED_SECRETS.add(trimmed);
+}
+
+/** Mask secret keys, bearer headers, query tokens, registered secret values, and URL credentials. */
 export function redact(text: string): string {
-  return text.replace(SECRET_RE, (_m, prefix, _secret) => `${prefix}[REDACTED]`);
+  if (!text) return text;
+  let out = text
+    .replace(URL_CREDS_RE, "$1[REDACTED]:[REDACTED]@")
+    .replace(BEARER_RE, "$1[REDACTED]")
+    .replace(KNOWN_TOKEN_RE, "[REDACTED]")
+    .replace(SECRET_RE, (_m, prefix) => `${prefix}[REDACTED]`)
+    .replace(URL_QUERY_SECRET_RE, "$1[REDACTED]");
+  if (REGISTERED_SECRETS.size > 0) {
+    for (const secret of REGISTERED_SECRETS) {
+      if (out.includes(secret)) out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
+/** Replace local user home directory paths with `~` before exposing error text or logs. */
+export function redactUserPaths(text: string, homeDir?: string): string {
+  if (!text) return text;
+  const home = homeDir ?? (typeof process !== "undefined" ? process.env?.HOME || process.env?.USERPROFILE : undefined);
+  if (!home || home === "/" || home.length < 4) return text;
+  const normalized = home.replace(/\\/g, "/").replace(/\/+$/, "");
+  let out = text.split(home).join("~");
+  if (normalized !== home) out = out.split(normalized).join("~");
+  return out;
+}
+
+/** Strip fragments and mask sensitive query/credential components in browser or external URLs. */
+export function redactUrl(rawUrl: string): string {
+  if (!rawUrl) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = parsed.username ? "[REDACTED]" : "";
+      parsed.password = parsed.password ? "[REDACTED]" : "";
+    }
+    parsed.hash = "";
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (/^(?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|auth|code|session|sig|signature|credential)$/i.test(key)) {
+        parsed.searchParams.set(key, "REDACTED");
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return redact(rawUrl.replace(/#.*$/, ""));
+  }
+}
+
+/** Recursively sanitize plain JSON-like values before writing diagnostics or tool history. */
+export function redactValue(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (/^(?:apiKey|api_key|token|accessToken|refreshToken|secret|password|authorization|cookie|webhookSecret)$/i.test(k) && typeof v === "string" && v.length > 0) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = redactValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Truncate string cleanly without splitting a UTF-16 high surrogate at the boundary. */
+export function sliceSafeUtf16(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(0, maxChars);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
 export * from "./persona";
@@ -688,6 +781,7 @@ export * from "./automations";
 export * from "./connectors";
 export * from "./sleep-wake";
 export * from "./dsml";
+export * from "./process-group";
 
 export { BOT_SHAPES, BOT_GAZES, availableBotAppearance, botAppearance, identityHue } from "./bot-identity";
 export type { BotAppearance } from "./bot-identity";

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import type { PtySessionInfo } from "@chorux/core";
+import { killProcessGroup, registerProcessGroupCleanup, type PtySessionInfo } from "@chorux/core";
 
 export interface PtyOutputChunk {
   seq: number;
@@ -11,6 +11,8 @@ export interface PtyOutputChunk {
 interface ActivePty {
   info: PtySessionInfo;
   proc: ReturnType<typeof Bun.spawn>;
+  unregisterCleanup?: () => void;
+  reapTimer?: ReturnType<typeof setTimeout>;
   decoder: TextDecoder;
   buffer: PtyOutputChunk[];
   nextSeq: number;
@@ -19,6 +21,19 @@ interface ActivePty {
 
 const MAX_BUFFER_CHUNKS = 600;
 const MAX_BUFFER_BYTES = 512_000;
+const EXITED_PTY_RETENTION_MS = 15 * 60_000;
+const PTY_SECRET_ENV_RE = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASS|PRIVATE_KEY|COOKIE|CREDENTIAL|AUTH)(?:_|$)/i;
+
+function safePtyBaseEnv(base: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    if (k.startsWith("CHORUX_")) continue;
+    if (PTY_SECRET_ENV_RE.test(k) && k !== "SSH_AUTH_SOCK") continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 export class PtyManager {
   private readonly ptys = new Map<string, ActivePty>();
@@ -72,10 +87,7 @@ export class PtyManager {
       for (const listener of entry.listeners) listener(chunk);
     };
 
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) env[k] = v;
-    }
+    const env = safePtyBaseEnv(process.env);
     if (opts.env) {
       for (const [k, v] of Object.entries(opts.env)) {
         if (v !== undefined) env[k] = v;
@@ -88,6 +100,7 @@ export class PtyManager {
     const proc = Bun.spawn(argv, {
       cwd,
       env,
+      detached: process.platform !== "win32",
       terminal: {
         cols,
         rows,
@@ -102,12 +115,19 @@ export class PtyManager {
       },
     });
     entry.proc = proc;
+    entry.unregisterCleanup = registerProcessGroupCleanup(proc.pid);
     this.ptys.set(id, entry);
 
     void proc.exited.then((code) => {
+      entry.unregisterCleanup?.();
+      entry.unregisterCleanup = undefined;
       entry.info.alive = false;
       entry.info.exitCode = code;
       for (const listener of entry.listeners) listener({ exit: code });
+      entry.reapTimer = setTimeout(() => {
+        if (!entry.info.alive) this.ptys.delete(id);
+      }, EXITED_PTY_RETENTION_MS);
+      entry.reapTimer.unref?.();
     });
 
     return { ...entry.info };
@@ -168,6 +188,7 @@ export class PtyManager {
       return true;
     }
     try {
+      killProcessGroup(entry.proc.pid, sig);
       entry.proc.kill(sig);
       return true;
     } catch {
@@ -178,10 +199,14 @@ export class PtyManager {
   close(id: string): boolean {
     const entry = this.ptys.get(id);
     if (!entry) return false;
+    if (entry.reapTimer) clearTimeout(entry.reapTimer);
+    entry.unregisterCleanup?.();
+    entry.unregisterCleanup = undefined;
     entry.info.alive = false;
     for (const listener of entry.listeners) listener({ exit: entry.info.exitCode ?? 0 });
     entry.listeners.clear();
     try { entry.proc.terminal?.close(); } catch { /* ignore */ }
+    killProcessGroup(entry.proc.pid, "SIGTERM");
     try { entry.proc.kill("SIGTERM"); } catch { /* ignore */ }
     this.ptys.delete(id);
     return true;

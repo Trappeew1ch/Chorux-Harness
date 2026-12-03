@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { LspServerStatus } from "@chorux/core";
+import { killProcessGroup, registerProcessGroupCleanup, type LspServerStatus } from "@chorux/core";
 
 export type LspLanguage = "typescript" | "python" | "rust" | "go";
 
@@ -306,6 +306,7 @@ function parseDiagnostics(value: unknown): LspDiagnostic[] {
 /** Single (workspaceRoot, language) stdio LSP client using Content-Length JSON-RPC 2.0 framing. */
 class LspClient {
   private proc?: Bun.Subprocess<"pipe", "pipe", "pipe">;
+  private unregisterCleanup?: () => void;
   private initPromise?: Promise<boolean>;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly docs = new Map<string, DocState>();
@@ -366,6 +367,7 @@ class LspClient {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        detached: process.platform !== "win32",
       });
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error);
@@ -373,9 +375,13 @@ class LspClient {
     }
 
     const proc = this.proc;
+    this.unregisterCleanup?.();
+    this.unregisterCleanup = registerProcessGroupCleanup(proc.pid);
     void this.readStdout(proc);
     void this.readStderr(proc);
     void proc.exited.then((code) => {
+      this.unregisterCleanup?.();
+      this.unregisterCleanup = undefined;
       if (!this.disposed && code !== 0) {
         const tail = this.stderrBuf.trim();
         this.lastError = tail ? `LSP exited (${code}): ${tail}` : `LSP exited with code ${code}`;
@@ -702,16 +708,13 @@ class LspClient {
 
   private killProcess(): void {
     const proc = this.proc;
+    this.unregisterCleanup?.();
+    this.unregisterCleanup = undefined;
     if (!proc) return;
     try { proc.stdin.end(); } catch { /* ignore */ }
     if (proc.exitCode === null && proc.signalCode === null) {
+      killProcessGroup(proc.pid, "SIGTERM", 300);
       try { proc.kill("SIGTERM"); } catch { /* ignore */ }
-      const forceKill = setTimeout(() => {
-        if (proc.exitCode === null && proc.signalCode === null) {
-          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-        }
-      }, 300);
-      forceKill.unref();
     }
   }
 

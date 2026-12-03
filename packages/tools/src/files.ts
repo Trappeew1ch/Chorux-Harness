@@ -3,11 +3,38 @@ import { createHash } from "node:crypto";
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
-import { matchGlob, type ToolResult } from "@chorux/core";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { matchGlob, toolFailure, type ToolResult } from "@chorux/core";
 import type { ToolContext, ToolDefinition } from "./index";
-import { saveVersion } from "./index";
+import { isWithinDirectory, saveVersion } from "./index";
 import { searchFiles } from "./file-search-client";
+
+function isLexicallyWithin(rootDir: string, candidatePath: string): boolean {
+  const rel = relative(resolve(rootDir), resolve(rootDir, candidatePath));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function isRealPathWithin(realRoot: string, realCandidate: string): boolean {
+  const rel = relative(realRoot, realCandidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+async function checkSymlinkBoundary(absPath: string, displayPath: string, ctx: ToolContext): Promise<string | undefined> {
+  // Catch symlinks placed inside cwd that point outside trusted workspace roots.
+  if (!isLexicallyWithin(ctx.cwd, absPath)) return undefined;
+  if (ctx.permissions?.mode === "yolo") return undefined;
+  const trusted = ctx.permissions
+    ? ctx.permissions.isPathTrusted(absPath, ctx.cwd, ctx.trustedPaths, ctx.tmpDir)
+    : isWithinDirectory(ctx.cwd, absPath)
+      || Boolean(ctx.tmpDir && isWithinDirectory(ctx.tmpDir, absPath))
+      || Boolean(ctx.trustedPaths?.some((p) => isWithinDirectory(p, absPath)));
+  if (trusted) return undefined;
+  if (!ctx.requestApproval) {
+    return `Blocked: "${displayPath}" resolves via symbolic link outside the workspace.`;
+  }
+  const ok = await ctx.requestApproval("Follow symlink outside workspace", displayPath);
+  return ok ? undefined : `Denied: "${displayPath}" resolves via symbolic link outside the workspace.`;
+}
 
 /* ------------------------------------------------------------------ */
 /* File walking with .gitignore                                        */
@@ -80,7 +107,7 @@ export function walkFiles(root: string, opts: WalkOptions = {}): string[] {
     let entries;
     try {
       const real = realpathSync(dir);
-      if (canonicalRoot && real !== canonicalRoot && !real.startsWith(canonicalRoot + "/")) continue;
+      if (canonicalRoot && !isRealPathWithin(canonicalRoot, real)) continue;
       if (visited.has(real)) continue;
       visited.add(real);
       entries = readdirSync(dir, { withFileTypes: true });
@@ -93,7 +120,7 @@ export function walkFiles(root: string, opts: WalkOptions = {}): string[] {
       let kind: Pick<typeof entry, "isDirectory" | "isFile"> = entry;
       try {
         if (entry.isSymbolicLink()) {
-          if (canonicalRoot && !realpathSync(abs).startsWith(canonicalRoot + "/")) continue;
+          if (canonicalRoot && !isRealPathWithin(canonicalRoot, realpathSync(abs))) continue;
           kind = statSync(abs);
         }
       } catch { continue; }
@@ -161,6 +188,8 @@ export const ReadTool: ToolDefinition<typeof ReadInput> = {
   core: true,
   async execute(input, ctx) {
     const abs = resolve(ctx.cwd, input.file_path);
+    const symlinkError = await checkSymlinkBoundary(abs, input.file_path, ctx);
+    if (symlinkError) return { content: symlinkError, isError: true, failure: toolFailure("policy_blocked") };
     if (!existsSync(abs)) return { content: `File not found: ${abs}`, isError: true };
     const st = statSync(abs);
     if (st.isDirectory()) return { content: `${abs} is a directory. Use Glob to list files, then Read individual files.`, isError: true };
@@ -222,6 +251,8 @@ export const EditTool: ToolDefinition<typeof EditInput> = {
   core: true,
   async execute(input, ctx) {
     const abs = resolve(ctx.cwd, input.file_path);
+    const symlinkError = await checkSymlinkBoundary(abs, input.file_path, ctx);
+    if (symlinkError) return { content: symlinkError, isError: true, failure: toolFailure("policy_blocked") };
     ctx.fileState.assertFresh(abs, true);
     const original = readFileSync(abs, "utf8");
     const count = input.old_string === "" ? 0 : original.split(input.old_string).length - 1;
@@ -270,6 +301,8 @@ export const WriteTool: ToolDefinition<typeof WriteInput> = {
   core: true,
   async execute(input, ctx) {
     const abs = resolve(ctx.cwd, input.file_path);
+    const symlinkError = await checkSymlinkBoundary(abs, input.file_path, ctx);
+    if (symlinkError) return { content: symlinkError, isError: true, failure: toolFailure("policy_blocked") };
     mkdirSync(dirname(abs), { recursive: true });
     const existed = existsSync(abs);
     if (existed) ctx.fileState.assertFresh(abs, true);
@@ -312,7 +345,10 @@ export const GlobTool: ToolDefinition<typeof GlobInput> = {
 export function globFiles(input: z.output<typeof GlobInput>, cwd: string): ToolResult {
   const root = input.path ? resolve(cwd, input.path) : cwd;
   if (!existsSync(root)) return { content: `Directory not found: ${root}`, isError: true };
-  const files = indexedFiles(root);
+  if (input.path && isLexicallyWithin(cwd, root) && !isWithinDirectory(cwd, root)) {
+    return { content: `Blocked: "${input.path}" points outside the workspace via symbolic link.`, isError: true, failure: toolFailure("policy_blocked") };
+  }
+  const files = indexedFiles(root, true);
   const matched = files
     .filter((f) => matchGlob(f.slice(root.length + 1), input.pattern) || matchGlob(f, input.pattern))
     .flatMap((f) => { try { return [{ f, st: statSync(f) }]; } catch { return []; } })
@@ -377,11 +413,14 @@ export const GrepTool: ToolDefinition<typeof GrepInput> = {
 export function grepFiles(input: z.output<typeof GrepInput>, cwd: string): ToolResult {
   const root = input.path ? resolve(cwd, input.path) : cwd;
   if (!existsSync(root)) return { content: `Path not found: ${root}`, isError: true };
+  if (input.path && isLexicallyWithin(cwd, root) && !isWithinDirectory(cwd, root)) {
+    return { content: `Blocked: "${input.path}" points outside the workspace via symbolic link.`, isError: true, failure: toolFailure("policy_blocked") };
+  }
   let re: RegExp;
   try { re = new RegExp(input.pattern, input.case_insensitive ? "i" : ""); }
   catch (e) { return { content: `Invalid regex: ${(e as Error).message}`, isError: true }; }
 
-  const files = statSync(root).isFile() ? [root] : indexedFiles(root);
+  const files = statSync(root).isFile() ? [root] : indexedFiles(root, true);
   const exts = input.type ? TYPE_EXT[input.type] : undefined;
   const matches: string[] = [];
   const counts: Array<[string, number]> = [];
@@ -454,6 +493,8 @@ export const NotebookEditTool: ToolDefinition<typeof NotebookInput> = {
   concurrency: "serial",
   async execute(input, ctx) {
     const abs = resolve(ctx.cwd, input.notebook_path);
+    const symlinkError = await checkSymlinkBoundary(abs, input.notebook_path, ctx);
+    if (symlinkError) return { content: symlinkError, isError: true, failure: toolFailure("policy_blocked") };
     ctx.fileState.assertFresh(abs, true);
     const raw = readFileSync(abs, "utf8");
     const nb = JSON.parse(raw) as { cells: Array<{ id?: string; cell_type: string; source: string[] | string; metadata?: unknown; outputs?: unknown[]; execution_count?: number | null }> };

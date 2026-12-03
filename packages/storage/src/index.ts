@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   type AutomationInput, type AutomationRow, type AutomationStatePatch,
   type ChatMessage, type GoalContract, type Session, type TaskRecord,
-  type Effort, now, id,
+  type Effort, now, id, redactValue, sliceSafeUtf16,
 } from "@chorux/core";
 
 export interface Checkpoint {
@@ -51,13 +51,21 @@ const parse = <T>(s: unknown, fallback: T): T => {
 
 export class Storage {
   readonly db: Database;
+  private ftsAvailable = false;
 
   constructor(path = ":memory:") {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA cache_size = -65536;");
+    this.db.exec("PRAGMA wal_autocheckpoint = 2000;");
+    this.db.exec("PRAGMA temp_store = MEMORY;");
     this.migrate();
+    if (path !== ":memory:") {
+      try { chmodSync(path, 0o600); } catch { /* ignore on filesystems without POSIX perms */ }
+    }
     this.db.function("chorux_fold", (value: string | null) => value?.toLocaleLowerCase() ?? "");
   }
 
@@ -173,6 +181,25 @@ export class Storage {
     }
     // Ultracode is a per-message action, never a sticky session effort.
     this.db.query(`UPDATE sessions SET effort='high' WHERE effort='ultracode'`).run();
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          message_id UNINDEXED,
+          session_id UNINDEXED,
+          body,
+          tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE IF NOT EXISTS search_index_state (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          backfilled INTEGER NOT NULL DEFAULT 0,
+          last_rowid INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO search_index_state (singleton, backfilled, last_rowid) VALUES (1, 0, 0);
+      `);
+      this.ftsAvailable = true;
+    } catch {
+      this.ftsAvailable = false;
+    }
   }
 
   reserveEventSequences(count: number): number {
@@ -251,10 +278,61 @@ export class Storage {
   }
 
   deleteSession(sessionId: string): void {
+    if (this.ftsAvailable) {
+      this.db.query(`DELETE FROM messages_fts WHERE session_id=?`).run(sessionId);
+    }
     this.db.query(`DELETE FROM sessions WHERE id=?`).run(sessionId);
   }
 
   /* ------------------------------- messages ------------------------------ */
+
+  private indexMessageFts(m: Pick<ChatMessage, "id" | "sessionId" | "parts" | "meta">): void {
+    if (!this.ftsAvailable) return;
+    this.db.query(`DELETE FROM messages_fts WHERE message_id=?`).run(m.id);
+    if (m.meta?.hidden) return;
+    const body = m.parts
+      .filter((p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0)
+      .map((p) => (p as { text: string }).text)
+      .join("\n")
+      .trim();
+    if (!body) return;
+    this.db.query(`INSERT INTO messages_fts (message_id, session_id, body) VALUES (?,?,?)`).run(m.id, m.sessionId, body);
+  }
+
+  /** Incrementally index pre-existing messages in bounded batches without blocking queries. */
+  backfillSearchBatch(batchSize = 500): { indexed: number; done: boolean } {
+    if (!this.ftsAvailable) return { indexed: 0, done: true };
+    const state = this.db.query(`SELECT backfilled, last_rowid FROM search_index_state WHERE singleton=1`)
+      .get() as { backfilled: number; last_rowid: number } | null;
+    if (state?.backfilled === 1) return { indexed: 0, done: true };
+    const afterRowId = state?.last_rowid ?? 0;
+    const rows = this.db.query(`
+      SELECT m.rowid AS rid, m.id, m.session_id, m.parts, m.meta
+      FROM messages m
+      WHERE m.rowid > ?
+      ORDER BY m.rowid ASC
+      LIMIT ?
+    `).all(afterRowId, batchSize) as Array<{ rid: number; id: string; session_id: string; parts: string; meta: string | null }>;
+    if (rows.length === 0) {
+      this.db.query(`UPDATE search_index_state SET backfilled=1 WHERE singleton=1`).run();
+      return { indexed: 0, done: true };
+    }
+    let lastRid = afterRowId;
+    this.db.transaction(() => {
+      for (const r of rows) {
+        lastRid = r.rid;
+        this.indexMessageFts({
+          id: r.id,
+          sessionId: r.session_id,
+          parts: parse(r.parts, []),
+          meta: r.meta ? parse(r.meta, {}) : undefined,
+        });
+      }
+      const done = rows.length < batchSize ? 1 : 0;
+      this.db.query(`UPDATE search_index_state SET backfilled=?, last_rowid=? WHERE singleton=1`).run(done, lastRid);
+    })();
+    return { indexed: rows.length, done: rows.length < batchSize };
+  }
 
   appendMessage(m: ChatMessage): void {
     this.db.query(`INSERT OR REPLACE INTO messages (id,session_id,role,parts,created_at,turn,meta)
@@ -262,6 +340,7 @@ export class Storage {
       m.id, m.sessionId, m.role, JSON.stringify(m.parts), m.createdAt, m.turn ?? null,
       m.meta ? JSON.stringify(m.meta) : null,
     );
+    this.indexMessageFts(m);
     this.touchSession(m.sessionId);
   }
 
@@ -346,7 +425,55 @@ export class Storage {
 
   searchConversation(query: string, limit = 24, workspace?: "harness" | "bots") {
     const scope = workspace === "bots" ? 1 : workspace === "harness" ? 0 : null;
-    return this.db.query(`SELECT s.id AS sessionId, m.id AS messageId, s.title, s.cwd,
+    const normalized = query.trim().toLocaleLowerCase();
+    if (!normalized) return [];
+
+    const ftsTokens = normalized.match(/[\p{L}\p{N}_]{2,}/gu);
+    if (this.ftsAvailable && ftsTokens && ftsTokens.length > 0 && normalized.length >= 3) {
+      let guard = 0;
+      while (guard++ < 10) {
+        const { done } = this.backfillSearchBatch(500);
+        if (done) break;
+      }
+      const state = this.db.query(`SELECT backfilled FROM search_index_state WHERE singleton=1`)
+        .get() as { backfilled: number } | null;
+      if (state?.backfilled === 1) {
+        const ftsExpr = ftsTokens.map((t) => `"${t.replace(/"/g, "\"\"")}"*`).join(" AND ");
+        try {
+          const rows = this.db.query(`
+            SELECT s.id AS sessionId, m.id AS messageId, s.title, s.cwd, f.body AS body
+            FROM messages_fts f
+            JOIN messages m ON m.id = f.message_id AND m.session_id = f.session_id
+            JOIN sessions s ON s.id = f.session_id
+            WHERE messages_fts MATCH ?
+              AND coalesce(json_extract(s.meta,'$.hidden'),0)=0
+              AND coalesce(json_extract(s.meta,'$.archived'),0)=0
+              AND (? IS NULL OR (coalesce(json_extract(s.meta, '$.kind') = 'bot', 0)
+                OR coalesce(json_type(s.meta, '$.botId') = 'text', 0)) = ?)
+              AND coalesce(json_extract(m.meta,'$.hidden'),0)=0
+              AND instr(chorux_fold(f.body), ?) > 0
+            ORDER BY m.created_at DESC
+            LIMIT ?
+          `).all(ftsExpr, scope, scope, normalized, limit) as Array<{
+            sessionId: string; messageId: string; title: string; cwd: string; body: string;
+          }>;
+          return rows.map((row) => {
+            const idx = row.body.toLocaleLowerCase().indexOf(normalized);
+            const start = Math.max(0, idx - 35);
+            const snippet = sliceSafeUtf16(row.body.slice(start), 150);
+            return {
+              sessionId: row.sessionId,
+              messageId: row.messageId,
+              title: row.title,
+              cwd: row.cwd,
+              snippet,
+            };
+          });
+        } catch { /* fallback to full scan if malformed query */ }
+      }
+    }
+
+    const fallbackRows = this.db.query(`SELECT s.id AS sessionId, m.id AS messageId, s.title, s.cwd,
       substr(p.value ->> '$.text', max(1, instr(chorux_fold(p.value ->> '$.text'), ?) - 35), 150) AS snippet
       FROM messages m JOIN sessions s ON s.id=m.session_id
       JOIN json_each(m.parts) p ON p.value ->> '$.type' = 'text'
@@ -356,9 +483,10 @@ export class Storage {
           OR coalesce(json_type(s.meta, '$.botId') = 'text', 0)) = ?)
         AND coalesce(json_extract(m.meta,'$.hidden'),0)=0
         AND instr(chorux_fold(p.value ->> '$.text'), ?) > 0
-      GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?`).all(query, scope, scope, query, limit) as Array<{
+      GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?`).all(normalized, scope, scope, normalized, limit) as Array<{
         sessionId: string; messageId: string; title: string; cwd: string; snippet: string;
       }>;
+    return fallbackRows.map((row) => ({ ...row, snippet: sliceSafeUtf16(row.snippet, 150) }));
   }
 
   replaceMessages(sessionId: string, messages: ChatMessage[]): void {
@@ -385,22 +513,25 @@ export class Storage {
   failRunningToolCalls(reason = "interrupted by restart"): number {
     const info = this.db.query(
       `UPDATE tool_calls SET status='error', output=COALESCE(output, ?), ended_at=? WHERE status='running'`,
-    ).run(`{"content":"${reason}"}`, now());
+    ).run(JSON.stringify({ content: reason }), now());
     return info.changes ?? 0;
   }
 
   startToolCall(rec: Omit<ToolCallRecord, "startedAt" | "status"> & { startedAt?: number }): void {
+    const safeInput = redactValue(rec.input ?? null);
+    const safeOutput = rec.output === undefined ? null : JSON.stringify(redactValue(rec.output));
     this.db.query(`INSERT OR REPLACE INTO tool_calls (id,session_id,message_id,name,input,output,risk,status,log_path,started_at,ended_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
-      rec.id, rec.sessionId, rec.messageId ?? null, rec.name, JSON.stringify(rec.input ?? null),
-      rec.output === undefined ? null : JSON.stringify(rec.output), rec.risk, "running",
+      rec.id, rec.sessionId, rec.messageId ?? null, rec.name, JSON.stringify(safeInput),
+      safeOutput, rec.risk, "running",
       rec.logPath ?? null, rec.startedAt ?? now(), null,
     );
   }
 
   endToolCall(callId: string, status: ToolCallRecord["status"], output?: unknown, logPath?: string): void {
+    const safeOutput = output === undefined ? null : JSON.stringify(redactValue(output));
     this.db.query(`UPDATE tool_calls SET status=?, output=?, log_path=COALESCE(?,log_path), ended_at=? WHERE id=?`)
-      .run(status, output === undefined ? null : JSON.stringify(output), logPath ?? null, now(), callId);
+      .run(status, safeOutput, logPath ?? null, now(), callId);
   }
 
   listToolCalls(sessionId: string, limit = 1000): ToolCallRecord[] {
@@ -788,20 +919,23 @@ export class Storage {
     lastSessionId?: string;
   } {
     const visible = this.db.query(`SELECT * FROM sessions WHERE COALESCE(json_extract(meta,'$.hidden'),0)=0`).all() as Row[];
+    const usageBySession = new Map<string, number>();
+    const perSessionRows = this.db.query(`SELECT session_id, COALESCE(SUM(tokens_in+tokens_out), 0) AS total FROM usage GROUP BY session_id`).all() as Array<{ session_id: string; total: number }>;
+    for (const u of perSessionRows) usageBySession.set(String(u.session_id), Number(u.total ?? 0));
     const projectMap = new Map<string, { cwd: string; sessions: number; updatedAt: number; tokens: number }>();
     let lastProject: string | undefined;
     let lastSessionId: string | undefined;
     let lastUpdated = 0;
     for (const row of visible) {
+      const sid = String(row.id);
       const cwd = String(row.cwd);
       const updated = Number(row.updated_at);
-      const usage = this.sessionUsage(String(row.id));
       const p = projectMap.get(cwd) ?? { cwd, sessions: 0, updatedAt: 0, tokens: 0 };
       p.sessions++;
       p.updatedAt = Math.max(p.updatedAt, updated);
-      p.tokens += usage.tokensIn + usage.tokensOut;
+      p.tokens += usageBySession.get(sid) ?? 0;
       projectMap.set(cwd, p);
-      if (updated > lastUpdated) { lastUpdated = updated; lastProject = cwd; lastSessionId = String(row.id); }
+      if (updated > lastUpdated) { lastUpdated = updated; lastProject = cwd; lastSessionId = sid; }
     }
     const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
     const dailyRows = this.db.query(`SELECT day, SUM(tokens_in+tokens_out) tokens, SUM(cached_tokens) cached
@@ -946,8 +1080,14 @@ export class Storage {
     }
     if (!dropIds.length) return 0;
 
-    const placeholders = dropIds.map(() => "?").join(",");
-    this.db.query(`DELETE FROM messages WHERE session_id=? AND id IN (${placeholders})`).run(sessionId, ...dropIds);
+    for (let i = 0; i < dropIds.length; i += 400) {
+      const batch = dropIds.slice(i, i + 400);
+      const placeholders = batch.map(() => "?").join(",");
+      this.db.query(`DELETE FROM messages WHERE session_id=? AND id IN (${placeholders})`).run(sessionId, ...batch);
+      if (this.ftsAvailable) {
+        this.db.query(`DELETE FROM messages_fts WHERE session_id=? AND message_id IN (${placeholders})`).run(sessionId, ...batch);
+      }
+    }
     this.db.query(`DELETE FROM tool_calls WHERE session_id=? AND started_at>?`).run(sessionId, cutoff);
     this.db.query(`DELETE FROM checkpoints WHERE session_id=? AND created_at>?`).run(sessionId, cutoff);
     this.touchSession(sessionId);
@@ -1070,7 +1210,10 @@ export class Storage {
     };
   }
 
-  close(): void { this.db.close(); }
+  close(): void {
+    try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* ignore on in-memory/closed */ }
+    this.db.close();
+  }
 }
 
 

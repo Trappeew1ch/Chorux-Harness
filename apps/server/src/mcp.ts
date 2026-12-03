@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { McpServerConfigEntry, McpServerRuntimeStatus } from "@chorux/core";
+import { redact, redactUrl, registerSecretValue, type McpServerConfigEntry, type McpServerRuntimeStatus } from "@chorux/core";
 import {
   OAuthManager,
   connectMcpClient,
@@ -349,6 +349,11 @@ export class McpManager {
     const slot = this.caches.get(k);
     const stubs = slot?.registry?.stubs() ?? [];
     return entries.map((entry) => {
+      for (const value of Object.values(entry.env ?? {})) registerSecretValue(value);
+      for (const value of Object.values(entry.headers ?? {})) registerSecretValue(value);
+      const { env, headers, ...safeEntry } = entry;
+      const envKeys = env ? Object.keys(env).sort() : [];
+      const headerKeys = headers ? Object.keys(headers).sort() : [];
       const tools = stubs
         .filter((s) => s.server === entry.name)
         .map((s) => ({
@@ -356,10 +361,15 @@ export class McpManager {
           fullName: s.name,
           description: s.description,
         }));
-      const error = entry.enabled === false ? "Disabled" : slot?.errors.get(entry.name);
+      const rawError = entry.enabled === false ? "Disabled" : slot?.errors.get(entry.name);
+      const error = rawError ? redact(rawError) : undefined;
       const connected = entry.enabled !== false && !error && (tools.length > 0 || Boolean(slot?.registry));
       return {
-        ...entry,
+        ...safeEntry,
+        ...(safeEntry.url ? { url: redactUrl(safeEntry.url) } : {}),
+        ...(safeEntry.args ? { args: safeEntry.args.map((a) => redact(a)) } : {}),
+        ...(envKeys.length ? { envKeys } : {}),
+        ...(headerKeys.length ? { headerKeys } : {}),
         connected,
         toolCount: tools.length,
         tools,

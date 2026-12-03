@@ -4,11 +4,11 @@ import type {
   ToolFailureCode, ToolResult, WorkStep,
 } from "@chorux/core";
 import { z } from "zod";
-import { normalizeObjectToolSchema, toolFailure } from "@chorux/core";
+import { normalizeObjectToolSchema, redact, toolFailure } from "@chorux/core";
 import { riskAssessmentForTool } from "@chorux/security";
 import type { Storage } from "@chorux/storage";
 import { createHash } from "node:crypto";
-import { mkdirSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import type { PersistentShell } from "./shell";
@@ -296,13 +296,11 @@ function resolvePatternAncestor(pattern: string): string {
   return (realPrefix === "/" ? "" : realPrefix) + suffix;
 }
 
-function isWithinDirectory(rootDir: string, candidatePath: string): boolean {
+export function isWithinDirectory(rootDir: string, candidatePath: string): boolean {
   const rawRoot = resolve(rootDir);
   const rawCand = resolve(rawRoot, candidatePath);
-  const rawRel = relative(rawRoot, rawCand);
-  if (rawRel === "" || (rawRel !== ".." && !rawRel.startsWith(`..${sep}`) && !isAbsolute(rawRel))) {
-    return true;
-  }
+  // Resolve symlinks on both root and candidate ancestor before containment check;
+  // trusting lexical relative() alone lets workspace symlinks escape outside root.
   const realRoot = resolveExistingAncestor(rawRoot);
   const realCand = resolveExistingAncestor(rawCand);
   const realRel = relative(realRoot, realCand);
@@ -650,6 +648,23 @@ export const SPILL_LOG_LIMIT = 500_000;
 const HEAD_LINES = 100;
 const TAIL_LINES = 100;
 const MAX_PREVIEW_CHARS = 8_000;
+const TOOL_OUTPUT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+let lastToolOutputSweepAt = 0;
+
+function sweepOldToolOutputs(dir: string) {
+  const now = Date.now();
+  if (now - lastToolOutputSweepAt < 60 * 60 * 1000) return;
+  lastToolOutputSweepAt = now;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".log")) continue;
+      const full = join(dir, name);
+      try {
+        if (now - statSync(full).mtimeMs > TOOL_OUTPUT_TTL_MS) unlinkSync(full);
+      } catch { /* ignore individual entries */ }
+    }
+  } catch { /* ignore sweep failures */ }
+}
 
 function boundSection(text: string, fromEnd: boolean): string {
   if (text.length <= MAX_PREVIEW_CHARS) return text;
@@ -661,9 +676,11 @@ function boundSection(text: string, fromEnd: boolean): string {
 export function spillOutput(callId: string, name: string, content: string, tmpDir: string): { content: string; logPath?: string } {
   if (content.length <= SPILL_THRESHOLD_CHARS) return { content };
   const dir = join(tmpDir, "tool_outputs");
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const logPath = join(dir, `${callId}.log`);
-  writeFileSync(logPath, content, "utf8");
+  writeFileSync(logPath, content, { encoding: "utf8", mode: 0o600 });
+  try { chmodSync(logPath, 0o600); } catch { /* ignore on platforms without POSIX modes */ }
+  sweepOldToolOutputs(dir);
 
   const lines = content.split("\n");
   const head = boundSection(lines.slice(0, HEAD_LINES).join("\n"), false);
@@ -700,6 +717,11 @@ function summarizeStructure(content: string): string {
 /* ------------------------------------------------------------------ */
 /* Registry                                                            */
 /* ------------------------------------------------------------------ */
+
+const DEFAULT_TOOL_TIMEOUT_MS = Math.max(
+  0,
+  Number(process.env.CHORUX_TOOL_TIMEOUT_MS || 30 * 60_000) || 30 * 60_000,
+);
 
 export class ToolRegistry {
   private tools = new Map<string, AnyTool>();
@@ -742,6 +764,7 @@ export class ToolRegistry {
     ctx: ToolContext,
     callId = `call_${Date.now().toString(36)}`,
     beforeDispatch?: () => void,
+    timeoutMs = DEFAULT_TOOL_TIMEOUT_MS,
   ): Promise<ToolExecution> {
     const started = Date.now();
     const tool = this.tools.get(name);
@@ -771,6 +794,8 @@ export class ToolRegistry {
         return failed(`${name} changes the workspace, which Chat mode does not do. Switch to Build to apply it.`, "policy_blocked");
       }
     }
+    const timeoutController = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       ctx.signal.throwIfAborted();
       const permission = await ctx.permissions.check(name, risk, parsed.data, ctx);
@@ -782,9 +807,25 @@ export class ToolRegistry {
         if (reason) return failed(reason, "policy_blocked");
       }
       beforeDispatch?.();
-      await tool.preUse?.(parsed.data, ctx);
-      const result = await tool.execute(parsed.data, ctx);
-      await tool.postUse?.(parsed.data, result, ctx);
+      const execSignal = AbortSignal.any([ctx.signal, timeoutController.signal]);
+      const toolCtx: ToolContext = { ...ctx, signal: execSignal };
+      const timeoutPromise = timeoutMs > 0
+        ? new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error(`Tool "${name}" timed out after ${Math.round(timeoutMs / 1000)}s`);
+              timeoutController.abort(err);
+              reject(err);
+            }, timeoutMs);
+            timer.unref?.();
+          })
+        : undefined;
+      const runPromise = (async () => {
+        await tool.preUse?.(parsed.data, toolCtx);
+        const result = await tool.execute(parsed.data, toolCtx);
+        await tool.postUse?.(parsed.data, result, toolCtx);
+        return result;
+      })();
+      const result = timeoutPromise ? await Promise.race([runPromise, timeoutPromise]) : await runPromise;
       const spilled = spillOutput(callId, name, result.content, ctx.tmpDir);
       return {
         result: { ...result, content: spilled.content,
@@ -793,8 +834,12 @@ export class ToolRegistry {
         durationMs: Date.now() - started,
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return failed(`Error from ${name}: ${message}`, ctx.signal.aborted ? "cancelled" : "execution_failed");
+      const timedOut = timeoutController.signal.aborted && !ctx.signal.aborted;
+      const message = redact(err instanceof Error ? err.message : String(err));
+      const code: ToolFailureCode = timedOut ? "timeout" : ctx.signal.aborted ? "cancelled" : "execution_failed";
+      return failed(`Error from ${name}: ${message}`, code);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 }

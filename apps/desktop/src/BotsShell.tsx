@@ -1912,7 +1912,9 @@ function BotConversation({
         void loadSessionDetail(controller.signal);
       }, 280);
     };
+    let lastSseActivityAt = Date.now();
     const handleFrame = (raw: MessageEvent) => {
+      lastSseActivityAt = Date.now();
       let needsRefresh = true;
       try {
         const parsed = JSON.parse(raw.data) as Partial<BrowserLiveState> & {
@@ -2008,8 +2010,11 @@ function BotConversation({
       void loadMonitorMeta();
     });
     const poll = setInterval(() => {
+      // SSE drives live updates; only poll as a slow safety net when visible and SSE has been quiet.
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (Date.now() - lastSseActivityAt < 15_000) return;
       void loadSessionDetail(controller.signal);
-    }, 8_000);
+    }, 20_000);
 
     return () => {
       controller.abort();

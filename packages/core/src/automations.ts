@@ -372,11 +372,17 @@ export class AutomationRunner {
     }
   }
 
-  /** Manual rerun: same execution path, schedule ignored. */
-  async runOnce(automation: string | AutomationRow): Promise<{ started: boolean } & AutomationRunResult> {
+  /** Manual rerun: same execution path, schedule ignored. Optionally overrides prompt (e.g. webhook event). */
+  async runOnce(
+    automation: string | AutomationRow,
+    opts?: { promptOverride?: string },
+  ): Promise<{ started: boolean } & AutomationRunResult> {
     const a = typeof automation === "string" ? this.deps.storage.getAutomation(automation) : automation;
     if (!a) return { started: false, ok: false, error: "Automation not found" };
-    const result = await this.execute(a);
+    const effective = opts?.promptOverride
+      ? { ...a, prompt: `${a.prompt}\n\n${opts.promptOverride}` }
+      : a;
+    const result = await this.execute(effective);
     return { started: true, ...result };
   }
 

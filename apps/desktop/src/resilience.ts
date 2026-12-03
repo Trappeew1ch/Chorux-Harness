@@ -158,7 +158,13 @@ export function openResilientEventSource(
 
   const scheduleReconnect = (immediate = false) => {
     if (closed || retryTimer !== null) return;
-    const delay = immediate ? 180 : Math.min(8_000, 600 * 2 ** Math.min(errCount, 4));
+    const base = offlineNow
+      ? 30_000
+      : immediate
+        ? 180
+        : Math.min(12_000, 600 * 2 ** Math.min(errCount, 4));
+    const jitter = immediate ? 1 : 0.7 + Math.random() * 0.6;
+    const delay = Math.max(100, Math.round(base * jitter));
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
       if (!closed) connect();

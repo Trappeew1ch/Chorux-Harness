@@ -24,6 +24,6 @@ const output = join(directory, `chorux-server-${target}${suffix}`);
 const build = Bun.spawnSync([
   process.execPath, "build", "--compile", `--target=${bunTarget}`, "--root", ".",
   "--define", "CHORUX_COMPILED_SIDECAR=true", "--outfile", output,
-  "apps/server/src/index.ts", "packages/tools/src/file-search-worker.ts",
+  "apps/server/src/index.ts", "packages/tools/src/file-search-worker.ts", "apps/server/src/stall-monitor-worker.ts",
 ], { cwd: root, stdout: "inherit", stderr: "inherit" });
 process.exitCode = build.exitCode;

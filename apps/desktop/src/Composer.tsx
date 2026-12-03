@@ -9,6 +9,7 @@ import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection
 import { baseName, classNames, fitTextareaHeight } from "./util";
 import { api, attachmentUrl } from "./api";
 import { filesFromDataTransfer } from "./attachments";
+import { startWebAudioRecorder, type WebAudioRecorderHandle } from "./voice-vad";
 import { Markdown } from "./Markdown";
 import { ReasoningControl } from "./ReasoningControl";
 import { PermissionControl } from "./PermissionControl";
@@ -195,8 +196,13 @@ export function Composer(props: Props) {
     };
   }, []);
 
-  const recorderRef = useRef<{ recorder: MediaRecorder; chunks: Blob[]; stream: MediaStream } | null>(null);
+  const recorderRef = useRef<WebAudioRecorderHandle | null>(null);
   const usingWebAudioRef = useRef(false);
+
+  useEffect(() => () => {
+    recorderRef.current?.abort();
+    recorderRef.current = null;
+  }, []);
 
   async function ensureVoiceSetup(): Promise<"hex" | "webaudio" | false> {
     try {
@@ -223,11 +229,7 @@ export function Composer(props: Props) {
     if (mode === "webaudio") {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const recorder = new MediaRecorder(stream);
-        const chunks: Blob[] = [];
-        recorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
-        recorder.start();
-        recorderRef.current = { recorder, chunks, stream };
+        recorderRef.current = startWebAudioRecorder(stream);
         usingWebAudioRef.current = true;
         setRecording(true);
       } catch (err) {
@@ -248,15 +250,12 @@ export function Composer(props: Props) {
     setRecording(false);
     setUploading(true);
     if (usingWebAudioRef.current && recorderRef.current) {
-      const { recorder, chunks, stream } = recorderRef.current;
+      const handle = recorderRef.current;
       recorderRef.current = null;
       usingWebAudioRef.current = false;
       try {
-        const blob = await new Promise<Blob>((resolveDone) => {
-          recorder.onstop = () => resolveDone(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
-          recorder.stop();
-        });
-        stream.getTracks().forEach((t) => t.stop());
+        const { blob, hadSpeech } = await handle.stop();
+        if (!hadSpeech) return;
         const res = await api.voiceTranscribe(blob, voiceLang || undefined);
         const transcript = (res.text ?? "").trim();
         if (transcript) setText((t) => (t ? t + " " : "") + transcript);

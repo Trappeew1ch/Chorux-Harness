@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/index";
@@ -98,6 +98,53 @@ describe("storage", () => {
     expect(ghost?.status).toBe("error");
     expect(ghost?.endedAt).toBeGreaterThan(0);
     expect(db.listToolCalls(s.id).find((c) => c.id === "call_done")?.status).toBe("ok");
+    db.close();
+  });
+
+  test("indexes FTS5 incrementally, handles UTF-16 surrogate slices, redacts tool secrets, and sets 0600 file perms", () => {
+    const db = storage();
+    const s = db.createSession({ cwd: dir, title: "Searchable" });
+    db.appendMessage(userMessage(s.id, "Check PostgreSQL replication lag 🚀🔥✨ with key sk-test1234567890abcdef1234"));
+    const first = db.searchConversation("PostgreSQL");
+    expect(first.length).toBe(1);
+    expect(first[0].sessionId).toBe(s.id);
+    expect(first[0].snippet).toContain("PostgreSQL");
+    expect(db.searchConversation("replication lag").length).toBe(1);
+
+    // Backfill remains safe and idempotent when called after FTS insert
+    expect(db.backfillSearchBatch(10)).toEqual({ indexed: 0, done: true });
+
+    // Secret values in tool calls are redacted on persistence
+    db.startToolCall({
+      id: "call_secret",
+      sessionId: s.id,
+      name: "Bash",
+      input: { command: "curl -H 'Authorization: Bearer secret_token_value_12345' https://api.example.com" },
+      risk: "destructive-exec",
+    });
+    db.endToolCall("call_secret", "ok", { content: "done api_key=abcd1234567890" });
+    const calls = db.listToolCalls(s.id);
+    expect(JSON.stringify(calls)).not.toContain("secret_token_value_12345");
+    expect(JSON.stringify(calls)).not.toContain("abcd1234567890");
+
+    // Large >400 message truncation clears tail & FTS safely without SQLite parameter overflow
+    const baseAt = Date.now();
+    for (let i = 0; i < 425; i++) {
+      db.appendMessage({
+        id: `m_bulk_${i}`,
+        sessionId: s.id,
+        role: "user",
+        createdAt: baseAt + i + 10,
+        parts: [{ type: "text", text: `bulk message ${i}` }],
+      });
+    }
+    const deleted = db.truncateMessagesAfter(s.id, { afterCreatedAt: baseAt + 12 });
+    expect(deleted).toBe(422);
+    expect(db.searchConversation("bulk message 400").length).toBe(0);
+
+    if (process.platform !== "win32") {
+      expect(statSync(join(dir, "test.db")).mode & 0o777).toBe(0o600);
+    }
     db.close();
   });
 });

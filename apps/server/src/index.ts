@@ -4,8 +4,8 @@ import type { Context } from "hono";
 import { cors } from "hono/cors";
 import { createMiddleware } from "hono/factory";
 import { streamSSE } from "hono/streaming";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir, tmpdir } from "node:os";
@@ -15,7 +15,7 @@ import {
   type AutomationScheduleKind, type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
   type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunPhase, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
-  consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, onSystemWake, sha256, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
+  consolidateMemory, detectBuildIntent, estimateTokens, id, now, normalizeSessionMode, onSystemWake, redact, redactUrl, redactUserPaths, sha256, sliceSafeUtf16, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
 import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
@@ -69,6 +69,8 @@ import {
   GOAL_RESUME_PREFIX, clearInFlightLoop, clearInFlightRun, recoverInterruptedRuns, resetInFlightResumeCount,
   saveInFlightLoop, saveInFlightRun, type InFlightRunRecord,
 } from "./recovery";
+import { MainStallStackMonitor } from "./stall-monitor";
+import { analyzeWavPcm16, isLikelyWhisperHallucination, isWavSilent, MAX_VOICE_AUDIO_BYTES } from "./voice";
 
 /* ------------------------------------------------------------------ */
 /* Bootstrap                                                           */
@@ -645,11 +647,45 @@ engine.setSpawnAgent(async (spec, opts) => {
 
 /* -------------------------------- SSE -------------------------------- */
 
+function isAllowedLocalHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  return /^(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)(:\d+)?$/i.test(hostHeader.trim());
+}
+
+function isAllowedLocalOrigin(origin: string): boolean {
+  if (origin === "tauri://localhost") return true;
+  return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|tauri\.localhost)(:\d+)?$/.test(origin);
+}
+
 const app = new Hono();
+app.onError((err, c) => {
+  const safeMsg = redact(redactUserPaths(err instanceof Error ? err.message : String(err))) || "Internal server error";
+  console.error("[chorux] request error:", safeMsg);
+  return c.json({ error: safeMsg }, 500);
+});
+app.use("*", async (c, next) => {
+  const host = c.req.header("host");
+  if (!isAllowedLocalHost(host)) {
+    return c.json({ error: "Forbidden host" }, 403);
+  }
+  const path = c.req.path;
+  const isSignedWebhook = /^\/api\/automations\/[^/]+\/webhook$/.test(path);
+  if (path.startsWith("/api/") && !isSignedWebhook && c.req.method !== "OPTIONS") {
+    const origin = c.req.header("origin");
+    if (origin && !isAllowedLocalOrigin(origin)) {
+      return c.json({ error: "Forbidden origin" }, 403);
+    }
+    const secFetchSite = c.req.header("sec-fetch-site");
+    if (secFetchSite === "cross-site" && c.req.method !== "GET" && c.req.method !== "HEAD") {
+      return c.json({ error: "Cross-site request blocked" }, 403);
+    }
+  }
+  await next();
+});
 app.use("*", cors({
   origin: (origin) => {
     if (!origin) return origin;
-    return /^https?:\/\/(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?$/.test(origin) ? origin : "";
+    return isAllowedLocalOrigin(origin) ? origin : "";
   },
   credentials: true,
 }));
@@ -1979,23 +2015,35 @@ app.post("/api/voice/transcribe", async (c) => {
   if (!bin && !whisperCli) {
     return c.json({ error: "No local speech engine found. Install Hex (brew install --cask anomalyco/tap/hex) or whisper." }, 400);
   }
-  const body = await c.req.parseBody();
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.parseBody();
+  } catch {
+    return c.json({ error: "Invalid multipart voice payload" }, 400);
+  }
   const file = body.audio as File | undefined;
   const language = String(body.language ?? "").trim() || undefined;
-  if (!file) return c.json({ error: "audio file required" }, 400);
+  if (!file || typeof file.arrayBuffer !== "function") return c.json({ error: "audio file required" }, 400);
+  if (file.size > MAX_VOICE_AUDIO_BYTES) {
+    return c.json({ error: `Audio recording exceeds ${Math.round(MAX_VOICE_AUDIO_BYTES / (1024 * 1024))} MB limit.` }, 413);
+  }
 
   const dir = join(dataDir(), "voice");
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const voiceId = id("voice");
   const rawPath = join(dir, `${voiceId}-src${extname(file.name) || ".webm"}`);
   const wavPath = join(dir, `${voiceId}.wav`);
-  writeFileSync(rawPath, Buffer.from(await file.arrayBuffer()));
+  writeFileSync(rawPath, Buffer.from(await file.arrayBuffer()), { mode: 0o600 });
   try {
     // Hex & whisper-cli need 16kHz PCM WAV; the webview records webm/mp4.
     await execAsync("ffmpeg", [
       "-hide_banner", "-loglevel", "error", "-y",
       "-i", rawPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath,
     ], { timeout: 60_000 });
+    const pcm = existsSync(wavPath) ? analyzeWavPcm16(readFileSync(wavPath)) : null;
+    if (isWavSilent(pcm)) {
+      return c.json({ text: "", skippedSilence: true });
+    }
     if (bin) {
       const args = ["transcribe", wavPath, "--json"];
       if (language) args.push("--language", language);
@@ -2014,7 +2062,8 @@ app.post("/api/voice/transcribe", async (c) => {
       }
       const start = stdout.indexOf("{");
       const parsed = start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : {};
-      const text = String(parsed.text ?? parsed.transcript ?? "").trim();
+      const rawText = String(parsed.text ?? parsed.transcript ?? "").trim();
+      const text = isLikelyWhisperHallucination(rawText, pcm?.durationSec) ? "" : rawText;
       return c.json({ text, raw: parsed });
     }
     const whisperArgs = whisperCli!.endsWith("whisper-cli")
@@ -2022,8 +2071,9 @@ app.post("/api/voice/transcribe", async (c) => {
       : [wavPath, "--output_format", "txt", "--output_dir", dir, ...(language ? ["--language", language] : [])];
     const { stdout } = await execAsync(whisperCli!, whisperArgs, { timeout: 120_000 });
     const txtOut = join(dir, `${voiceId}.txt`);
-    const transcript = existsSync(txtOut) ? readFileSync(txtOut, "utf8").trim() : stdout.trim();
+    const rawTranscript = existsSync(txtOut) ? readFileSync(txtOut, "utf8").trim() : stdout.trim();
     try { if (existsSync(txtOut)) unlinkSync(txtOut); } catch { /* noop */ }
+    const transcript = isLikelyWhisperHallucination(rawTranscript, pcm?.durationSec) ? "" : rawTranscript;
     return c.json({ text: transcript });
   } catch (err) {
     return c.json({ error: `Transcription failed: ${err instanceof Error ? err.message : String(err)}` }, 500);
@@ -4081,12 +4131,26 @@ app.get("/api/attachment-status/:attachmentId", (c) => {
 
 app.get("/api/attachment", (c) => {
   const raw = c.req.query("path") ?? "";
-  const abs = resolve(raw.replace(/^~/, homedir()));
+  if (!raw.trim()) return c.json({ error: "Not found" }, 404);
+  const candidate = resolve(raw.replace(/^~/, homedir()));
+  if (!existsSync(candidate)) return c.json({ error: "Not found" }, 404);
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(candidate);
+    if (!statSync(realTarget).isFile()) return c.json({ error: "Not found" }, 404);
+  } catch {
+    return c.json({ error: "Not found" }, 404);
+  }
   const allowed = [attachmentsDir(), join(defaultCwd(), ".chorux")];
-  const ok = allowed.some((root) => abs.startsWith(resolve(root) + "/")) && existsSync(abs);
+  const ok = allowed.some((root) => {
+    if (!existsSync(root)) return false;
+    const realRoot = realpathSync(root);
+    const rel = relative(realRoot, realTarget);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  });
   if (!ok) return c.json({ error: "Not found" }, 404);
-  const type = ATTACH_MIME[extname(abs).toLowerCase()] ?? "application/octet-stream";
-  return new Response(readFileSync(abs), { headers: { "content-type": type, "cache-control": "private, max-age=60" } });
+  const type = ATTACH_MIME[extname(realTarget).toLowerCase()] ?? "application/octet-stream";
+  return new Response(readFileSync(realTarget), { headers: { "content-type": type, "cache-control": "private, max-age=60" } });
 });
 
 app.get("/api/sessions/:sessionId/background", (c) => {
@@ -4676,6 +4740,7 @@ async function performSessionRewind(
         ? { messageId: opts.messageId }
         : { afterCreatedAt: checkpoint!.createdAt },
     );
+    if (messagesTruncated > 0) engine.invalidateContext(session.id);
   } else if (checkpoint) {
     const notice: ChatMessage = {
       id: id("msg"),
@@ -5829,12 +5894,60 @@ app.delete("/api/automations/:id", (c) => {
   return c.json({ ok: true });
 });
 
+const MAX_WEBHOOK_BODY_BYTES = 512 * 1024;
+const INLINE_WEBHOOK_PAYLOAD_CHARS = 60_000;
+const WEBHOOK_EVENT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function formatWebhookPromptPayload(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (raw.length <= INLINE_WEBHOOK_PAYLOAD_CHARS) {
+    return [
+      "## Incoming webhook event (untrusted external payload)",
+      "Inspect the fields below carefully before taking any actions:",
+      "```json",
+      trimmed,
+      "```",
+    ].join("\n");
+  }
+  const eventsDir = join(dataDir(), "webhook-events");
+  mkdirSync(eventsDir, { recursive: true, mode: 0o700 });
+  const eventPath = join(eventsDir, `${randomUUID()}.json`);
+  writeFileSync(eventPath, raw, { encoding: "utf8", mode: 0o600 });
+  try {
+    const cutoff = Date.now() - WEBHOOK_EVENT_TTL_MS;
+    for (const file of readdirSync(eventsDir)) {
+      if (!file.endsWith(".json")) continue;
+      const full = join(eventsDir, file);
+      try { if (statSync(full).mtimeMs < cutoff) unlinkSync(full); } catch { /* ignore */ }
+    }
+  } catch { /* ignore sweep errors */ }
+  const preview = sliceSafeUtf16(trimmed, 2_000);
+  return [
+    "## Incoming webhook event (untrusted external payload)",
+    `Payload (${raw.length.toLocaleString()} chars) exceeded inline limit and was saved to: ${eventPath}`,
+    "Use Read (with offset/limit) or Grep on that file to inspect details.",
+    "",
+    "Preview (first 2,000 chars):",
+    "```",
+    preview,
+    "```",
+  ].join("\n");
+}
+
 app.post("/api/automations/:id/webhook", async (c) => {
   const existing = automationOr404(c);
   if (!existing?.webhookSecret) return c.json({ error: "Webhook is not configured" }, 404);
+  const declaredLen = Number(c.req.header("content-length") ?? "");
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_WEBHOOK_BODY_BYTES) {
+    return c.json({ error: "Webhook payload exceeds 512 KiB limit" }, 413);
+  }
   const timestamp = c.req.header("x-chorux-timestamp") ?? "";
   const signature = c.req.header("x-chorux-signature") ?? "";
   const raw = await c.req.text();
+  if (Buffer.byteLength(raw, "utf8") > MAX_WEBHOOK_BODY_BYTES) {
+    return c.json({ error: "Webhook payload exceeds 512 KiB limit" }, 413);
+  }
   const sentAt = Number(timestamp);
   if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > 5 * 60_000) {
     return c.json({ error: "Invalid or expired webhook timestamp" }, 401);
@@ -5845,7 +5958,8 @@ app.post("/api/automations/:id/webhook", async (c) => {
   if (provided.length !== wanted.length || !timingSafeEqual(provided, wanted)) {
     return c.json({ error: "Invalid webhook signature" }, 401);
   }
-  void automationRunner.runOnce(existing.id).catch(() => undefined);
+  const promptOverride = formatWebhookPromptPayload(raw) || undefined;
+  void automationRunner.runOnce(existing.id, promptOverride ? { promptOverride } : undefined).catch(() => undefined);
   return c.json({ started: true }, 202);
 });
 
@@ -6171,6 +6285,13 @@ if (!ephemeralRunner && process.env.CHORUX_DISABLE_AUTO_RESUME !== "1") {
   bootRecoveryTimer.unref?.();
 }
 
+const stallMonitor = ephemeralRunner
+  ? undefined
+  : MainStallStackMonitor.start({
+      logsDirectory: join(dataDir(), "logs"),
+      activeRuns: () => activeSwarms.size + triageRuns.size,
+    });
+
 console.log(`\n  Chorux server → http://localhost:${PORT}`);
 console.log(`  provider: ${activeProviderInfo().providerLabel} · model: ${activeProviderInfo().model}${activeProviderInfo().mock ? "  (offline demo — configure a provider in Settings)" : ""}`);
 console.log(`  data: ${dataDir()} · workspace: ${defaultCwd()}\n`);
@@ -6178,6 +6299,7 @@ console.log(`  data: ${dataDir()} · workspace: ${defaultCwd()}\n`);
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     shuttingDown = true;
+    stallMonitor?.close();
     for (const loop of loops.values()) {
       clearTimeout(loop.timer);
       loop.running?.abort();

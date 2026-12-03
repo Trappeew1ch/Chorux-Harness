@@ -7,7 +7,11 @@ import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import {
+  killProcessGroup,
   onSystemWake,
+  redact,
+  redactUrl,
+  registerProcessGroupCleanup,
   type BrowserActionInfo,
   type BrowserTabInfo,
   type BrowserVaultProfile,
@@ -342,6 +346,49 @@ function sessionSlotsFor(sessionId: string): BrowserSession[] {
   return live;
 }
 
+export const BROWSER_SESSION_COOKIE_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+export interface CdpCookieLike {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: string;
+  expires?: number;
+  session?: boolean;
+  priority?: string;
+  sameParty?: boolean;
+  sourceScheme?: string;
+  partitionKey?: unknown;
+}
+
+export function collectPersistentCookieUpgrades(cookies: readonly CdpCookieLike[], nowMs = Date.now()): CdpCookieLike[] {
+  const nextExpiry = Math.floor(nowMs / 1000) + BROWSER_SESSION_COOKIE_TTL_SECONDS;
+  const upgrades: CdpCookieLike[] = [];
+  for (const c of cookies) {
+    if (!c.name || !c.domain || !c.path) continue;
+    const isSessionCookie = c.session === true || typeof c.expires !== "number" || c.expires <= 0;
+    if (!isSessionCookie) continue;
+    upgrades.push({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      secure: c.secure,
+      httpOnly: c.httpOnly,
+      ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+      ...(c.priority ? { priority: c.priority } : {}),
+      ...(typeof c.sameParty === "boolean" ? { sameParty: c.sameParty } : {}),
+      ...(c.sourceScheme ? { sourceScheme: c.sourceScheme } : {}),
+      ...(c.partitionKey !== undefined ? { partitionKey: c.partitionKey } : {}),
+      expires: nextExpiry,
+    });
+  }
+  return upgrades;
+}
+
 class BrowserSession {
   private counter = 0;
   private pending = new Map<number, Pending>();
@@ -381,8 +428,13 @@ class BrowserSession {
   readonly profileLabel?: string;
   private readonly downloadDir?: string;
   private readonly captureTelemetry: boolean;
+  private readonly persistentProfile: boolean;
   private readonly observe?: (event: ProtocolResult) => void;
   private readonly unsubWake: () => void;
+  private readonly unregisterCleanup: () => void;
+  private lastStateEmitAt = 0;
+  private pendingStateTimer?: ReturnType<typeof setTimeout>;
+  private lastCookieExtendAt = 0;
   private stealthUa?: string;
   lastActivityAt = Date.now();
   closed = false;
@@ -397,7 +449,9 @@ class BrowserSession {
     this.profileLabel = opts.profileLabel;
     this.downloadDir = opts.downloadDir;
     this.captureTelemetry = Boolean(opts.captureTelemetry);
+    this.persistentProfile = Boolean(opts.persistentProfile);
     this.observe = opts.observe;
+    this.unregisterCleanup = registerProcessGroupCleanup(child.pid);
     this.unsubWake = onSystemWake(() => {
       if (this.closed) return;
       // Do not reap open bot/operator Chrome tabs simply because the MacBook lid closed overnight.
@@ -411,6 +465,7 @@ class BrowserSession {
     this.input.on("error", () => this.close());
     child.once("error", () => this.close());
     child.once("close", () => {
+      this.unregisterCleanup();
       this.close();
       if (!opts.persistentProfile) {
         void rm(profile, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
@@ -491,11 +546,35 @@ class BrowserSession {
 
   setAttention(reason?: string) {
     this.attentionReason = reason;
-    this.emitViewer({ type: "state", ...this.getMergedState() });
+    this.emitStateThrottled(true);
   }
 
   private getMergedState(): BrowserLiveState {
     return buildMergedSessionState(this.sessionId) ?? this.getState();
+  }
+
+  private emitStateThrottled(immediate = false) {
+    if (this.closed) return;
+    const now = Date.now();
+    const elapsed = now - this.lastStateEmitAt;
+    if (immediate || elapsed >= 250) {
+      if (this.pendingStateTimer) {
+        clearTimeout(this.pendingStateTimer);
+        this.pendingStateTimer = undefined;
+      }
+      this.lastStateEmitAt = now;
+      this.emitViewer({ type: "state", ...this.getMergedState() });
+      return;
+    }
+    if (!this.pendingStateTimer) {
+      this.pendingStateTimer = setTimeout(() => {
+        this.pendingStateTimer = undefined;
+        if (this.closed) return;
+        this.lastStateEmitAt = Date.now();
+        this.emitViewer({ type: "state", ...this.getMergedState() });
+      }, Math.max(25, 250 - elapsed));
+      this.pendingStateTimer.unref?.();
+    }
   }
 
   setTabLocation(tab: BrowserTabRecord, url?: string, title?: string) {
@@ -505,12 +584,12 @@ class BrowserSession {
     tab.url = cleanUrl;
     tab.title = cleanTitle;
     if (tab.tabId === this.activeTabId) {
-      this.emitViewer({ type: "state", ...this.getMergedState() });
+      this.emitStateThrottled(false);
     }
   }
 
   emitStateChange() {
-    this.emitViewer({ type: "state", ...this.getMergedState() });
+    this.emitStateThrottled(false);
   }
 
   private emitViewer(event: BrowserViewerEvent) {
@@ -947,32 +1026,47 @@ class BrowserSession {
       }
       await Bun.sleep(90);
     }
+    if (this.persistentProfile) void this.extendPersistentSessionCookies();
+  }
+
+  private async extendPersistentSessionCookies() {
+    if (!this.persistentProfile || this.closed) return;
+    const now = Date.now();
+    if (now - this.lastCookieExtendAt < 15_000) return;
+    this.lastCookieExtendAt = now;
+    try {
+      const res = await this.send("Network.getAllCookies", {}, AbortSignal.timeout(2_500)) as { cookies?: CdpCookieLike[] };
+      const upgrades = collectPersistentCookieUpgrades(res.cookies ?? [], now);
+      if (upgrades.length > 0 && !this.closed) {
+        await this.send("Network.setCookies", { cookies: upgrades }, AbortSignal.timeout(2_500));
+      }
+    } catch { /* best-effort cookie persistence */ }
   }
 
   private recordTelemetry(event: ProtocolResult, tab?: BrowserTabRecord) {
     if (!this.captureTelemetry || !event.method || !tab) return;
     const params = event.params;
     if (event.method === "Runtime.consoleAPICalled" && params) {
-      const text = (params.args ?? [])
+      const text = redact((params.args ?? [])
         .map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type || ""))
         .filter(Boolean)
-        .join(" ")
+        .join(" "))
         .slice(0, 1000);
       this.pushConsole(tab, { type: params.type ?? "log", text, timestamp: Date.now() });
       return;
     }
     if (event.method === "Runtime.exceptionThrown" && params?.exceptionDetails) {
       const ex = params.exceptionDetails;
-      const text = (ex.exception?.description || ex.text || ex.exception?.className || "Uncaught exception").slice(0, 1000);
-      this.pushConsole(tab, { type: "exception", text, url: ex.url, timestamp: Date.now() });
+      const text = redact(ex.exception?.description || ex.text || ex.exception?.className || "Uncaught exception").slice(0, 1000);
+      this.pushConsole(tab, { type: "exception", text, url: ex.url ? redactUrl(ex.url) : undefined, timestamp: Date.now() });
       return;
     }
     if (event.method === "Log.entryAdded" && params?.entry) {
       const entry = params.entry;
       this.pushConsole(tab, {
         type: entry.level ?? "log",
-        text: (entry.text ?? "").slice(0, 1000),
-        url: entry.url,
+        text: redact(entry.text ?? "").slice(0, 1000),
+        url: entry.url ? redactUrl(entry.url) : undefined,
         timestamp: Date.now(),
       });
       return;
@@ -988,7 +1082,7 @@ class BrowserSession {
       }
       tab.networkById.set(id, {
         requestId: id,
-        url: (params.request.url ?? "").slice(0, 1000),
+        url: redactUrl(params.request.url ?? "").slice(0, 1000),
         method: params.request.method ?? "GET",
         resourceType: params.type,
         timestamp: Date.now(),
@@ -1135,9 +1229,14 @@ class BrowserSession {
     if (this.closed) return;
     this.closed = true;
     this.unsubWake();
+    this.unregisterCleanup();
     this.screencastActive = false;
     this.screencastTabCdp = undefined;
     clearTimeout(this.idle);
+    if (this.pendingStateTimer) {
+      clearTimeout(this.pendingStateTimer);
+      this.pendingStateTimer = undefined;
+    }
     this.active?.abort();
     for (const resolvePending of this.pending.values()) resolvePending({ error: { message: "The browser closed." } });
     unregisterBrowserSlot(this.slotKey);
@@ -1147,7 +1246,8 @@ class BrowserSession {
     this.tabs = [];
     this.tabByCdpSession.clear();
     this.tabByTargetId.clear();
-    this.child.kill();
+    killProcessGroup(this.child.pid);
+    try { this.child.kill(); } catch { /* already exited */ }
     this.child.unref();
   }
 
@@ -1251,6 +1351,7 @@ async function launchBrowser(executable: string, opts: LaunchOptions): Promise<B
     `--user-data-dir=${profile}`,
   ];
   const child = spawn(executable, flags, {
+    detached: process.platform !== "win32",
     stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
     env: { HOME: homedir(), PATH: process.env.PATH, TMPDIR: tmpdir(), LANG: process.env.LANG },
   });

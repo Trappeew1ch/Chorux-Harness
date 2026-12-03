@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ApprovalMetadata } from "@chorux/core";
@@ -508,4 +508,64 @@ describe("Permission rules, ApprovalResponsePayload & trusted paths", () => {
     const res = await registry.execute("Bash", { command: "sudo echo yolo", timeout: 5_000 }, ctx);
     expect(res.result.metadata?.timedOut).toBeFalsy();
   }, 10_000);
+
+  test("blocks workspace symlink escapes on Write/Edit/Read/Glob/Grep and enforces tool timeout", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "chorux-symlink-outside-"));
+    try {
+      const secretFile = join(outside, "secret.txt");
+      writeFileSync(secretFile, "marker_outside_leak_value\n");
+      symlinkSync(outside, join(dir, "linked-dir"));
+      symlinkSync(secretFile, join(dir, "linked-file.txt"));
+
+      ctx.permissions = new PermissionGate("auto");
+      ctx.requestApproval = async () => false;
+
+      const writeDenied = await registry.execute("Write", {
+        file_path: "linked-dir/pwn.txt",
+        content: "oops",
+      }, ctx);
+      expect(writeDenied.result.isError).toBe(true);
+      expect(existsSync(join(outside, "pwn.txt"))).toBe(false);
+
+      const readDenied = await registry.execute("Read", { file_path: "linked-file.txt" }, ctx);
+      expect(readDenied.result.isError).toBe(true);
+      expect(readDenied.result.failure?.code).toBe("policy_blocked");
+
+      const globRes = await registry.execute("Glob", { pattern: "**/*" }, ctx);
+      expect(globRes.result.content).not.toContain("secret.txt");
+
+      const grepRes = await registry.execute("Grep", { pattern: "marker_outside_leak_value" }, ctx);
+      expect(grepRes.result.content).toContain("No matches for");
+      expect(grepRes.result.content).not.toContain("linked-");
+
+      // Spilled outputs get 0600 file permissions
+      const spill = spillOutput("call_perm", "Bash", "A".repeat(120_000), tmp);
+      expect(spill.logPath).toBeTruthy();
+      if (process.platform !== "win32") {
+        expect(statSync(spill.logPath!).mode & 0o777).toBe(0o600);
+      }
+
+      // Per-tool execution timeout aborts stuck tools cleanly
+      const { z } = await import("zod");
+      const hangRegistry = new ToolRegistry();
+      hangRegistry.register({
+        name: "Hang",
+        description: "Hang until signal",
+        schema: z.object({}),
+        risk: "read-only",
+        concurrency: "parallel",
+        execute: async (_input, toolCtx) => {
+          await new Promise<void>((_, reject) => {
+            toolCtx.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+          return { content: "done" };
+        },
+      });
+      const timedOut = await hangRegistry.execute("Hang", {}, ctx, "call_timeout", undefined, 40);
+      expect(timedOut.result.isError).toBe(true);
+      expect(timedOut.result.failure?.code).toBe("timeout");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

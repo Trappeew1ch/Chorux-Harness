@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { id, type Effort } from "@chorux/core";
+import { id, registerSecretValue, type Effort } from "@chorux/core";
 import type { Storage } from "@chorux/storage";
 import { PROVIDER_KEYCHAIN_SERVICE, createSecretStore, providerKeyAccount, type SecretStore } from "@chorux/security";
 import {
@@ -184,7 +184,9 @@ export class ProviderManager {
   }
 
   private keyForProvider(provider: ProviderSettings): string | undefined {
-    return provider.apiKey ?? this.secrets.get(provider.id) ?? envKeyFor(provider, this.env);
+    const key = provider.apiKey ?? this.secrets.get(provider.id) ?? envKeyFor(provider, this.env);
+    if (key) registerSecretValue(key);
+    return key;
   }
 
   private normalize(settings: ChoruxSettings): ChoruxSettings {

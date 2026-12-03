@@ -878,6 +878,8 @@ export interface McpServerRuntimeStatus extends McpServerConfigEntry {
   connected: boolean;
   toolCount: number;
   tools: Array<{ name: string; fullName: string; description: string }>;
+  envKeys?: string[];
+  headerKeys?: string[];
   error?: string;
 }
 

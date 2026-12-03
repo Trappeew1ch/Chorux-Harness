@@ -119,6 +119,7 @@ async function main(): Promise<number> {
         if (!response.ok || !response.body) throw new Error(`Event stream returned HTTP ${response.status}.`);
         for await (const frame of frames(response.body)) {
           if (frame.event === "caught-up") {
+            attempts = 0;
             const through = JSON.parse(frame.data) as { cursor: number; running?: boolean };
             if (through.running === false) {
               const snapshot = await session(path);
@@ -147,7 +148,8 @@ async function main(): Promise<number> {
         if (signal.aborted) throw error;
         if (++attempts > 5) throw error;
       }
-      await Bun.sleep(350 * Math.min(attempts + 1, 4));
+      const baseDelay = 350 * Math.min(attempts + 1, 4);
+      await Bun.sleep(Math.round(baseDelay * (0.75 + Math.random() * 0.5)));
     }
     signal.throwIfAborted();
     return 1;

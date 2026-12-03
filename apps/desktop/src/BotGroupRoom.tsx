@@ -1,7 +1,7 @@
 import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ArrowUp, Check, ChevronRight, Crown, FolderOpen, Globe2,
+  ArrowDown, ArrowUp, Check, ChevronRight, Crown, FolderOpen, Globe2,
   Loader2, Mic, MicOff, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
@@ -359,7 +359,9 @@ function ActiveGroupRoom({
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const dragDepth = useRef(0);
+  const [followBottom, setFollowBottom] = useState(true);
   const threadRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const attachFileRef = useRef<HTMLInputElement>(null);
 
@@ -486,9 +488,10 @@ function ActiveGroupRoom({
   }, [draft]);
 
   useEffect(() => {
+    if (!followBottom) return;
     const el = threadRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, working]);
+  }, [messages.length, working, followBottom]);
 
   const mentionCandidates = useMemo(() => [
     { id: "all", name: "all", subtitle: "Invite every member to respond" },
@@ -805,7 +808,15 @@ function ActiveGroupRoom({
               </div>
             </div>
           ) : (
-            <div className="bot-thread" ref={threadRef}>
+            <div
+              className="bot-thread"
+              ref={threadRef}
+              onScroll={(event) => {
+                const el = event.currentTarget;
+                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                setFollowBottom(distFromBottom <= 80);
+              }}
+            >
               {groupTimeline.map((entry, entryIdx) => {
                 if (entry.kind === "user") {
                   const msg = entry.msg;
@@ -1001,7 +1012,22 @@ function ActiveGroupRoom({
                   </div>
                 </div>
               )}
+              <div ref={bottomRef} />
             </div>
+          )}
+
+          {!followBottom && messages.length > 0 && (
+            <button
+              type="button"
+              className="bot-jump-bottom"
+              onClick={() => {
+                setFollowBottom(true);
+                bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+              }}
+              aria-label="Jump to latest"
+            >
+              <ArrowDown size={14} />
+            </button>
           )}
 
           <div className="bot-composer-wrap">

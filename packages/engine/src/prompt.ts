@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -154,6 +153,15 @@ export interface DynamicPromptInput {
   mode?: SessionMode;
 }
 
+const gitPromptCache = new Map<string, { at: number; info: { branch: string; status: string } | null }>();
+const GIT_CACHE_TTL_MS = 10_000;
+
+function cachedGitPromptInfo(cwd: string): { branch: string; status: string } | null {
+  const hit = gitPromptCache.get(cwd);
+  if (hit && Date.now() - hit.at <= GIT_CACHE_TTL_MS) return hit.info;
+  return null;
+}
+
 /** Asynchronous git status lookup with short timeouts so the event loop stays responsive. */
 export async function readGitPromptInfo(cwd: string, signal?: AbortSignal): Promise<{ branch: string; status: string } | null> {
   try {
@@ -162,8 +170,12 @@ export async function readGitPromptInfo(cwd: string, signal?: AbortSignal): Prom
       execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], opts),
       execFileAsync("git", ["status", "--porcelain=v1", "--branch"], { ...opts, timeout: 3000 }),
     ]);
-    return { branch: branchRaw.trim(), status: statusRaw.trim() };
+    const info = { branch: branchRaw.trim(), status: statusRaw.trim() };
+    if (gitPromptCache.size >= 32) gitPromptCache.delete(gitPromptCache.keys().next().value!);
+    gitPromptCache.set(cwd, { at: Date.now(), info });
+    return info;
   } catch {
+    gitPromptCache.set(cwd, { at: Date.now(), info: null });
     return null;
   }
 }
@@ -251,17 +263,7 @@ This chat answers questions, plans and gives advice. Files and commands are read
     parts.push(`## Remembered project facts\n${lines.join("\n")}`);
   }
 
-  const gitInfo = input.git !== undefined
-    ? input.git
-    : (() => {
-        try {
-          const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: session.cwd, timeout: 2000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-          const status = execFileSync("git", ["status", "--porcelain=v1", "--branch"], { cwd: session.cwd, timeout: 3000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-          return { branch, status };
-        } catch {
-          return null;
-        }
-      })();
+  const gitInfo = input.git !== undefined ? input.git : cachedGitPromptInfo(session.cwd);
   if (gitInfo) {
     const lines = gitInfo.status.split("\n");
     const shown = lines.slice(0, 40).join("\n");

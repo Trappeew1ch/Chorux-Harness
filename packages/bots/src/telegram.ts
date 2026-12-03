@@ -206,8 +206,9 @@ export class TelegramLongPollBridge {
         } catch (err) {
           if (this.stopped) break;
           this.onError?.(err instanceof Error ? err : new Error(String(err)));
+          const waitMs = Math.max(500, Math.round(backoffMs * (0.75 + Math.random() * 0.5)));
           await new Promise<void>((r) => {
-            const t = setTimeout(() => { wakeWaiter = undefined; r(); }, backoffMs);
+            const t = setTimeout(() => { wakeWaiter = undefined; r(); }, waitMs);
             wakeWaiter = () => { clearTimeout(t); wakeWaiter = undefined; r(); };
           });
           backoffMs = Math.min(30_000, backoffMs * 2);

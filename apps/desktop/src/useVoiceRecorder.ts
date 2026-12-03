@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
+import { startWebAudioRecorder, type WebAudioRecorderHandle } from "./voice-vad";
 
 /**
  * Reusable voice dictation hook shared by Bot DMs and Bot Group rooms.
@@ -17,7 +18,7 @@ export function useVoiceRecorder({
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const modeRef = useRef<"hex" | "webaudio" | null>(null);
-  const mediaRef = useRef<{ recorder: MediaRecorder; chunks: Blob[]; stream: MediaStream } | null>(null);
+  const mediaRef = useRef<WebAudioRecorderHandle | null>(null);
   const onTranscriptRef = useRef(onTranscript);
   const onErrorRef = useRef(onError);
   onTranscriptRef.current = onTranscript;
@@ -25,11 +26,8 @@ export function useVoiceRecorder({
 
   useEffect(() => {
     return () => {
-      if (mediaRef.current) {
-        try { mediaRef.current.recorder.stop(); } catch { /* ignore */ }
-        mediaRef.current.stream.getTracks().forEach((t) => t.stop());
-        mediaRef.current = null;
-      }
+      mediaRef.current?.abort();
+      mediaRef.current = null;
     };
   }, []);
 
@@ -40,13 +38,10 @@ export function useVoiceRecorder({
     modeRef.current = null;
     try {
       if (mode === "webaudio" && mediaRef.current) {
-        const { recorder, chunks, stream } = mediaRef.current;
+        const handle = mediaRef.current;
         mediaRef.current = null;
-        const blob = await new Promise<Blob>((resolve) => {
-          recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
-          recorder.stop();
-        });
-        stream.getTracks().forEach((t) => t.stop());
+        const { blob, hadSpeech } = await handle.stop();
+        if (!hadSpeech) return;
         const res = await api.voiceTranscribe(blob, language || undefined);
         const text = (res.text ?? "").trim();
         if (text) onTranscriptRef.current(text);
@@ -79,11 +74,7 @@ export function useVoiceRecorder({
         && typeof navigator.mediaDevices?.getUserMedia === "function"
       ) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const recorder = new MediaRecorder(stream);
-        const chunks: Blob[] = [];
-        recorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
-        recorder.start();
-        mediaRef.current = { recorder, chunks, stream };
+        mediaRef.current = startWebAudioRecorder(stream);
         modeRef.current = "webaudio";
         setRecording(true);
         return;
