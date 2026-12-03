@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { id, now, sha256, type ChoruxEvent, type Session, type Suggestion } from "@chorux/core";
+import { id, now, sha256, stripLeakedToolMarkup, type ChoruxEvent, type Session, type Suggestion } from "@chorux/core";
 import type { QueryEngine } from "@chorux/engine";
 import type { LlmProvider } from "@chorux/llm";
 import type { Storage } from "@chorux/storage";
@@ -88,11 +88,12 @@ function extractWorkerFinalText(storage: Storage, workerSessionId: string): stri
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role !== "assistant" || m.meta?.hidden) continue;
-    const text = m.parts
-      .filter((p) => p.type === "text")
-      .map((p) => (p as { text?: string }).text ?? "")
-      .join("\n\n")
-      .trim();
+    const text = stripLeakedToolMarkup(
+      m.parts
+        .filter((p) => p.type === "text")
+        .map((p) => (p as { text?: string }).text ?? "")
+        .join("\n\n"),
+    ).trim();
     if (text) return text;
   }
   return "";
@@ -103,7 +104,7 @@ function parseProactiveOutput(
   rawText: string,
   russian: boolean,
 ): { skip: boolean; body: string; suggestions: Suggestion[] } {
-  const trimmed = rawText.trim();
+  const trimmed = stripLeakedToolMarkup(rawText).trim();
   const hasSkipMarker = (text: string) =>
     /(?:^|\r?\n)\s*\[(?:NOTHING_NEW|PASS)\]\s*(?:\r?\n|$)/i.test(text);
   if (!trimmed || hasSkipMarker(trimmed)) {

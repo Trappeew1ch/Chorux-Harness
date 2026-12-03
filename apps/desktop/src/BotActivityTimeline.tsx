@@ -1,4 +1,5 @@
 import { botAppearance } from "../../../packages/core/src/bot-identity";
+import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
 import { useEffect, useState } from "react";
 import {
   ArrowRight, Bot, Check, ChevronRight, CircleAlert, FileText, Globe2, Loader2, Minus,
@@ -229,12 +230,15 @@ export function WorkerTraceInspector({
         <p className="bot-panel-empty">No external tool calls in this sub-turn (direct reasoning response).</p>
       )}
 
-      {finalAssistant?.text && !/^\[PASS\]$/i.test(finalAssistant.text.trim()) && (
-        <div className="bot-trace-reply">
-          <div className="bot-trace-reply-label">Output returned</div>
-          <Markdown text={finalAssistant.text} />
-        </div>
-      )}
+      {(() => {
+        const finalReplyText = finalAssistant?.text ? stripLeakedToolMarkup(finalAssistant.text) : "";
+        return finalReplyText && !/^\[PASS\]$/i.test(finalReplyText.trim()) ? (
+          <div className="bot-trace-reply">
+            <div className="bot-trace-reply-label">Output returned</div>
+            <Markdown text={finalReplyText} />
+          </div>
+        ) : null;
+      })()}
     </div>
   );
 }
@@ -273,7 +277,7 @@ function formatWorkedSpan(ms?: number): string {
 }
 
 function summarizeNotePreview(text: string): { headline: string; body: string; expandable: boolean } {
-  const clean = text.replace(/\r\n?/g, "\n").trim();
+  const clean = stripLeakedToolMarkup(text).replace(/\r\n?/g, "\n").trim();
   const firstLine = clean.split("\n").find((l) => l.trim())?.replace(/^#+\s*|^\*\s*|^-\s*/, "").trim() || clean;
   const compact = firstLine.replace(/\s+/g, " ");
   if (compact.length <= 150 && !clean.includes("\n")) {

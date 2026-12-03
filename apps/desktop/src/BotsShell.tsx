@@ -1,4 +1,5 @@
 import { availableBotAppearance, botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
+import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
@@ -294,10 +295,11 @@ function openExternalLink(url: string) {
 }
 
 export function messageText(message: ChatMessage): string {
-  return message.parts
+  const joined = message.parts
     .map((part) => (part.type === "text" ? part.text : ""))
     .filter(Boolean)
     .join("\n\n");
+  return message.role === "assistant" ? stripLeakedToolMarkup(joined) : joined;
 }
 
 function messageAttachments(message: ChatMessage): Attachment[] {
@@ -2040,7 +2042,7 @@ function BotConversation({
     for (const msg of messages) {
       if (msg.role === "user" && msg.meta?.kind !== "tool_results" && !msg.meta?.hidden) flush();
       if (msg.role === "assistant" && !msg.meta?.hidden
-        && msg.parts.some((p) => (p.type === "text" && p.text.trim()) || p.type === "attachment")) {
+        && (Boolean(messageText(msg).trim()) || messageAttachments(msg).length > 0)) {
         lastReplyId = msg.id;
       }
       for (const part of msg.parts) {

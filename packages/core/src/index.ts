@@ -687,6 +687,7 @@ export * from "./persona";
 export * from "./automations";
 export * from "./connectors";
 export * from "./sleep-wake";
+export * from "./dsml";
 
 export { BOT_SHAPES, BOT_GAZES, availableBotAppearance, botAppearance, identityHue } from "./bot-identity";
 export type { BotAppearance } from "./bot-identity";

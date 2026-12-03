@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import {
-  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, type ApprovalMetadata, type ApprovalResponsePayload, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, stripLeakedToolMarkup, type ApprovalMetadata, type ApprovalResponsePayload, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
   type Effort, type EvidenceBasis, type LiveRunUsage, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type SessionMode, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
   EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, isQuestionPrompt, now, normalizeSessionMode, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
 } from "@chorux/core";
@@ -1178,7 +1178,8 @@ export class QueryEngine {
         if (!streamFailed && nativeParts) {
           assistantMessage.parts = nativeParts;
         } else {
-          if (textBuffer) assistantMessage.parts.push({ type: "text", text: textBuffer });
+          const cleanText = textBuffer ? stripLeakedToolMarkup(textBuffer) : "";
+          if (cleanText) assistantMessage.parts.push({ type: "text", text: cleanText });
           for (const tc of toolCalls) {
             assistantMessage.parts.push({ type: "tool_call", id: tc.id, name: tc.name, input: tc.input });
           }

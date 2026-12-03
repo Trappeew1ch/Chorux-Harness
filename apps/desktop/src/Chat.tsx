@@ -8,6 +8,7 @@ import {
 import type {
   ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
 } from "./types";
+import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
 import type { WorkEvidence } from "../../../packages/core/src/work";
 import type { ToolResultLike } from "./tool-types";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
@@ -1007,7 +1008,9 @@ export function Chat(props: Props) {
 
       const bucket = ensureTurn(message.id);
       const thinking = message.parts.filter((p) => p.type === "thinking").map((p) => (p as { text: string }).text).join("\n").trim();
-      const text = message.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n").trim();
+      const text = stripLeakedToolMarkup(
+        message.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n"),
+      ).trim();
       if (thinking) {
         noteTime(bucket, message.createdAt);
         bucket.steps.push({
@@ -1069,7 +1072,7 @@ export function Chat(props: Props) {
     for (const message of props.messages) {
       if (message.role === "user" && message.meta?.kind !== "tool_results" && !message.meta?.hidden) settle();
       if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary"
-        && message.parts.some((part) => part.type === "text" && part.text.trim() || part.type === "attachment" && part.attachment.path)) {
+        && (Boolean(messageText(message).trim()) || message.parts.some((part) => part.type === "attachment" && part.attachment.path))) {
         lastReply = message.id;
       }
       for (const part of message.parts) {
@@ -1143,7 +1146,8 @@ export function Chat(props: Props) {
   }
 
   function messageText(message: ChatMessage): string {
-    return message.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n");
+    const joined = message.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n");
+    return message.role === "assistant" ? stripLeakedToolMarkup(joined) : joined;
   }
 
   function renderMessage(message: ChatMessage, index: number) {
@@ -1255,6 +1259,12 @@ export function Chat(props: Props) {
       else props.onOpenLink(path);
     };
     const pinned = Boolean(message.meta?.pinned);
+    const hadOnlyStrippedMarkup = !text.trim()
+      && !thinking
+      && files.size === 0
+      && !message.meta?.integrationPanel
+      && message.parts.some((part) => part.type === "text" && Boolean(part.text?.trim()));
+    if (hadOnlyStrippedMarkup) return null;
     return (
       <div className={classNames("message assistant", pinned && "pinned")} key={message.id} id={`msg-${message.id}`} data-chat-message={message.id}>
         <div className="msg-row">

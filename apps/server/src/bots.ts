@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import {
-  BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now,
+  BOT_GAZES, BOT_SHAPES, EFFORTS, availableBotAppearance, botAppearance, id, now, stripLeakedToolMarkup,
   type Attachment, type BotAppearance, type BotConnectorAccess, type BotConnectorPublic, type Effort,
 } from "@chorux/core";
 import { mentionSpans, nameProblem } from "@chorux/bots";
@@ -613,12 +613,15 @@ export function botConversationHistory(
 ): string {
   const turns = messages
     .filter((message) => message.role === "user" || message.role === "assistant")
-    .map((message) => ({
-      role: message.role,
-      text: message.parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n\n").trim(),
-    }))
+    .map((message) => {
+      const joined = message.parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n\n");
+      return {
+        role: message.role,
+        text: (message.role === "assistant" ? stripLeakedToolMarkup(joined) : joined).trim(),
+      };
+    })
     .filter((turn) =>
-      turn.text && !(turn.role === "assistant" && /^(?:Run failed:|## Orchestrator error:|\*\*Provider error\*\*|<[｜|]DSML[｜|])/i.test(turn.text)));
+      turn.text && !(turn.role === "assistant" && /^(?:Run failed:|## Orchestrator error:|\*\*Provider error\*\*|<[｜|]+DSML[｜|]+)/i.test(turn.text)));
   return turns.slice(-limit)
     .map((turn) => `${turn.role === "user" ? "Operator" : "Bot"}: ${turn.text.slice(0, 1500)}`)
     .join("\n\n")

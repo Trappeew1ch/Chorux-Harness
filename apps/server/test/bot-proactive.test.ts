@@ -322,4 +322,20 @@ describe("BotProactiveCoordinator (Dots-style proactive autopilot)", () => {
       cleanup();
     }
   });
+
+  test("drops leaked DSML pseudo tool calls from proactive workers instead of posting raw XML to Chief", async () => {
+    const rawDsml = `<｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name="Read"> <｜｜DSML｜｜ parameter name="file_path" string="true">/Users/bogdandrukovskij/Documents/Chorux/public-chorux/CHANGELOG.md</｜｜DSML｜｜ parameter> </｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>`;
+    const { storage, botStore, coordinator, cleanup } = setupProactiveEnv({
+      workerResponse: rawDsml,
+    });
+    try {
+      const chief = botStore.listBots().find((b) => b.isChief)!;
+      const res = await coordinator.runManualCheck(chief.id);
+      expect(res.outcome).toBe("nothing_new");
+      const sessId = botStore.getBot(chief.id)!.sessionId!;
+      expect(storage.listMessages(sessId).filter((m) => m.role === "assistant")).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
 });

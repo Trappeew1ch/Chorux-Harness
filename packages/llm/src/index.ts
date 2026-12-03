@@ -1,4 +1,14 @@
-import { lastSystemWakeAt, normalizeObjectToolSchema, onSystemWake, type Effort, type TextPart, type ThinkingPart, type ToolCallPart } from "@chorux/core";
+import {
+  lastSystemWakeAt,
+  normalizeObjectToolSchema,
+  onSystemWake,
+  parseDsmlToolCalls,
+  StreamMarkupFilter,
+  type Effort,
+  type TextPart,
+  type ThinkingPart,
+  type ToolCallPart,
+} from "@chorux/core";
 import { GeminiProvider, GEMINI_API_BASE } from "./gemini";
 import { geminiAccountScope } from "./model-profile";
 import type { ChatGptModel, ChatGptReasoning } from "./chatgpt-models";
@@ -546,6 +556,7 @@ export class AnthropicProvider implements LlmProvider {
     const toolBuffers = new Map<number, { id: string; name: string; json: string }>();
     const signatures = new Map<number, string>();
     const progress = new StreamProgress();
+    const markupFilter = new StreamMarkupFilter();
     let inputTokens = 0, outputTokens = 0, cachedTokens = 0, contextTokens = 0;
     let stopReason: string | undefined;
 
@@ -568,8 +579,11 @@ export class AnthropicProvider implements LlmProvider {
         case "content_block_delta": {
           const d = payload.delta;
           if (d?.type === "text_delta") {
-            yield* progress.take();
-            yield { type: "text_delta", text: d.text };
+            const safeText = markupFilter.push(d.text);
+            if (safeText) {
+              yield* progress.take();
+              yield { type: "text_delta", text: safeText };
+            }
           } else if (d?.type === "thinking_delta") {
             yield* progress.take();
             yield { type: "thinking_delta", text: d.thinking };
@@ -609,6 +623,21 @@ export class AnthropicProvider implements LlmProvider {
         case "error": {
           throw streamingFailure(payload.error, "Anthropic reported a streaming error.");
         }
+      }
+    }
+    const { tailText, leakedMarkup } = markupFilter.finish();
+    if (tailText) {
+      yield* progress.take();
+      yield { type: "text_delta", text: tailText };
+    }
+    if (req.tools.length > 0 && leakedMarkup) {
+      const dsmlCalls = parseDsmlToolCalls(leakedMarkup);
+      for (const c of dsmlCalls) {
+        yield* progress.take();
+        yield { type: "tool_call", id: c.id, name: c.name, input: c.input };
+      }
+      if (dsmlCalls.length > 0 && (!stopReason || stopReason === "end_turn")) {
+        stopReason = "tool_use";
       }
     }
     if (inputTokens || outputTokens) yield { type: "usage", inputTokens, outputTokens, cachedTokens, contextTokens: contextTokens || inputTokens };
@@ -854,6 +883,7 @@ export class OpenAICompatProvider implements LlmProvider {
 
     const calls = new Map<number, { id: string; name: string; args: string }>();
     const progress = new StreamProgress();
+    const markupFilter = new StreamMarkupFilter();
     let finish: string | undefined;
     let doneMarker = false;
 
@@ -875,8 +905,11 @@ export class OpenAICompatProvider implements LlmProvider {
       if (!choice) continue;
       const d = choice.delta ?? {};
       if (d.content) {
-        yield* progress.take();
-        yield { type: "text_delta", text: d.content };
+        const safeText = markupFilter.push(d.content);
+        if (safeText) {
+          yield* progress.take();
+          yield { type: "text_delta", text: safeText };
+        }
       }
       if (d.reasoning_content) {
         yield* progress.take();
@@ -896,14 +929,28 @@ export class OpenAICompatProvider implements LlmProvider {
       if (choice.finish_reason) finish = choice.finish_reason;
     }
     if (!finish && !doneMarker) throw new ProviderFailure("partial_response", "The model connection closed before completing its response.");
+    const { tailText, leakedMarkup } = markupFilter.finish();
+    if (tailText) {
+      yield* progress.take();
+      yield { type: "text_delta", text: tailText };
+    }
     const completeToolBatch = finish === "tool_calls" || finish === "function_call" || (!finish && doneMarker);
-    for (const [, c] of completeToolBatch ? [...calls].sort(([left], [right]) => left - right) : []) {
+    const nativeCalls = completeToolBatch ? [...calls].sort(([left], [right]) => left - right) : [];
+    for (const [, c] of nativeCalls) {
       if (!c.name) throw new ProviderFailure("invalid_response", "The provider returned an incomplete tool call.");
       yield* progress.take();
       let input: unknown = {};
       try { input = c.args ? JSON.parse(c.args) : {}; }
       catch { throw new MalformedToolArguments(); }
       yield { type: "tool_call", id: c.id, name: c.name, input };
+    }
+    if (nativeCalls.length === 0 && req.tools.length > 0 && leakedMarkup) {
+      const dsmlCalls = parseDsmlToolCalls(leakedMarkup);
+      for (const c of dsmlCalls) {
+        yield* progress.take();
+        yield { type: "tool_call", id: c.id, name: c.name, input: c.input };
+      }
+      if (dsmlCalls.length > 0) finish = "tool_calls";
     }
     yield { type: "done", stopReason: finish ?? "stop" };
   }
