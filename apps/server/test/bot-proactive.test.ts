@@ -306,6 +306,18 @@ describe("BotProactiveCoordinator (Dots-style proactive autopilot)", () => {
       await tickPromise;
       expect(abortObserved).toBe(true);
       expect(botStore.getBot(chief.id)?.proactive?.lastOutcome).toBe("skipped");
+      // Also suppress trailing [NOTHING_NEW] even if model wrote preamble explanation
+      const { storage: st2, botStore: bs2, coordinator: coord2, cleanup: cleanup2 } = setupProactiveEnv({
+        workerResponse: "Nothing needs your attention right now.\n\n[NOTHING_NEW]",
+      });
+      try {
+        const c2 = bs2.listBots().find((b) => b.isChief)!;
+        const m2 = await coord2.runManualCheck(c2.id);
+        expect(m2.outcome).toBe("nothing_new");
+        expect(st2.listMessages(bs2.getBot(c2.id)!.sessionId!).filter((m) => m.role === "assistant")).toHaveLength(0);
+      } finally {
+        cleanup2();
+      }
     } finally {
       cleanup();
     }

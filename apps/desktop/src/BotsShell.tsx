@@ -31,7 +31,7 @@ import type {
   BotSubSessionSummary, BotWatch, BotWorkItem, ChatMessage, Config, Effort, LiveRunUsage,
   ModelConnection, NewBotProfile, Part, RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
-import { baseName, classNames, copyText, EFFORT_INFO, timeAgo, toolSubject, toolVerb } from "./util";
+import { baseName, classNames, copyText, EFFORT_INFO, fitTextareaHeight, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 export type BotRunMode = "auto" | "research" | "agent";
@@ -1629,6 +1629,8 @@ function BotConversation({
   );
 
   const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(Boolean(session?.id ?? bot.sessionId));
+  const [detailError, setDetailError] = useState<string>();
   const [liveUsage, setLiveUsage] = useState<LiveRunUsage | null>(null);
   const [liveProgress, setLiveProgress] = useState<RunProgress | null>(null);
   const [draft, setDraft] = useState("");
@@ -1788,6 +1790,9 @@ function BotConversation({
   }, [session?.id, session?.unread]);
 
   useEffect(() => {
+    setDetail(null);
+    setLoadingDetail(Boolean(sessionId));
+    setDetailError(undefined);
     setOlderMessages([]);
     setOlderCursor(undefined);
     setLoadingOlder(false);
@@ -1806,12 +1811,18 @@ function BotConversation({
   const loadSessionDetail = useCallback(async (signal?: AbortSignal) => {
     if (!sessionId) {
       setDetail(null);
+      setLoadingDetail(false);
+      setDetailError(undefined);
       return;
     }
-    try {
-      const next = await api.session(sessionId, "recent", signal);
-      if (!signal?.aborted) {
+    setDetailError(undefined);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const next = await api.session(sessionId, "recent", signal);
+        if (signal?.aborted) return;
         setDetail(next);
+        setLoadingDetail(false);
+        setDetailError(undefined);
         setLiveUsage(next.liveUsage ?? null);
         setLiveProgress(next.progress ?? null);
         if (next.activeTools?.length) {
@@ -1829,9 +1840,17 @@ function BotConversation({
         if (!botOlderExhaustedRef.current) {
           setOlderCursor((prev) => prev ?? next.before);
         }
+        return;
+      } catch (err) {
+        if (signal?.aborted || (err as Error).name === "AbortError") return;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 350));
+          if (signal?.aborted) return;
+          continue;
+        }
+        setLoadingDetail(false);
+        setDetailError(err instanceof Error ? err.message : "Could not load conversation.");
       }
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") { /* ignore */ }
     }
   }, [sessionId]);
 
@@ -1892,6 +1911,7 @@ function BotConversation({
       }, 280);
     };
     const handleFrame = (raw: MessageEvent) => {
+      let needsRefresh = true;
       try {
         const parsed = JSON.parse(raw.data) as Partial<BrowserLiveState> & {
           type?: string;
@@ -1905,9 +1925,14 @@ function BotConversation({
         };
         if (parsed.type === "run.usage" && parsed.usage) {
           setLiveUsage(parsed.usage);
+          needsRefresh = false;
         } else if (parsed.type === "run.progress" && parsed.progress) {
           setLiveProgress(parsed.progress);
+          needsRefresh = false;
+        } else if (parsed.type === "message.delta" || parsed.type === "message.thinking") {
+          needsRefresh = false;
         } else if (parsed.type === "tool.start" && parsed.callId && parsed.name) {
+          needsRefresh = false;
           setLiveTools((prev) => ({
             ...prev,
             [parsed.callId!]: {
@@ -1943,6 +1968,7 @@ function BotConversation({
           void loadMonitorMeta();
           onRefreshBotsRef.current?.();
         } else if (parsed.type === "browser.state") {
+          needsRefresh = false;
           setLiveBrowser({
             open: Boolean(parsed.open),
             url: parsed.url,
@@ -1962,7 +1988,7 @@ function BotConversation({
           }
         }
       } catch { /* ignore */ }
-      scheduleRefresh();
+      if (needsRefresh) scheduleRefresh();
     };
     const source = openResilientEventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events`, {
       staleTimeoutMs: 75_000,
@@ -2043,6 +2069,10 @@ function BotConversation({
     botPrependRef.current = undefined;
     setFollowBottom(false);
   }, [messages.length, olderCursor]);
+
+  useLayoutEffect(() => {
+    fitTextareaHeight(composerRef.current);
+  }, [draft]);
 
   useEffect(() => {
     if (followBottom && !botPrependRef.current) {
@@ -2474,6 +2504,18 @@ function BotConversation({
           )}
 
           {messages.length === 0 ? (
+            sessionId && loadingDetail && !detail ? (
+              <div className="bot-empty" role="status">
+                <p className="bot-loading-hint"><Loader2 size={15} className="spin" /> Loading conversation…</p>
+              </div>
+            ) : sessionId && detailError && !detail ? (
+              <div className="bot-empty" role="alert">
+                <p className="bot-error">{detailError}</p>
+                <button type="button" className="bot-button" onClick={() => { setLoadingDetail(true); void loadSessionDetail(); }}>
+                  <RotateCcw size={13} /> Retry
+                </button>
+              </div>
+            ) : (
             <div className="bot-empty">
               <div className="bot-empty-stage">
                 <div className="bot-empty-halo">
@@ -2514,6 +2556,7 @@ function BotConversation({
               </button>
               {proactiveFeedback && <p className="bot-proactive-note">{proactiveFeedback}</p>}
             </div>
+            )
           ) : (
             <div
               className="bot-thread"
@@ -2905,7 +2948,7 @@ function BotConversation({
 
               <textarea
                 ref={composerRef}
-                rows={2}
+                rows={1}
                 value={draft}
                 onChange={(event) => updateDraft(event.target.value, event.target.selectionStart)}
                 onPaste={(event) => {
@@ -3405,7 +3448,26 @@ function BotConversation({
                     botId={bot.id}
                     botName={bot.name}
                     botIsolated={Boolean(bot.isolated)}
-                    onChanged={() => void loadMonitorMeta()}
+                    onChanged={() => {
+                      void loadMonitorMeta();
+                      void loadSessionDetail();
+                    }}
+                    onOpenInAppBrowserLogin={async (connector) => {
+                      try {
+                        const sid = await resolveUploadSessionId();
+                        const res = await api.openBrowser(sid, connector.loginUrl || "https://about:blank", {
+                          connector: connector.id,
+                          label: connector.id,
+                          attentionReason: `Sign in to ${connector.label} here, then open Accounts -> I signed in · Save session.`,
+                        });
+                        setLiveBrowser(res.state);
+                        setInspector("browser");
+                        return true;
+                      } catch (err) {
+                        setSendError(err instanceof Error ? err.message : "Could not open built-in browser.");
+                        return false;
+                      }
+                    }}
                   />
                 )}
 
@@ -3578,6 +3640,7 @@ export function BotsShell(props: Props) {
         />
       ) : props.bot ? (
         <BotConversation
+          key={props.bot.id}
           bot={props.bot}
           bots={props.bots}
           groups={props.groups}

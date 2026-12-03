@@ -12,9 +12,10 @@ interface Props {
   botName?: string;
   botIsolated?: boolean;
   onChanged?: () => void;
+  onOpenInAppBrowserLogin?: (connector: { id: string; label: string; loginUrl?: string }) => Promise<boolean>;
 }
 
-export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Props) {
+export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpenInAppBrowserLogin }: Props) {
   const [connectors, setConnectors] = useState<BotConnectorPublic[]>([]);
   const [browserAvailable, setBrowserAvailable] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -165,7 +166,13 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
       setAddingCustom(false);
       setCustomLabel("");
       setCustomUrl("https://");
-      await api.connectConnector(created.id, { mode: "browser-start", ...(botId ? { botId } : {}) });
+      await api.connectConnector(created.id, {
+        mode: onOpenInAppBrowserLogin ? "browser-inapp" : "browser-start",
+        ...(botId ? { botId } : {}),
+      });
+      if (onOpenInAppBrowserLogin) {
+        await onOpenInAppBrowserLogin({ id: created.id, label: created.label, loginUrl: created.loginUrl });
+      }
       await load();
       onChanged?.();
     } catch (err) {
@@ -357,7 +364,14 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
                       </button>
                       {c.authType === "browser-vault" && (
                         <button type="button" className="bot-text-action" disabled={busy || !browserAvailable}
-                          onClick={() => void runConnect(c.id, { mode: "browser-start" })}>
+                          onClick={async () => {
+                            if (onOpenInAppBrowserLogin) {
+                              await runConnect(c.id, { mode: "browser-inapp" });
+                              await onOpenInAppBrowserLogin({ id: c.id, label: c.label, loginUrl: c.loginUrl });
+                            } else {
+                              await runConnect(c.id, { mode: "browser-start" });
+                            }
+                          }}>
                           Re-login
                         </button>
                       )}
@@ -373,7 +387,7 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
                   </div>
                 ) : connecting && c.authType === "browser-vault" ? (
                   <div className="bot-conn-step">
-                    <span>Sign in inside the opened Chrome window, then save:</span>
+                    <span>{onOpenInAppBrowserLogin ? "Sign in inside Chorux's Browser tab, then save:" : "Sign in inside the browser, then save:"}</span>
                     <div className="bot-conn-btn-row">
                       <button
                         type="button"
@@ -383,6 +397,16 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
                       >
                         {busy ? "Saving…" : "I signed in · Save session"}
                       </button>
+                      {onOpenInAppBrowserLogin && (
+                        <button
+                          type="button"
+                          className="bot-button"
+                          disabled={busy}
+                          onClick={() => void onOpenInAppBrowserLogin({ id: c.id, label: c.label, loginUrl: c.loginUrl })}
+                        >
+                          Open Browser tab
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="bot-text-action"
@@ -465,7 +489,14 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged }: Prop
                           type="button"
                           className="bot-button"
                           disabled={busy || !browserAvailable}
-                          onClick={() => void runConnect(c.id, { mode: "browser-start" })}
+                          onClick={async () => {
+                            if (onOpenInAppBrowserLogin) {
+                              await runConnect(c.id, { mode: "browser-inapp" });
+                              await onOpenInAppBrowserLogin({ id: c.id, label: c.label, loginUrl: c.loginUrl });
+                            } else {
+                              await runConnect(c.id, { mode: "browser-start" });
+                            }
+                          }}
                         >
                           {busy ? "Opening browser…" : browserAvailable ? "Sign in in Browser" : "Install Chrome/Chromium"}
                         </button>

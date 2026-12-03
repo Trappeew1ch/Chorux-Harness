@@ -40,7 +40,7 @@ import {
 import { UltracodeRuntime, WorktreeManager, settleUnfinishedWorkers, type UltracodeAgentOptions, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
 import {
-  browserSmoke, closeBrowsers, createToolRegistry, findSkill, getSessionBrowser, getSessionBrowserState,
+  browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, findSkill, getSessionBrowser, getSessionBrowserState,
   getSessionBrowserThumb, listActiveBrowserSessions, openSessionBrowser, probeBrowser, projectToolDenial,
   readBrowserSmoke, readSkill, switchSessionBrowserSlotOrTab, SHIP_WORKFLOW, VERIFY_WORKFLOW,
   DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, shellExecutable,
@@ -163,6 +163,7 @@ const botConnectors = new BotConnectorsManager({
   storage,
   dataDir: dataDir(),
   onConnected: (connectorId) => botProactive?.onConnectorReady(connectorId, { newlyConnected: true }),
+  onCloseProfileBrowser: (connectorId) => closeBrowserProfile(connectorId),
 });
 const mcpManager = new McpManager();
 const ptyManager = new PtyManager();
@@ -3913,18 +3914,26 @@ app.get("/api/sessions/:sessionId/browser/stream", (c) => {
 app.post("/api/sessions/:sessionId/browser/open", async (c) => {
   const session = sessionOr404(c);
   if (!session) return c.json({ error: "Session not found" }, 404);
-  const body = await c.req.json().catch(() => ({})) as { url?: string; tab?: string; label?: string };
+  const body = await c.req.json().catch(() => ({})) as {
+    url?: string; tab?: string; label?: string; connector?: string; attentionReason?: string;
+  };
   if (!body.url?.trim()) return c.json({ error: "url required" }, 400);
   try {
     const botId = typeof session.meta?.botId === "string" ? session.meta.botId : undefined;
-    const profiles = botId ? botConnectors.browserProfilesForBot(botId) : undefined;
+    const baseProfiles = botId ? botConnectors.browserProfilesForBot(botId) : [];
+    const explicitProfile = body.connector?.trim() ? botConnectors.browserProfileById(body.connector.trim()) : undefined;
+    const profiles = explicitProfile
+      ? [explicitProfile, ...baseProfiles.filter((p) => p.id !== explicitProfile.id)]
+      : baseProfiles;
     const defaultProfileDir = botId ? join(dataDir(), "browser-profiles", "bots", botId) : undefined;
     const state = await openSessionBrowser(session.id, session.cwd, body.url.trim(), {
-      browserProfiles: profiles,
+      browserProfiles: profiles.length ? profiles : undefined,
       defaultProfileDir,
       emit: broadcast,
       tab: body.tab,
       label: body.label,
+      connector: body.connector?.trim(),
+      attentionReason: body.attentionReason,
     });
     return c.json({ state });
   } catch (err) {

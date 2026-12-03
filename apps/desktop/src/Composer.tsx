@@ -6,7 +6,7 @@ import {
   Square, Target, Terminal, X,
 } from "lucide-react";
 import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
-import { baseName, classNames } from "./util";
+import { baseName, classNames, fitTextareaHeight } from "./util";
 import { api, attachmentUrl } from "./api";
 import { filesFromDataTransfer } from "./attachments";
 import { Markdown } from "./Markdown";
@@ -164,11 +164,7 @@ export function Composer(props: Props) {
   const [recording, setRecording] = useState(false);
 
   function fitTextarea(textarea: HTMLTextAreaElement) {
-    const scrollTop = textarea.scrollTop;
-    const followCaret = document.activeElement === textarea && textarea.selectionEnd === textarea.value.length;
-    textarea.style.height = "auto";
-    textarea.style.height = `${textarea.scrollHeight}px`;
-    textarea.scrollTop = followCaret ? textarea.scrollHeight : scrollTop;
+    fitTextareaHeight(textarea);
   }
 
   useLayoutEffect(() => {

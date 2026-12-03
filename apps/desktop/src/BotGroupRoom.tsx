@@ -1,5 +1,5 @@
 import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, Check, ChevronRight, Crown, FolderOpen, Globe2,
   Loader2, Mic, MicOff, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
@@ -22,7 +22,7 @@ import type {
   Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
   LiveRunUsage, RunProgress, Session, SessionDetail,
 } from "./types";
-import { baseName, classNames } from "./util";
+import { baseName, classNames, fitTextareaHeight } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 type GroupInspectorTab = "browser" | "details";
@@ -480,6 +480,10 @@ function ActiveGroupRoom({
       offResume();
     };
   }, [sessionId, loadSession, onSessionChange]);
+
+  useLayoutEffect(() => {
+    fitTextareaHeight(composerRef.current);
+  }, [draft]);
 
   useEffect(() => {
     const el = threadRef.current;
@@ -1057,7 +1061,7 @@ function ActiveGroupRoom({
 
               <textarea
                 ref={composerRef}
-                rows={2}
+                rows={1}
                 value={draft}
                 onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={onComposerKeyDown}

@@ -39,7 +39,7 @@ const inputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("open"),
     url: z.url().max(4096),
-    headed: z.boolean().optional().describe("Open a visible browser window instead of headless mode"),
+    headed: z.boolean().optional().describe("Legacy option — Chorux always keeps the browser embedded inside the app's Live Browser panel"),
     connector: z.string().max(120).optional().describe("Optional authorized browser vault connector ID"),
     tab: z.string().trim().min(1).max(64).optional().describe("'new' to open a new tab, or existing tabId/label"),
     label: z.string().trim().min(1).max(40).optional().describe("Optional memorable label for the opened tab (e.g. 'threads', 'x')"),
@@ -383,6 +383,7 @@ class BrowserSession {
   private readonly captureTelemetry: boolean;
   private readonly observe?: (event: ProtocolResult) => void;
   private readonly unsubWake: () => void;
+  private stealthUa?: string;
   lastActivityAt = Date.now();
   closed = false;
 
@@ -644,6 +645,17 @@ class BrowserSession {
   }
 
   private async setupCdpTarget(tab: BrowserTabRecord, signal: AbortSignal) {
+    if (!this.stealthUa) {
+      const ver = await this.send("Browser.getVersion", {}, signal).catch(() => undefined);
+      const rawUa = typeof ver?.userAgent === "string" ? ver.userAgent : "";
+      this.stealthUa = rawUa ? rawUa.replace(/HeadlessChrome/gi, "Chrome") : "";
+    }
+    if (this.stealthUa) {
+      await this.send("Emulation.setUserAgentOverride", { userAgent: this.stealthUa }, signal, tab.cdpSessionId).catch(() => undefined);
+    }
+    await this.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "try{Object.defineProperty(navigator,'webdriver',{get:()=>undefined});}catch{}",
+    }, signal, tab.cdpSessionId).catch(() => undefined);
     if (this.downloadDir) {
       await mkdir(this.downloadDir, { recursive: true, mode: 0o700 });
       await this.send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: this.downloadDir }, signal, tab.cdpSessionId).catch(() => undefined);
@@ -1223,8 +1235,11 @@ function buildMergedSessionState(sessionId: string): BrowserLiveState | undefine
 async function launchBrowser(executable: string, opts: LaunchOptions): Promise<BrowserSession> {
   const profile = opts.profileDir ?? await mkdtemp(join(tmpdir(), "chorux-browser-"));
   if (opts.profileDir) await mkdir(profile, { recursive: true, mode: 0o700 });
+  const allowExternal = process.env.CHORUX_ALLOW_EXTERNAL_BROWSER === "1";
+  const effectiveHeaded = allowExternal && Boolean(opts.headed);
   const flags = [
-    ...(opts.headed ? [] : ["--headless=new"]),
+    ...(effectiveHeaded ? [] : ["--headless=new"]),
+    "--disable-blink-features=AutomationControlled",
     "--remote-debugging-pipe",
     "--no-first-run",
     "--no-default-browser-check",
@@ -1239,7 +1254,7 @@ async function launchBrowser(executable: string, opts: LaunchOptions): Promise<B
     stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
     env: { HOME: homedir(), PATH: process.env.PATH, TMPDIR: tmpdir(), LANG: process.env.LANG },
   });
-  return new BrowserSession(child, profile, opts);
+  return new BrowserSession(child, profile, { ...opts, headed: effectiveHeaded });
 }
 
 function matchBrowserProfile(ctx: ToolContext, url: URL, explicitConnector?: string) {
@@ -1285,8 +1300,9 @@ async function browserFor(
   activeBrowserKeys.set(sessionId, slotKey);
 
   const existing = browsers.get(slotKey);
+  const resolvedHeaded = process.env.CHORUX_ALLOW_EXTERNAL_BROWSER === "1" ? headed : false;
   if (existing && !existing.closed) {
-    if (headed === undefined || existing.headed === headed) {
+    if (resolvedHeaded === undefined || existing.headed === resolvedHeaded) {
       existing.resumeScreencastIfWatched();
       return existing;
     }
@@ -1303,7 +1319,7 @@ async function browserFor(
       slotKey,
       sessionId,
       browserId: profile ? profile.id : slotName,
-      headed: Boolean(headed),
+      headed: Boolean(resolvedHeaded),
       downloadDir: join(cwd, ".chorux", "tmp", "downloads"),
       captureTelemetry: true,
       profileDir: persistentDir,
@@ -1591,16 +1607,19 @@ export async function openSessionBrowser(
     emit?: (event: ChoruxEvent) => void;
     tab?: string;
     label?: string;
+    connector?: string;
+    attentionReason?: string;
   },
 ): Promise<BrowserLiveState> {
   if (opts?.emit) activeBrowserEmitHooks.set(sessionId, opts.emit);
   const target = httpUrl(rawUrl);
   const profiles = opts?.browserProfiles ?? [];
   const host = target.hostname.toLowerCase();
-  const profile = profiles.find((p) => p.domains.some((d) => {
-    const clean = d.toLowerCase();
-    return host === clean || host.endsWith(`.${clean}`);
-  }));
+  const profile = (opts?.connector ? profiles.find((p) => p.id === opts.connector) : undefined)
+    ?? profiles.find((p) => p.domains.some((d) => {
+      const clean = d.toLowerCase();
+      return host === clean || host.endsWith(`.${clean}`);
+    }));
   const browser = await browserFor(sessionId, cwd, undefined, profile, {
     persistentDefaultDir: opts?.defaultProfileDir,
   });
@@ -1613,9 +1632,21 @@ export async function openSessionBrowser(
       browser.activeTab.label = opts.label;
     }
   }
+  if (opts?.attentionReason) {
+    browser.setAttention(opts.attentionReason);
+  }
   const state = buildMergedSessionState(sessionId) ?? browser.getState();
   opts?.emit?.({ type: "browser.state", sessionId, ...state });
   return state;
+}
+
+/** Close any active embedded browser slots bound to a specific Browser Vault connector profile. */
+export function closeBrowserProfile(profileId: string): void {
+  for (const browser of [...browsers.values()]) {
+    if (browser.browserId === profileId) {
+      browser.close();
+    }
+  }
 }
 
 export function closeBrowsers(sessionId?: string, browserSlot?: string) {

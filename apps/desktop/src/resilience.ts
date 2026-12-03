@@ -229,14 +229,14 @@ export function openResilientEventSource(
       scheduleReconnect(true);
       return;
     }
-    if (reason === "wake" || reason === "visible") {
-      // If no ping/event arrived across sleep or within 2.5s of waking, recreate the half-open socket cleanly.
+    if (reason === "wake") {
+      // Only after an actual sleep gap: if no ping/event arrived recently, reset the half-open socket cleanly.
       const before = lastActivityAt;
       if (wakeVerifyTimer !== null) window.clearTimeout(wakeVerifyTimer);
       wakeVerifyTimer = window.setTimeout(() => {
         wakeVerifyTimer = null;
         if (closed) return;
-        const stalled = Date.now() - Math.max(before, lastActivityAt) >= 2_400;
+        const stalled = Date.now() - Math.max(before, lastActivityAt) >= 18_000;
         if (!source || source.readyState !== EventSource.OPEN || stalled) {
           errCount = 0;
           scheduleReconnect(true);

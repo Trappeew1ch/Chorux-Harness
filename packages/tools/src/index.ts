@@ -842,6 +842,7 @@ export * from "./skills";
 export {
   BrowserTool,
   browserSmoke,
+  closeBrowserProfile,
   closeBrowsers,
   getSessionBrowser,
   getSessionBrowserState,

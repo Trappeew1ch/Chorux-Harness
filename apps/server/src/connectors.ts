@@ -138,6 +138,7 @@ export interface ConnectorManagerDeps {
   platform?: NodeJS.Platform;
   hostsYmlPath?: string;
   onConnected?: (connectorId: string) => void;
+  onCloseProfileBrowser?: (connectorId: string) => void;
 }
 
 function defaultExec(file: string, args: string[], opts?: { env?: NodeJS.ProcessEnv; timeout?: number }) {
@@ -470,12 +471,16 @@ export class BotConnectorsManager {
           try { proc.kill("SIGTERM"); } catch { /* ignore */ }
           await Bun.sleep(450);
         }
+        if (this.deps.onCloseProfileBrowser) {
+          this.deps.onCloseProfileBrowser(id);
+          await Bun.sleep(250);
+        }
         const profileDir = this.profileDirFor(id);
         if (!hasBrowserProfileData(profileDir)) {
           const failed: StoredConnectorRecord = {
             ...existing,
             status: "available",
-            error: "No browser session was saved. Open sign-in window, log in, then click Save session.",
+            error: "No browser session was saved. Sign in inside the Browser tab, then click Save session.",
             updatedAt: Date.now(),
           };
           this.saveRecord(failed);
@@ -500,6 +505,7 @@ export class BotConnectorsManager {
           this.loginWindows.delete(id);
           try { proc.kill("SIGTERM"); } catch { /* ignore */ }
         }
+        this.deps.onCloseProfileBrowser?.(id);
         const reset: StoredConnectorRecord = {
           ...existing,
           status: hasBrowserProfileData(this.profileDirFor(id)) && existing.accountLabel ? "connected" : "available",
@@ -508,6 +514,12 @@ export class BotConnectorsManager {
         };
         this.saveRecord(reset);
         return this.recordToPublic(reset);
+      }
+
+      if (mode === "browser-inapp") {
+        const connecting: StoredConnectorRecord = { ...existing, status: "connecting", error: undefined, updatedAt: Date.now() };
+        this.saveRecord(connecting);
+        return this.recordToPublic(connecting);
       }
 
       const executable = await this.findBrowserFn();
@@ -642,6 +654,18 @@ export class BotConnectorsManager {
       if (access) out.push({ connector: this.recordToPublic(rec, ghUser), access });
     }
     return out;
+  }
+
+  browserProfileById(connectorId: string): BrowserVaultProfile | undefined {
+    const rec = this.getRecord(connectorId);
+    if (!rec || rec.authType !== "browser-vault" || !rec.domains?.length) return undefined;
+    return {
+      id: rec.id,
+      label: rec.label,
+      dir: this.profileDirFor(rec.id),
+      domains: rec.domains,
+      access: "act",
+    };
   }
 
   browserProfilesForBot(botId: string): BrowserVaultProfile[] {

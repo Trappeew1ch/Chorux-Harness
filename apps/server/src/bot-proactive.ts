@@ -104,7 +104,9 @@ function parseProactiveOutput(
   russian: boolean,
 ): { skip: boolean; body: string; suggestions: Suggestion[] } {
   const trimmed = rawText.trim();
-  if (!trimmed || /^\[(?:NOTHING_NEW|PASS)\]$/i.test(trimmed)) {
+  const hasSkipMarker = (text: string) =>
+    /(?:^|\r?\n)\s*\[(?:NOTHING_NEW|PASS)\]\s*(?:\r?\n|$)/i.test(text);
+  if (!trimmed || hasSkipMarker(trimmed)) {
     return { skip: true, body: "", suggestions: [] };
   }
   const lines = trimmed.split("\n");
@@ -132,7 +134,7 @@ function parseProactiveOutput(
     bodyLines.push(line);
   }
   const body = bodyLines.join("\n").trim();
-  if (!body || /^\[(?:NOTHING_NEW|PASS)\]$/i.test(body)) {
+  if (!body || hasSkipMarker(body)) {
     return { skip: true, body: "", suggestions: [] };
   }
   if (suggestions.length === 0) {

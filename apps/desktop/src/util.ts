@@ -204,3 +204,13 @@ export function formatDateTime(ts: number): string {
 export function isBotSession(session: { meta: Record<string, unknown> }) {
   return session.meta?.kind === "bot" || typeof session.meta?.botId === "string";
 }
+
+/** Smoothly expand composer textareas up to CSS max-height when prompts grow multiline. */
+export function fitTextareaHeight(textarea: HTMLTextAreaElement | null): void {
+  if (!textarea) return;
+  const scrollTop = textarea.scrollTop;
+  const followCaret = document.activeElement === textarea && textarea.selectionEnd === textarea.value.length;
+  textarea.style.height = "auto";
+  textarea.style.height = `${textarea.scrollHeight}px`;
+  textarea.scrollTop = followCaret ? textarea.scrollHeight : scrollTop;
+}

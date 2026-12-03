@@ -33,6 +33,7 @@ interface Props {
   activeId?: string;
   extensions?: Extensions;
   onConfigChanged?: () => void;
+  onOpenInAppBrowserLogin?: (connector: { id: string; label: string; loginUrl?: string }) => Promise<boolean>;
 }
 
 interface Draft extends PublicProvider {
@@ -1079,7 +1080,7 @@ export function Settings(props: Props) {
               <div className="settings-panel-header">
                 <h3>Bot Accounts & Local Connectors</h3>
               </div>
-              <ConnectorsPanel />
+              <ConnectorsPanel onOpenInAppBrowserLogin={props.onOpenInAppBrowserLogin} />
               <div className="settings-panel-divider" />
               <div className="settings-panel-header">
                 <h3>Workspace Tool Integrations</h3>

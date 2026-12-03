@@ -476,7 +476,7 @@ export const api = {
     fetch(`/api/sessions/${id}/steer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, attachments }) }).then((r) => json<{ queued: boolean }>(r)),
   resumeWork: (id: string) =>
     fetch(`/api/sessions/${id}/resume-work`, { method: "POST" }).then((r) => json<{ started: boolean }>(r)),
-  openBrowser: (sessionId: string, url: string, opts?: { tab?: string; label?: string }) =>
+  openBrowser: (sessionId: string, url: string, opts?: { tab?: string; label?: string; connector?: string; attentionReason?: string }) =>
     fetch(`/api/sessions/${sessionId}/browser/open`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url, ...opts }),
     }).then((r) => json<{ state: import("./types").BrowserLiveState }>(r)),

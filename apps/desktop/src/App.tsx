@@ -691,7 +691,9 @@ export default function App() {
       setTabVisible(!document.hidden);
       void refreshConfig();
       void refreshSessions();
-      void refreshDetail();
+      if (workspaceModeRef.current === "harness" || showBotChatRef.current) {
+        void refreshDetail();
+      }
       if (workspaceModeRef.current === "bots" || reason === "wake") {
         void refreshBotsRef.current();
       }
@@ -797,7 +799,7 @@ export default function App() {
   }, [activeId, detail?.session.id, loadingSession, chatLoadError, messages.length]);
 
   useEffect(() => {
-    if (!activeId) return;
+    if (!activeId || (workspaceMode === "bots" && !showBotChat)) return;
     const abort = new AbortController();
     const id = activeId;
     let started = false;
@@ -977,9 +979,9 @@ export default function App() {
       window.clearTimeout(fallback);
       if (frame) window.cancelAnimationFrame(frame);
     };
-    // The session identity owns its event subscription and pending requests.
+    // The session identity & active workspace own this event subscription.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId]);
+  }, [activeId, workspaceMode, showBotChat]);
 
   async function loadOlder() {
     if (!activeId || !olderCursor || loadingOlder) return;
@@ -2500,6 +2502,31 @@ export default function App() {
           activeId={activeId}
           extensions={activeExtensions}
           onConfigChanged={() => { void refreshConfig(); void refreshExtensions(); }}
+          onOpenInAppBrowserLogin={activeId ? async (connector) => {
+            try {
+              const sid = workspaceMode === "bots" && selectedBot?.sessionId ? selectedBot.sessionId : activeId;
+              if (!sid) return false;
+              const res = await api.openBrowser(sid, connector.loginUrl || "https://about:blank", {
+                connector: connector.id,
+                label: connector.id,
+                attentionReason: `Sign in to ${connector.label} here, then save in Accounts.`,
+              });
+              setSettingsOpen(false);
+              if (workspaceMode === "bots" && selectedBot?.sessionId === sid) {
+                openBotChat(sid);
+              } else {
+                setWorkspaceMode("harness");
+                selectSession(sid);
+              }
+              setBrowserState(res.state);
+              setRightTab("browser");
+              setRightOpen(true);
+              return true;
+            } catch (err) {
+              toast(err instanceof Error ? err.message : "Could not open built-in browser.", "error");
+              return false;
+            }
+          } : undefined}
           onSaved={(patch, settings) => {
             setConfig((prev) => prev ? { ...prev, ...patch, maxConcurrent: settings.maxConcurrent } : prev);
             void refreshConfig();
