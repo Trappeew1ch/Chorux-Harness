@@ -2,6 +2,13 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.2.7
+
+### ChatGPT sign-in
+
+- Fixed ChatGPT sign-in on macOS when the OAuth session exceeded the command length accepted by the Keychain CLI. Chorux now saves sessions atomically in a local file restricted to the account owner and can still read existing Keychain sessions.
+- Added clear errors for malformed authentication responses and allowed users to replace damaged session records by signing in again.
+
 ## 0.2.6
 
 ### Bot Timeline Polish, Telegram Bubble Clustering & Taste-System UI Refactor

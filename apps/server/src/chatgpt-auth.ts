@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import type { Storage } from "@chorux/storage";
 import type { SecretStore } from "@chorux/security";
+import { z } from "zod";
 import { httpFailure, parseChatGptModels, ProviderFailure } from "@chorux/llm";
 
 const ISSUER = "https://auth.openai.com";
@@ -11,13 +12,21 @@ const RESOURCE = "https://api.openai.com/v1";
 const PLAN_SCOPE = "chatgpt.tokens.use.direct";
 const SCOPES = `openid profile email offline_access resource.invoke ${PLAN_SCOPE}`;
 
-interface Account {
-  clientId: string;
-  subject: string;
-  email?: string;
-  consentRequired?: boolean;
-  tokens?: { access: string; refresh: string; identity: string; expiresAt: number; scope: string };
-}
+const accountSchema = z.object({
+  clientId: z.string().regex(/^oaiapp_[A-Za-z0-9_-]+$/),
+  subject: z.string().min(1),
+  email: z.string().optional(),
+  consentRequired: z.boolean().optional(),
+  tokens: z.object({
+    access: z.string().min(1),
+    refresh: z.string().min(1),
+    identity: z.string().min(1),
+    expiresAt: z.number(),
+    scope: z.string(),
+  }).optional(),
+});
+
+type Account = z.infer<typeof accountSchema>;
 
 const TERMINAL_REFRESH_ERRORS = new Set([
   "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused",
@@ -28,6 +37,14 @@ function hasPlanScope(scope: unknown) {
   if (typeof scope !== "string") return false;
   const granted = scope.split(/\s+/);
   return granted.includes(PLAN_SCOPE) && granted.includes("resource.invoke");
+}
+
+async function readJsonObject(response: Response, description: string): Promise<Record<string, unknown>> {
+  const body: unknown = await response.json().catch(() => undefined);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`ChatGPT returned invalid JSON for ${description}. Try again.`);
+  }
+  return body as Record<string, unknown>;
 }
 
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
@@ -41,6 +58,7 @@ export function isChatGptConnection(id: string): boolean {
 
 export class ChatGptAuth {
   private accounts = new Map<string, Account | null>();
+  private legacyKeychainAccounts = new Set<string>();
   private pending = new Map<string, SignIn>();
   private failures = new Map<string, string>();
   private refreshes = new Map<string, Promise<string>>();
@@ -69,30 +87,42 @@ export class ChatGptAuth {
   private async account(id: string): Promise<Account | null> {
     const key = this.accountKey(id);
     if (this.accounts.has(id)) return this.accounts.get(id) ?? null;
-    const raw = this.secrets.platform === "darwin" ? await this.secrets.get(key)
-      : await readFile(join(this.directory, `${key}.json`), "utf8").catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-          return null;
-        });
-    const record = raw ? JSON.parse(raw) as Account : null;
+    const file = await readFile(join(this.directory, `${key}.json`), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    const raw = file ?? (this.secrets.platform === "darwin" ? await this.secrets.get(key) : null);
+    if (file === null && raw !== null) this.legacyKeychainAccounts.add(id);
+    let record: Account | null = null;
+    if (raw !== null) {
+      try {
+        record = accountSchema.parse(JSON.parse(raw));
+      } catch {
+        this.failures.set(id, "The saved ChatGPT session is unreadable. Sign in again to replace it.");
+      }
+    }
     this.accounts.set(id, record);
     return record;
   }
 
   private async save(id: string, account: Account) {
     const key = this.accountKey(id);
-    const json = JSON.stringify(account);
-    if (this.secrets.platform === "darwin") await this.secrets.set(key, json);
-    else {
-      await mkdir(this.directory, { mode: 0o700, recursive: true });
-      const path = join(this.directory, `${key}.json`);
-      const temporary = `${path}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(temporary, json, { mode: 0o600, flag: "wx" });
-        await rename(temporary, path);
-      } finally { await unlink(temporary).catch(() => undefined); }
-    }
+    // The macOS security CLI limits interactive line length below the size of an OAuth session.
+    await mkdir(this.directory, { mode: 0o700, recursive: true });
+    const path = join(this.directory, `${key}.json`);
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, JSON.stringify(account), { mode: 0o600, flag: "wx" });
+      await rename(temporary, path);
+    } finally { await unlink(temporary).catch(() => undefined); }
     this.accounts.set(id, account);
+    if (this.legacyKeychainAccounts.has(id)) {
+      // The persisted file is authoritative even if removing the obsolete copy fails.
+      await this.secrets.delete(key).then(
+        () => { this.legacyKeychainAccounts.delete(id); },
+        () => undefined,
+      );
+    }
   }
 
   private hostId() {
@@ -190,15 +220,14 @@ export class ChatGptAuth {
       method: "POST", redirect: "error", body: new URLSearchParams({ ...params, resource: RESOURCE }),
       signal: AbortSignal.timeout(20_000),
     });
-    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
     if (!response.ok) {
+      const body = await readJsonObject(response, "the token exchange").catch(() => undefined);
       if (typeof body?.error === "string" && TERMINAL_REFRESH_ERRORS.has(body.error)) {
         throw new ProviderFailure("authorization_expired", "ChatGPT authorization expired. Sign in again.", response.status);
       }
       throw httpFailure("ChatGPT authorization", response.status);
     }
-    if (!body || typeof body !== "object") throw new Error("ChatGPT returned an incomplete token response.");
-    return body;
+    return readJsonObject(response, "the token exchange");
   }
 
   private readTokens(body: Record<string, unknown>, previous?: NonNullable<Account["tokens"]>) {
@@ -224,13 +253,13 @@ export class ChatGptAuth {
       redirect: "error", signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error("Could not verify ChatGPT's authentication service.");
-    const meta = await response.json() as { issuer?: string; jwks_uri?: string; revocation_endpoint?: string };
+    const meta = await readJsonObject(response, "authentication metadata");
     if (meta.issuer !== ISSUER) throw new Error("Unexpected ChatGPT identity issuer.");
     return meta;
   }
 
-  private verifiedEndpoint(value?: string) {
-    const url = value ? new URL(value) : undefined;
+  private verifiedEndpoint(value: unknown) {
+    const url = typeof value === "string" ? URL.parse(value) : null;
     if (url?.origin !== ISSUER || url.username || url.password) throw new Error("Unexpected ChatGPT authentication endpoint.");
     return url.href;
   }
@@ -254,8 +283,9 @@ export class ChatGptAuth {
       redirect: "error", signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw failure();
-    const body = await response.json() as { keys?: Array<JsonWebKey & { kid?: string }> };
-    const jwk = body.keys?.find((key) => key.kid === kid && key.kty === "RSA" && (!key.use || key.use === "sig"));
+    const { keys } = await readJsonObject(response, "identity verification keys");
+    if (!Array.isArray(keys)) throw failure();
+    const jwk = keys.find((key) => key?.kid === kid && key.kty === "RSA" && (!key.use || key.use === "sig"));
     if (!jwk || !verify("RSA-SHA256", Buffer.from(`${header}.${payload}`),
         createPublicKey({ key: jwk, format: "jwk" }), Buffer.from(signature, "base64url"))) throw failure();
     return { sub: claims.sub, email: typeof claims.email === "string" ? claims.email : undefined };
@@ -303,7 +333,7 @@ export class ChatGptAuth {
     let res = await get(token);
     if (res.status === 401) { token = await this.token(id, token); res = await get(token); }
     if (!res.ok) throw new Error(`Could not load the ChatGPT model catalog (HTTP ${res.status}).`);
-    return parseChatGptModels(await res.json());
+    return parseChatGptModels(await readJsonObject(res, "the model catalog"));
   }
 
   async signOut(id: string): Promise<boolean> {
