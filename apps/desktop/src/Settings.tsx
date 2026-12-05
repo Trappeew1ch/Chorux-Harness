@@ -10,7 +10,7 @@ import type {
   Automation, AutomationScheduleKind, AvailableSkill, Effort, Extensions, InstalledPlugin, InstalledSkillPack, PermissionMode, PluginReview, ProviderPreset, PublicProvider, PublicSettings, Session, SessionDetail, SettingsResponse, SkillPackCatalogEntry, SkillPackReview, SkillPackShare, UiPrefs,
 } from "./types";
 import type { RouteSlot } from "@chorux/core";
-import { api } from "./api";
+import { api, type UpdateStatus } from "./api";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { PixelMark } from "./PixelMark";
 import { CustomSelect } from "./CustomSelect";
@@ -162,6 +162,8 @@ export function Settings(props: Props) {
   const [planLimits, setPlanLimits] = useState<{ tokens5h?: number; tokensWeek?: number }>({});
   const [archived, setArchived] = useState<Session[]>([]);
   const [archiveLoading, setArchiveLoading] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const autoFetched = useRef<Set<string>>(new Set());
   const revealProvider = useRef(false);
   const editorRow = useRef<HTMLDivElement>(null);
@@ -173,6 +175,7 @@ export function Settings(props: Props) {
     })();
     void api.permissions().then((p) => setDefaultPermissions(p.default)).catch(() => undefined);
     void api.routes().then(setRoutes).catch(() => undefined);
+    void api.updateStatus().then(setUpdateStatus).catch(() => undefined);
     void api.recentModels().then(setRecentModels).catch(() => undefined);
     void api.plan().then(setPlanLimits).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -443,6 +446,42 @@ export function Settings(props: Props) {
   }
 
   const currentSection = NAV_ITEMS.find((item) => item.id === section)!;
+
+  const installPhase = updateStatus?.install.phase;
+  useEffect(() => {
+    if (!installPhase || installPhase === "idle" || installPhase === "error") return;
+    const id = setInterval(() => {
+      void api.updateStatus().then(setUpdateStatus).catch(() => undefined);
+    }, 700);
+    return () => clearInterval(id);
+  }, [installPhase]);
+
+  async function handleCheckUpdates() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const next = await api.checkForUpdates();
+      setUpdateStatus(next);
+      if (next.updateAvailable && next.latestVersion) {
+        props.onToast(`Update v${next.latestVersion} is available`, "info");
+      } else {
+        props.onToast(`Chorux v${next.currentVersion} is up to date`, "success");
+      }
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : "Could not check for updates", "error");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    try {
+      const next = await api.installUpdate();
+      setUpdateStatus(next);
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : "Failed to start update", "error");
+    }
+  }
 
   const providerEditor = section === "providers" && current ? (
     <>
@@ -752,6 +791,67 @@ export function Settings(props: Props) {
                   </div>
                   <input type="number" min={1} max={64} value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} />
                 </label>
+              </div>
+
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>App updates</h2>
+              <div className="settings-group settings-updates">
+                <div className="settings-row">
+                  <div>
+                    <b>
+                      Chorux v{updateStatus?.currentVersion ?? "0.3.0"}{" "}
+                      <span className={classNames("provider-list-status", updateStatus?.updateAvailable ? "is-default" : "")}>
+                        {updateStatus?.updateAvailable && updateStatus.latestVersion
+                          ? `v${updateStatus.latestVersion} available`
+                          : updateStatus?.checkedAt ? "Up to date" : "Auto-checks hourly"}
+                      </span>
+                    </b>
+                    <span>
+                      {updateStatus?.updateAvailable && updateStatus.assetName
+                        ? `Installer ready (${updateStatus.assetName}${updateStatus.assetSize ? ` · ${(updateStatus.assetSize / (1024 * 1024)).toFixed(1)} MB` : ""}).`
+                        : "Automatically checks GitHub Releases every hour for new desktop builds."}
+                      {updateStatus?.checkedAt ? ` Last checked ${formatDateTime(updateStatus.checkedAt)}.` : ""}
+                    </span>
+                  </div>
+                  <div className="settings-update-actions">
+                    <button
+                      type="button"
+                      className="ghost-mini"
+                      disabled={checkingUpdate || (Boolean(installPhase) && installPhase !== "idle" && installPhase !== "error")}
+                      onClick={() => void handleCheckUpdates()}
+                    >
+                      {checkingUpdate ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                      {checkingUpdate ? "Checking…" : "Check for updates now"}
+                    </button>
+                    {updateStatus?.updateAvailable && (
+                      <button
+                        type="button"
+                        className="primary-mini"
+                        disabled={Boolean(installPhase) && installPhase !== "idle" && installPhase !== "error"}
+                        onClick={() => void handleInstallUpdate()}
+                      >
+                        {installPhase === "downloading" || installPhase === "verifying" || installPhase === "installing" || installPhase === "restarting"
+                          ? <Loader2 size={12} className="spin" />
+                          : <Download size={12} />}
+                        {installPhase === "downloading"
+                          ? `Downloading ${updateStatus.install.percent ?? 0}%`
+                          : installPhase === "verifying" ? "Verifying…"
+                          : installPhase === "installing" ? "Installing…"
+                          : installPhase === "restarting" ? "Restarting…"
+                          : `Install v${updateStatus.latestVersion}`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {updateStatus?.install.message && updateStatus.install.phase !== "idle" && (
+                  <div className={classNames("settings-update-progress", updateStatus.install.phase === "error" && "error")}>
+                    <span>{updateStatus.install.error || updateStatus.install.message}</span>
+                    {updateStatus.install.phase === "downloading" && typeof updateStatus.install.percent === "number" && (
+                      <div className="settings-update-bar">
+                        <div style={{ width: `${updateStatus.install.percent}%` }} />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}

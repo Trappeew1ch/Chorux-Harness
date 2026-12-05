@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  Archive, Bot, ChevronDown, ChevronRight, GitBranch, MoreHorizontal, PanelLeft, Pin, Plus, Search, Settings, SquarePen, Terminal, Users,
+  Archive, Bot, ChevronDown, ChevronRight, Download, GitBranch, MoreHorizontal, PanelLeft, Pin, Plus, Search, Settings, SquarePen, Terminal, Users,
 } from "lucide-react";
 import type { Config, Session, SessionStatus, Stats } from "./types";
 import { baseName, classNames, formatDateTime } from "./util";
@@ -28,6 +28,7 @@ interface Props {
   onToggle: () => void;
   onFork: (id: string) => Promise<void>;
   worktreeProgress?: { jobId: string; message: string } | null;
+  updateAvailableVersion?: string | null;
   width?: number;
   onChangeWidth?: (width: number) => void;
   onResetWidth?: () => void;
@@ -776,6 +777,16 @@ export function Sidebar(props: Props) {
         </div>
       )}
       <div className="sidebar-footer">
+        {props.updateAvailableVersion && (
+          <button
+            className="side-action side-update-pill"
+            onClick={props.onOpenSettings}
+            title={`Chorux v${props.updateAvailableVersion} is available — click to install`}
+          >
+            <Download size={13} />
+            <span>Update v{props.updateAvailableVersion}</span>
+          </button>
+        )}
         <button className="side-action" onClick={props.onOpenSettings} title="Settings">
           <Settings size={14} /> <span>Settings</span>
         </button>

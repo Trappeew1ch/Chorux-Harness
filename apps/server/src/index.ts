@@ -72,6 +72,7 @@ import {
   saveInFlightLoop, saveInFlightRun, type InFlightRunRecord,
 } from "./recovery";
 import { MainStallStackMonitor } from "./stall-monitor";
+import { AppUpdater } from "./updater";
 import { analyzeWavPcm16, isLikelyWhisperHallucination, isWavSilent, MAX_VOICE_AUDIO_BYTES } from "./voice";
 
 /* ------------------------------------------------------------------ */
@@ -95,6 +96,10 @@ process.on("unhandledRejection", (err) => {
 });
 const providerManager = new ProviderManager(storage, process.env, ephemeralRunner ? { secretStore: createSecretStore({ platform: "linux" }) } : {});
 await providerManager.initialize();
+const appUpdater = new AppUpdater(storage);
+if (!ephemeralRunner && process.env.NODE_ENV !== "test" && process.env.BUN_ENV !== "test") {
+  appUpdater.startBackgroundChecks();
+}
 
 /* Bots: long-lived profiles over ordinary Chorux sessions (see ./bots.ts). */
 const botStore = {
@@ -1740,6 +1745,20 @@ app.get("/api/health", (c) => c.json({
   ok: true, ...activeProviderInfo(),
   tools: registry.names().length, cwd: defaultCwd(), sessions: visibleSessions().length,
 }));
+
+app.get("/api/update/status", (c) => c.json(appUpdater.status()));
+
+app.post("/api/update/check", async (c) => {
+  try {
+    return c.json(await appUpdater.checkNow());
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
+  }
+});
+
+app.post("/api/update/install", (c) => {
+  return c.json(appUpdater.startInstall(), 202);
+});
 
 app.get("/api/config", async (c) => {
   const extensions = await extensionsFor(defaultCwd());
@@ -6951,6 +6970,7 @@ console.log(`  data: ${dataDir()} · workspace: ${defaultCwd()}\n`);
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     shuttingDown = true;
+    appUpdater.dispose();
     stallMonitor?.close();
     for (const loop of loops.values()) {
       clearTimeout(loop.timer);

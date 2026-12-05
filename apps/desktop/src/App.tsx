@@ -340,6 +340,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionImportOpen, setSessionImportOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [rewindOpen, setRewindOpen] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<Checkpoint | null>(null);
@@ -510,6 +511,19 @@ export default function App() {
     try { setStats(await api.stats()); } catch { /* stats are decorative */ }
     try { setUsageWindow(await api.usageWindow()); } catch { /* plan is optional */ }
     try { const roster = await api.accounts(); setAccounts(roster.accounts); } catch { /* roster is optional */ }
+    try {
+      const upd = await api.updateStatus();
+      setUpdateAvailableVersion(upd.updateAvailable ? upd.latestVersion : null);
+    } catch { /* update check is optional */ }
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void api.updateStatus()
+        .then((upd) => setUpdateAvailableVersion(upd.updateAvailable ? upd.latestVersion : null))
+        .catch(() => undefined);
+    }, 15 * 60_000);
+    return () => clearInterval(timer);
   }, []);
 
   const refreshSessions = useCallback(async () => {
@@ -2792,6 +2806,7 @@ export default function App() {
             onToggle={() => setSidebarOpen(false)}
             onFork={forkSessionFromMenu}
             worktreeProgress={worktreeProgress}
+            updateAvailableVersion={updateAvailableVersion}
             width={sidebarWidth}
             onChangeWidth={setSidebarWidth}
             onResetWidth={() => setSidebarWidth(252)}

@@ -30,7 +30,29 @@ export interface ProjectPolicyView {
   repository?: { path: string; policy?: ProjectPolicy; error?: string };
 }
 
+export interface UpdateStatus {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseName: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  notes: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  checkedAt: number | null;
+  install: {
+    phase: "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "error";
+    percent?: number;
+    message?: string;
+    error?: string;
+  };
+}
+
 export const api = {
+  updateStatus: () => fetch("/api/update/status").then((r) => json<UpdateStatus>(r)),
+  checkForUpdates: () => fetch("/api/update/check", { method: "POST" }).then((r) => json<UpdateStatus>(r)),
+  installUpdate: () => fetch("/api/update/install", { method: "POST" }).then((r) => json<UpdateStatus>(r)),
   integrations: (id: string) => fetch(`/api/sessions/${id}/integrations`, { headers: integrationHeaders }).then((r) => json<import("./types").IntegrationsView>(r)),
   connectIntegration: (id: string, service: import("@chorux/core").IntegrationId, input: { project?: string; key?: string }) =>
     fetch(`/api/sessions/${id}/integrations/${service}`, { method: "POST", headers: integrationHeaders, body: JSON.stringify(input) }).then((r) => json<import("./types").IntegrationsView>(r)),
