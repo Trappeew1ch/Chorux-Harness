@@ -916,7 +916,7 @@ export function Settings(props: Props) {
                     )}
                   </div>
                 </div>
-                {updateStatus?.install.message && updateStatus.install.phase !== "idle" && (
+                {(updateStatus?.install.message || updateStatus?.install.error) && updateStatus.install.phase !== "idle" && (
                   <div className={classNames("settings-update-progress", updateStatus.install.phase === "error" && "error")}>
                     <span>{updateStatus.install.error || updateStatus.install.message}</span>
                     {updateStatus.install.phase === "downloading" && typeof updateStatus.install.percent === "number" && (
