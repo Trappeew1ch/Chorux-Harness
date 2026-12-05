@@ -17,6 +17,7 @@ import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentSta
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar, type WorkspaceMode } from "./Sidebar";
 import { BotGroupRoom } from "./BotGroupRoom";
+import { BotsAutomationsView } from "./BotsAutomationsView";
 import { BotsRoster, BotsShell } from "./BotsShell";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
@@ -42,6 +43,7 @@ import { RewindModal } from "./RewindModal";
 import type { BtwState } from "./BtwPopover";
 import { PixelMark } from "./PixelMark";
 import { failureLabel } from "./failures";
+import { useSlidingPill } from "./MotionPrimitives";
 import { baseName, classNames, isBotSession, timeAgo } from "./util";
 
 type RightTab = "home" | "run" | "preview" | "browser" | "files" | "terminal" | "swarm" | "agents" | "diff" | "background" | "overview";
@@ -193,20 +195,33 @@ function CheckOutputContent({ text, image, title, browser }: { text: string; ima
   </div>;
 }
 
+type NewChatDraft = {
+  key: string;
+  cwd?: string;
+  title?: string;
+  backing?: Promise<Session>;
+  sending?: boolean;
+};
+
 export default function App() {
   const [config, setConfig] = useState<Config | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [related, setRelated] = useState<RelatedSession[]>([]);
   const [activeId, setActiveId] = useState<string>();
+  const [newChat, setNewChat] = useState<NewChatDraft>(() => ({ key: "new-chat" }));
+  const newChatRef = useRef(newChat);
+  const [draftSession, setDraftSession] = useState<Session>();
+
   const [extensions, setExtensions] = useState<{ sessionId: string; value: Extensions }>();
   const activeExtensions = extensions?.sessionId === activeId ? extensions?.value : undefined;
   const pluginThemes = activeId ? activeExtensions?.pluginThemes : config?.pluginThemes;
   const [detail, setDetail] = useState<SessionDetail | null>(null);
-  const pinnedConnectionId = detail?.session.meta?.providerId;
+  const composerSession = activeId ? detail?.session : draftSession;
+  const pinnedConnectionId = composerSession?.meta?.providerId;
   const connectionId = typeof pinnedConnectionId === "string" ? pinnedConnectionId : config?.defaultProviderId;
   const connection = config?.connections?.find((entry) => entry.id === connectionId);
-  const composerModel = detail?.session.model ?? connection?.model ?? config?.model;
+  const composerModel = composerSession?.model ?? connection?.model ?? config?.model;
   const isChatGpt = connection?.protocol === "chatgpt" || Boolean(connectionId && /^chatgpt(?:_|$)/.test(connectionId));
   const modelReasoning = composerModel ? connection?.reasoningByModel?.[composerModel]
     ?? connection?.catalog?.find((entry) => entry.id === composerModel)?.reasoning : undefined;
@@ -249,7 +264,7 @@ export default function App() {
   const [chatLoadError, setChatLoadError] = useState(false);
   const [effort, setEffort] = useState<Effort>("auto");
   const [armedUltracode, setArmedUltracode] = useState<string>();
-  const composerEffort = armedUltracode && armedUltracode === activeId ? "ultracode" : effort;
+  const composerEffort = armedUltracode === (activeId ?? newChat.key) ? "ultracode" : effort;
   const [askQueue, setAskQueue] = useState<AskRequest[]>([]);
   const ask = askQueue[0] ?? null;
   const [approval, setApproval] = useState<ApprovalRequest | null>(null);
@@ -260,7 +275,7 @@ export default function App() {
     card?.querySelector<HTMLElement>("button, input, textarea")?.focus({ preventScroll: true });
     setAttentionSession(undefined);
   }, [attentionSession, activeId, ask, approval]);
-  const [notice, setNotice] = useState<{ id: number; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ id: number; text: string; kind: ToastKind } | null>(null);
   const [rightTab, setRightTab] = useState<RightTab>("files");
   const [runSection, setRunSection] = useState<RunSection>();
   const [rightOpen, setRightOpen] = useState(false);
@@ -282,19 +297,32 @@ export default function App() {
   const [selectedGroupId, setSelectedGroupId] = useState<string>();
   const [creatingBot, setCreatingBot] = useState(false);
   const [creatingGroup, setCreatingGroup] = useState(false);
+  const [botsAutomationsOpen, setBotsAutomationsOpen] = useState(false);
+  const [botAutomationsCount, setBotAutomationsCount] = useState(0);
+  const [botRoutineCounts, setBotRoutineCounts] = useState<Record<string, number>>({});
   const selectedBot = bots?.find((bot) => bot.id === selectedBotId) ?? bots?.[0];
   const selectedGroup = botGroups.find((g) => g.id === selectedGroupId);
 
   const refreshBots = useCallback(async () => {
     try {
-      const [nextBots, nextGroups, nextBrowsers] = await Promise.all([
+      const [nextBots, nextGroups, nextBrowsers, nextAuto] = await Promise.all([
         api.bots(),
         api.botGroups().catch(() => [] as BotGroup[]),
         api.botBrowsers().catch(() => ({ browsers: {} as Record<string, BrowserLiveState> })),
+        api.botAutomations().catch(() => ({ automations: [], proactive: [] })),
       ]);
       setBots(nextBots);
       setBotGroups(nextGroups);
       setBotBrowsers(nextBrowsers.browsers ?? {});
+      const counts: Record<string, number> = {};
+      let activeTotal = 0;
+      for (const item of nextAuto.automations) {
+        if (!item.enabled) continue;
+        activeTotal += 1;
+        counts[item.botId] = (counts[item.botId] ?? 0) + 1;
+      }
+      setBotAutomationsCount(activeTotal);
+      setBotRoutineCounts(counts);
       setBotLoadError(undefined);
     } catch (err) {
       setBotLoadError(err instanceof Error ? err.message : String(err));
@@ -339,7 +367,23 @@ export default function App() {
     try { return localStorage.getItem("chorux:background:hidden") === "1"; } catch { return false; }
   });
   const [usageWindow, setUsageWindow] = useState<UsageWindow | null>(null);
-  const [accounts, setAccounts] = useState<Array<{ id: string; label: string; model: string; default: boolean; todayTokens?: number; todayCostUsd?: number; resetInMs?: number | null }>>([]);
+  const [accounts, setAccounts] = useState<Array<{
+    id: string;
+    label: string;
+    model: string;
+    default: boolean;
+    todayTokens?: number;
+    todayCostUsd?: number;
+    todayRequests?: number;
+    resetInMs?: number | null;
+    isGoogle?: boolean;
+    dailyResetInMs?: number | null;
+    usageUrl?: string;
+    limitRequests?: number;
+    remainingRequests?: number;
+    limitTokens?: number;
+    remainingTokens?: number;
+  }>>([]);
   const [checkOutput, setCheckOutput] = useState<{
     title: string; text: string; image?: string;
     replay?: { sessionId: string; messageId: string; toolId: string };
@@ -403,13 +447,12 @@ export default function App() {
     try { localStorage.setItem("chorux:canvas-panes", JSON.stringify(splitTabs)); } catch { /* private mode */ }
   }, [splitTabs]);
 
-  // Inline, non-floating failure note above the composer. Success/info chatter is gone.
+  // Inline, non-floating status note above the composer for errors, confirmations, and rule saves.
   const noticeTimer = useRef<number | null>(null);
   const toast = useCallback((text: string, kind: ToastKind = "error") => {
-    if (kind !== "error") return;
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    setNotice({ id: Date.now(), text });
-    noticeTimer.current = window.setTimeout(() => setNotice(null), 7000);
+    setNotice({ id: Date.now(), text, kind });
+    noticeTimer.current = window.setTimeout(() => setNotice(null), kind === "error" ? 7000 : 3800);
   }, []);
   useEffect(() => () => {
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
@@ -612,7 +655,9 @@ export default function App() {
       setSessions(list);
       const saved = rememberedChat();
       const ordinary = list.filter((session) => !isBotSession(session) && !session.meta?.hidden);
-      setActiveId((id) => id ?? ordinary.find((session) => session.id === saved)?.id ?? ordinary[0]?.id);
+      setActiveId((id) => id ?? (newChatRef.current.key === "new-chat"
+        ? ordinary.find((session) => session.id === saved)?.id ?? ordinary[0]?.id
+        : undefined));
     }).catch((err) => {
       if (typeof navigator === "undefined" || navigator.onLine) {
         toast(`Cannot reach Chorux server: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -639,7 +684,7 @@ export default function App() {
             });
             return;
           }
-          if (event.type !== "session.updated" || event.session.meta?.hidden) return;
+          if (event.type !== "session.updated" || event.session.meta?.hidden || event.session.meta?.draft) return;
           const next = event.session;
           const prev = sessionStatesRef.current.get(next.id);
           const finishedAt = typeof next.meta?.lastFinishedAt === "number" ? next.meta.lastFinishedAt : undefined;
@@ -1108,7 +1153,10 @@ export default function App() {
         if (event.sessionId === activeIdRef.current) { setProviderWait(null); setStalledIdleMs(null); }
         break;
       case "provider.rateLimit":
-        if (event.sessionId === activeIdRef.current) void api.usageWindow().then(setUsageWindow).catch(() => undefined);
+        if (event.sessionId === activeIdRef.current) {
+          void api.usageWindow().then(setUsageWindow).catch(() => undefined);
+          void api.accounts().then((roster) => setAccounts(roster.accounts)).catch(() => undefined);
+        }
         break;
       case "provider.degraded":
         if (event.sessionId === activeIdRef.current) setProviderDegraded({ from: event.from, to: event.to, message: event.message });
@@ -1298,6 +1346,11 @@ export default function App() {
           detail: event.detail,
           integration: event.integration,
           toolName: event.toolName,
+          actor: event.actor,
+          account: event.account,
+          summary: event.summary,
+          command: event.command,
+          filePath: event.filePath,
           pattern: event.pattern,
           suggestedPattern: event.suggestedPattern,
           diffPreview: event.diffPreview,
@@ -1320,13 +1373,13 @@ export default function App() {
   }
 
   async function send(payload: { text: string; attachments: Attachment[]; effort: Effort }, sessionId = activeId) {
-    if (!sessionId || sessionId !== activeIdRef.current || readySession.current !== sessionId) throw new Error("Wait for the chat to connect.");
+    if (sessionId && (sessionId !== activeIdRef.current || readySession.current !== sessionId)) throw new Error("Wait for the chat to connect.");
     const trimmed = payload.text.trim();
     if (/^\/btw\s+([\s\S]+)$/i.test(trimmed)) {
       const question = trimmed.replace(/^\/btw\s+/i, "").trim();
       setBtwState({ loading: true, question });
       try {
-        const res = await api.btw(sessionId, question);
+        const res = await api.btw(sessionId ?? await composerSessionId(), question);
         setBtwState({ loading: false, question, answer: res.answer, model: res.model, durationMs: res.durationMs });
       } catch (err) {
         setBtwState({ loading: false, question, error: err instanceof Error ? err.message : String(err) });
@@ -1361,7 +1414,39 @@ export default function App() {
     // Ultracode is a one-shot action for this message only. The session's
     // reasoning level stays normal, so a follow-up like "не понял" is a chat
     // message instead of another fleet.
+    // Pure control commands (/chat, /build, /clear, /help, ...) finish synchronously on the server;
+    // avoid flipping `running = true` so fast follow-up prompts don't get queued unnecessarily.
+    const instantSlash = payload.attachments.length === 0 && (
+      /^\/(?:chat|build|clear|help|usage|doctor|connect|compact|effort|route|harness)(?:\s|$)/i.test(trimmed)
+      || /^\/plan\s*$/i.test(trimmed)
+    );
     const wantsUltra = payload.effort === "ultracode";
+    if (!sessionId) {
+      const draft = newChatRef.current;
+      if (draft.sending) throw new Error("Wait for the first message to send.");
+      draft.sending = true;
+      try {
+        const id = await composerSessionId();
+        const response = await api.send(id, {
+          text: payload.text,
+          attachments: payload.attachments,
+          effort: wantsUltra ? "high" : payload.effort,
+          ...(wantsUltra ? { ultracode: true } : {}),
+        });
+        if (newChatRef.current === draft && !activeIdRef.current && workspaceModeRef.current === "harness") {
+          selectSession(id);
+        }
+        if (response.started !== false) void loadStats();
+      } catch (err) {
+        if (newChatRef.current === draft && !activeIdRef.current) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+        }
+        throw err;
+      } finally {
+        draft.sending = false;
+      }
+      return;
+    }
     const optimistic: ChatMessage = {
       id: `local_${Date.now().toString(36)}`,
       sessionId,
@@ -1381,7 +1466,7 @@ export default function App() {
       refreshTranscript.current();
     }
     setMessages((prev) => historical ? [optimistic] : [...prev, optimistic]);
-    setRunning(true);
+    if (!instantSlash) setRunning(true);
     setSuggestions([]);
     try {
       const response = await api.send(sessionId, {
@@ -1394,6 +1479,8 @@ export default function App() {
         setRunning(false);
         setProgress(null);
         setMessages((previous) => previous.filter((message) => message.id !== optimistic.id));
+      } else if (activeIdRef.current === sessionId && response.started === true) {
+        setRunning(true);
       }
       // Ultracode applies to one message only: clear the toggle once accepted by the server.
       if (wantsUltra && response.started !== false) {
@@ -1446,7 +1533,12 @@ export default function App() {
       const ordinary = sessions.filter((session) => !isBotSession(session) && !session.meta?.hidden);
       const saved = harnessId ?? rememberedChat();
       const previous = ordinary.find((session) => session.id === saved) ?? ordinary[0];
-      if (previous) selectSession(previous.id);
+      if (harnessId && previous) selectSession(previous.id);
+      else {
+        readySession.current = undefined;
+        activeIdRef.current = undefined;
+        setActiveId(undefined);
+      }
       setHarnessId(undefined);
     }
     setShowBotChat(false);
@@ -1470,12 +1562,14 @@ export default function App() {
     setShowBotChat(false);
     setCreatingBot(false);
     setCreatingGroup(false);
+    setBotsAutomationsOpen(false);
   }
 
   function openCreateBot() {
     setShowBotChat(false);
     setCreatingGroup(false);
     setSelectedGroupId(undefined);
+    setBotsAutomationsOpen(false);
     setCreatingBot(true);
   }
 
@@ -1484,11 +1578,13 @@ export default function App() {
     setShowBotChat(false);
     setCreatingBot(false);
     setCreatingGroup(false);
+    setBotsAutomationsOpen(false);
   }
 
   function openCreateGroup() {
     setShowBotChat(false);
     setCreatingBot(false);
+    setBotsAutomationsOpen(false);
     setCreatingGroup(true);
   }
 
@@ -1564,10 +1660,11 @@ export default function App() {
   const botRosterProps = {
     bots,
     groups: botGroups,
-    activeId: (creatingBot || creatingGroup || selectedGroupId) ? undefined : selectedBot?.id,
-    activeGroupId: creatingGroup ? undefined : selectedGroupId,
+    activeId: (creatingBot || creatingGroup || selectedGroupId || botsAutomationsOpen) ? undefined : selectedBot?.id,
+    activeGroupId: (creatingGroup || botsAutomationsOpen) ? undefined : selectedGroupId,
     sessions,
     activeBrowsers: botBrowsers,
+    routineCountsByBot: botRoutineCounts,
     loadError: botLoadError,
     defaultModel: config?.model,
     onSelect: selectBot,
@@ -1576,6 +1673,14 @@ export default function App() {
     onCreateGroup: openCreateGroup,
     onEnsureChief: ensureChiefBot,
     onRetry: () => void refreshBots(),
+    automationsActive: botsAutomationsOpen,
+    automationsCount: botAutomationsCount,
+    onOpenAutomations: () => {
+      setShowBotChat(false);
+      setCreatingBot(false);
+      setCreatingGroup(false);
+      setBotsAutomationsOpen(true);
+    },
   };
 
   async function renameSession(id: string, title: string) {
@@ -1610,21 +1715,49 @@ export default function App() {
   }
 
   async function createSession(cwd?: string, title?: string) {
-    try {
-      // Unified smart agent session: adapts automatically from quick Q&A to full engineering.
-      const session = await api.createSession({ cwd: cwd ?? stats?.lastProject ?? config?.defaultCwd, title, mode: "build" });
-      const [list, activity] = await Promise.all([api.sessions(), api.stats()]);
-      setSessions(list);
-      setStats(activity);
-      selectSession(session.id);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
-      throw err;
-    }
+    const draft: NewChatDraft = {
+      key: crypto.randomUUID(),
+      cwd: cwd ?? stats?.lastProject ?? config?.defaultCwd,
+      title,
+    };
+    chatViews.forget(newChatRef.current.key);
+    newChatRef.current = draft;
+    setNewChat(draft);
+    setDraftSession(undefined);
+    setSessionImportOpen(false);
+    setJumpTarget(undefined);
+    setAttentionSession(undefined);
+    setEffort("auto");
+    setArmedUltracode(undefined);
+    readySession.current = undefined;
+    activeIdRef.current = undefined;
+    setActiveId(undefined);
+  }
+
+  async function composerSessionId(): Promise<string> {
+    if (activeId) return activeId;
+    const draft = newChat;
+    draft.backing ??= api.createSession({ cwd: draft.cwd ?? stats?.lastProject ?? config?.defaultCwd, title: draft.title, mode: "build", draft: true })
+      .catch((error) => {
+        draft.backing = undefined;
+        throw error;
+      });
+    const session = await draft.backing;
+    return session.id;
+  }
+
+  async function patchDraft(patch: Parameters<typeof api.patchSession>[1]) {
+    const id = await composerSessionId();
+    const updated = await api.patchSession(id, patch);
+    if (newChatRef.current === newChat && !activeIdRef.current) setDraftSession(updated);
   }
 
   async function changePermissions(mode: PermissionMode) {
-    if (!activeId) return;
+    if (!activeId) {
+      try { await patchDraft({ permissions: mode }); }
+      catch (err) { toast(err instanceof Error ? err.message : String(err), "error"); }
+      return;
+    }
     const previous = (detail?.session.meta?.permissions as PermissionMode | undefined) ?? "auto";
     setDetail((prev) => prev ? { ...prev, session: { ...prev.session, meta: { ...prev.session.meta, permissions: mode } } } : prev);
     try {
@@ -1636,8 +1769,11 @@ export default function App() {
   }
 
   async function updateModelChoice(patch: { model?: string; providerId?: string; chatGptReasoning?: ChatGptReasoning | null }) {
-    if (!activeId) return;
     try {
+      if (!activeId) {
+        await patchDraft(patch);
+        return;
+      }
       const updated = await api.patchSession(activeId, patch);
       setSessions((prev) => prev.map((session) => session.id === updated.id ? updated : session));
       setDetail((prev) => prev?.session.id === updated.id ? { ...prev, session: updated } : prev);
@@ -1651,7 +1787,13 @@ export default function App() {
 
   async function refreshModels() {
     try {
-      if (isChatGpt && connection) await api.chatGptModels(connection.id);
+      const targetId = connection?.id ?? config?.defaultProviderId;
+      if (isChatGpt && connection) {
+        await api.chatGptModels(connection.id);
+      } else if (targetId) {
+        const res = await api.refreshProviderModels(targetId);
+        toast(`Updated ${res.models.length} models`, "success");
+      }
       await refreshConfig();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
@@ -1835,6 +1977,21 @@ export default function App() {
     }
   }
 
+  async function reactToMessage(messageId: string, reaction: string) {
+    if (!activeId) return;
+    const prevMessages = messages;
+    const { applyOptimisticReaction } = await import("./Chat");
+    setMessages((cur) => applyOptimisticReaction(cur, messageId, reaction));
+    try {
+      await api.reactMessage(activeId, messageId, reaction);
+    } catch (err) {
+      if (activeIdRef.current === activeId) {
+        setMessages(prevMessages);
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    }
+  }
+
   async function forkSessionFromMenu(id: string) {
     if (running) { toast("Stop the run before forking.", "error"); return; }
     try {
@@ -1973,7 +2130,8 @@ export default function App() {
 
   const selectedSession = detail?.session.id === activeId ? detail?.session : sessions.find((session) => session.id === activeId);
   const untitledSession = !selectedSession || selectedSession.title === "Welcome to Chorux" || selectedSession.title === "New session";
-  const projectName = selectedSession?.cwd ? baseName(selectedSession.cwd) : "Chorux";
+  const composerWorkspace = activeId ? selectedSession?.cwd : newChat.cwd ?? stats?.lastProject ?? config?.defaultCwd;
+  const projectName = composerWorkspace ? baseName(composerWorkspace) : "Chorux";
   const sessionTitle = untitledSession ? "New session" : selectedSession.title;
   const isSubagent = Boolean(detail?.session.meta?.hidden);
   const relatedAgents = new Map(related.map((child) => [child.id, child]));
@@ -1989,7 +2147,7 @@ export default function App() {
   }
   const queued = messageQueue.filter((m) => m.sessionId === activeId);
   const pinnedChapters = detail?.pinned ?? [];
-  const showStarters = Boolean(activeId) && !loadingSession && !running && !messages.length && !isSubagent;
+  const showStarters = !loadingSession && !running && !messages.length && !isSubagent;
   const parentSessionId = typeof detail?.session.meta?.parentSessionId === "string"
     ? detail.session.meta.parentSessionId : undefined;
 
@@ -2254,6 +2412,9 @@ export default function App() {
   }
 
   const effectiveTab: RightTab = tabHasContent(rightTab) ? rightTab : "home";
+  const activePreviewTabId = previews.activeId ?? previews.tabs[0]?.id;
+  const canvasStripKey = effectiveTab === "preview" && activePreviewTabId ? `preview:${activePreviewTabId}` : effectiveTab;
+  const canvasPill = useSlidingPill<HTMLElement>(rightOpen ? canvasStripKey : undefined);
   const splitCandidates = CANVAS_TABS.filter((tab) => tab !== "home" && tabHasContent(tab) && tab !== effectiveTab && !splitTabs.includes(tab));
 
   function openCanvas(tab: RightTab) {
@@ -2399,7 +2560,7 @@ export default function App() {
           openDiff={() => openCanvas("diff")} />
       )}
       {notice && (
-        <div className="inline-notice" role="status" key={notice.id}>
+        <div className={classNames("inline-notice", `is-${notice.kind}`)} role="status" key={notice.id}>
           <span>{notice.text}</span>
           <button onClick={() => setNotice(null)} title="Dismiss"><X size={11} /></button>
         </div>
@@ -2448,17 +2609,19 @@ export default function App() {
         onStep={stepQueued}
       />
       <Composer
-        key={activeId}
+        key={activeId ?? newChat.key}
         chatViews={chatViews}
-        disabled={syncingSession}
+        disabled={Boolean(activeId && syncingSession)}
         sessionId={activeId}
+        draftKey={newChat.key}
+        resolveSessionId={composerSessionId}
         agentName={prefs.agentName}
         running={running}
         effort={composerEffort}
         commands={activeExtensions?.commands ?? config?.commands.filter((command) => !command.pluginId) ?? []}
         skills={activeExtensions?.skills ?? []}
         onExtensionsRequested={refreshExtensions}
-        workspace={detail?.session.cwd}
+        workspace={composerWorkspace}
         workspaces={stats?.projectList ?? []}
         model={composerModel}
         models={connection?.models ?? (connectionId ? [] : config?.models ?? [])}
@@ -2469,24 +2632,24 @@ export default function App() {
         isChatGpt={isChatGpt}
         modelReasoning={isChatGpt || modelReasoning?.length ? {
           levels: modelReasoning ?? [],
-          selected: detail?.session.meta?.chatGptReasoning as ChatGptReasoning | undefined,
+          selected: composerSession?.meta?.chatGptReasoning as ChatGptReasoning | undefined,
         } : undefined}
         onModelReasoning={(level) => {
           setArmedUltracode(undefined);
-          if ((detail?.session.meta?.chatGptReasoning ?? null) !== level) {
+          if ((composerSession?.meta?.chatGptReasoning ?? null) !== level) {
             void updateModelChoice({ chatGptReasoning: level });
           }
         }}
-        permissions={(detail?.session.meta?.permissions as PermissionMode | undefined) ?? "auto"}
+        permissions={(composerSession?.meta?.permissions as PermissionMode | undefined) ?? "auto"}
         onPermissions={(mode) => void changePermissions(mode)}
         providerLabel={connection?.label ?? (connectionId ? "Connection unavailable" : config?.providerLabel)}
         maxWorkers={config?.maxConcurrent}
         onNewSessionInFolder={newSessionInFolder}
         onOpenSessionImport={openSessionImport}
         onModel={(model) => void updateModelChoice({ model, ...(connection ? { providerId: connection.id } : {}) })}
-        onRefreshModels={() => void refreshModels()}
+        onRefreshModels={refreshModels}
         onEffort={(next) => {
-          setArmedUltracode(next === "ultracode" ? activeId : undefined);
+          setArmedUltracode(next === "ultracode" ? activeId ?? newChat.key : undefined);
           if (activeId && next !== "ultracode" && detail?.session.meta?.ultracodeArmed) {
             void api.patchSession(activeId, { meta: { ultracodeArmed: false } }).catch(() => undefined);
           }
@@ -2596,7 +2759,7 @@ export default function App() {
           <Sidebar
             sessions={workspaceSessions}
             activeId={activeId}
-            activeCwd={detail?.session.cwd}
+            activeCwd={composerWorkspace}
             config={config}
             stats={stats}
             workspaceMode={workspaceMode}
@@ -2635,8 +2798,17 @@ export default function App() {
           />
         )}
         {workspaceMode === "bots" && (
-          <div className="bot-workspace-host" hidden={showBotChat}>
-            {(creatingGroup || selectedGroup) ? (
+          <div className={classNames("bot-workspace-host", showBotChat ? "is-hidden" : "morph-enter")} aria-hidden={showBotChat || undefined}>
+            {botsAutomationsOpen ? (
+              <BotsAutomationsView
+                bots={bots ?? []}
+                onOpenBot={(id) => {
+                  setBotsAutomationsOpen(false);
+                  selectBot(id);
+                }}
+                onCountChange={setBotAutomationsCount}
+              />
+            ) : (creatingGroup || selectedGroup) ? (
               <BotGroupRoom
                 group={selectedGroup}
                 bots={bots ?? []}
@@ -2694,7 +2866,7 @@ export default function App() {
               defaultWorkspace={detail?.session.cwd ?? stats?.lastProject ?? config?.defaultCwd}
             />
           ) : (
-        <main className={classNames("chat-pane", showStarters && "new-chat")}>
+        <main className={classNames("chat-pane", "morph-enter", showStarters && "new-chat")}>
           <>
           <div className="chat-head" title={detail?.session.cwd}>
             {showBotChat ? (
@@ -2831,7 +3003,7 @@ export default function App() {
             suggestions={suggestions}
             checkpoints={checkpoints}
             running={running}
-            loading={loadingSession || detail?.session.id !== activeId}
+            loading={Boolean(activeId && (loadingSession || detail?.session.id !== activeId))}
             stats={stats}
             ask={ask}
             approval={approval}
@@ -2866,7 +3038,17 @@ export default function App() {
             onEditUserMessage={(messageId, text) => void editUserMessage(messageId, text)}
             onForkAt={(messageId) => void forkAtMessage(messageId)}
             onPin={(messageId, pinned) => void pinMessage(messageId, pinned)}
+            onReact={(messageId, reaction) => void reactToMessage(messageId, reaction)}
+            onGenerativeAction={(sub) => send({ text: sub.summaryText, attachments: [], effort: composerEffort })}
             onOpenSessionImport={workspaceMode === "harness" ? openSessionImport : undefined}
+            onOpenBot={(botId) => {
+              changeWorkspaceMode("bots");
+              setBotsAutomationsOpen(false);
+              setCreatingBot(false);
+              setCreatingGroup(false);
+              void refreshBots();
+              selectBot(botId);
+            }}
             transcriptEnd={transcriptEnd}
             composer={chatComposer}
           />
@@ -2877,7 +3059,7 @@ export default function App() {
 
         {rightOpen && workspaceMode === "harness" && !sessionImportOpen && (
           <aside
-            className="canvas"
+            className="canvas morph-enter"
             style={{ width: canvasWidth, flex: `0 0 ${canvasWidth}px` }}
           >
             <div
@@ -2900,9 +3082,10 @@ export default function App() {
               }}
             />
             <header className="canvas-header">
-              <nav className="canvas-strip" aria-label="Canvas tabs">
+              <nav className="canvas-strip" aria-label="Canvas tabs" ref={canvasPill.containerRef}>
                 <button
                   type="button"
+                  ref={canvasPill.setItemRef("diff")}
                   className={classNames("canvas-strip-tab", effectiveTab === "diff" && "active")}
                   aria-pressed={effectiveTab === "diff"}
                   onClick={() => selectTab("diff")}
@@ -2913,6 +3096,7 @@ export default function App() {
 
                 <button
                   type="button"
+                  ref={canvasPill.setItemRef("files")}
                   className={classNames("canvas-strip-tab", effectiveTab === "files" && "active")}
                   aria-pressed={effectiveTab === "files"}
                   onClick={() => selectTab("files")}
@@ -2923,6 +3107,7 @@ export default function App() {
 
                 <button
                   type="button"
+                  ref={canvasPill.setItemRef("terminal")}
                   className={classNames("canvas-strip-tab", effectiveTab === "terminal" && "active")}
                   aria-pressed={effectiveTab === "terminal"}
                   onClick={() => selectTab("terminal")}
@@ -2933,6 +3118,7 @@ export default function App() {
 
                 <button
                   type="button"
+                  ref={canvasPill.setItemRef("browser")}
                   className={classNames("canvas-strip-tab", effectiveTab === "browser" && "active")}
                   aria-pressed={effectiveTab === "browser"}
                   onClick={() => selectTab("browser")}
@@ -2950,6 +3136,7 @@ export default function App() {
                   return (
                     <div
                       key={tab.id}
+                      ref={canvasPill.setItemRef(`preview:${tab.id}`)}
                       className={classNames("canvas-strip-tab", "closable", selected && "active")}
                       title={tab.kind === "site" ? tab.url : tab.path}
                     >
@@ -2981,6 +3168,7 @@ export default function App() {
                 {(background.length > 0 || effectiveTab === "background") && (
                   <button
                     type="button"
+                    ref={canvasPill.setItemRef("background")}
                     className={classNames("canvas-strip-tab", effectiveTab === "background" && "active")}
                     aria-pressed={effectiveTab === "background"}
                     onClick={() => { void refreshBackground(); selectTab("background"); }}
@@ -2994,6 +3182,7 @@ export default function App() {
                 {(work || summary) && (
                   <button
                     type="button"
+                    ref={canvasPill.setItemRef("run")}
                     className={classNames("canvas-strip-tab", effectiveTab === "run" && "active")}
                     aria-pressed={effectiveTab === "run"}
                     onClick={() => inspectRun()}
@@ -3006,6 +3195,7 @@ export default function App() {
                 {swarm && (
                   <button
                     type="button"
+                    ref={canvasPill.setItemRef("swarm")}
                     className={classNames("canvas-strip-tab", effectiveTab === "swarm" && "active")}
                     aria-pressed={effectiveTab === "swarm"}
                     onClick={() => selectTab("swarm")}
@@ -3019,6 +3209,7 @@ export default function App() {
                 {relatedAgents.size > 0 && (
                   <button
                     type="button"
+                    ref={canvasPill.setItemRef("agents")}
                     className={classNames("canvas-strip-tab", effectiveTab === "agents" && "active")}
                     aria-pressed={effectiveTab === "agents"}
                     onClick={() => selectTab("agents")}
@@ -3032,6 +3223,7 @@ export default function App() {
 
                 <button
                   type="button"
+                  ref={canvasPill.setItemRef("home")}
                   className={classNames("canvas-strip-add", effectiveTab === "home" && "active")}
                   title="New Canvas tab"
                   aria-label="New Canvas tab"
@@ -3039,6 +3231,7 @@ export default function App() {
                 >
                   <Plus size={14} />
                 </button>
+                <span className="sliding-pill-indicator canvas-strip-indicator" style={canvasPill.pillStyle} aria-hidden="true" />
               </nav>
 
               <div className="canvas-header-actions">
@@ -3085,7 +3278,7 @@ export default function App() {
               </div>
             </header>
             <div className={classNames("canvas-body", splitTabs.length > 0 && "split")}>
-              <section className="canvas-pane" aria-label={TAB_TITLES[effectiveTab]}>
+              <section key={effectiveTab} className="canvas-pane morph-enter" aria-label={TAB_TITLES[effectiveTab]}>
                 {splitTabs.length > 0 && effectiveTab !== "home" && <div className="pane-head"><span>{TAB_TITLES[effectiveTab]}</span></div>}
                 {renderTabBody(effectiveTab) ?? renderCanvasHome()}
               </section>

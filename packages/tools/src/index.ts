@@ -1,5 +1,5 @@
 import type {
-  AgentRunResult, AgentSpec, ApprovalMetadata, ApprovalResponsePayload, AttachmentRef, BrowserVaultProfile,
+  AgentRunResult, AgentSpec, ApprovalMetadata, ApprovalResponsePayload, AttachmentRef, AutomationRow, BrowserVaultProfile,
   ChoruxEvent, ConnectorBridge, IntegrationId, LspServerStatus, ProjectPolicy, Risk, Suggestion,
   ToolFailureCode, ToolResult, WorkStep,
 } from "@chorux/core";
@@ -125,6 +125,10 @@ export interface ToolContext {
   readOnlyRun?: boolean;
   /** Trigger a persistent scheduled automation immediately from chat. */
   runAutomation?: (automationId: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Link a newly created automation to a bot routine list when applicable. */
+  onAutomationCreated?: (row: AutomationRow, botRef?: string) => { botId: string; botName: string } | undefined;
+  /** Resolve the owning bot for an automation ID if linked as a bot routine. */
+  automationOwner?: (automationId: string) => { botId: string; botName: string } | undefined;
   /** Subscribe to operator steering messages so Wait/long tools can wake immediately. */
   onSteering?: (cb: () => void) => () => void;
   hasSteering?: () => boolean;
@@ -889,10 +893,13 @@ export {
   browserSmoke,
   closeBrowserProfile,
   closeBrowsers,
+  exportCookiesFromBrowserProfile,
   getSessionBrowser,
   getSessionBrowserState,
   getSessionBrowserThumb,
+  importSessionToBrowser,
   listActiveBrowserSessions,
+  normalizeImportedCookie,
   openSessionBrowser,
   probeBrowser,
   readBrowserSmoke,
@@ -901,6 +908,7 @@ export {
   type BrowserLiveState,
   type BrowserViewerEvent,
   type BrowserViewerMode,
+  type ImportedBrowserCookie,
 } from "./browser";
 export { ConnectorTool } from "./connectors";
 export * from "./search";

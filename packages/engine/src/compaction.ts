@@ -79,6 +79,27 @@ function microCompact(messages: ChatMessage[]): ChatMessage[] {
   });
 }
 
+/**
+ * In-memory fast-path pruning before sending context to the provider:
+ * keeps the most recent `keepTail` messages intact and trims bulky older
+ * `tool_result` payloads (browser snapshots, large file reads, long logs)
+ * so every turn stays fast without mutating stored transcripts.
+ */
+export function pruneStaleToolResults(messages: ChatMessage[], keepTail = 6): ChatMessage[] {
+  const cutoff = protectToolPair(messages, Math.max(0, messages.length - keepTail));
+  if (cutoff <= 0) return messages;
+  return messages.map((message, i) => {
+    if (i >= cutoff) return message;
+    let changed = false;
+    const parts = message.parts.map((part) => {
+      if (part.type !== "tool_result" || part.compacted || part.content.length <= 2400) return part;
+      changed = true;
+      return { ...part, content: excerpt(part.content, 900), compacted: true };
+    });
+    return changed ? { ...message, parts } : message;
+  });
+}
+
 export interface CompactContext {
   cwd: string;
   plan?: string;

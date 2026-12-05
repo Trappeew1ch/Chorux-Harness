@@ -147,4 +147,49 @@ describe("storage", () => {
     }
     db.close();
   });
+
+  test("listRecentMessages, toolInputsMap, replaceMessages FTS sync, and editMessageAndTruncate tiebreaker", () => {
+    const db = storage();
+    const s = db.createSession({ cwd: dir, title: "Delta & FTS" });
+    const ts = Date.now();
+    // Same-millisecond inserts test (created_at, rowid) tiebreaker.
+    db.appendMessage({ id: "m1", sessionId: s.id, role: "user", createdAt: ts, parts: [{ type: "text", text: "alpha needle" }] });
+    db.appendMessage({ id: "m2", sessionId: s.id, role: "assistant", createdAt: ts, parts: [{ type: "text", text: "beta unique_term" }] });
+    db.appendMessage({ id: "m3", sessionId: s.id, role: "user", createdAt: ts, parts: [{ type: "text", text: "gamma hidden" }], meta: { hidden: true } });
+    db.appendMessage({ id: "m4", sessionId: s.id, role: "assistant", createdAt: ts + 5, parts: [{ type: "text", text: "delta reply" }] });
+
+    const recent = db.listRecentMessages(s.id, 2);
+    expect(recent.map((m) => m.id)).toEqual(["m2", "m4"]);
+    expect(db.countAssistantMessagesSince(s.id, ts)).toBe(2);
+
+    db.startToolCall({ id: "c1", sessionId: s.id, name: "Read", input: { file_path: "a.ts" }, risk: "read-only" });
+    db.startToolCall({ id: "c2", sessionId: s.id, name: "Read", input: { file_path: "b.ts" }, risk: "read-only" });
+    const inputs = db.toolInputsMap(s.id, ["c1", "c2", "c1"]);
+    expect(inputs.get("c1")).toEqual({ file_path: "a.ts" });
+    expect(inputs.get("c2")).toEqual({ file_path: "b.ts" });
+
+    // Edit m1 -> drops m2 (even though m2 shared the same timestamp `ts`!) and updates FTS cleanly
+    db.addCheckpoint({ id: "cp1", sessionId: s.id, commit: "abc", label: "after", createdAt: ts + 2, turn: 1, patch: "" });
+    const edited = db.editMessageAndTruncate(s.id, "m1", "updated alpha omega_marker");
+    expect(edited?.parts[0]).toEqual({ type: "text", text: "updated alpha omega_marker" });
+    expect(db.listMessages(s.id).map((m) => m.id)).toEqual(["m1"]);
+    expect(db.searchConversation("unique_term")).toHaveLength(0);
+    expect(db.searchConversation("omega_marker")).toHaveLength(1);
+    expect(db.listCheckpoints(s.id)).toHaveLength(0);
+
+    // replaceMessages clears stale FTS and indexes replacement batch
+    db.replaceMessages(s.id, [
+      { id: "r1", sessionId: s.id, role: "assistant", createdAt: ts + 20, parts: [{ type: "text", text: "compacted zeta_marker" }] },
+    ]);
+    expect(db.searchConversation("omega_marker")).toHaveLength(0);
+    expect(db.searchConversation("zeta_marker")).toHaveLength(1);
+
+    const metaUpdated = db.updateMessageMeta(s.id, "r1", { pinned: true, reactions: { "👍": 1 } });
+    expect(metaUpdated?.meta?.pinned).toBe(true);
+    expect(metaUpdated?.meta?.reactions).toEqual({ "👍": 1 });
+
+    const forked = db.forkSessionAtMessage(s.id, "r1", "Branch");
+    expect(forked?.meta?.forkedMessages).toBe(1);
+    db.close();
+  });
 });

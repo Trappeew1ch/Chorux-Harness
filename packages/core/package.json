@@ -4,7 +4,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./session-kind": "./src/session-kind.ts"
+    "./session-kind": "./src/session-kind.ts",
+    "./voice-guard": "./src/voice-guard.ts"
   },
   "dependencies": {
     "zod": "^4.1.13"

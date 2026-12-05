@@ -22,6 +22,21 @@ interface Props {
   onSnapToChat?: (path: string, url?: string) => void;
 }
 
+interface LiveFrame {
+  data: string;
+  width: number;
+  height: number;
+  browserId: string;
+  tabId: string;
+}
+
+interface FramePoint {
+  x: number;
+  y: number;
+  browserId: string;
+  tabId: string;
+}
+
 const SPECIAL_KEYS = new Set([
   "Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
   "Home", "End", "PageUp", "PageDown",
@@ -84,7 +99,7 @@ export function LiveBrowserPanel({
   onSnapToChat,
 }: Props) {
   const [liveState, setLiveState] = useState<BrowserLiveState>(() => state ?? { open: false });
-  const [frameSrc, setFrameSrc] = useState<string | null>(null);
+  const [frame, setFrame] = useState<LiveFrame | null>(null);
   const [address, setAddress] = useState(state?.url ?? "");
   const [busy, setBusy] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -98,6 +113,9 @@ export function LiveBrowserPanel({
   const stageRef = useRef<HTMLDivElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
   const lastMoveAt = useRef(0);
+  const inputQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingInputs = useRef(0);
+  const pressedButtons = useRef(new Map<number, { point: FramePoint; clickCount: number }>());
   const overlayTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const stateRef = useRef(onStateChange);
   stateRef.current = onStateChange;
@@ -112,7 +130,7 @@ export function LiveBrowserPanel({
     if (state.url) setAddress(state.url);
     if (state.recentActions?.length) setActions(state.recentActions);
     if (!state.open) {
-      setFrameSrc(null);
+      setFrame(null);
       setOverlayAction(null);
     }
   }, [state]);
@@ -141,12 +159,12 @@ export function LiveBrowserPanel({
       onMessage: (event) => {
         try {
           const msg = JSON.parse(event.data) as
-            | { type: "frame"; data: string; width: number; height: number }
+            | ({ type: "frame" } & LiveFrame)
             | { type: "thumb"; data: string }
             | { type: "action"; action: BrowserActionInfo }
             | ({ type: "state" } & BrowserLiveState);
           if (msg.type === "frame") {
-            setFrameSrc(`data:image/jpeg;base64,${msg.data}`);
+            if (msg.width > 0 && msg.height > 0) setFrame(msg);
             return;
           }
           if (msg.type === "action") {
@@ -173,7 +191,7 @@ export function LiveBrowserPanel({
             if (msg.recentActions) setActions(msg.recentActions);
             if (msg.lastAction) showLiveAction(msg.lastAction);
             if (!msg.open) {
-              setFrameSrc(null);
+              setFrame(null);
               setOverlayAction(null);
             }
             stateRef.current?.(next);
@@ -184,36 +202,68 @@ export function LiveBrowserPanel({
     return () => {
       source.close();
     };
-  }, [sessionId, liveState.open, showLiveAction]);
+  }, [sessionId, liveState.open, liveState.activeBrowserId, showLiveAction]);
 
-  const viewportCoords = useCallback((clientX: number, clientY: number) => {
+  const visibleFrame = frame?.tabId === liveState.activeTabId && frame?.browserId === liveState.activeBrowserId
+    ? frame : null;
+
+  function viewportCoords(clientX: number, clientY: number): FramePoint | null {
     const img = imgRef.current;
-    if (!img) return null;
+    if (!visibleFrame || !img?.naturalWidth) return null;
     const rect = img.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
+    const { width, height, browserId, tabId } = visibleFrame;
     return {
-      x: Math.max(0, Math.min(1440, Math.round(((clientX - rect.left) / rect.width) * 1440))),
-      y: Math.max(0, Math.min(1000, Math.round(((clientY - rect.top) / rect.height) * 1000))),
+      x: Math.max(0, Math.min(width - 1, (clientX - rect.left) / rect.width * width)),
+      y: Math.max(0, Math.min(height - 1, (clientY - rect.top) / rect.height * height)),
+      browserId, tabId,
     };
-  }, []);
+  }
 
-  const sendInput = useCallback(async (command: Record<string, unknown>, targetSessionId = sessionId) => {
-    if (!targetSessionId) return;
-    try {
-      const res = await api.browserInput(targetSessionId, command);
-      if (res.state) {
-        setLiveState(res.state);
-        if (res.state.url !== undefined) setAddress(res.state.url ?? "");
-        if (!res.state.open) setFrameSrc(null);
-        stateRef.current?.(res.state);
+  const sendInput = useCallback((command: Record<string, unknown>, targetSessionId = sessionId) => {
+    if (!targetSessionId) return Promise.resolve(undefined);
+    const hover = command.type === "mouse" && command.eventType === "mouseMoved";
+    if (hover && !command.buttons && pendingInputs.current) return Promise.resolve(undefined);
+    pendingInputs.current++;
+    const request = inputQueue.current.then(async () => {
+      try {
+        const res = await api.browserInput(targetSessionId, command);
+        if (hover) return res;
+        if (res.state) {
+          setLiveState(res.state);
+          if (res.state.url !== undefined && document.activeElement !== urlInputRef.current) setAddress(res.state.url);
+          if (!res.state.open) setFrame(null);
+          stateRef.current?.(res.state);
+        }
+        setError(null);
+        return res;
+      } catch (err) {
+        if (!hover) setError(err instanceof Error ? err.message : String(err));
+        return undefined;
+      } finally {
+        pendingInputs.current--;
       }
-      setError(null);
-      return res;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      return undefined;
-    }
+    });
+    inputQueue.current = request;
+    return request;
   }, [sessionId]);
+
+  function releaseButton(event: React.MouseEvent<HTMLImageElement>, button = event.button, cancelled = false) {
+    const pressed = pressedButtons.current.get(button);
+    if (!pressed) return;
+    pressedButtons.current.delete(button);
+    const point = viewportCoords(event.clientX, event.clientY);
+    const sameTab = point && point.tabId === pressed.point.tabId && point.browserId === pressed.point.browserId;
+    void sendInput({
+      type: "mouse",
+      eventType: "mouseReleased",
+      ...(sameTab ? point : pressed.point),
+      button: mouseButtonName(button),
+      buttons: cancelled ? 0 : event.buttons,
+      clickCount: cancelled ? 0 : pressed.clickCount,
+      modifiers: modifierMask(event),
+    });
+  }
 
   async function openAddress(raw: string) {
     const url = normalizeUrlInput(raw);
@@ -499,47 +549,53 @@ export function LiveBrowserPanel({
         }}
       >
         {liveState.open ? (
-          frameSrc ? (
-            <div className="live-browser-canvas-wrap">
+          visibleFrame ? (
+            <div
+              className="live-browser-canvas-wrap"
+              style={{
+                aspectRatio: visibleFrame.width / visibleFrame.height,
+                maxWidth: `calc(100cqh * ${visibleFrame.width / visibleFrame.height})`,
+              }}
+            >
               <img
+                key={`${visibleFrame.browserId}:${visibleFrame.tabId}`}
                 ref={imgRef}
-                src={frameSrc}
+                src={`data:image/jpeg;base64,${visibleFrame.data}`}
                 alt={liveState.title || liveState.url || "Live browser"}
                 draggable={false}
+                onPointerDown={(event) => {
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                }}
+                onPointerCancel={(event) => {
+                  for (const button of pressedButtons.current.keys()) {
+                    releaseButton(event, button, true);
+                  }
+                }}
                 onMouseMove={(event) => {
                   const now = Date.now();
                   if (now - lastMoveAt.current < 45) return;
                   lastMoveAt.current = now;
                   const pt = viewportCoords(event.clientX, event.clientY);
-                  if (pt) void sendInput({ type: "mouse", eventType: "mouseMoved", ...pt, modifiers: modifierMask(event) });
+                  if (pt) void sendInput({ type: "mouse", eventType: "mouseMoved", ...pt, buttons: event.buttons, modifiers: modifierMask(event) });
                 }}
                 onMouseDown={(event) => {
-                  stageRef.current?.focus();
+                  stageRef.current?.focus({ preventScroll: true });
                   const pt = viewportCoords(event.clientX, event.clientY);
                   if (pt) {
+                    const clickCount = Math.max(1, event.detail);
+                    pressedButtons.current.set(event.button, { point: pt, clickCount });
                     void sendInput({
                       type: "mouse",
                       eventType: "mousePressed",
                       ...pt,
                       button: mouseButtonName(event.button),
-                      clickCount: Math.max(1, event.detail || 1),
+                      buttons: event.buttons,
+                      clickCount,
                       modifiers: modifierMask(event),
                     });
                   }
                 }}
-                onMouseUp={(event) => {
-                  const pt = viewportCoords(event.clientX, event.clientY);
-                  if (pt) {
-                    void sendInput({
-                      type: "mouse",
-                      eventType: "mouseReleased",
-                      ...pt,
-                      button: mouseButtonName(event.button),
-                      clickCount: 1,
-                      modifiers: modifierMask(event),
-                    });
-                  }
-                }}
+                onMouseUp={(event) => releaseButton(event)}
                 onWheel={(event) => {
                   const pt = viewportCoords(event.clientX, event.clientY);
                   if (pt) {
@@ -556,10 +612,10 @@ export function LiveBrowserPanel({
                 <div
                   className="live-browser-target-box"
                   style={{
-                    left: `${Math.max(0, Math.min(98, (overlayAction.x / 1440) * 100))}%`,
-                    top: `${Math.max(0, Math.min(98, (overlayAction.y / 1000) * 100))}%`,
-                    width: overlayAction.width ? `${Math.max(1.5, Math.min(96, (overlayAction.width / 1440) * 100))}%` : "24px",
-                    height: overlayAction.height ? `${Math.max(2, Math.min(96, (overlayAction.height / 1000) * 100))}%` : "24px",
+                    left: `${Math.max(0, Math.min(98, (overlayAction.x / visibleFrame.width) * 100))}%`,
+                    top: `${Math.max(0, Math.min(98, (overlayAction.y / visibleFrame.height) * 100))}%`,
+                    width: overlayAction.width ? `${Math.max(1.5, Math.min(96, (overlayAction.width / visibleFrame.width) * 100))}%` : "24px",
+                    height: overlayAction.height ? `${Math.max(2, Math.min(96, (overlayAction.height / visibleFrame.height) * 100))}%` : "24px",
                   }}
                 >
                   <span className="live-browser-target-tag">

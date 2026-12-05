@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { matchGlob, toolFailure, type ToolResult } from "@chorux/core";
@@ -197,9 +197,19 @@ export const ReadTool: ToolDefinition<typeof ReadInput> = {
     if (IMAGE_EXT.has(ext) || ext === ".pdf") {
       const kind = ext === ".pdf" ? "pdf" : "image";
       await ctx.fileState.recordRead(abs);
+      let attachmentPath = abs;
+      if (ctx.attachmentsDir && !isLexicallyWithin(ctx.cwd, abs) && !isLexicallyWithin(ctx.attachmentsDir, abs)) {
+        try {
+          const mediaDir = join(ctx.attachmentsDir, "read-media");
+          mkdirSync(mediaDir, { recursive: true });
+          const copiedPath = join(mediaDir, `${randomUUID()}${ext}`);
+          copyFileSync(abs, copiedPath);
+          attachmentPath = copiedPath;
+        } catch { /* fall back to original path if copy fails */ }
+      }
       return {
         content: `${kind === "image" ? "Image" : "PDF"} loaded: ${input.file_path} (${(st.size / 1024).toFixed(1)} KB). Content is attached as a multimodal block.`,
-        attachments: [{ kind, path: abs, mediaType: MEDIA_TYPE[ext], label: input.file_path }],
+        attachments: [{ kind, path: attachmentPath, mediaType: MEDIA_TYPE[ext], label: input.file_path }],
       };
     }
     const buf = readFileSync(abs);

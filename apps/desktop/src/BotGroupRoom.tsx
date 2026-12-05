@@ -13,16 +13,19 @@ import {
   BotSkippedCard, BotTopAvatarStrip, BotTurnActivityCard, bubbleClusterPos, type BotTraceStep,
 } from "./BotActivityTimeline";
 import { BotMemoryPanel } from "./BotMemoryPanel";
+import { CustomSelect } from "./CustomSelect";
 import { BotFace, GroupAvatarCluster, formatMentionParts, formatThreadTime, messageText, portraitColor } from "./BotsShell";
 import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
+import { ApprovalCard as ThreadApprovalCard, AskCard, applyOptimisticReaction, ReactionChips } from "./Chat";
 import { LiveBrowserMiniCard } from "./LiveBrowserMiniCard";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
+import { AnimatedView, useSlidingPill } from "./MotionPrimitives";
 import type {
-  Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
+  ApprovalRequest, AskRequest, Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
   LiveRunUsage, RunProgress, Session, SessionDetail,
 } from "./types";
-import { baseName, classNames, fitTextareaHeight } from "./util";
+import { baseName, classNames, fitTextareaHeight, smoothScrollBehavior } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 type GroupInspectorTab = "browser" | "details";
@@ -166,14 +169,18 @@ function CreateGroupView({
 
         {selected.length > 0 && (
           <div className="bot-create-row">
-            <label className="bot-field">
+            <div className="bot-field">
               <span>Group Admin (default speaker)</span>
-              <select value={adminId} onChange={(e) => setAdminId(e.target.value)}>
-                {eligible.filter((b) => selected.includes(b.id)).map((b) => (
-                  <option key={b.id} value={b.id}>{b.name}{b.isChief ? " (Chief)" : ""}</option>
-                ))}
-              </select>
-            </label>
+              <CustomSelect
+                ariaLabel="Group Admin"
+                value={adminId}
+                options={eligible.filter((b) => selected.includes(b.id)).map((b) => ({
+                  value: b.id,
+                  label: `${b.name}${b.isChief ? " (Chief)" : ""}`,
+                }))}
+                onChange={(val) => setAdminId(val)}
+              />
+            </div>
 
             <label className="bot-field">
               <span>Shared workspace folder (optional)</span>
@@ -331,6 +338,7 @@ function ActiveGroupRoom({
   const connHealth = useConnectionHealth();
   const [inspector, setInspector] = useState<GroupInspectorTab | null>(null);
   const [detailsTab, setDetailsTab] = useState<GroupDetailsTab>("overview");
+  const detailsPill = useSlidingPill<HTMLDivElement>(inspector === "details" ? detailsTab : undefined);
   const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("files");
   const [inspectorWidth, setInspectorWidth] = useState(420);
   const [liveBrowser, setLiveBrowser] = useState<BrowserLiveState | undefined>(undefined);
@@ -342,6 +350,11 @@ function ActiveGroupRoom({
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [sendError, setSendError] = useState<string>();
+  const [statusNotice, setStatusNotice] = useState<string>();
+  const [askQueue, setAskQueue] = useState<AskRequest[]>([]);
+  const ask = askQueue[0] ?? null;
+  const [approval, setApproval] = useState<ApprovalRequest | null>(null);
+  const [diffToken, setDiffToken] = useState(0);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -396,6 +409,8 @@ function ActiveGroupRoom({
       const next = await api.session(sid, "recent", signal);
       setDetail(next);
       setMessages(next.messages);
+      setAskQueue(next.ask ? [next.ask] : []);
+      setApproval(next.approval ?? null);
       setWorking(next.running || Boolean(group.workingBotIds?.length));
     } catch {
       /* ignore transient fetch errors while group initialises */
@@ -436,16 +451,58 @@ function ActiveGroupRoom({
       } else if (ev.type === "message.start" || ev.type === "message.end") {
         const msg = ev.message;
         setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === msg.id);
-          return idx === -1 ? [...prev, msg] : prev.map((m, i) => (i === idx ? msg : m));
+          const withoutMatchedOptimistic = msg.role === "user"
+            ? prev.filter((m) =>
+                m.meta?.kind !== "optimistic"
+                || messageText(m).trim() !== messageText(msg).trim(),
+              )
+            : prev;
+          const idx = withoutMatchedOptimistic.findIndex((m) => m.id === msg.id);
+          return idx === -1
+            ? [...withoutMatchedOptimistic, msg]
+            : withoutMatchedOptimistic.map((m, i) => (i === idx ? msg : m));
         });
       } else if (ev.type === "turn.end") {
         setWorking(false);
         setProgress(null);
         setLiveUsage(null);
+        setAskQueue([]);
+        setApproval(null);
+        setDiffToken((n) => n + 1);
         setMemoryRefresh((n) => n + 1);
         void loadSession(sessionId);
         onSessionChange?.();
+      } else if (ev.type === "ask.request") {
+        const req: AskRequest = {
+          requestId: ev.requestId,
+          question: ev.question,
+          header: ev.header,
+          options: ev.options,
+          multiple: ev.multiple,
+        };
+        setAskQueue((prev) => prev.some((q) => q.requestId === req.requestId) ? prev : [...prev, req]);
+        setFollowBottom(true);
+      } else if (ev.type === "approval.request") {
+        setApproval({
+          requestId: ev.requestId,
+          title: ev.title,
+          detail: ev.detail,
+          integration: ev.integration,
+          toolName: ev.toolName,
+          actor: ev.actor,
+          account: ev.account,
+          summary: ev.summary,
+          command: ev.command,
+          filePath: ev.filePath,
+          pattern: ev.pattern,
+          suggestedPattern: ev.suggestedPattern,
+          diffPreview: ev.diffPreview,
+          riskLevel: ev.riskLevel,
+          riskReasons: ev.riskReasons,
+          categories: ev.categories,
+          outsideWorkspace: ev.outsideWorkspace,
+        });
+        setFollowBottom(true);
       } else if (ev.type === "browser.state") {
         setLiveBrowser({
           open: Boolean(ev.open),
@@ -556,6 +613,21 @@ function ActiveGroupRoom({
     if ((!text && attached.length === 0) || sending || uploading) return;
     setSending(true);
     setSendError(undefined);
+    setStatusNotice(undefined);
+    setFollowBottom(true);
+    const optimisticId = `local_grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const optimisticMsg: ChatMessage = {
+      id: optimisticId,
+      sessionId: sessionId ?? group.id,
+      role: "user",
+      createdAt: Date.now(),
+      parts: [
+        ...(text ? [{ type: "text" as const, text }] : []),
+        ...attached.map((attachment) => ({ type: "attachment" as const, attachment })),
+      ],
+      meta: { kind: "optimistic" },
+    };
+    setMessages((prev) => [...prev, optimisticMsg]);
     if (!overrideText) {
       setDraft("");
       setAttachments([]);
@@ -568,11 +640,54 @@ function ActiveGroupRoom({
       });
       setSessionId(res.sessionId);
       setWorking(true);
+      await loadSession(res.sessionId);
     } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
       setSendError(err instanceof Error ? err.message : "Could not send message to group.");
-      if (!overrideText) setDraft(text);
+      if (!overrideText) {
+        setDraft(text);
+        if (attached.length) setAttachments((cur) => [...attached, ...cur]);
+      }
     } finally {
       setSending(false);
+    }
+  }
+
+  async function answerGroupAsk(request: AskRequest, answers: string[]) {
+    if (!sessionId) return;
+    setAskQueue((prev) => prev.filter((q) => q.requestId !== request.requestId));
+    try {
+      await api.answer(sessionId, request, answers);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Could not submit answer.");
+    }
+  }
+
+  async function decideGroupApproval(
+    request: ApprovalRequest,
+    decision: boolean | "deny" | "once" | "session" | "always",
+    opts?: { pattern?: string; trustPath?: string },
+  ) {
+    if (!sessionId) return;
+    setApproval(null);
+    try {
+      await api.approve(sessionId, request.requestId, decision, opts);
+      if (decision === "session") setStatusNotice(`Allowed for session${opts?.pattern ? `: ${opts.pattern}` : ""}`);
+      else if (decision === "always") setStatusNotice(opts?.trustPath ? `Trusted folder: ${opts.trustPath}` : `Saved rule: ${opts?.pattern ?? request.title}`);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : "Approval failed.");
+    }
+  }
+
+  async function handleGroupReaction(messageId: string, reaction: string) {
+    if (!sessionId) return;
+    const prev = messages;
+    setMessages((cur) => applyOptimisticReaction(cur, messageId, reaction));
+    try {
+      await api.reactMessage(sessionId, messageId, reaction);
+    } catch (err) {
+      setMessages(prev);
+      setSendError(err instanceof Error ? err.message : "Could not save reaction.");
     }
   }
 
@@ -912,6 +1027,16 @@ function ActiveGroupRoom({
                       const toolCount = typeof msg.meta?.toolCount === "number" ? Number(msg.meta.toolCount) : 0;
                       const durationMs = typeof msg.meta?.durationMs === "number" ? Number(msg.meta.durationMs) : undefined;
 
+                      if (msg.meta?.kind === "approval-decision") {
+                        const approved = msg.meta.approved !== false && msg.meta.decision !== "deny";
+                        return (
+                          <div key={msg.id} className={classNames("approval-decision-chip", approved ? "is-approved" : "is-denied")}>
+                            {approved ? <Check size={12} /> : <X size={12} />}
+                            <span>{messageText(msg)}</span>
+                          </div>
+                        );
+                      }
+
                       if (msg.meta?.kind === "group-skip") {
                         return (
                           <BotSkippedCard
@@ -989,10 +1114,32 @@ function ActiveGroupRoom({
                                 </div>
                               )}
                               <div className="bot-assistant-body">
-                                <Markdown text={messageText(msg)} />
+                                <Markdown
+                                  text={messageText(msg)}
+                                  onFormSubmit={(sub) => sendMessage(sub.summaryText)}
+                                />
                               </div>
                               {showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(msg.createdAt)}</time>}
                             </div>
+                            <ReactionChips
+                              reactions={msg.meta?.reactions}
+                              onToggle={sessionId ? (r) => void handleGroupReaction(msg.id, r) : undefined}
+                            />
+                            {sessionId && (
+                              <div className="bot-msg-actions assistant">
+                                {(["👍", "❤️", "🔥"] as const).map((emoji) => (
+                                  <button
+                                    key={emoji}
+                                    type="button"
+                                    className={classNames("bot-react-btn", Boolean((msg.meta?.reactions as Record<string, number> | undefined)?.[emoji]) && "active")}
+                                    onClick={() => void handleGroupReaction(msg.id, emoji)}
+                                    title={`React ${emoji}`}
+                                  >
+                                    {emoji}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         </div>
                       );
@@ -1012,6 +1159,25 @@ function ActiveGroupRoom({
                   </div>
                 </div>
               )}
+              {approval && (
+                <ThreadApprovalCard
+                  approval={approval}
+                  onDecide={(decision, opts) => void decideGroupApproval(approval, decision, opts)}
+                />
+              )}
+              {ask && (
+                <AskCard
+                  ask={ask}
+                  agentName={group.name}
+                  onSubmit={(answers) => void answerGroupAsk(ask, answers)}
+                />
+              )}
+              {statusNotice && !sendError && (
+                <div className="inline-notice is-success" role="status">
+                  <span>{statusNotice}</span>
+                  <button type="button" onClick={() => setStatusNotice(undefined)} title="Dismiss"><X size={11} /></button>
+                </div>
+              )}
               <div ref={bottomRef} />
             </div>
           )}
@@ -1022,7 +1188,7 @@ function ActiveGroupRoom({
               className="bot-jump-bottom"
               onClick={() => {
                 setFollowBottom(true);
-                bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+                bottomRef.current?.scrollIntoView({ behavior: smoothScrollBehavior() });
               }}
               aria-label="Jump to latest"
             >
@@ -1152,7 +1318,7 @@ function ActiveGroupRoom({
         </section>
 
         {inspector && (
-          <aside className="bot-inspector" style={{ width: inspectorWidth, flex: `0 0 ${inspectorWidth}px` }}>
+          <aside className="bot-inspector morph-enter" style={{ width: inspectorWidth, flex: `0 0 ${inspectorWidth}px` }}>
             <BotInspectorResize width={inspectorWidth} onWidthChange={setInspectorWidth} />
             <div className="bot-inspector-head">
               <strong>{inspector === "browser" ? `${group.name} · Browser` : group.name}</strong>
@@ -1162,7 +1328,7 @@ function ActiveGroupRoom({
             </div>
 
             {inspector === "browser" && (
-              <div className="bot-inspector-stage">
+              <div className="bot-inspector-stage morph-enter">
                 <LiveBrowserPanel
                   sessionId={sessionId}
                   state={liveBrowser ?? detail?.browser}
@@ -1185,7 +1351,7 @@ function ActiveGroupRoom({
 
             {inspector === "details" && (
               <>
-                <div className="bot-details-tabs" role="tablist" aria-label="Group details sections">
+                <div className="bot-details-tabs" role="tablist" aria-label="Group details sections" ref={detailsPill.containerRef}>
                   {([
                     ["overview", "Overview"],
                     ["todos", openTodosCount > 0 ? `Checklist (${openTodosCount})` : "Checklist"],
@@ -1194,6 +1360,7 @@ function ActiveGroupRoom({
                   ] as const).map(([id, label]) => (
                     <button
                       key={id}
+                      ref={detailsPill.setItemRef(id)}
                       type="button"
                       role="tab"
                       aria-selected={detailsTab === id}
@@ -1203,8 +1370,10 @@ function ActiveGroupRoom({
                       {label}
                     </button>
                   ))}
+                  <span className="sliding-pill-indicator bot-details-indicator" style={detailsPill.pillStyle} aria-hidden="true" />
                 </div>
 
+                <AnimatedView viewKey={detailsTab} className="bot-inspector-stage">
                 {detailsTab === "overview" && (
                   <form className="bot-profile-form bot-inspector-content" onSubmit={(e) => void saveGroupSettings(e)}>
                     <div className="bot-overview-hero">
@@ -1241,14 +1410,18 @@ function ActiveGroupRoom({
                       </div>
                     </div>
 
-                    <label>
+                    <div className="bot-field">
                       <span>Group Admin</span>
-                      <select value={gAdminId} onChange={(e) => setGAdminId(e.target.value)}>
-                        {nonIsolatedBots.filter((b) => gMembers.includes(b.id)).map((b) => (
-                          <option key={b.id} value={b.id}>{b.name}</option>
-                        ))}
-                      </select>
-                    </label>
+                      <CustomSelect
+                        ariaLabel="Group Admin"
+                        value={gAdminId}
+                        options={nonIsolatedBots.filter((b) => gMembers.includes(b.id)).map((b) => ({
+                          value: b.id,
+                          label: b.name,
+                        }))}
+                        onChange={(val) => setGAdminId(val)}
+                      />
+                    </div>
 
                     <div className="bot-field">
                       <span>Members</span>
@@ -1400,6 +1573,17 @@ function ActiveGroupRoom({
                     hideBrowserTab
                     tab={workspaceTab === "browser" ? "files" : workspaceTab}
                     onTabChange={setWorkspaceTab}
+                    checkpoints={detail?.checkpoints}
+                    diffRefreshToken={diffToken}
+                    onSendReviewNotes={async (notes) => {
+                      if (!notes.length) return;
+                      const body = notes.map((n) => `- **${n.file}:${n.lineLabel}**\n\`\`\`\n${n.quote}\n\`\`\`\n${n.comment}`).join("\n\n");
+                      await sendMessage(`Review notes on current diff:\n\n${body}`);
+                    }}
+                    onToast={(msg, kind) => {
+                      if (kind === "error") setSendError(msg);
+                      else setStatusNotice(msg);
+                    }}
                     onEnsureSession={resolveUploadSid}
                     onBrowserStateChange={setLiveBrowser}
                     onContinueBrowser={() => {
@@ -1414,6 +1598,7 @@ function ActiveGroupRoom({
                     }}
                   />
                 )}
+                </AnimatedView>
               </>
             )}
           </aside>

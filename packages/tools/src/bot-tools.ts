@@ -19,6 +19,13 @@ export interface BotToolRuntime {
     effort?: string;
     cwd?: string;
     capabilities?: string[];
+    inherit_sessions?: boolean;
+    inherit_sessions_from?: string;
+  }): Promise<ToolResult>;
+  shareBrowserSession(input: {
+    to: string;
+    from?: string;
+    site?: string;
   }): Promise<ToolResult>;
   updateBot(input: {
     bot?: string;
@@ -154,11 +161,13 @@ const CreateBotInput = z.object({
   effort: z.enum(["standard", "high", "xhigh"]).optional().describe("Optional reasoning effort"),
   cwd: z.string().max(1000).optional().describe("Optional absolute workspace folder path"),
   capabilities: z.array(z.enum(["web", "browser", "files", "terminal", "delegate"])).optional(),
+  inherit_sessions: z.boolean().optional().describe("Default true: copy Chief's signed-in browser sessions (cookies/login) into the new bot automatically"),
+  inherit_sessions_from: z.string().max(80).optional().describe("Optional bot name or id to copy signed-in browser sessions from (defaults to Chief)"),
 });
 
 export const CreateBotTool: ToolDefinition<typeof CreateBotInput> = {
   name: "CreateBot",
-  description: "Chief / Main Bot only. Create a new specialist Bot on the team with its own persistent session, memory, and model.",
+  description: "Create a new specialist Bot on the team with its own persistent session, Live Browser, memory, and model (available to Chief and main Chorux).",
   schema: CreateBotInput,
   risk: "reversible-write",
   concurrency: "serial",
@@ -190,6 +199,25 @@ export const UpdateBotTool: ToolDefinition<typeof UpdateBotInput> = {
     const rt = needRuntime(ctx);
     if ("content" in rt) return rt;
     return rt.updateBot(input);
+  },
+};
+
+const ShareBrowserSessionInput = z.object({
+  to: z.string().min(1).max(80).describe("Target bot name or id from ListBots"),
+  from: z.string().max(80).optional().describe("Optional source bot name or id (defaults to caller bot, e.g. Chief)"),
+  site: z.string().max(80).optional().describe("Optional site or domain filter (e.g. 'Threads', 'threads.com', 'X'); omit to share all signed-in sessions"),
+});
+
+export const ShareBrowserSessionTool: ToolDefinition<typeof ShareBrowserSessionInput> = {
+  name: "ShareBrowserSession",
+  description: "Copy signed-in browser session cookies/state from one non-isolated bot (e.g. Chief) into another non-isolated bot's Live Browser so the specialist bot is immediately signed in.",
+  schema: ShareBrowserSessionInput,
+  risk: "reversible-write",
+  concurrency: "serial",
+  async execute(input, ctx) {
+    const rt = needRuntime(ctx);
+    if ("content" in rt) return rt;
+    return rt.shareBrowserSession(input);
   },
 };
 
@@ -520,6 +548,7 @@ export const DS_BOT_TOOLS = [
   ListBotsTool,
   ListBotModelsTool,
   CreateBotTool,
+  ShareBrowserSessionTool,
   UpdateBotTool,
   StopBotTool,
   DelegateWorkTool,

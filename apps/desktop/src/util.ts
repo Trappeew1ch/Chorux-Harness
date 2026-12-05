@@ -206,6 +206,18 @@ export function isBotSession(session: { meta: Record<string, unknown> }) {
   return isBotOrGroupSession(session);
 }
 
+/** Return true when the user or app settings request reduced motion. */
+export function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof document !== "undefined" && document.querySelector(".app.ui-reduced-motion")) return true;
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+}
+
+/** Return `"auto"` when reduced motion is active, otherwise `"smooth"`. */
+export function smoothScrollBehavior(): ScrollBehavior {
+  return prefersReducedMotion() ? "auto" : "smooth";
+}
+
 /** Smoothly expand composer textareas up to CSS max-height when prompts grow multiline. */
 export function fitTextareaHeight(textarea: HTMLTextAreaElement | null): void {
   if (!textarea) return;

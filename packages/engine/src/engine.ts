@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative, resolve } from "node:path";
 import {
-  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, stripLeakedToolMarkup, type ApprovalMetadata, type ApprovalResponsePayload, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
+  ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, evidenceFreshness, redact, redactUserPaths, stripLeakedToolMarkup, type ApprovalMetadata, type ApprovalResponsePayload, type AutomationRow, type BrowserVaultProfile, type BtwResponse, type ConnectorBridge, type LifecycleHookEvent, type ProjectRecipe, type AgentRunResult, type AgentSpec, type ChoruxEvent, type Attachment, type ChatMessage,
   type Effort, type EvidenceBasis, type LiveRunUsage, type ProjectPolicy, type RuntimeFailure, type ToolFailureCode, type IntegrationId, type Session, type SessionMode, type Suggestion, type ToolResult, type WorkRun, type WorkEvidence, type WorkKind, type WorkState, type RunCheck, type RunPhase, type RunProgress, type RunSummary, type RunHookResult,
   EFFORT_BUDGETS, STATIC_PROMPT_BOUNDARY, estimateTokens, id, isQuestionPrompt, now, normalizeSessionMode, resolveEffort, sameEvidenceBasis, sha256, toolFailure,
 } from "@chorux/core";
@@ -12,7 +12,7 @@ import {
   BackgroundProcesses, FileStateTracker, PermissionGate, PersistentShell, canConnect, createToolRegistry, invalidateSearchIndex, operationRisk, projectToolDenial,
 } from "@chorux/tools";
 import { CHATGPT_REASONING_SIGNATURE, isContextLengthFailure, isNetworkConnectivityFailure, lastSystemWakeAt, MalformedToolArguments, onSystemWake, ProviderFailure, normalizeProviderFailure, contextWindowFor, costForModel, isReasoningLevel, type LlmBlock, type LlmStreamEvent, type LlmMessage, type LlmProvider, type LlmToolDef, type ProviderRateLimitInfo } from "@chorux/llm";
-import { autoCompactAt, COMPACTION_PROMPT, Compactor, contextTextTokens, totalTokens, type CompactContext, type LayerResult, type Summarize } from "./compaction";
+import { autoCompactAt, COMPACTION_PROMPT, Compactor, contextTextTokens, pruneStaleToolResults, totalTokens, type CompactContext, type LayerResult, type Summarize } from "./compaction";
 
 import { SteeringQueue } from "./h2a";
 import { ShadowGit } from "./checkpoints";
@@ -50,10 +50,14 @@ export interface EngineDeps {
   installSkill?: (session: Session, input: InstallSkillRequest, signal: AbortSignal) => Promise<ToolResult>;
   spawnAgent?: AgentSpawner;
   providerForSession?: (session: Session) => LlmProvider;
+  /** Optional fast low-latency provider for compaction and lightweight exploration. */
+  fastProviderForSession?: (session: Session) => LlmProvider | undefined;
   projectPolicy?: (session: Session) => ProjectPolicy | undefined;
   reviewChanges?: (session: Session, focus: string, signal: AbortSignal) => Promise<ToolResult>;
   scheduleLoop?: (session: Session, task: string, intervalMs: number, runs: number) => ToolResult;
   runAutomation?: (automationId: string) => Promise<{ ok: boolean; error?: string }>;
+  onAutomationCreated?: (session: Session, row: AutomationRow, botRef?: string) => { botId: string; botName: string } | undefined;
+  automationOwner?: (automationId: string) => { botId: string; botName: string } | undefined;
   onModel?: (session: Session, provider: LlmProvider, effort: Effort, connection?: string, reason?: string, reasoning?: string) => void;
   recoveryProvider?: (session: Session, contextTokens: number) => { provider: LlmProvider; connection: string } | undefined;
   /** Ordered vision-capable models used to analyze images when the active model is text-only. */
@@ -775,8 +779,11 @@ export class QueryEngine {
         const supportsTask = !compactTools || opts.allowedTools?.includes("Task");
         const budgetWrapTurn = Boolean(opts.finalizeOnBudget && explicitBudget !== undefined && maxTurns >= 2 && iteration === maxTurns - 1 && toolNamesUsed.size > 0);
         const budgetWarningTurn = Boolean(!budgetWrapTurn && opts.finalizeOnBudget && explicitBudget !== undefined && maxTurns >= 3 && iteration === maxTurns - 2);
-        const toolDefs = budgetWrapTurn ? [] : this.toolDefs(rt, runTools, mcp).filter(({ name }) => name !== "Task" || supportsTask);
-        const dispatchedTools = compactTools ? new Set(toolDefs.map(({ name }) => name)) : allowedTools;
+        const repeatLoopWrapTurn = rt.repeatStreak >= 6;
+        const toolDefs = (budgetWrapTurn || repeatLoopWrapTurn) ? [] : this.toolDefs(rt, runTools, mcp).filter(({ name }) => name !== "Task" || supportsTask);
+        const dispatchedTools = (budgetWrapTurn || repeatLoopWrapTurn)
+          ? new Set<string>()
+          : compactTools ? new Set(toolDefs.map(({ name }) => name)) : allowedTools;
         const thinkingBudget = effort === "standard" ? 0 : EFFORT_BUDGETS[effort];
         let usedProvider = activeProvider;
         let usedConnection = activeConnection;
@@ -795,18 +802,21 @@ export class QueryEngine {
           : chatMode ? CHAT_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")
           : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
         const systemDynamic = dynamic
-          + (budgetWrapTurn
-            ? "\n\n[FINAL TURN — SYNTHESIZE NOW] Your step budget ends on this turn and tools are now disabled. Output your complete, evidence-backed final report right now using all sources, URLs, and results collected in earlier turns."
-            : budgetWarningTurn
-              ? "\n\n[STEP BUDGET NOTICE] Only 1 tool-using step remains before your final synthesis turn. Finish collecting essential facts now so you can write your full report next turn."
-              : toolDefs.length === 0
-                ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
-                : "")
+          + (repeatLoopWrapTurn
+            ? "\n\n[REPEAT LOOP GUARD] You called the same tool with identical input multiple times in a row. Tools are disabled for this reply. Explain what you already have, what blocked you, and stop."
+            : budgetWrapTurn
+              ? "\n\n[FINAL TURN — SYNTHESIZE NOW] Your step budget ends on this turn and tools are now disabled. Output your complete, evidence-backed final report right now using all sources, URLs, and results collected in earlier turns."
+              : budgetWarningTurn
+                ? "\n\n[STEP BUDGET NOTICE] Only 1 tool-using step remains before your final synthesis turn. Finish collecting essential facts now so you can write your full report next turn."
+                : toolDefs.length === 0
+                  ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
+                  : "")
           + (recoveryReason
             ? "\n\nA check is repeating the same failure. Try a different diagnosis using the latest observed evidence." : "");
         const overhead = contextTextTokens(systemStatic) + contextTextTokens(systemDynamic) + contextTextTokens(JSON.stringify(toolDefs));
+        const summaryProvider = this.deps.fastProviderForSession?.(session) ?? activeProvider;
         const compacted = await rt.compactor.prepare(history, this.compactContext(session, rt),
-          this.summarizer(session, activeProvider, abort.signal, undefined, accounting),
+          this.summarizer(session, summaryProvider.id !== "mock" ? summaryProvider : activeProvider, abort.signal, undefined, accounting),
           { window, overhead, autoAt }, this.legacyHistory(sessionId, rt));
         if (abort.signal.aborted) { reason = "aborted"; break; }
         rt.contextTokens = compacted.after;
@@ -822,7 +832,8 @@ export class QueryEngine {
           ? await this.analyzeImagesForSession(session, compacted.messages, activeProvider, abort.signal)
           : undefined;
         if (abort.signal.aborted) { reason = "aborted"; break; }
-        let preparedMessages = this.toLlmMessages(compacted.messages, {
+        const prunedMessages = pruneStaleToolResults(compacted.messages, 6);
+        let preparedMessages = this.toLlmMessages(prunedMessages, {
           supportsImages,
           model: activeProvider.model,
           visionAnalyses,
@@ -1263,7 +1274,7 @@ export class QueryEngine {
           const continuationState = JSON.stringify([
             saved?.revision, pending.map((step) => step.id), [...checks].map(([command, check]) => [command, check.passed]),
           ]);
-          if (reason === "done" && !abort.signal.aborted && !rt.planMode.active
+          if (reason === "done" && !abort.signal.aborted && !rt.planMode.active && !repeatLoopWrapTurn
               && continuationCount < (saved?.steps.length ? 3 : 1) && continuationState !== lastContinuationState
               && iteration + 1 < maxTurns && ((opts.verifyCompletion ?? !opts.suppressSuggestions)
                 || recipe || workflow?.rules.post?.some((rule) => rule.check === "verified_changes"))
@@ -1335,7 +1346,7 @@ export class QueryEngine {
         if (iteration === maxTurns - 1) {
           // Keep going while the agent is visibly working. The hard ceiling is
           // a runaway guard, not a task boundary.
-          if (!explicitBudget && maxTurns < hardMaxTurns) {
+          if (!explicitBudget && maxTurns < hardMaxTurns && rt.repeatStreak < 4) {
             maxTurns = Math.min(hardMaxTurns, maxTurns + 100);
           } else {
             reason = "max_turns";
@@ -1638,6 +1649,10 @@ export class QueryEngine {
         ? (task, intervalMs, runs) => this.deps.scheduleLoop!(session, task, intervalMs, runs)
         : undefined,
       runAutomation: this.deps.runAutomation,
+      onAutomationCreated: this.deps.onAutomationCreated
+        ? (row, botRef) => this.deps.onAutomationCreated!(session, row, botRef)
+        : undefined,
+      automationOwner: this.deps.automationOwner,
       advisorPending: () => Boolean(rt.advisorPending),
       askAdvisor: this.deps.requestAdvisor ? (payload) => {
         if (rt.advisorPending) return Promise.resolve("An advisor request is already in flight for this chat.");
@@ -1657,7 +1672,8 @@ export class QueryEngine {
           this.emit({ type: "message.end", sessionId: session.id, message });
         }).catch((err) => {
           if (advisorSignal.aborted || !this.storage.getSession(session.id)) return;
-          const text = `Advisor request failed: ${err instanceof Error ? err.message : String(err)}`;
+          const safeErr = redact(redactUserPaths(err instanceof Error ? err.message : String(err))) || "Unknown advisor error";
+          const text = `Advisor request failed: ${safeErr}`;
           const message: ChatMessage = {
             id: id("msg"), sessionId: session.id, role: "assistant", createdAt: now(),
             parts: [{ type: "text", text }], meta: { kind: "advisor" },
@@ -1966,7 +1982,8 @@ export class QueryEngine {
         }
         status = result.isError ? "error" : "ok";
       } catch (err) {
-        result = { content: `MCP tool ${call.name} failed: ${err instanceof Error ? err.message : String(err)}`, isError: true,
+        const safeErr = redact(redactUserPaths(err instanceof Error ? err.message : String(err))) || "Unknown MCP error";
+        result = { content: `MCP tool ${call.name} failed: ${safeErr}`, isError: true,
           failure: toolFailure(dispatched && mutating ? "unknown_outcome" : ctx.signal.aborted ? "cancelled" : "execution_failed") };
         status = "error";
       }
@@ -2200,7 +2217,7 @@ export class QueryEngine {
 
     const recentToolImages = recentToolImageKeys(history);
     for (const m of history) {
-      if (m.role === "system" || m.meta?.kind === "compact-control") continue;
+      if (m.role === "system" || m.meta?.kind === "compact-control" || m.meta?.kind === "approval-decision" || m.meta?.excludeFromContext) continue;
       const blocks: LlmBlock[] = [];
       for (const p of m.parts) {
         if (p.type === "text") {
@@ -2405,9 +2422,7 @@ ${request.transcript}`;
     if (!session) throw new Error(`No session ${sessionId}`);
     const started = Date.now();
     const provider = this.deps.providerForSession?.(session) ?? this.deps.provider;
-    const recent = this.storage.listMessages(sessionId)
-      .filter((m) => !m.meta?.hidden)
-      .slice(-8)
+    const recent = this.storage.listRecentMessages(sessionId, 8)
       .map((m) => ({
         role: m.role,
         content: m.parts
@@ -2421,29 +2436,77 @@ ${request.transcript}`;
     const promptText = transcript
       ? `Recent context (read-only reference):\n${transcript}\n\nSide question (answer concisely and directly without editing anything): ${question}`
       : question;
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      ac.abort(new DOMException("Side question timed out after 45s.", "TimeoutError"));
+    }, 45_000);
+    timer.unref?.();
+
     let answer = "";
     let tokensIn = 0;
     let tokensOut = 0;
-    for await (const ev of provider.stream({
-      systemStatic: "You are Chorux answering an ephemeral /btw side question. Keep your answer concise, direct, and accurate. You do NOT have tools and cannot modify files.",
-      systemDynamic: `Workspace: ${session.cwd}`,
-      messages: [{ role: "user", content: [{ type: "text", text: promptText }] }],
-      tools: [],
-      effort: "standard",
-      thinkingBudget: 0,
-    })) {
-      if (ev.type === "text_delta") answer += ev.text;
-      else if (ev.type === "usage") {
-        tokensIn += ev.inputTokens;
-        tokensOut += ev.outputTokens;
+    let usedModel = provider.model;
+    let usedProviderId = provider.id;
+
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let sawDelta = false;
+        let attemptAnswer = "";
+        let attemptTokensIn = 0;
+        let attemptTokensOut = 0;
+        try {
+          for await (const ev of provider.stream({
+            systemStatic: "You are Chorux answering an ephemeral /btw side question. Keep your answer concise, direct, and accurate. You do NOT have tools and cannot modify files.",
+            systemDynamic: `Workspace: ${session.cwd}`,
+            messages: [{ role: "user", content: [{ type: "text", text: promptText }] }],
+            tools: [],
+            effort: "standard",
+            thinkingBudget: 0,
+            signal: ac.signal,
+            onProviderAttempt: (p) => {
+              usedModel = p.model;
+              usedProviderId = p.id;
+            },
+          })) {
+            if (ev.type === "text_delta") {
+              if (ev.text) sawDelta = true;
+              attemptAnswer += ev.text;
+            } else if (ev.type === "usage") {
+              attemptTokensIn += ev.inputTokens;
+              attemptTokensOut += ev.outputTokens;
+            }
+          }
+          answer = attemptAnswer;
+          tokensIn = attemptTokensIn;
+          tokensOut = attemptTokensOut;
+          break;
+        } catch (err) {
+          const failure = normalizeProviderFailure(err, ac.signal);
+          const transient = !ac.signal.aborted
+            && !sawDelta
+            && (isNetworkConnectivityFailure(err) || failure.code === "rate_limit" || failure.code === "unavailable" || failure.code === "timeout");
+          if (attempt === 0 && transient) {
+            await new Promise<void>((r) => { const t = setTimeout(r, 250); t.unref?.(); });
+            continue;
+          }
+          throw new ProviderFailure(
+            failure.code,
+            redact(redactUserPaths(failure.message)) || "Side question failed.",
+            failure.status,
+          );
+        }
       }
+    } finally {
+      clearTimeout(timer);
     }
-    const costUsd = costForModel(provider.model, tokensIn, tokensOut, 0);
-    this.storage.addUsage(sessionId, tokensIn, tokensOut, costUsd, 0, provider.id);
+
+    const costUsd = costForModel(usedModel, tokensIn, tokensOut, 0);
+    this.storage.addUsage(sessionId, tokensIn, tokensOut, costUsd, 0, usedProviderId);
     return {
       question,
       answer: answer.trim() || "(No response returned.)",
-      model: provider.model,
+      model: usedModel,
       tokensIn,
       tokensOut,
       costUsd,
@@ -2462,12 +2525,25 @@ ${request.transcript}`;
   ): Promise<boolean | ApprovalResponsePayload> {
     if (signal.aborted) return Promise.resolve(false);
     const requestId = id("approval");
+    const session = this.storage.getSession(sessionId) ?? this.storage.getSession(displaySessionId);
+    const actor = meta?.actor
+      ?? (typeof session?.meta?.botName === "string" && session.meta.botName.trim()
+        ? session.meta.botName.trim()
+        : session?.meta?.kind === "bot" ? "Bot" : "Chorux Agent");
+    const account = meta?.account
+      ?? integration
+      ?? (typeof session?.meta?.account === "string" && session.meta.account.trim() ? session.meta.account.trim() : undefined);
+    const enrichedMeta: ApprovalMetadata = {
+      ...(meta ?? {}),
+      actor,
+      ...(account ? { account } : {}),
+    };
     let settle!: (decision: boolean | ApprovalResponsePayload) => void;
     const result = new Promise<boolean | ApprovalResponsePayload>((resolve) => { settle = resolve; });
     const timer = setTimeout(() => { this.finishApproval(requestId, false); }, 5 * 60_000);
     const onAbort = () => this.finishApproval(requestId, false);
     const record: PendingApproval = {
-      requestId, sessionId, displaySessionId, title, detail, integration, meta,
+      requestId, sessionId, displaySessionId, title, detail, integration, meta: enrichedMeta,
       resolve: (decision) => {
         clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
@@ -2484,7 +2560,7 @@ ${request.transcript}`;
       title,
       detail,
       integration,
-      ...(meta ?? {}),
+      ...enrichedMeta,
     });
     return result;
   }

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import {
-  BookOpen, Brain, Check, ChevronDown, CircleHelp, Code2, Command, Eye, FileAudio, FileText, Film,
+  AlertTriangle, BookOpen, Brain, Check, ChevronDown, CircleHelp, Code2, Command, Eye, FileAudio, FileText, Film,
   FolderOpen, FolderTree, GitBranch, Hash, History, Image, Loader2, Map, Maximize2, Mic, Minimize2, Paperclip, Pencil, Scissors, ArrowUp, ArrowUpDown,
   Square, Target, Terminal, X,
 } from "lucide-react";
@@ -21,6 +21,8 @@ interface Props {
   chatViews: ChatViews;
   disabled?: boolean;
   sessionId?: string;
+  draftKey: string;
+  resolveSessionId: () => Promise<string>;
   agentName?: string;
   running: boolean;
   effort: Effort;
@@ -45,7 +47,7 @@ interface Props {
   onNewSessionInFolder: (cwd: string) => Promise<void>;
   onOpenSessionImport: () => void;
   onModel: (model: string) => void;
-  onRefreshModels: () => void;
+  onRefreshModels: () => Promise<void> | void;
   onEffort: (effort: Effort) => void;
   onSend: (payload: { text: string; attachments: Attachment[]; effort: Effort }) => Promise<void>;
   onQueue: (payload: { text: string; attachments: Attachment[]; effort: Effort }) => void;
@@ -114,7 +116,7 @@ interface PaletteItem {
 
 export function Composer(props: Props) {
   const [, refreshDraft] = useState(0);
-  const draftKey = props.sessionId ?? "";
+  const draftKey = props.sessionId ?? props.draftKey;
   const readDraft = () => props.chatViews.draft(draftKey);
   const { text, attachments } = readDraft();
   function updateDraft(patch: Partial<ComposerDraft>) {
@@ -163,6 +165,17 @@ export function Composer(props: Props) {
   const [historyCursor, setHistoryCursor] = useState<number>(-1);
   const historyDraftRef = useRef<string>("");
   const [recording, setRecording] = useState(false);
+  const [diagSummary, setDiagSummary] = useState<{ errors: number; warnings: number; topFile?: string } | null>(null);
+
+  useEffect(() => {
+    const sid = props.sessionId;
+    if (!sid || props.running) return;
+    let cancelled = false;
+    void api.diagnostics(sid).then((res) => {
+      if (!cancelled) setDiagSummary(res);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [props.sessionId, props.running]);
 
   function fitTextarea(textarea: HTMLTextAreaElement) {
     fitTextareaHeight(textarea);
@@ -379,8 +392,8 @@ export function Composer(props: Props) {
     if (item.insert === "__PICK_FOLDER__") {
       setMentionDismissed(true);
       void finderFolder("Attach folder").then((folder) => {
-        if (!folder || !props.sessionId) return;
-        void api.folderAttachment(props.sessionId, folder)
+        if (!folder) return;
+        void props.resolveSessionId().then((id) => api.folderAttachment(id, folder))
           .then((att) => setAttachments((prev) => [...prev, att]))
           .catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
       });
@@ -438,10 +451,10 @@ export function Composer(props: Props) {
   }
 
   async function uploadFiles(files: Array<{ file: File; path: string }>) {
-    if (!props.sessionId || !files.length) return;
+    if (!files.length) return;
     setUploading(true);
     try {
-      const added = await api.upload(props.sessionId, files);
+      const added = await api.upload(await props.resolveSessionId(), files);
       setAttachments((prev) => [...prev, ...added]);
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : String(err), "error");
@@ -463,18 +476,18 @@ export function Composer(props: Props) {
   }
 
   async function submit() {
-    if (props.disabled) return;
+    if (props.disabled || uploading) return;
     const raw = text.trim();
 
     // `! <cmd>` runs directly inside the workspace shell without invoking the LLM
-    if (raw.startsWith("!") && raw.slice(1).trim() && props.sessionId) {
+    if (raw.startsWith("!") && raw.slice(1).trim()) {
       const command = raw.slice(1).trim();
       setHistoryItems(savePromptHistoryEntry(raw));
       setHistoryCursor(-1);
       setText("");
       setInlineBash({ running: true, command });
       try {
-        const res = await api.runInlineBash(props.sessionId, command);
+        const res = await api.runInlineBash(await props.resolveSessionId(), command);
         setInlineBash({
           running: false,
           command,
@@ -496,12 +509,12 @@ export function Composer(props: Props) {
 
     // Keep the one-line memory shortcut without intercepting Markdown prompts.
     const memoryFact = raw.match(/^#[ \t]+([^\r\n]+)$/)?.[1].trim();
-    if (memoryFact && !attachments.length && props.sessionId) {
+    if (memoryFact && !attachments.length) {
       setHistoryItems(savePromptHistoryEntry(raw));
       setHistoryCursor(-1);
       setText("");
       try {
-        await api.saveMemoryFact(props.sessionId, memoryFact);
+        await api.saveMemoryFact(await props.resolveSessionId(), memoryFact);
         props.onToast(`Saved to MEMORY.md: "${memoryFact.slice(0, 60)}"`, "success");
       } catch (err) {
         props.onToast(err instanceof Error ? err.message : String(err), "error");
@@ -549,6 +562,28 @@ export function Composer(props: Props) {
       onDrop={onDrop}
     >
       {dragging && <div className="drop-overlay">Drop to attach</div>}
+      {diagSummary && diagSummary.errors > 0 && !props.running && (
+        <div className="composer-diag-banner">
+          <AlertTriangle size={12} />
+          <span>
+            {diagSummary.errors} LSP error{diagSummary.errors === 1 ? "" : "s"}
+            {diagSummary.topFile ? ` in ${diagSummary.topFile}` : ""}
+          </span>
+          <button
+            type="button"
+            className="ghost-mini"
+            onClick={() => {
+              const target = diagSummary.topFile ? ` (starting in ${diagSummary.topFile})` : "";
+              setText((prev) => prev
+                ? `${prev}\nFix the active LSP type/compiler errors${target}.`
+                : `Inspect and fix the ${diagSummary.errors} active LSP error${diagSummary.errors === 1 ? "" : "s"}${target}.`);
+              taRef.current?.focus();
+            }}
+          >
+            Fix errors
+          </button>
+        </div>
+      )}
       {props.permissions === "readonly" && (
         <div className="composer-plan-banner">
           <Map size={12} />
@@ -797,9 +832,9 @@ export function Composer(props: Props) {
                 <button onClick={async () => {
                   setAttachOpen(false);
                   const selected = await finderFolder("Attach folder");
-                  if (selected && props.sessionId) {
+                  if (selected) {
                     try {
-                      const attachment = await api.folderAttachment(props.sessionId, selected);
+                      const attachment = await api.folderAttachment(await props.resolveSessionId(), selected);
                       setAttachments((prev) => [...prev, attachment]);
                     } catch (err) {
                       props.onToast(err instanceof Error ? err.message : String(err), "error");

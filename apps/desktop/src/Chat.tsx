@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bookmark, Check, ChevronDown, ChevronRight, Copy, FileAudio, FileText, Film, FlaskConical, FolderTree,
-  Activity, AlertTriangle, EyeOff,
-  GitBranch, History, Image as ImageIcon, MessageCircleQuestion, PencilLine, Rocket, RotateCcw,
+  Activity, AlertTriangle, ArrowUpRight, EyeOff,
+  GitBranch, History, Image as ImageIcon, ImageOff, MessageCircleQuestion, PencilLine, Rocket, RotateCcw,
   ShieldCheck, Smartphone, Terminal, X,
 } from "lucide-react";
+import type { BotAppearance } from "../../../packages/core/src/bot-identity";
+import { BotFace } from "./BotFace";
 import type {
   ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
 } from "./types";
 import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
+import { toggleReactionMap } from "../../../packages/core/src/reactions";
 import type { WorkEvidence } from "../../../packages/core/src/work";
 import type { ToolResultLike } from "./tool-types";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { IntegrationsPanel } from "./Integrations";
 import { Markdown } from "./Markdown";
+import type { FormSubmission } from "./GenerativeBlocks";
 import { ArtifactLink } from "./ArtifactLink";
 import { api, attachmentUrl, fileRawUrl } from "./api";
 import { ToolCard } from "./ToolCard";
@@ -79,7 +83,18 @@ interface Props {
   onEditUserMessage: (messageId: string, text: string) => void;
   onForkAt: (messageId: string) => void;
   onPin: (messageId: string, pinned: boolean) => void;
+  onReact?: (messageId: string, reaction: string) => void;
+  onGenerativeAction?: (submission: FormSubmission) => void | Promise<void>;
   onOpenSessionImport?: () => void;
+  onOpenBot?: (botId: string) => void;
+}
+
+interface CreatedBotSummary {
+  id: string;
+  name: string;
+  role: string;
+  appearance: BotAppearance;
+  capabilities?: string[];
 }
 
 type ToolResultPart = Extract<ChatMessage["parts"][number], { type: "tool_result" }>;
@@ -336,13 +351,20 @@ function isImageArtifact(file: { kind?: string; path?: string; mediaType?: strin
   return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(clean);
 }
 
+function isVideoArtifact(file: { kind?: string; path?: string; mediaType?: string }): boolean {
+  if (!file.path) return false;
+  if (file.kind === "video" || file.mediaType?.startsWith("video/")) return true;
+  const clean = file.path.split(/[?#]/, 1)[0];
+  return /\.(mp4|webm|mov|m4v)$/i.test(clean);
+}
+
 function resolveChatImageUrl(path: string): string {
   if (/^https?:\/\//i.test(path) || path.startsWith("data:")) return path;
   return attachmentUrl(path);
 }
 
 function toLightboxImages(files: Array<{ path: string; label?: string; mediaType?: string }>): LightboxImage[] {
-  return files.map((file) => ({
+  return files.filter((f) => isImageArtifact(f)).map((file) => ({
     src: resolveChatImageUrl(file.path),
     label: file.label ?? file.path.split("/").at(-1) ?? "Screenshot",
     path: file.path,
@@ -354,22 +376,86 @@ function ChatScreenshotStrip({
   images,
   sessionId,
   onView,
+  onOpenFile,
 }: {
-  images: Array<{ path: string; label?: string; mediaType?: string }>;
+  images: Array<{ kind?: string; path: string; label?: string; mediaType?: string }>;
   sessionId?: string;
   onView: (index: number) => void;
+  onOpenFile?: (path: string, mediaType?: string) => void;
 }) {
+  const [failedPaths, setFailedPaths] = useState<Set<string>>(() => new Set());
   if (!images.length) return null;
+  const markFailed = (path: string) => {
+    setFailedPaths((prev) => {
+      if (prev.has(path)) return prev;
+      const next = new Set(prev);
+      next.add(path);
+      return next;
+    });
+  };
+  let imageCursor = -1;
   return (
-    <div className="chat-screenshot-grid" aria-label="Screenshots">
-      {images.map((image, idx) => {
-        const label = image.label ?? image.path.split("/").at(-1) ?? "Screenshot";
+    <div className="chat-screenshot-grid" aria-label="Media attachments">
+      {images.map((image) => {
+        const isVideo = isVideoArtifact(image);
+        const imgIdx = isVideo ? -1 : ++imageCursor;
+        const label = image.label ?? image.path.split("/").at(-1) ?? (isVideo ? "Video" : "Image");
+        const isMissing = failedPaths.has(image.path);
+        if (isMissing) {
+          return (
+            <button
+              key={image.path}
+              type="button"
+              className="chat-screenshot-card chat-screenshot-missing"
+              onClick={() => onOpenFile?.(image.path, image.mediaType)}
+              title={`${label} (unavailable on disk)`}
+            >
+              <span className="chat-screenshot-missing-body">
+                {isVideo ? <Film size={16} /> : <ImageOff size={16} />}
+                <span>File unavailable</span>
+              </span>
+              <span className="chat-screenshot-label">
+                {isVideo ? <Film size={11} /> : <ImageIcon size={11} />}
+                <span>{label}</span>
+              </span>
+            </button>
+          );
+        }
+        if (isVideo) {
+          return (
+            <div key={image.path} className="chat-screenshot-card chat-video-card">
+              <video
+                src={resolveChatImageUrl(image.path)}
+                controls
+                preload="metadata"
+                onError={(event) => {
+                  const node = event.currentTarget;
+                  if (!node.dataset.fallback && !/^https?:\/\//i.test(image.path)) {
+                    node.dataset.fallback = "1";
+                    node.src = fileRawUrl(image.path, sessionId);
+                  } else {
+                    markFailed(image.path);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="chat-screenshot-label"
+                onClick={() => onOpenFile?.(image.path, image.mediaType)}
+                title={label}
+              >
+                <Film size={11} />
+                <span>{label}</span>
+              </button>
+            </div>
+          );
+        }
         return (
           <button
             key={image.path}
             type="button"
             className="chat-screenshot-card"
-            onClick={() => onView(idx)}
+            onClick={() => onView(imgIdx)}
             title={`${label} · click to inspect`}
           >
             <img
@@ -378,9 +464,12 @@ function ChatScreenshotStrip({
               loading="lazy"
               onError={(event) => {
                 const node = event.currentTarget;
-                if (node.dataset.fallback || /^https?:\/\//i.test(image.path)) return;
-                node.dataset.fallback = "1";
-                node.src = fileRawUrl(image.path, sessionId);
+                if (!node.dataset.fallback && !/^https?:\/\//i.test(image.path)) {
+                  node.dataset.fallback = "1";
+                  node.src = fileRawUrl(image.path, sessionId);
+                } else {
+                  markFailed(image.path);
+                }
               }}
             />
             <span className="chat-screenshot-label">
@@ -462,14 +551,51 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
+const QUICK_REACTIONS = ["👍", "❤️", "🔥"] as const;
+
+export function ReactionChips({ reactions, onToggle }: {
+  reactions?: unknown;
+  onToggle?: (reaction: string) => void;
+}) {
+  if (!reactions || typeof reactions !== "object" || Array.isArray(reactions)) return null;
+  const active = Object.entries(reactions as Record<string, unknown>)
+    .filter((entry): entry is [string, number] => typeof entry[1] === "number" && entry[1] > 0);
+  if (active.length === 0) return null;
+  return (
+    <div className="msg-reaction-chips" aria-label="Message reactions">
+      {active.map(([emoji, count]) => (
+        <button
+          key={emoji}
+          type="button"
+          className="msg-reaction-chip active"
+          disabled={!onToggle}
+          onClick={() => onToggle?.(emoji)}
+          title={`Toggle ${emoji} reaction`}
+        >
+          <span>{emoji}</span>
+          {count > 1 && <em>{count}</em>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function applyOptimisticReaction(messages: ChatMessage[], messageId: string, reaction: string): ChatMessage[] {
+  return messages.map((m) => m.id === messageId
+    ? { ...m, meta: { ...(m.meta ?? {}), reactions: toggleReactionMap(m.meta?.reactions, reaction) } }
+    : m);
+}
+
 function MessageActions(props: {
   role: "user" | "assistant";
   text: string;
   createdAt: number;
   pinned?: boolean;
+  reactions?: unknown;
   onEdit?: () => void;
   onFork: () => void;
   onPin?: () => void;
+  onReact?: (reaction: string) => void;
 }) {
   return (
     <div className="msg-actions" onClick={(e) => e.stopPropagation()}>
@@ -488,6 +614,25 @@ function MessageActions(props: {
         >
           <Bookmark size={12} />
         </button>
+      )}
+      {props.role === "assistant" && props.onReact && (
+        <>
+          <span className="msg-actions-sep" />
+          {QUICK_REACTIONS.map((emoji) => (
+            <button
+              key={emoji}
+              type="button"
+              className={classNames(
+                "msg-action msg-react-btn",
+                Boolean((props.reactions as Record<string, number> | undefined)?.[emoji]) && "active",
+              )}
+              title={`React with ${emoji}`}
+              onClick={() => props.onReact!(emoji)}
+            >
+              {emoji}
+            </button>
+          ))}
+        </>
       )}
     </div>
   );
@@ -599,6 +744,11 @@ export function ApprovalCard({
         integration: approval.integration,
         meta: {
           toolName: approval.toolName,
+          actor: approval.actor,
+          account: approval.account,
+          summary: approval.summary,
+          command: approval.command,
+          filePath: approval.filePath,
           pattern: approval.pattern,
           suggestedPattern: approval.suggestedPattern,
           diffPreview: approval.diffPreview,
@@ -625,6 +775,79 @@ type CasualViewItem =
   | { kind: "message"; message: ChatMessage; index: number; isLastUser?: boolean }
   | { kind: "activity"; key: string; steps: CasualStep[]; checkpoints: Checkpoint[]; startAt: number; endAt?: number; live?: boolean; hasTrailingReply?: boolean };
 
+const EXPLORE_TOOLS = new Set(["Read", "Glob", "Grep", "WebSearch", "WebFetch", "Lsp", "RepoMap", "Spotlight"]);
+
+function ReadExploreCluster({
+  results,
+  loadOutput,
+  onOpenFile,
+  sessionId,
+}: {
+  results: ToolResultPart[];
+  loadOutput: (r: ToolResultPart) => ((signal: AbortSignal) => Promise<ToolResultLike>) | undefined;
+  onOpenFile: (path: string, mediaType?: string) => void;
+  sessionId?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const reads = results.filter((r) => r.name === "Read").length;
+  const searches = results.filter((r) => r.name === "Glob" || r.name === "Grep" || r.name === "WebSearch" || r.name === "Spotlight").length;
+  const fetches = results.filter((r) => r.name === "WebFetch").length;
+  const lsp = results.filter((r) => r.name === "Lsp" || r.name === "RepoMap").length;
+  const parts: string[] = [];
+  if (reads > 0) parts.push(`${reads} file${reads === 1 ? "" : "s"}`);
+  if (searches > 0) parts.push(`${searches} search${searches === 1 ? "" : "es"}`);
+  if (fetches > 0) parts.push(`${fetches} fetch${fetches === 1 ? "" : "es"}`);
+  if (lsp > 0) parts.push(`${lsp} LSP`);
+  const summary = parts.length ? `Explored ${parts.join(" · ")}` : `Explored ${results.length} steps`;
+
+  return (
+    <div className={classNames("explore-cluster", open && "open")}>
+      <button type="button" className="explore-cluster-toggle" onClick={() => setOpen((v) => !v)}>
+        <span className="explore-cluster-dot" aria-hidden="true" />
+        <span className="explore-cluster-label">{summary}</span>
+        <span className="explore-cluster-count">{results.length}</span>
+        <ChevronRight size={12} className="explore-cluster-chev" />
+      </button>
+      {open && (
+        <div className="explore-cluster-body">
+          {results.map((r) => (
+            <ToolCard
+              key={r.id}
+              name={r.name}
+              input={(r.metadata as Record<string, unknown> | undefined)?.toolInput}
+              result={{ content: r.content, isError: r.isError, failure: r.failure, attachments: r.attachments, metadata: r.metadata }}
+              defaultOpen={Boolean(r.isError)}
+              loadOutput={loadOutput(r)}
+              onOpenFile={onOpenFile}
+              sessionId={sessionId}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function groupToolsForRender(results: ToolResultPart[]): Array<{ kind: "cluster"; items: ToolResultPart[] } | { kind: "single"; item: ToolResultPart }> {
+  const segments: Array<{ kind: "cluster"; items: ToolResultPart[] } | { kind: "single"; item: ToolResultPart }> = [];
+  let buffer: ToolResultPart[] = [];
+  const flush = () => {
+    if (buffer.length >= 2) segments.push({ kind: "cluster", items: buffer });
+    else for (const item of buffer) segments.push({ kind: "single", item });
+    buffer = [];
+  };
+  for (const r of results) {
+    if (EXPLORE_TOOLS.has(r.name) && !r.isError) {
+      buffer.push(r);
+    } else {
+      flush();
+      segments.push({ kind: "single", item: r });
+    }
+  }
+  flush();
+  return segments;
+}
+
 export function Chat(props: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -632,6 +855,7 @@ export function Chat(props: Props) {
   const hasComposer = Boolean(props.composer);
   const stick = useRef(true);
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  const [confirmRevertTurn, setConfirmRevertTurn] = useState<number | null>(null);
   const [msgLightbox, setMsgLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
   const casual = props.transcript === "casual";
 
@@ -1088,6 +1312,40 @@ export function Chat(props: Props) {
     return byReply;
   }, [props.messages]);
 
+  const createdBotsByReply = useMemo(() => {
+    const byReply = new Map<string, CreatedBotSummary[]>();
+    let lastReply: string | undefined;
+    let bucket = new Map<string, CreatedBotSummary>();
+    const settle = () => {
+      if (lastReply && bucket.size) byReply.set(lastReply, [...bucket.values()]);
+      lastReply = undefined;
+      bucket = new Map();
+    };
+    for (const message of props.messages) {
+      if (message.role === "user" && message.meta?.kind !== "tool_results" && !message.meta?.hidden) settle();
+      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary"
+        && (Boolean(messageText(message).trim()) || message.parts.some((part) => part.type === "attachment" && part.attachment.path))) {
+        lastReply = message.id;
+      }
+      for (const part of message.parts) {
+        if (part.type === "tool_result" && part.name === "CreateBot" && !part.isError) {
+          const raw = (part.metadata as { createdBot?: unknown } | undefined)?.createdBot as Partial<CreatedBotSummary> | undefined;
+          if (raw && typeof raw.id === "string" && typeof raw.name === "string" && raw.appearance) {
+            bucket.set(raw.id, {
+              id: raw.id,
+              name: raw.name,
+              role: typeof raw.role === "string" ? raw.role : "custom",
+              appearance: raw.appearance,
+              capabilities: Array.isArray(raw.capabilities) ? raw.capabilities : undefined,
+            });
+          }
+        }
+      }
+    }
+    settle();
+    return byReply;
+  }, [props.messages]);
+
   if (props.loading) {
     return renderChat(
       <div className="chat-loading"><PixelMark size={30} /><span>Loading session…</span></div>,
@@ -1157,6 +1415,16 @@ export function Chat(props: Props) {
         <div className="compact-banner" key={message.id}>
           <span>Context compacted · 9-section digest keeps the goal, verbatim user messages and current files</span>
           <details><summary>View digest</summary><pre>{text.slice(0, 12_000)}</pre></details>
+        </div>
+      );
+    }
+
+    if (message.meta?.kind === "approval-decision") {
+      const approved = message.meta.approved !== false && message.meta.decision !== "deny";
+      return (
+        <div className={classNames("approval-decision-chip", approved ? "is-approved" : "is-denied")} key={message.id}>
+          {approved ? <Check size={12} /> : <X size={12} />}
+          <span>{messageText(message)}</span>
         </div>
       );
     }
@@ -1271,17 +1539,25 @@ export function Chat(props: Props) {
           <span className={classNames("chapter-rail", pinned && "on")} title={pinned ? "Chapter — open Chapters to jump here" : undefined} />
           <div className="bubble assistant-bubble">
           {!casual && thinking && <Thinking text={thinking} />}
-          {text && <Markdown text={text} linkFiles onLink={files.size ? openReplyLink : props.onOpenLink} />}
+          {text && (
+            <Markdown
+              text={text}
+              linkFiles
+              onLink={files.size ? openReplyLink : props.onOpenLink}
+              onFormSubmit={props.onGenerativeAction}
+            />
+          )}
           {files.size > 0 && (() => {
             const all = [...files.values()];
-            const imageFiles = all.filter((file) => isImageArtifact(file));
-            const otherFiles = all.filter((file) => !isImageArtifact(file));
+            const mediaFiles = all.filter((file) => isImageArtifact(file) || isVideoArtifact(file));
+            const otherFiles = all.filter((file) => !isImageArtifact(file) && !isVideoArtifact(file));
             return (
               <>
                 <ChatScreenshotStrip
-                  images={imageFiles}
+                  images={mediaFiles}
                   sessionId={props.sessionId}
-                  onView={(idx) => setMsgLightbox({ images: toLightboxImages(imageFiles), index: idx })}
+                  onView={(idx) => setMsgLightbox({ images: toLightboxImages(mediaFiles), index: idx })}
+                  onOpenFile={props.onOpenFile}
                 />
                 {otherFiles.length > 0 && (
                   <div className="msg-attachments" aria-label="Agent files">
@@ -1293,6 +1569,41 @@ export function Chat(props: Props) {
           })()}
           {props.sessionId && ["all", "fal", "supabase", "cli-hub"].includes(String(message.meta?.integrationPanel)) &&
             <IntegrationsPanel compact sessionId={props.sessionId} only={message.meta?.integrationPanel === "all" ? undefined : message.meta?.integrationPanel as import("@chorux/core").IntegrationId} />}
+          {(() => {
+            const createdBots = createdBotsByReply.get(message.id);
+            if (!createdBots?.length) return null;
+            return (
+              <div className="created-bots-strip" aria-label="Created bots">
+                {createdBots.map((bot) => (
+                  <div key={bot.id} className="created-bot-card">
+                    <BotFace appearance={bot.appearance} size={32} />
+                    <div className="created-bot-info">
+                      <div className="created-bot-head">
+                        <strong>{bot.name}</strong>
+                        <span className="created-bot-role">{bot.role}</span>
+                      </div>
+                      {bot.capabilities?.length ? (
+                        <div className="created-bot-caps">
+                          {bot.capabilities.map((cap) => (
+                            <span key={cap}>{cap}</span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    {props.onOpenBot && (
+                      <button
+                        type="button"
+                        className="ghost-mini created-bot-open"
+                        onClick={() => props.onOpenBot?.(bot.id)}
+                      >
+                        Open in Bots <ArrowUpRight size={12} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
           {index === lastAssistantIndex && props.suggestions.length > 0 && !props.running && (
             <div className="suggestions">
               {props.suggestions.map((s) => {
@@ -1307,13 +1618,19 @@ export function Chat(props: Props) {
           )}
           </div>
         </div>
+        <ReactionChips
+          reactions={message.meta?.reactions}
+          onToggle={props.onReact ? (emoji) => props.onReact!(message.id, emoji) : undefined}
+        />
         <MessageActions
           role="assistant"
           text={text}
           createdAt={message.createdAt}
           pinned={pinned}
+          reactions={message.meta?.reactions}
           onFork={() => props.onForkAt(message.id)}
           onPin={() => props.onPin(message.id, !pinned)}
+          onReact={props.onReact ? (emoji) => props.onReact!(message.id, emoji) : undefined}
         />
       </div>
     );
@@ -1380,22 +1697,64 @@ export function Chat(props: Props) {
                     )}
                     {stats.errors > 0 && <span className="tool-batch-errors">{stats.errors} error{stats.errors > 1 ? "s" : ""}</span>}
                   </div>
-                  {item.results.map((r) => (
-                    <ToolCard
-                      key={r.id}
-                      name={r.name}
-                      input={(r.metadata as Record<string, unknown> | undefined)?.toolInput}
-                      result={{ content: r.content, isError: r.isError, failure: r.failure, attachments: r.attachments, metadata: r.metadata }}
-                      defaultOpen={Boolean(r.isError)}
-                      loadOutput={loadOutput(r)}
-                      onOpenFile={props.onOpenFile}
-                      sessionId={props.sessionId}
-                    />
-                  ))}
+                  {groupToolsForRender(item.results).map((seg, segIdx) =>
+                    seg.kind === "cluster" ? (
+                      <ReadExploreCluster
+                        key={`cluster-${item.key}-${segIdx}`}
+                        results={seg.items}
+                        loadOutput={loadOutput}
+                        onOpenFile={props.onOpenFile}
+                        sessionId={props.sessionId}
+                      />
+                    ) : (
+                      <ToolCard
+                        key={seg.item.id}
+                        name={seg.item.name}
+                        input={(seg.item.metadata as Record<string, unknown> | undefined)?.toolInput}
+                        result={{ content: seg.item.content, isError: seg.item.isError, failure: seg.item.failure, attachments: seg.item.attachments, metadata: seg.item.metadata }}
+                        defaultOpen={Boolean(seg.item.isError)}
+                        loadOutput={loadOutput(seg.item)}
+                        onOpenFile={props.onOpenFile}
+                        sessionId={props.sessionId}
+                      />
+                    ),
+                  )}
                   {checkpoint && (
-                    <button className="checkpoint-chip" onClick={() => props.onRestore(checkpoint)}>
-                      <RotateCcw size={12} /> Restore checkpoint · turn {checkpoint.turn} · {timeAgo(checkpoint.createdAt)}
-                    </button>
+                    <div className={classNames("checkpoint-row", (stats.adds > 0 || stats.dels > 0) && "visible")}>
+                      {confirmRevertTurn === checkpoint.turn ? (
+                        <>
+                          <span className="checkpoint-confirm-label">Revert workspace to turn {checkpoint.turn}?</span>
+                          <button
+                            type="button"
+                            className="checkpoint-chip checkpoint-chip-confirm"
+                            onClick={() => {
+                              setConfirmRevertTurn(null);
+                              props.onRestore(checkpoint);
+                            }}
+                          >
+                            <RotateCcw size={11} /> Confirm revert
+                          </button>
+                          <button
+                            type="button"
+                            className="checkpoint-chip"
+                            onClick={() => setConfirmRevertTurn(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button type="button" className="checkpoint-chip" onClick={() => setConfirmRevertTurn(checkpoint.turn)}>
+                          <RotateCcw size={12} /> Revert step · turn {checkpoint.turn}
+                          {(stats.adds > 0 || stats.dels > 0) && (
+                            <span className="tool-batch-diff">
+                              <em className="add">+{stats.adds}</em>
+                              <em className="del">−{stats.dels}</em>
+                            </span>
+                          )}
+                          · {timeAgo(checkpoint.createdAt)}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               );

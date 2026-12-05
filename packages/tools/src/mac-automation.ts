@@ -4,7 +4,7 @@ import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import { globToRegExp, matchGlob, type Risk, type ToolResult, toolFailure } from "@chorux/core";
+import { globToRegExp, killProcessGroup, matchGlob, registerProcessGroupCleanup, type Risk, type ToolResult, toolFailure } from "@chorux/core";
 import type { ToolContext, ToolDefinition } from "./index";
 
 /* ------------------------------------------------------------------ */
@@ -168,6 +168,7 @@ export function execCommand(cmd: string, args: string[], opts: ExecCommandOption
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       env: {
         HOME: homedir(),
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -175,17 +176,20 @@ export function execCommand(cmd: string, args: string[], opts: ExecCommandOption
         LANG: process.env.LANG ?? "en_US.UTF-8",
       },
     });
+    const unregisterCleanup = registerProcessGroupCleanup(child.pid);
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let totalBytes = 0;
     let timedOut = false;
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (err?: Error, exitCode = 0) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
+      unregisterCleanup();
       if (err) return rejectPromise(err);
       resolvePromise({
         stdout: Buffer.concat(outChunks).toString("utf8"),
@@ -195,17 +199,21 @@ export function execCommand(cmd: string, args: string[], opts: ExecCommandOption
       });
     };
 
+    const killTree = (signal: NodeJS.Signals = "SIGTERM") => {
+      killProcessGroup(child.pid, signal, 400);
+      try { child.kill(signal); } catch { /* ignore */ }
+    };
+
     const onAbort = () => {
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      killTree("SIGTERM");
       finish(opts.signal?.reason instanceof Error ? opts.signal.reason : new Error("Aborted"));
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      killTree("SIGKILL");
     }, timeoutMs);
-
     const pushChunk = (target: Buffer[], chunk: Buffer) => {
       if (totalBytes >= maxBuffer) return;
       const room = maxBuffer - totalBytes;

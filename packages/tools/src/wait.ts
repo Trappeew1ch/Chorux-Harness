@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { z } from "zod";
 import type { ToolResult } from "@chorux/core";
+import { killProcessGroup, registerProcessGroupCleanup } from "@chorux/core";
 import { resolvePath, type ToolContext, type ToolDefinition } from "./index";
 
 const WaitInput = z.object({
@@ -69,14 +70,22 @@ async function runCheckCommand(command: string, cwd: string, signal: AbortSignal
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
       env: process.env,
+      detached: process.platform !== "win32",
     });
+    const unregisterCleanup = registerProcessGroupCleanup(child.pid);
     let out = "";
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const killTree = (sig: NodeJS.Signals) => {
+      killProcessGroup(child.pid, sig, 400);
+      try { child.kill(sig); } catch { /* ignore */ }
+    };
     const finish = (ok: boolean, code: number) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
+      unregisterCleanup();
       resolve({ ok, code, output: out.trim().slice(-1500) });
     };
     const append = (chunk: Buffer) => {
@@ -86,7 +95,7 @@ async function runCheckCommand(command: string, cwd: string, signal: AbortSignal
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
     const onAbort = () => {
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      killTree("SIGTERM");
       finish(false, -1);
     };
     if (signal.aborted) {
@@ -94,8 +103,8 @@ async function runCheckCommand(command: string, cwd: string, signal: AbortSignal
       return;
     }
     signal.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => {
-      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+    timer = setTimeout(() => {
+      killTree("SIGKILL");
       finish(false, 124);
     }, 15_000);
     child.on("close", (code) => finish(code === 0, code ?? 1));

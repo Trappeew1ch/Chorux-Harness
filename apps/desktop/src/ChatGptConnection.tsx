@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Loader2, LogIn, LogOut, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "./api";
 import type { ChatGptReasoning, ChatGptStatus, PublicProvider } from "./types";
+import { CustomSelect } from "./CustomSelect";
 
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
@@ -92,16 +93,21 @@ export function ChatGptConnection({ provider, isDefault, onDefault, onUpdate, on
         )}
         {status?.connected && (
           <>
-            <label className="mini-field">
+            <div className="mini-field">
               <span>Default model</span>
-              <select value={provider.model} disabled={busy || !models.length} onChange={(e) => {
-                const selected = models.find((entry) => entry.id === e.target.value);
-                if (selected) onUpdate({ model: selected.id, modelLabel: selected.label });
-              }}>
-                {!models.length && <option value="">No models loaded</option>}
-                {models.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-              </select>
-            </label>
+              <CustomSelect
+                size="sm"
+                ariaLabel="Default model"
+                value={provider.model}
+                disabled={busy || !models.length}
+                placeholder="No models loaded"
+                options={models.map((entry) => ({ value: entry.id, label: entry.label }))}
+                onChange={(val) => {
+                  const selected = models.find((entry) => entry.id === val);
+                  if (selected) onUpdate({ model: selected.id, modelLabel: selected.label });
+                }}
+              />
+            </div>
             {model && <div className="chatgpt-reasoning-hint">Reasoning in chat · {["Auto", ...model.reasoning.map((level) => REASONING_LABELS[level])].join(" / ")}</div>}
           </>
         )}

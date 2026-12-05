@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  Archive, Bot, ChevronDown, ChevronRight, GitBranch, Terminal, MoreHorizontal, PanelLeft, Plus, Search, Settings, SquarePen, Users,
+  Archive, Bot, ChevronDown, ChevronRight, GitBranch, MoreHorizontal, PanelLeft, Pin, Plus, Search, Settings, SquarePen, Terminal, Users,
 } from "lucide-react";
 import type { Config, Session, SessionStatus, Stats } from "./types";
-import { api } from "./api";
 import { baseName, classNames, formatDateTime } from "./util";
+import { useSlidingPill } from "./MotionPrimitives";
 
 interface Props {
   sessions: Session[];
@@ -44,10 +44,32 @@ interface MenuState {
   y: number;
 }
 
+interface ProjectMenuState {
+  cwd: string;
+  x: number;
+  y: number;
+}
+
 interface RenameState {
   id: string;
   value: string;
   original: string;
+}
+
+function readStoredList(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredList(key: string, items: Iterable<string>) {
+  try {
+    localStorage.setItem(key, JSON.stringify([...items]));
+  } catch { /* ignore */ }
 }
 
 function statusOf(session: Session): SessionStatus {
@@ -61,7 +83,7 @@ function statusLabel(status: SessionStatus): string {
   return "Idle";
 }
 
-function buildTree(list: Session[]): TreeNode[] {
+function buildTree(list: Session[], pinnedSessions: Set<string>): TreeNode[] {
   const ids = new Set(list.map((s) => s.id));
   const byParent = new Map<string | undefined, Session[]>();
   for (const session of list) {
@@ -69,7 +91,14 @@ function buildTree(list: Session[]): TreeNode[] {
     const key = parent && ids.has(parent) && session.meta?.kind === "fork" ? parent : undefined;
     byParent.set(key, [...(byParent.get(key) ?? []), session]);
   }
-  for (const group of byParent.values()) group.sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const group of byParent.values()) {
+    group.sort((a, b) => {
+      const aPinned = pinnedSessions.has(a.id) ? 1 : 0;
+      const bPinned = pinnedSessions.has(b.id) ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+      return b.updatedAt - a.updatedAt;
+    });
+  }
   const out: TreeNode[] = [];
   const walk = (session: Session, depth: number) => {
     out.push({ session, depth });
@@ -80,22 +109,48 @@ function buildTree(list: Session[]): TreeNode[] {
 }
 
 export function Sidebar(props: Props) {
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => {
-    try {
-      const raw = localStorage.getItem("chorux:collapsed-projects");
-      return new Set(raw ? JSON.parse(raw) as string[] : []);
-    } catch { return new Set(); }
-  });
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(readStoredList("chorux:collapsed-projects")));
+  const [pinnedSessions, setPinnedSessions] = useState<Set<string>>(() => new Set(readStoredList("chorux:pinned-sessions")));
+  const [pinnedProjects, setPinnedProjects] = useState<Set<string>>(() => new Set(readStoredList("chorux:pinned-projects")));
+  const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredList("chorux:project-order"));
+  const [draggedProject, setDraggedProject] = useState<string | null>(null);
+  const [dragOverProject, setDragOverProject] = useState<{ cwd: string; position: "before" | "after" } | null>(null);
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [projectMenu, setProjectMenu] = useState<ProjectMenuState | null>(null);
   const [renaming, setRenaming] = useState<RenameState | null>(null);
   const [info, setInfo] = useState<Session | null>(null);
   const [archiving, setArchiving] = useState<string | null>(null);
   const [draggingWidth, setDraggingWidth] = useState(false);
   const renameCancelled = useRef(false);
   const stopWidthDrag = useRef<(() => void) | null>(null);
+  const stopProjectDrag = useRef<(() => void) | null>(null);
+  const suppressNextProjectClick = useRef(false);
+  const projectRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const modePill = useSlidingPill(props.workspaceMode);
 
-  useEffect(() => () => stopWidthDrag.current?.(), []);
+  useEffect(() => () => {
+    stopWidthDrag.current?.();
+    stopProjectDrag.current?.();
+  }, []);
+
+  useEffect(() => {
+    if (!props.sessions.length) return;
+    const latestByCwd = new Map<string, number>();
+    for (const s of props.sessions) {
+      latestByCwd.set(s.cwd, Math.max(latestByCwd.get(s.cwd) ?? 0, s.updatedAt));
+    }
+    setProjectOrder((prev) => {
+      const seen = new Set(prev);
+      const added = [...latestByCwd.keys()]
+        .filter((cwd) => !seen.has(cwd))
+        .sort((a, b) => (latestByCwd.get(b) ?? 0) - (latestByCwd.get(a) ?? 0));
+      if (!added.length) return prev;
+      const next = [...prev, ...added];
+      writeStoredList("chorux:project-order", next);
+      return next;
+    });
+  }, [props.sessions]);
 
   const groups = useMemo(() => {
     const map = new Map<string, Session[]>();
@@ -104,15 +159,29 @@ export function Sidebar(props: Props) {
       list.push(session);
       map.set(session.cwd, list);
     }
+    const orderIdx = new Map(projectOrder.map((cwd, idx) => [cwd, idx]));
     return [...map.entries()]
       .map(([cwd, list]) => ({
         cwd,
         list,
         updatedAt: Math.max(...list.map((s) => s.updatedAt)),
-        tree: buildTree(list),
+        tree: buildTree(list, pinnedSessions),
       }))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [props.sessions]);
+      .sort((a, b) => {
+        const aPin = pinnedProjects.has(a.cwd) ? 1 : 0;
+        const bPin = pinnedProjects.has(b.cwd) ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        const aIdx = orderIdx.get(a.cwd);
+        const bIdx = orderIdx.get(b.cwd);
+        if (aIdx !== undefined && bIdx !== undefined) return aIdx - bIdx;
+        if (aIdx !== undefined) return -1;
+        if (bIdx !== undefined) return 1;
+        return b.updatedAt - a.updatedAt;
+      });
+  }, [props.sessions, projectOrder, pinnedProjects, pinnedSessions]);
+
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
 
   const activeSession = props.sessions.find((s) => s.id === props.activeId);
   const activeProject = props.activeCwd ?? activeSession?.cwd;
@@ -123,15 +192,18 @@ export function Sidebar(props: Props) {
       if (!prev.has(activeProject)) return prev;
       const next = new Set(prev);
       next.delete(activeProject);
-      localStorage.setItem("chorux:collapsed-projects", JSON.stringify([...next]));
+      writeStoredList("chorux:collapsed-projects", next);
       return next;
     });
   }, [activeProject]);
 
   useEffect(() => {
-    if (!menu) return;
-    const close = () => setMenu(null);
-    const esc = (event: KeyboardEvent) => { if (event.key === "Escape") setMenu(null); };
+    if (!menu && !projectMenu) return;
+    const close = () => {
+      setMenu(null);
+      setProjectMenu(null);
+    };
+    const esc = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
     const timer = setTimeout(() => {
       document.addEventListener("mousedown", close);
       document.addEventListener("keydown", esc);
@@ -143,15 +215,145 @@ export function Sidebar(props: Props) {
       document.removeEventListener("keydown", esc);
       window.removeEventListener("resize", close);
     };
-  }, [menu]);
+  }, [menu, projectMenu]);
 
   function toggleProject(path: string) {
     setCollapsed((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path); else next.add(path);
-      localStorage.setItem("chorux:collapsed-projects", JSON.stringify([...next]));
+      writeStoredList("chorux:collapsed-projects", next);
       return next;
     });
+  }
+
+  function togglePinSession(sessionId: string) {
+    setPinnedSessions((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId); else next.add(sessionId);
+      writeStoredList("chorux:pinned-sessions", next);
+      return next;
+    });
+  }
+
+  function togglePinProject(cwd: string) {
+    setPinnedProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(cwd)) next.delete(cwd); else next.add(cwd);
+      writeStoredList("chorux:pinned-projects", next);
+      return next;
+    });
+  }
+
+  function moveProject(cwd: string, direction: -1 | 1) {
+    const isPinned = pinnedProjects.has(cwd);
+    const sameGroup = groups.filter((g) => pinnedProjects.has(g.cwd) === isPinned).map((g) => g.cwd);
+    const idx = sameGroup.indexOf(cwd);
+    const swapIdx = idx + direction;
+    if (idx === -1 || swapIdx < 0 || swapIdx >= sameGroup.length) return;
+    const neighbor = sameGroup[swapIdx];
+    const currentOrder = groups.map((g) => g.cwd);
+    const a = currentOrder.indexOf(cwd);
+    const b = currentOrder.indexOf(neighbor);
+    if (a === -1 || b === -1) return;
+    const nextOrder = [...currentOrder];
+    [nextOrder[a], nextOrder[b]] = [nextOrder[b], nextOrder[a]];
+    setProjectOrder(nextOrder);
+    writeStoredList("chorux:project-order", nextOrder);
+  }
+
+  function reorderProjectDrop(fromCwd: string, toCwd: string, position: "before" | "after" = "before") {
+    if (!fromCwd || !toCwd || fromCwd === toCwd) return;
+    const targetPinned = pinnedProjects.has(toCwd);
+    if (pinnedProjects.has(fromCwd) !== targetPinned) {
+      setPinnedProjects((prev) => {
+        const next = new Set(prev);
+        if (targetPinned) next.add(fromCwd); else next.delete(fromCwd);
+        writeStoredList("chorux:pinned-projects", next);
+        return next;
+      });
+    }
+    const currentOrder = groupsRef.current.map((g) => g.cwd).filter((c) => c !== fromCwd);
+    const targetIdx = currentOrder.indexOf(toCwd);
+    if (targetIdx === -1) return;
+    const insertIdx = position === "after" ? targetIdx + 1 : targetIdx;
+    currentOrder.splice(insertIdx, 0, fromCwd);
+    setProjectOrder(currentOrder);
+    writeStoredList("chorux:project-order", currentOrder);
+  }
+
+  function startProjectDrag(event: ReactPointerEvent<HTMLButtonElement>, cwd: string) {
+    if (event.button !== 0 || groupsRef.current.length < 2) return;
+    stopProjectDrag.current?.();
+    const startY = event.clientY;
+    let active = false;
+    let latestTarget: { cwd: string; position: "before" | "after" } | null = null;
+
+    const findTarget = (clientY: number): { cwd: string; position: "before" | "after" } | null => {
+      const list = groupsRef.current;
+      if (list.length < 2) return null;
+      let chosen: { cwd: string; position: "before" | "after" } | null = null;
+      for (const item of list) {
+        const el = projectRefs.current.get(item.cwd);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          chosen = { cwd: item.cwd, position: clientY >= rect.top + rect.height / 2 ? "after" : "before" };
+          break;
+        }
+      }
+      if (!chosen) {
+        const first = list[0];
+        const last = list[list.length - 1];
+        const firstRect = projectRefs.current.get(first.cwd)?.getBoundingClientRect();
+        const lastRect = projectRefs.current.get(last.cwd)?.getBoundingClientRect();
+        if (firstRect && clientY < firstRect.top) {
+          chosen = { cwd: first.cwd, position: "before" };
+        } else if (lastRect && clientY > lastRect.bottom) {
+          chosen = { cwd: last.cwd, position: "after" };
+        }
+      }
+      if (!chosen || chosen.cwd === cwd) return null;
+      return chosen;
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (!active) {
+        if (Math.abs(moveEvent.clientY - startY) < 5) return;
+        active = true;
+        suppressNextProjectClick.current = true;
+        setDraggedProject(cwd);
+      }
+      moveEvent.preventDefault();
+      const target = findTarget(moveEvent.clientY);
+      latestTarget = target;
+      setDragOverProject((prev) => {
+        if (!target && !prev) return prev;
+        if (target && prev && target.cwd === prev.cwd && target.position === prev.position) return prev;
+        return target;
+      });
+    };
+
+    const finish = (commit: boolean) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      stopProjectDrag.current = null;
+      if (active) {
+        setDraggedProject(null);
+        setDragOverProject(null);
+        if (commit && latestTarget) {
+          reorderProjectDrop(cwd, latestTarget.cwd, latestTarget.position);
+        }
+        setTimeout(() => { suppressNextProjectClick.current = false; }, 0);
+      }
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    stopProjectDrag.current = () => finish(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   }
 
   async function create(target?: string, sessionTitle?: string) {
@@ -162,13 +364,30 @@ export function Sidebar(props: Props) {
 
   function openRowMenu(event: React.MouseEvent, session: Session) {
     event.stopPropagation();
+    setProjectMenu(null);
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const width = 194;
-    const height = 236;
+    const height = 272;
     setMenu({
       session,
       x: Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)),
       y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - height - 8)),
+    });
+  }
+
+  function openProjectMenu(event: React.MouseEvent, cwd: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    setMenu(null);
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const width = 194;
+    const height = 180;
+    const x = event.type === "contextmenu" ? event.clientX : rect.right - width;
+    const y = event.type === "contextmenu" ? event.clientY : rect.bottom + 4;
+    setProjectMenu({
+      cwd,
+      x: Math.max(8, Math.min(x, window.innerWidth - width - 8)),
+      y: Math.max(8, Math.min(y, window.innerHeight - height - 8)),
     });
   }
 
@@ -250,10 +469,11 @@ export function Sidebar(props: Props) {
         />
       )}
       <div className="sidebar-top">
-        <div className="workspace-mode" role="group" aria-label="Workspace mode">
+        <div className="workspace-mode" role="group" aria-label="Workspace mode" ref={modePill.containerRef}>
           {(["harness", "bots"] as const).map((mode) => (
             <button
               key={mode}
+              ref={modePill.setItemRef(mode)}
               className={classNames("workspace-mode-btn", props.workspaceMode === mode && "active")}
               onClick={() => props.onModeChange(mode)}
               aria-pressed={props.workspaceMode === mode}
@@ -262,6 +482,7 @@ export function Sidebar(props: Props) {
               {mode === "harness" ? <><Terminal size={14} /> Chorux</> : <><Bot size={14} /> Bots</>}
             </button>
           ))}
+          <span className="sliding-pill-indicator workspace-mode-indicator" style={modePill.pillStyle} aria-hidden="true" />
         </div>
         <button className="side-hide" onClick={props.onToggle} title="Hide sessions">
           <PanelLeft size={15} />
@@ -332,33 +553,80 @@ export function Sidebar(props: Props) {
         {groups.map((group) => {
           const isCollapsed = collapsed.has(group.cwd);
           const isActive = group.cwd === activeProject;
+          const isPinned = pinnedProjects.has(group.cwd);
+          const isDragging = draggedProject === group.cwd;
+          const dragOverPos = dragOverProject?.cwd === group.cwd && draggedProject !== group.cwd ? dragOverProject.position : null;
           return (
-            <div className="project-group" key={group.cwd}>
-              <button className={classNames("project-head", isActive && "active")} onClick={() => toggleProject(group.cwd)} title={group.cwd}>
-                {isCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-                <span className="project-name">{baseName(group.cwd)}</span>
-                <span
-                  className="project-plus"
-                  role="button"
-                  title="New session in this project"
-                  onClick={(e) => { e.stopPropagation(); void create(group.cwd); }}
+            <div
+              className={classNames(
+                "project-group",
+                isPinned && "pinned",
+                isDragging && "dragging",
+                dragOverPos === "before" && "drag-over-before",
+                dragOverPos === "after" && "drag-over-after",
+              )}
+              key={group.cwd}
+              ref={(el) => {
+                if (el) projectRefs.current.set(group.cwd, el);
+                else projectRefs.current.delete(group.cwd);
+              }}
+            >
+              <div
+                className={classNames("project-head", isActive && "active", isPinned && "pinned")}
+                onContextMenu={(event) => openProjectMenu(event, group.cwd)}
+              >
+                <button
+                  type="button"
+                  className="project-head-toggle"
+                  onPointerDown={(event) => startProjectDrag(event, group.cwd)}
+                  onClick={() => {
+                    if (suppressNextProjectClick.current) {
+                      suppressNextProjectClick.current = false;
+                      return;
+                    }
+                    toggleProject(group.cwd);
+                  }}
+                  title={`${group.cwd} · Drag up/down or click ⋯ to reorder / pin`}
                 >
-                  <Plus size={13} />
-                </span>
-              </button>
+                  {isCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                  {isPinned && <Pin size={10} className="project-pin-icon" aria-label="Pinned project" />}
+                  <span className="project-name">{baseName(group.cwd)}</span>
+                </button>
+                <div className="project-head-actions">
+                  <button
+                    type="button"
+                    className="project-plus"
+                    title="Project options (Pin / Reorder)"
+                    aria-label={`Project options for ${baseName(group.cwd)}`}
+                    onClick={(e) => openProjectMenu(e, group.cwd)}
+                  >
+                    <MoreHorizontal size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="project-plus"
+                    title="New session in this project"
+                    aria-label={`New session in ${baseName(group.cwd)}`}
+                    onClick={(e) => { e.stopPropagation(); void create(group.cwd); }}
+                  >
+                    <Plus size={13} />
+                  </button>
+                </div>
+              </div>
               {!isCollapsed && (
                 <div className="project-sessions">
                   {group.tree.map(({ session, depth }) => {
                     const status = statusOf(session);
                     const isRenaming = renaming?.id === session.id;
+                    const sessionPinned = pinnedSessions.has(session.id);
                     return (
                       <div
                         key={session.id}
-                        className={classNames("session-row", session.id === props.activeId && "active")}
+                        className={classNames("session-row", session.id === props.activeId && "active", sessionPinned && "pinned")}
                         style={{ paddingLeft: 7 + depth * 16 }}
                       >
                         {isRenaming ? (
-                          <div className="session-main">
+                          <div className="session-main session-main-editing">
                             <span className={classNames("session-status", status)} />
                             <input
                               className="session-rename"
@@ -386,6 +654,7 @@ export function Sidebar(props: Props) {
                           >
                             <span className={classNames("session-status", status)} title={statusLabel(status)} />
                             <span className="session-title">{session.title}</span>
+                            {sessionPinned && <Pin size={10} className="session-pin-badge" aria-label="Pinned chat" />}
                           </button>
                         )}
                         <div className="session-actions">
@@ -426,6 +695,11 @@ export function Sidebar(props: Props) {
           onMouseDown={(e) => e.stopPropagation()}
         >
           <button onClick={() => {
+            const id = menu.session.id;
+            setMenu(null);
+            togglePinSession(id);
+          }}>{pinnedSessions.has(menu.session.id) ? "Unpin chat" : "Pin chat"}</button>
+          <button onClick={() => {
             setMenu(null);
             renameCancelled.current = false;
             setRenaming({ id: menu.session.id, value: menu.session.title, original: menu.session.title });
@@ -442,6 +716,34 @@ export function Sidebar(props: Props) {
           <button className="danger" onClick={() => { const session = menu.session; setMenu(null); props.onDelete(session.id); }}>Delete session</button>
         </div>
       )}
+
+      {!props.botRoster && projectMenu && (() => {
+        const cwd = projectMenu.cwd;
+        const isPinned = pinnedProjects.has(cwd);
+        const sameGroup = groups.filter((g) => pinnedProjects.has(g.cwd) === isPinned).map((g) => g.cwd);
+        const pos = sameGroup.indexOf(cwd);
+        return (
+          <div
+            className="session-menu"
+            style={{ left: projectMenu.x, top: projectMenu.y }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button onClick={() => { setProjectMenu(null); togglePinProject(cwd); }}>
+              {isPinned ? "Unpin project" : "Pin project to top"}
+            </button>
+            <button disabled={pos <= 0} onClick={() => { setProjectMenu(null); moveProject(cwd, -1); }}>
+              Move up
+            </button>
+            <button disabled={pos === -1 || pos >= sameGroup.length - 1} onClick={() => { setProjectMenu(null); moveProject(cwd, 1); }}>
+              Move down
+            </button>
+            <div className="session-menu-divider" />
+            <button onClick={() => { setProjectMenu(null); void create(cwd); }}>
+              New session
+            </button>
+          </div>
+        );
+      })()}
 
       {!props.botRoster && info && (
         <div className="session-info-backdrop" onMouseDown={() => setInfo(null)}>

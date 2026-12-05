@@ -13,6 +13,7 @@ interface ActivePty {
   proc: ReturnType<typeof Bun.spawn>;
   unregisterCleanup?: () => void;
   reapTimer?: ReturnType<typeof setTimeout>;
+  lastActivityAt: number;
   decoder: TextDecoder;
   buffer: PtyOutputChunk[];
   nextSeq: number;
@@ -21,7 +22,10 @@ interface ActivePty {
 
 const MAX_BUFFER_CHUNKS = 600;
 const MAX_BUFFER_BYTES = 512_000;
-const EXITED_PTY_RETENTION_MS = 15 * 60_000;
+export const EXITED_PTY_RETENTION_MS = 15 * 60_000;
+export const IDLE_PTY_TTL_MS = 45 * 60_000;
+/** Periodic sweep cadence so idle PTYs are reaped even without a fresh activity event. */
+const IDLE_SWEEP_INTERVAL_MS = 60_000;
 const PTY_SECRET_ENV_RE = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASS|PRIVATE_KEY|COOKIE|CREDENTIAL|AUTH)(?:_|$)/i;
 
 function safePtyBaseEnv(base: Record<string, string | undefined>): Record<string, string> {
@@ -35,9 +39,55 @@ function safePtyBaseEnv(base: Record<string, string | undefined>): Record<string
   return out;
 }
 
+export interface PtyManagerOptions {
+  /** Close an alive PTY that has had no listeners and no activity for this long. */
+  idleTtlMs?: number;
+  /** How often the idle sweep runs (defaults to 1/45th of the TTL, clamped to [1s, 60s]). */
+  idleSweepIntervalMs?: number;
+}
+
 export class PtyManager {
   private readonly ptys = new Map<string, ActivePty>();
   private counter = 0;
+  private readonly idleTtlMs: number;
+  private readonly idleSweepIntervalMs: number;
+  private sweepTimer?: ReturnType<typeof setInterval>;
+
+  constructor(opts: PtyManagerOptions = {}) {
+    const ttl = opts.idleTtlMs ?? IDLE_PTY_TTL_MS;
+    this.idleTtlMs = Number.isFinite(ttl) && ttl > 0 ? ttl : IDLE_PTY_TTL_MS;
+    const interval = opts.idleSweepIntervalMs
+      ?? Math.min(IDLE_SWEEP_INTERVAL_MS, Math.max(1_000, Math.floor(this.idleTtlMs / 45)));
+    this.idleSweepIntervalMs = Number.isFinite(interval) && interval > 0 ? interval : IDLE_SWEEP_INTERVAL_MS;
+  }
+
+  /** Start the lazy idle sweep; unref'd so it never keeps the process alive. */
+  private ensureSweep(): void {
+    if (this.sweepTimer) return;
+    this.sweepTimer = setInterval(() => this.sweepIdle(), this.idleSweepIntervalMs);
+    this.sweepTimer.unref?.();
+  }
+
+  private stopSweep(): void {
+    if (!this.sweepTimer) return;
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
+  }
+
+  /** Close every alive, listener-less PTY whose idle TTL has elapsed. */
+  private sweepIdle(now = Date.now()): void {
+    for (const [id, entry] of this.ptys) {
+      if (!entry.info.alive) continue;
+      if (entry.listeners.size > 0) continue;
+      if (now - entry.lastActivityAt < this.idleTtlMs) continue;
+      this.close(id);
+    }
+    if (this.ptys.size === 0) this.stopSweep();
+  }
+
+  private touch(entry: ActivePty): void {
+    entry.lastActivityAt = Date.now();
+  }
 
   start(opts: {
     sessionId?: string;
@@ -69,6 +119,7 @@ export class PtyManager {
         createdAt: Date.now(),
       },
       proc: null as unknown as ReturnType<typeof Bun.spawn>,
+      lastActivityAt: Date.now(),
       decoder,
       buffer: [],
       nextSeq: 1,
@@ -77,6 +128,7 @@ export class PtyManager {
 
     const append = (text: string) => {
       if (!text) return;
+      this.touch(entry);
       const chunk: PtyOutputChunk = { seq: entry.nextSeq++, data: text, at: Date.now() };
       entry.buffer.push(chunk);
       let total = entry.buffer.reduce((acc, item) => acc + item.data.length, 0);
@@ -117,6 +169,7 @@ export class PtyManager {
     entry.proc = proc;
     entry.unregisterCleanup = registerProcessGroupCleanup(proc.pid);
     this.ptys.set(id, entry);
+    this.ensureSweep();
 
     void proc.exited.then((code) => {
       entry.unregisterCleanup?.();
@@ -156,6 +209,7 @@ export class PtyManager {
     const entry = this.ptys.get(id);
     if (!entry) return undefined;
     entry.listeners.add(fn);
+    this.touch(entry);
     return () => {
       entry.listeners.delete(fn);
     };
@@ -164,6 +218,7 @@ export class PtyManager {
   write(id: string, data: string): boolean {
     const entry = this.ptys.get(id);
     if (!entry || !entry.info.alive || !entry.proc.terminal) return false;
+    this.touch(entry);
     entry.proc.terminal.write(data);
     return true;
   }
@@ -173,6 +228,7 @@ export class PtyManager {
     if (!entry || !entry.info.alive || !entry.proc.terminal) return false;
     const c = Math.max(20, Math.min(400, Math.round(cols)));
     const r = Math.max(5, Math.min(120, Math.round(rows)));
+    this.touch(entry);
     entry.info.cols = c;
     entry.info.rows = r;
     entry.proc.terminal.resize(c, r);
@@ -200,6 +256,7 @@ export class PtyManager {
     const entry = this.ptys.get(id);
     if (!entry) return false;
     if (entry.reapTimer) clearTimeout(entry.reapTimer);
+    entry.reapTimer = undefined;
     entry.unregisterCleanup?.();
     entry.unregisterCleanup = undefined;
     entry.info.alive = false;
@@ -209,10 +266,15 @@ export class PtyManager {
     killProcessGroup(entry.proc.pid, "SIGTERM");
     try { entry.proc.kill("SIGTERM"); } catch { /* ignore */ }
     this.ptys.delete(id);
+    if (this.ptys.size === 0) this.stopSweep();
     return true;
   }
 
   disposeAll(): void {
     for (const id of [...this.ptys.keys()]) this.close(id);
+    this.stopSweep();
   }
 }
+
+/** Default long-lived PTY manager used by the server singleton. */
+export const ptyManager = new PtyManager();

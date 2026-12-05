@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { z } from "zod";
+import { killProcessGroup, registerProcessGroupCleanup } from "@chorux/core";
 import type { ToolDefinition } from "./index";
-
-const exec = promisify(execFile);
 
 /* ------------------------------------------------------------------ */
 /* WebSearch — ultra-fast parallel multi-engine HTTP search (<1.8s)    */
@@ -277,13 +275,46 @@ async function fetchGithubFallback(url: string): Promise<string | null> {
   ].filter(Boolean).join("\n");
 }
 
-async function curlFallback(url: string): Promise<string | null> {
-  try {
-    const { stdout } = await exec("curl", ["-sL", "--max-time", "10", "-A", UA, url], { maxBuffer: 2 * 1024 * 1024 });
-    return stdout || null;
-  } catch {
-    return null;
-  }
+async function curlFallback(url: string, signal?: AbortSignal): Promise<string | null> {
+  if (signal?.aborted) return null;
+  return await new Promise((resolve) => {
+    const child = spawn("curl", ["-sL", "--max-time", "10", "-A", UA, url], {
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    const unregisterCleanup = registerProcessGroupCleanup(child.pid);
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      unregisterCleanup();
+      resolve(value);
+    };
+    const killTree = (sig: NodeJS.Signals) => {
+      killProcessGroup(child.pid, sig, 400);
+      try { child.kill(sig); } catch { /* ignore */ }
+    };
+    const onAbort = () => {
+      killTree("SIGTERM");
+      finish(null);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (totalBytes >= 2 * 1024 * 1024) return;
+      const room = 2 * 1024 * 1024 - totalBytes;
+      const slice = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      totalBytes += slice.length;
+      chunks.push(slice);
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => killTree("SIGKILL"), 15_000);
+    child.on("error", () => finish(null));
+    child.on("close", (code) => finish(code === 0 ? Buffer.concat(chunks).toString("utf8") || null : null));
+  });
 }
 
 export const WebFetchTool: ToolDefinition<typeof FetchInput> = {
@@ -292,7 +323,7 @@ export const WebFetchTool: ToolDefinition<typeof FetchInput> = {
   schema: FetchInput,
   risk: "read-only",
   concurrency: "parallel",
-  async execute(input) {
+  async execute(input, ctx) {
     let url = input.url.trim();
     if (!/^https?:\/\//i.test(url)) url = "https://" + url;
     const cached = fetchCache.get(url);
@@ -319,7 +350,7 @@ export const WebFetchTool: ToolDefinition<typeof FetchInput> = {
       let type = res.headers.get("content-type") ?? "";
       let body = res.ok ? await res.text() : "";
       if (!res.ok) {
-        const curld = await curlFallback(url);
+        const curld = await curlFallback(url, ctx.signal);
         if (!curld) return { content: `Fetch failed: HTTP ${res.status} ${res.statusText} for ${url}`, isError: true };
         body = curld;
         type = body.trimStart().startsWith("<") ? "text/html" : "text/plain";

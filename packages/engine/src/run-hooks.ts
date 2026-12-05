@@ -3,6 +3,10 @@ import { lstat, open, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
+  killProcessGroup,
+  redact,
+  redactUserPaths,
+  registerProcessGroupCleanup,
   sha256,
   type CommandHookMatcher,
   type HookExecutionRecord,
@@ -584,6 +588,7 @@ async function executeHookCommand(
   env.CHORUX_CWD = opts.cwd;
   if (opts.toolName) env.CHORUX_TOOL_NAME = opts.toolName;
 
+  const safeCommand = redact(redactUserPaths(hook.command));
   let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
     proc = Bun.spawn([shell, "-lc", hook.command], {
@@ -592,14 +597,15 @@ async function executeHookCommand(
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      detached: process.platform !== "win32",
     });
   } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
+    const errMsg = redact(redactUserPaths(error instanceof Error ? error.message : String(error)));
     return {
       record: {
         event: opts.event,
         ...(hook.matcher !== undefined ? { matcher: hook.matcher } : {}),
-        command: hook.command,
+        command: safeCommand,
         ...(opts.toolName !== undefined ? { toolName: opts.toolName } : {}),
         blocked: false,
         exitCode: -1,
@@ -611,6 +617,8 @@ async function executeHookCommand(
       additionalContext: [],
     };
   }
+
+  const unregisterCleanup = registerProcessGroupCleanup(proc.pid);
 
   try {
     proc.stdin.write(payloadJson);
@@ -624,13 +632,7 @@ async function executeHookCommand(
   let aborted = false;
   const killChild = () => {
     if (proc.exitCode === null && proc.signalCode === null) {
-      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
-      const force = setTimeout(() => {
-        if (proc.exitCode === null && proc.signalCode === null) {
-          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-        }
-      }, 200);
-      force.unref();
+      killProcessGroup(proc.pid, "SIGTERM", 200);
     }
   };
 
@@ -649,10 +651,11 @@ async function executeHookCommand(
     proc.exited,
     readStreamBounded(proc.stdout),
     readStreamBounded(proc.stderr),
-  ]);
-
-  clearTimeout(timer);
-  opts.signal?.removeEventListener("abort", onAbort);
+  ]).finally(() => {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
+    unregisterCleanup();
+  });
 
   const durationMs = Date.now() - started;
   const effectiveStderr = timedOut
@@ -669,23 +672,26 @@ async function executeHookCommand(
     if (exitCode === 0) {
       const outcome = extractJsonHookOutcome(stdout, effectiveStderr);
       blocked = outcome.blocked;
-      reason = outcome.reason;
-      additionalContext = outcome.additionalContext;
+      reason = outcome.reason ? redact(redactUserPaths(outcome.reason)) : undefined;
+      additionalContext = outcome.additionalContext.map((item) => redact(redactUserPaths(item)));
     } else if (exitCode === 2) {
       blocked = true;
-      reason = effectiveStderr.trim() || stdout.trim() || "Blocked by hook";
+      reason = redact(redactUserPaths(effectiveStderr.trim() || stdout.trim() || "Blocked by hook"));
     }
   }
+
+  const safeStdout = redact(redactUserPaths(stdout.trim()));
+  const safeStderr = redact(redactUserPaths(effectiveStderr.trim()));
 
   const record: HookExecutionRecord = {
     event: opts.event,
     ...(hook.matcher !== undefined ? { matcher: hook.matcher } : {}),
-    command: hook.command,
+    command: safeCommand,
     ...(opts.toolName !== undefined ? { toolName: opts.toolName } : {}),
     blocked,
     exitCode: timedOut || aborted ? -1 : exitCode,
-    ...(stdout.trim() ? { stdout: stdout.trim() } : {}),
-    ...(effectiveStderr.trim() ? { stderr: effectiveStderr.trim() } : {}),
+    ...(safeStdout ? { stdout: safeStdout } : {}),
+    ...(safeStderr ? { stderr: safeStderr } : {}),
     durationMs,
     createdAt: started,
   };

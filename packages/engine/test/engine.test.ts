@@ -4,13 +4,14 @@ import { homedir } from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OperationJournal, readWork, Storage } from "@chorux/storage";
+import { runLifecycleHooks } from "../src/run-hooks";
 import { QueryEngine } from "../src/engine";
 import { autoCompactAt, Compactor, totalTokens } from "../src/compaction";
 import { ShadowGit } from "../src/checkpoints";
 import { buildDynamicPrompt } from "../src/prompt";
 import { MockProvider, modelProfile, ProviderFailure, type LlmProvider, type LlmRequest, type LlmStreamEvent } from "@chorux/llm";
 import { BashTool, ToolRegistry, WriteTool, createToolRegistry } from "@chorux/tools";
-import { DEFAULT_PROJECT_POLICY, sha256, toolFailure, type ChatMessage, type ChoruxEvent } from "@chorux/core";
+import { DEFAULT_PROJECT_POLICY, registerSecretValue, sha256, toolFailure, type ChatMessage, type ChoruxEvent } from "@chorux/core";
 
 let dir = "";
 let storage: Storage;
@@ -271,6 +272,34 @@ describe("QueryEngine loop", () => {
       .find((e) => e.result.content.includes("Repeated identical tool call blocked"));
     expect(blocked).toBeTruthy();
     engine.dispose();
+  }, 20_000);
+
+  test("disables tools on the next turn after repeatStreak reaches 6 so repeat loops terminate cleanly", async () => {
+    writeFileSync(join(dir, "y.txt"), "y\n");
+    class RepeatLoopProvider implements LlmProvider {
+      id = "mock-repeat-breaker"; model = "mock"; supportsVision = false;
+      seenToolsCounts: number[] = [];
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        const count = req.tools?.length ?? 0;
+        this.seenToolsCounts.push(count);
+        if (count > 0) {
+          yield { type: "tool_call", id: `call_${this.seenToolsCounts.length}`, name: "Read", input: { file_path: "y.txt" } };
+          yield { type: "done", stopReason: "tool_use" };
+          return;
+        }
+        yield { type: "text_delta", text: "Tools disabled after repeat loop; stopping cleanly." };
+        yield { type: "done", stopReason: "stop" };
+      }
+    }
+    const provider = new RepeatLoopProvider();
+    const engine = new QueryEngine({ storage, provider });
+    try {
+      const result = await engine.run(sessionId, "Read y.txt");
+      expect(result.reason).toBe("done");
+      expect(provider.seenToolsCounts.length).toBe(7);
+      expect(provider.seenToolsCounts.slice(0, 6).every((c) => c > 0)).toBe(true);
+      expect(provider.seenToolsCounts[6]).toBe(0);
+    } finally { engine.dispose(); }
   }, 20_000);
 
   test("injects h2A steering at the next loop boundary", async () => {
@@ -1507,5 +1536,71 @@ describe("Engine completion status", () => {
       unsub();
       engine.dispose();
     }
+  });
+
+  test("QueryEngine.btw retries pre-token transient failure and redacts terminal error secrets/paths", async () => {
+    registerSecretValue("btw_secret_token_xyz123");
+    let attempts = 0;
+    const retryProvider: LlmProvider = {
+      id: "mock",
+      model: "mock-model",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        expect(req.signal).toBeDefined();
+        attempts++;
+        if (attempts === 1) {
+          throw new ProviderFailure("unavailable", "transient upstream drop");
+        }
+        yield { type: "text_delta", text: "Recovered answer." };
+        yield { type: "usage", inputTokens: 10, outputTokens: 5 };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider: retryProvider });
+    try {
+      const ok = await engine.btw(sessionId, "Quick check?");
+      expect(attempts).toBe(2);
+      expect(ok.answer).toBe("Recovered answer.");
+    } finally {
+      engine.dispose();
+    }
+
+    const failingProvider: LlmProvider = {
+      id: "mock",
+      model: "mock-model",
+      supportsVision: false,
+      async *stream(): AsyncGenerator<LlmStreamEvent> {
+        throw new Error(`Boom at ${homedir()}/secret with btw_secret_token_xyz123`);
+      },
+    };
+    const failEngine = new QueryEngine({ storage, provider: failingProvider });
+    try {
+      await expect(failEngine.btw(sessionId, "Will this fail safely?")).rejects.toThrow(/~\/secret with \[REDACTED\]/);
+    } finally {
+      failEngine.dispose();
+    }
+  });
+
+  test("runLifecycleHooks redacts secrets and user paths in hook records and additionalContext", async () => {
+    registerSecretValue("hook_secret_token_999888");
+    const result = await runLifecycleHooks({
+      cwd: dir,
+      event: "UserPromptSubmit",
+      prompt: "test",
+      sessionId,
+      config: {
+        UserPromptSubmit: [{
+          command: `echo "out token=hook_secret_token_999888 ${homedir()}/proj"`,
+          timeoutMs: 2000,
+        }],
+      },
+    });
+    expect(result.blocked).toBe(false);
+    expect(result.records).toHaveLength(1);
+    const rec = result.records[0];
+    expect(rec.command).not.toContain("hook_secret_token_999888");
+    expect(rec.stdout).not.toContain("hook_secret_token_999888");
+    expect(rec.stdout).toContain("[REDACTED]");
+    expect(rec.stdout).toContain("~/proj");
   });
 });

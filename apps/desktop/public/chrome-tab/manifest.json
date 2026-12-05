@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Chorux Social Tab",
+  "description": "Hand off any signed-in Chrome tab session to your Chorux bot's browser.",
+  "version": "2.0.0",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvl3v9yFfu7yPykCVrPaupdMqzyv7Dlxfk7G5X7Pq6xB9DcZsc8QF7ty1yWOTarD7JMWYcGull42zsvgUSxCEXzgG/nHOOHXK/z+NYOGp5FnL1xpoRklerx5SV/D/vBakreweok+mnLptYofF7GffvGW3OAJdnvlI/xjA0F/5idxQ9J7X8S2j9cFaN+QvpWBWDlz5UTyyjxRS5Ej7nd9aMJeUdszwiUF32GnEJPhweRYiG3GD/WI9w2TSPT2tb3wth0Yd06jUYC5/82zTAkRUKmZ9FLYok5ZurjhXSoRv1YpDyKUH1pgBq/QPe+IU2u8reW9GwtDCN+bPl9fUlAn6awIDAQAB",
+  "permissions": [
+    "activeTab",
+    "cookies",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon-16.png",
+      "32": "icon-32.png",
+      "48": "icon-48.png"
+    },
+    "default_title": "Chorux Social Tab"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "icons": {
+    "16": "icon-16.png",
+    "32": "icon-32.png",
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  }
+}

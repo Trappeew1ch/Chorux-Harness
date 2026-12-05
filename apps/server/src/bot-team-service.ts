@@ -11,6 +11,7 @@ import {
   type RoomReplyMode,
 } from "@chorux/bots";
 import {
+  botAppearance,
   EFFORTS,
   id,
   now,
@@ -24,7 +25,7 @@ import {
 import type { QueryEngine } from "@chorux/engine";
 import type { LlmProvider } from "@chorux/llm";
 import type { Storage } from "@chorux/storage";
-import { CHIEF_ONLY_BOT_TOOL_NAMES, DS_BOT_TOOL_NAMES, type BotToolRuntime } from "@chorux/tools";
+import { CHIEF_ONLY_BOT_TOOL_NAMES, DS_BOT_TOOL_NAMES, closeBrowsers, type BotToolRuntime } from "@chorux/tools";
 import type { BotConnectorsManager } from "./connectors";
 import {
   botCapabilities,
@@ -85,6 +86,8 @@ export interface BotTeamServiceDeps {
   listProvidersPublic: () => Array<{ id: string; label: string; enabled: boolean; model: string; models: string[] }>;
   broadcast: (event: ChoruxEvent) => void;
   markFinished: (sessionId: string, status?: string) => void;
+  importedSessionsForBot?: (botId: string) => Array<{ site: string; host: string; url: string; cookieCount: number }>;
+  copyBrowserSessions?: (fromBotId: string, toBot: BotProfile, site?: string) => Promise<{ copiedSites: string[]; cookieCount: number; error?: string }>;
 }
 
 function resolveOptionalDir(raw?: string): { cwd?: string } | { error: string } {
@@ -142,6 +145,21 @@ export class BotTeamService {
     const groups = this.listGroups();
     return groups.find((g) => g.id === key)
       ?? groups.find((g) => g.name.toLowerCase() === key.toLowerCase());
+  }
+
+  private postWorkerActivity(targetMain: Session, target: BotProfile, text: string, meta: Record<string, unknown>): void {
+    const msg: ChatMessage = {
+      id: id("msg"),
+      sessionId: targetMain.id,
+      role: "assistant",
+      createdAt: now(),
+      parts: [{ type: "text", text }],
+      meta: { botId: target.id, ...meta },
+    };
+    this.deps.storage.appendMessage(msg);
+    this.deps.broadcast({ type: "message.start", sessionId: targetMain.id, message: msg });
+    this.deps.broadcast({ type: "message.end", sessionId: targetMain.id, message: msg });
+    this.deps.markFinished(targetMain.id, "watch_update");
   }
 
   private saveGroups(groups: BotGroup[]): void {
@@ -490,9 +508,7 @@ export class BotTeamService {
   }
 
   private recentGroupTranscript(groupSessionId: string, limit = 14): string {
-    const messages = this.deps.storage.listMessages(groupSessionId)
-      .filter((m) => !m.meta?.hidden && m.meta?.kind !== "tool_results")
-      .slice(-limit);
+    const messages = this.deps.storage.listRecentMessages(groupSessionId, limit);
     return messages.map((m) => {
       const speaker = typeof m.meta?.botName === "string"
         ? String(m.meta.botName)
@@ -609,7 +625,7 @@ export class BotTeamService {
           finalizeOnBudget: true,
           signal: abort,
         });
-        const text = extractAssistantReplyText(this.deps.storage.listMessages(worker.id));
+        const text = extractAssistantReplyText(this.deps.storage.listRecentMessages(worker.id, 20, { includeHidden: true }));
         const toolCalls = this.deps.storage.listToolCalls(worker.id);
         const usage = this.deps.storage.sessionUsage(worker.id);
         const durationMs = Math.max(1, Date.now() - startedAt);
@@ -709,42 +725,199 @@ export class BotTeamService {
 
   toolRuntimeForSession(session: Session, signal?: AbortSignal): BotToolRuntime | undefined {
     const botId = typeof session.meta?.botId === "string" ? session.meta.botId : undefined;
-    if (!botId) return undefined;
+    const listBotsAndGroups = () => {
+      const bots = this.deps.botStore.listBots();
+      const groups = this.listGroups();
+      const activeWorks = this.coord.listWorks({ activeOnly: true, limit: 50 });
+      const lines: string[] = ["### Bots"];
+      for (const b of bots) {
+        const botSess = b.sessionId ? this.deps.storage.getSession(b.sessionId) : null;
+        const busy = botSess ? this.deps.sessionRunning(botSess.id) : false;
+        const open = activeWorks.filter((w) => w.botId === b.id).map((w) => `#${w.workRef}`);
+        const sessions = this.deps.importedSessionsForBot?.(b.id) ?? [];
+        lines.push(
+          `- **${b.name}** (${b.role}${b.isChief ? ", Chief" : ""}${b.isolated ? ", private" : ""}) · ${busy ? "working" : "idle"} · model: ${b.model || "default"}${b.cwd ? ` · cwd: ${b.cwd}` : ""}${sessions.length ? ` · sessions: ${sessions.map((s) => s.site).join(", ")}` : ""}${open.length ? ` · open works: ${open.join(", ")}` : ""}`,
+        );
+      }
+      if (groups.length) {
+        lines.push("", "### Group Chats");
+        for (const g of groups) {
+          const members = g.members.map((mid) => bots.find((b) => b.id === mid)?.name ?? mid).join(", ");
+          const adminName = bots.find((b) => b.id === g.adminId)?.name ?? "none";
+          lines.push(`- **${g.name}** (id: ${g.id}, mode: ${g.mode}, admin: ${adminName}) · members: [${members}]${g.todos.length ? ` · todos: ${g.todos.filter((t) => !t.done).length} open` : ""}`);
+        }
+      } else {
+        lines.push("", "### Group Chats", "(none created yet — Chief can call CreateGroup)");
+      }
+      return lines.join("\n");
+    };
+
+    const listBotModels = () => {
+      const providers = this.deps.listProvidersPublic().filter((p) => p.enabled);
+      if (!providers.length) return "No enabled model providers configured in Settings.";
+      return providers.map((p) => `- ${p.label} (providerId: ${p.id}): default=${p.model}${p.models?.length ? ` · models=[${p.models.join(", ")}]` : ""}`).join("\n");
+    };
+
+    if (!botId) {
+      const operatorOnlyErr = { content: "This internal bot-team tool is only available inside Bots sessions.", isError: true };
+      return {
+        listBotsAndGroups,
+        listBotModels,
+        createBot: async (input) => {
+          const bots = this.deps.botStore.listBots();
+          if (bots.some((b) => b.name.toLowerCase() === input.name.trim().toLowerCase())) {
+            return { content: `A bot named "${input.name}" already exists.`, isError: true };
+          }
+          const created = createBotProfile(this.deps.botStore, {
+            name: input.name,
+            role: input.role,
+            notes: input.instructions,
+            ...(input.model ? { model: input.model } : {}),
+            ...(input.effort ? { effort: input.effort } : {}),
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            ...(input.capabilities?.length ? { capabilities: input.capabilities } : {}),
+          });
+          if ("error" in created) return { content: `Could not create bot: ${created.error}`, isError: true };
+          const sess = this.deps.botConversation(created, created.cwd ?? this.deps.defaultCwd());
+          if (input.brief?.trim()) {
+            this.coord.appendNote({
+              botId: created.id,
+              fromBotId: "chorux",
+              fromName: "Chorux",
+              kind: "note",
+              text: `Initial kickoff brief from Chorux: ${input.brief.trim()}`,
+            });
+          }
+          this.deps.broadcast({ type: "session.updated", session: sess });
+          let sessionNote = "";
+          if (!created.isolated && input.inherit_sessions !== false && input.inherit_sessions_from?.trim() && this.deps.copyBrowserSessions) {
+            const source = this.deps.botStore.listBots().find(
+              (b) => b.id === input.inherit_sessions_from || b.name.toLowerCase() === input.inherit_sessions_from!.trim().toLowerCase(),
+            );
+            if (source && !source.isolated) {
+              const copied = await this.deps.copyBrowserSessions(source.id, created).catch(() => ({ copiedSites: [], cookieCount: 0 }));
+              if (copied.cookieCount > 0 || copied.copiedSites.length > 0) {
+                sessionNote = ` Inherited browser sessions from ${source.name}: ${copied.copiedSites.join(", ") || "cookies"} (${copied.cookieCount} cookies).`;
+              }
+            }
+          }
+          const caps = botCapabilities(created);
+          return {
+            content: `Created bot "${created.name}" (${created.role}, id: ${created.id}, caps: ${caps.join(", ")}). It is now in Bots.${sessionNote}`,
+            metadata: {
+              createdBot: {
+                id: created.id,
+                name: created.name,
+                role: created.role,
+                appearance: created.appearance ?? botAppearance(created),
+                capabilities: caps,
+              },
+            },
+          };
+        },
+        shareBrowserSession: async (input) => {
+          const allBots = this.deps.botStore.listBots();
+          const target = allBots.find((b) => b.id === input.to || b.name.toLowerCase() === input.to.trim().toLowerCase());
+          if (!target) return { content: `No bot named "${input.to}".`, isError: true };
+          if (target.isolated) return { content: `${target.name} is Private/isolated and cannot receive shared browser sessions.`, isError: true };
+          const source = input.from?.trim()
+            ? allBots.find((b) => b.id === input.from || b.name.toLowerCase() === input.from!.trim().toLowerCase())
+            : allBots.find((b) => !b.isolated && (this.deps.importedSessionsForBot?.(b.id)?.length ?? 0) > 0)
+              ?? allBots.find((b) => b.isChief && !b.isolated);
+          if (!source) return { content: "Specify `from` bot name or id with an active browser session.", isError: true };
+          if (source.isolated) return { content: `${source.name} is Private/isolated and cannot share browser sessions.`, isError: true };
+          if (source.id === target.id) return { content: `${target.name} already owns its own browser session.`, isError: true };
+          if (!this.deps.copyBrowserSessions) return { content: "Browser session sharing is unavailable.", isError: true };
+          const res = await this.deps.copyBrowserSessions(source.id, target, input.site);
+          if (res.error) return { content: res.error, isError: true };
+          if (res.cookieCount === 0 && res.copiedSites.length === 0) {
+            return { content: `No signed-in browser cookies found on ${source.name}${input.site ? ` for ${input.site}` : ""}.`, isError: true };
+          }
+          return {
+            content: `Copied browser session (${res.copiedSites.join(", ") || "cookies"}, ${res.cookieCount} cookies) from ${source.name} into ${target.name}'s Live Browser.`,
+          };
+        },
+        updateBot: async (input) => {
+          if (!input.bot?.trim()) return { content: "Specify `bot` name when updating a bot from Chorux.", isError: true };
+          const target = this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot!.trim().toLowerCase());
+          if (!target) return { content: `No bot named "${input.bot}".`, isError: true };
+          const updated = patchBotProfile(this.deps.botStore, target.id, {
+            ...(input.name !== undefined ? { name: input.name } : {}),
+            ...(input.role !== undefined ? { role: input.role } : {}),
+            ...(input.instructions !== undefined ? { notes: input.instructions } : {}),
+            ...(input.model !== undefined ? { model: input.model || null } : {}),
+            ...(input.effort !== undefined ? { effort: input.effort || null } : {}),
+            ...(input.cwd !== undefined ? { cwd: input.cwd || null } : {}),
+            ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
+          });
+          if ("error" in updated) return { content: `Could not update bot: ${updated.error}`, isError: true };
+          this.deps.syncBotSession(updated);
+          return { content: `Updated bot "${updated.name}" (${updated.role}).` };
+        },
+        stopBot: async (input) => {
+          const target = this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot.trim().toLowerCase());
+          if (!target) return { content: `No bot named "${input.bot}".`, isError: true };
+          const reason = input.reason?.trim() || "Stopped from Chorux.";
+          this.coord.cancelBotWorks(target.id, reason, "Chorux");
+          if (target.sessionId && this.deps.sessionRunning(target.sessionId)) {
+            this.deps.engine.abort(target.sessionId);
+          }
+          return { content: `Stopped ${target.name} cleanly.` };
+        },
+        delegateWork: async (input) => {
+          const target = this.deps.botStore.listBots().find((b) => b.id === input.to || b.name.toLowerCase() === input.to.trim().toLowerCase());
+          if (!target) return { content: `No bot named "${input.to}". Call ListBots first.`, isError: true };
+          const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
+          const targetMain = this.deps.botConversation(target, workspace);
+          const conns = this.deps.botConnectors.grantedForBot(target.id);
+          if (this.deps.sessionRunning(targetMain.id)) {
+            this.deps.engine.steer(targetMain.id, input.goal);
+            return { content: `Steered active run for ${target.name} with the new task.` };
+          }
+          const userMsg: ChatMessage = {
+            id: id("msg"),
+            sessionId: targetMain.id,
+            role: "user",
+            createdAt: now(),
+            parts: [{ type: "text", text: input.goal }],
+            meta: { kind: "work-handoff", fromBotId: "chorux", fromName: "Chorux" },
+          };
+          this.deps.storage.appendMessage(userMsg);
+          this.deps.broadcast({ type: "message.start", sessionId: targetMain.id, message: userMsg });
+          this.deps.broadcast({ type: "message.end", sessionId: targetMain.id, message: userMsg });
+          void this.deps.engine.run(targetMain.id, input.goal, {
+            provider: this.deps.sessionProvider(targetMain),
+            effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+            systemContext: this.systemContextForBot(target, input.goal),
+            allowedTools: effectiveBotTools(target, conns),
+            hiddenPrompt: true,
+            finalizeOnBudget: true,
+          }).catch(() => undefined);
+          return { content: `Started ${target.name} on this task in its Bots thread.` };
+        },
+        askBack: async () => operatorOnlyErr,
+        answerWork: async () => operatorOnlyErr,
+        cancelWork: async () => operatorOnlyErr,
+        noteBot: async () => operatorOnlyErr,
+        createGroup: async () => operatorOnlyErr,
+        updateGroup: async () => operatorOnlyErr,
+        deleteGroup: async () => operatorOnlyErr,
+        postToGroup: async () => operatorOnlyErr,
+        groupTodo: async () => operatorOnlyErr,
+        remember: async () => operatorOnlyErr,
+        forget: async () => operatorOnlyErr,
+        recall: async () => operatorOnlyErr,
+        readOwnChat: async () => operatorOnlyErr,
+        readGroupChat: async () => operatorOnlyErr,
+      };
+    }
+
     const caller = () => this.deps.botStore.getBot(botId);
     const parentWorkId = this.activeWorkIdsBySession.get(session.id);
 
     return {
-      listBotsAndGroups: () => {
-        const bots = this.deps.botStore.listBots();
-        const groups = this.listGroups();
-        const activeWorks = this.coord.listWorks({ activeOnly: true, limit: 50 });
-        const lines: string[] = ["### Bots"];
-        for (const b of bots) {
-          const botSess = b.sessionId ? this.deps.storage.getSession(b.sessionId) : null;
-          const busy = botSess ? this.deps.sessionRunning(botSess.id) : false;
-          const open = activeWorks.filter((w) => w.botId === b.id).map((w) => `#${w.workRef}`);
-          lines.push(
-            `- **${b.name}** (${b.role}${b.isChief ? ", Chief" : ""}${b.isolated ? ", private" : ""}) · ${busy ? "working" : "idle"} · model: ${b.model || "default"}${b.cwd ? ` · cwd: ${b.cwd}` : ""}${open.length ? ` · open works: ${open.join(", ")}` : ""}`,
-          );
-        }
-        if (groups.length) {
-          lines.push("", "### Group Chats");
-          for (const g of groups) {
-            const members = g.members.map((mid) => bots.find((b) => b.id === mid)?.name ?? mid).join(", ");
-            const adminName = bots.find((b) => b.id === g.adminId)?.name ?? "none";
-            lines.push(`- **${g.name}** (id: ${g.id}, mode: ${g.mode}, admin: ${adminName}) · members: [${members}]${g.todos.length ? ` · todos: ${g.todos.filter((t) => !t.done).length} open` : ""}`);
-          }
-        } else {
-          lines.push("", "### Group Chats", "(none created yet — Chief can call CreateGroup)");
-        }
-        return lines.join("\n");
-      },
-
-      listBotModels: () => {
-        const providers = this.deps.listProvidersPublic().filter((p) => p.enabled);
-        if (!providers.length) return "No enabled model providers configured in Settings.";
-        return providers.map((p) => `- ${p.label} (providerId: ${p.id}): default=${p.model}${p.models?.length ? ` · models=[${p.models.join(", ")}]` : ""}`).join("\n");
-      },
+      listBotsAndGroups,
+      listBotModels,
 
       createBot: async (input) => {
         const me = caller();
@@ -757,6 +930,7 @@ export class BotTeamService {
           name: input.name,
           role: input.role,
           notes: input.instructions,
+          managerBotId: me.id,
           ...(input.model ? { model: input.model } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.cwd ? { cwd: input.cwd } : {}),
@@ -774,7 +948,60 @@ export class BotTeamService {
           });
         }
         this.deps.broadcast({ type: "session.updated", session: sess });
-        return { content: `Created bot "${created.name}" (${created.role}, id: ${created.id}, caps: ${botCapabilities(created).join(", ")}). It is now in the sidebar.` };
+        let inheritedNote = "";
+        if (!created.isolated && input.inherit_sessions !== false && this.deps.copyBrowserSessions) {
+          const sourceBot = input.inherit_sessions_from?.trim()
+            ? this.deps.botStore.listBots().find(
+                (b) => b.id === input.inherit_sessions_from || b.name.toLowerCase() === input.inherit_sessions_from!.trim().toLowerCase(),
+              )
+            : me;
+          if (sourceBot && !sourceBot.isolated && sourceBot.id !== created.id) {
+            const copied = await this.deps.copyBrowserSessions(sourceBot.id, created).catch(() => ({ copiedSites: [], cookieCount: 0 }));
+            if (copied.cookieCount > 0 || copied.copiedSites.length > 0) {
+              inheritedNote = ` Inherited browser sessions from ${sourceBot.name}: ${copied.copiedSites.join(", ") || "cookies"} (${copied.cookieCount} cookies). The new bot's Live Browser is already signed in.`;
+            }
+          }
+        }
+        const caps = botCapabilities(created);
+        return {
+          content: `Created bot "${created.name}" (${created.role}, id: ${created.id}, caps: ${caps.join(", ")}). It is now in the sidebar.${inheritedNote}`,
+          metadata: {
+            createdBot: {
+              id: created.id,
+              name: created.name,
+              role: created.role,
+              appearance: created.appearance ?? botAppearance(created),
+              capabilities: caps,
+            },
+          },
+        };
+      },
+
+      shareBrowserSession: async (input) => {
+        const me = caller();
+        if (!me) return { content: "Caller bot not found.", isError: true };
+        const allBots = this.deps.botStore.listBots();
+        const target = allBots.find((b) => b.id === input.to || b.name.toLowerCase() === input.to.trim().toLowerCase());
+        if (!target) return { content: `No bot named "${input.to}". Call ListBots first.`, isError: true };
+        if (target.isolated) return { content: `${target.name} is Private/isolated and cannot receive shared browser sessions.`, isError: true };
+        const source = input.from?.trim()
+          ? allBots.find((b) => b.id === input.from || b.name.toLowerCase() === input.from!.trim().toLowerCase())
+          : me;
+        if (!source) return { content: `No bot named "${input.from}".`, isError: true };
+        if (source.isolated) return { content: `${source.name} is Private/isolated and cannot share browser sessions.`, isError: true };
+        if (source.id === target.id) return { content: `${target.name} already owns its own browser session.`, isError: true };
+        if (!me.isChief && source.id !== me.id) {
+          return { content: "Only Chief can share another bot's browser session; omit `from` to share your own session.", isError: true };
+        }
+        if (!this.deps.copyBrowserSessions) return { content: "Browser session sharing is unavailable.", isError: true };
+        const res = await this.deps.copyBrowserSessions(source.id, target, input.site);
+        if (res.error) return { content: res.error, isError: true };
+        if (res.cookieCount === 0 && res.copiedSites.length === 0) {
+          return { content: `No signed-in browser cookies found on ${source.name}${input.site ? ` for ${input.site}` : ""}. Ask the user to hand off the Chrome tab via OfferChromeSocialTab first.`, isError: true };
+        }
+        return {
+          content: `Copied browser session (${res.copiedSites.join(", ") || "cookies"}, ${res.cookieCount} cookies) from ${source.name} into ${target.name}'s Live Browser. ${target.name} is now signed in.`,
+        };
       },
 
       updateBot: async (input) => {
@@ -895,7 +1122,7 @@ export class BotTeamService {
               finalizeOnBudget: true,
               signal,
             });
-            const reply = extractAssistantReplyText(this.deps.storage.listMessages(workerSess.id));
+            const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(workerSess.id, 20, { includeHidden: true }));
             const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
             const durationMs = Math.max(1, Date.now() - startedAt);
             const latestWork = this.coord.getWork(work.workId);
@@ -904,13 +1131,39 @@ export class BotTeamService {
             }
             if (outcome.reason === "done" && reply) {
               this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
+              if (workerSess.id !== targetMain.id) {
+                const ru = /[а-яА-ЯёЁ]{2,}/.test(`${input.goal}\n${reply}\n${target.notes ?? ""}`);
+                const noticeText = ru
+                  ? `**Выполнено #${work.workRef}** *(по задаче от ${me.name})*\n\n${reply}`
+                  : `**Completed #${work.workRef}** *(from ${me.name})*\n\n${reply}`;
+                this.postWorkerActivity(targetMain, target, noticeText, {
+                  kind: "worker_activity",
+                  workRef: work.workRef,
+                  fromBotId: me.id,
+                  fromName: me.name,
+                });
+              }
               return `[Work #${work.workRef} completed by ${target.name}]\n\n${reply}`;
             }
             const err = outcome.error || `Stopped (${outcome.reason})`;
             this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err, durationMs, toolCount });
+            if (workerSess.id !== targetMain.id) {
+              const ru = /[а-яА-ЯёЁ]{2,}/.test(`${input.goal}\n${target.notes ?? ""}`);
+              const errNotice = ru
+                ? `**Не удалось выполнить #${work.workRef}** *(от ${me.name})*: ${err}`
+                : `**Failed #${work.workRef}** *(from ${me.name})*: ${err}`;
+              this.postWorkerActivity(targetMain, target, errNotice, {
+                kind: "worker_activity",
+                workRef: work.workRef,
+                fromBotId: me.id,
+                fromName: me.name,
+                isError: true,
+              });
+            }
             return `[Work #${work.workRef} failed (${target.name})]: ${err}`;
           } finally {
             this.activeWorkIdsBySession.delete(workerSess.id);
+            if (workerSess.id !== targetMain.id) closeBrowsers(workerSess.id);
           }
         };
 
@@ -970,17 +1223,40 @@ export class BotTeamService {
             finalizeOnBudget: true,
             signal,
           });
-          const reply = extractAssistantReplyText(this.deps.storage.listMessages(workerSess.id));
+          const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(workerSess.id, 20, { includeHidden: true }));
           const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
           const durationMs = Math.max(1, Date.now() - startedAt);
           if (outcome.reason === "done" && reply) {
             this.coord.settleWork(updated.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
+            const ru = /[а-яА-ЯёЁ]{2,}/.test(`${updated.goal}\n${reply}\n${target.notes ?? ""}`);
+            const callerName = caller()?.name ?? "Chief";
+            const noticeText = ru
+              ? `**Выполнено #${updated.workRef}** *(по задаче от ${callerName})*\n\n${reply}`
+              : `**Completed #${updated.workRef}** *(from ${callerName})*\n\n${reply}`;
+            this.postWorkerActivity(targetMain, target, noticeText, {
+              kind: "worker_activity",
+              workRef: updated.workRef,
+              fromName: callerName,
+            });
             return { content: `[Work #${updated.workRef} completed by ${target.name}]\n\n${reply}` };
           }
-          this.coord.settleWork(updated.workId, "failed", { error: outcome.error ?? outcome.reason, durationMs, toolCount });
+          const err = outcome.error ?? outcome.reason;
+          this.coord.settleWork(updated.workId, "failed", { error: err, durationMs, toolCount });
+          const ru = /[а-яА-ЯёЁ]{2,}/.test(`${updated.goal}\n${target.notes ?? ""}`);
+          const callerName = caller()?.name ?? "Chief";
+          const errNotice = ru
+            ? `**Не удалось выполнить #${updated.workRef}** *(от ${callerName})*: ${err}`
+            : `**Failed #${updated.workRef}** *(from ${callerName})*: ${err}`;
+          this.postWorkerActivity(targetMain, target, errNotice, {
+            kind: "worker_activity",
+            workRef: updated.workRef,
+            fromName: callerName,
+            isError: true,
+          });
           return { content: `Work #${updated.workRef} ended with ${outcome.reason}`, isError: true };
         } finally {
           this.activeWorkIdsBySession.delete(workerSess.id);
+          closeBrowsers(workerSess.id);
         }
       },
 
@@ -1274,7 +1550,7 @@ export class BotTeamService {
           hiddenPrompt: true,
           finalizeOnBudget: true,
         });
-        const reply = extractAssistantReplyText(this.deps.storage.listMessages(session.id));
+        const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(session.id, 20, { includeHidden: true }));
         if (reply) await bridge.sendMessage(msg.chatId, reply);
       },
       (err) => {
@@ -1282,6 +1558,12 @@ export class BotTeamService {
         this.deps.storage.setKV(TELEGRAM_BRIDGE_KV_KEY, { ...latest, lastError: err.message.slice(0, 300) });
       },
       cfg.offset ?? 0,
+      (nextOffset) => {
+        const latest = this.getTelegramConfig();
+        if (latest.offset !== nextOffset) {
+          this.deps.storage.setKV(TELEGRAM_BRIDGE_KV_KEY, { ...latest, offset: nextOffset });
+        }
+      },
     );
     this.telegramBridge = bridge;
     bridge.start();

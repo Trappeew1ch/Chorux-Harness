@@ -1,9 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { Check, Copy, Hash } from "lucide-react";
+import { Check, Copy, Hash, ImageOff } from "lucide-react";
 import { ArtifactLink, isArtifactPath, splitNamedFiles } from "./ArtifactLink";
 import { attachmentUrl, fileRawUrl } from "./api";
 import { normalizeSyntaxLanguage, renderHighlightedLine } from "./syntax";
+import { GenerativeBlock, GenerativeBlockFallback, parseGenerativeBlock, type FormSubmission } from "./GenerativeBlocks";
 import { classNames, copyText } from "./util";
 
 export interface MarkdownProps {
@@ -11,6 +12,7 @@ export interface MarkdownProps {
   onLink?: (href: string) => void;
   onOpenFile?: (path: string, mediaType?: string) => void;
   onOpenLink?: (href: string) => void;
+  onFormSubmit?: (submission: FormSubmission) => void | Promise<void>;
   linkFiles?: boolean;
 }
 
@@ -34,6 +36,61 @@ function isGitHubLink(href: string): boolean {
   } catch {
     return false;
   }
+}
+
+function InlineMarkdownImage({
+  alt,
+  rawPath,
+  localPath,
+  src,
+  onOpen,
+}: {
+  alt: string;
+  rawPath: string;
+  localPath: string;
+  src: string;
+  onOpen?: (path: string) => void;
+}) {
+  const [imgSrc, setImgSrc] = useState(src);
+  const [fallbackTried, setFallbackTried] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        className="md-inline-missing"
+        title={`Media unavailable: ${alt}`}
+        onClick={() => onOpen?.(rawPath)}
+      >
+        <ImageOff size={12} />
+        <span>{alt}</span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="md-inline-image"
+      title={alt}
+      onClick={() => onOpen?.(rawPath)}
+    >
+      <img
+        src={imgSrc}
+        alt={alt}
+        loading="lazy"
+        onError={() => {
+          if (!fallbackTried && !/^https?:\/\//i.test(localPath)) {
+            setFallbackTried(true);
+            setImgSrc(fileRawUrl(localPath));
+          } else {
+            setFailed(true);
+          }
+        }}
+      />
+    </button>
+  );
 }
 
 function inline(
@@ -88,25 +145,14 @@ function inline(
         const localPath = rawPath.startsWith("file://") ? decodeURIComponent(rawPath.replace(/^file:\/\//i, "")) : rawPath;
         const src = /^https?:\/\//i.test(localPath) ? localPath : attachmentUrl(localPath);
         out.push(
-          <button
+          <InlineMarkdownImage
             key={key}
-            type="button"
-            className="md-inline-image"
-            title={alt}
-            onClick={() => openFile?.(rawPath)}
-          >
-            <img
-              src={src}
-              alt={alt}
-              loading="lazy"
-              onError={(event) => {
-                const node = event.currentTarget;
-                if (node.dataset.fallback || /^https?:\/\//i.test(localPath)) return;
-                node.dataset.fallback = "1";
-                node.src = fileRawUrl(localPath);
-              }}
-            />
-          </button>,
+            alt={alt}
+            rawPath={rawPath}
+            localPath={localPath}
+            src={src}
+            onOpen={openFile}
+          />,
         );
       } else {
         out.push(token);
@@ -221,6 +267,7 @@ export const Markdown = memo(function Markdown({
   onLink,
   onOpenFile,
   onOpenLink,
+  onFormSubmit,
   linkFiles = false,
 }: MarkdownProps) {
   const linkHandler = onLink ?? onOpenLink;
@@ -237,8 +284,21 @@ export const Markdown = memo(function Markdown({
       const code: string[] = [];
       i++;
       while (i < lines.length && !lines[i].trim().startsWith("```")) code.push(lines[i++]);
+      const closed = i < lines.length && lines[i].trim().startsWith("```");
       i++;
-      blocks.push(<CodeBlock key={`c${key++}`} code={code.join("\n")} lang={lang} />);
+      const joinedCode = code.join("\n");
+      if (lang.toLowerCase() === "chorux-ui") {
+        const spec = parseGenerativeBlock(joinedCode);
+        if (spec) {
+          blocks.push(<GenerativeBlock key={`gb${key++}`} spec={spec} onSubmitAction={onFormSubmit} />);
+          continue;
+        }
+        if (!closed) {
+          blocks.push(<GenerativeBlockFallback key={`gbf${key++}`} />);
+          continue;
+        }
+      }
+      blocks.push(<CodeBlock key={`c${key++}`} code={joinedCode} lang={lang} />);
       continue;
     }
     if (!line.trim()) { i++; continue; }

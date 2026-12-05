@@ -211,6 +211,14 @@ export function CanvasHome(props: CanvasHomeProps) {
       onClick: () => toggleDrawer("file"),
     },
     {
+      id: "terminal",
+      label: "Run Command",
+      Icon: Terminal,
+      matchKeys: "terminal run command shell background",
+      active: drawer === "terminal",
+      onClick: () => toggleDrawer("terminal"),
+    },
+    {
       id: "side-question",
       label: "Side Question",
       Icon: MessageSquarePlus,

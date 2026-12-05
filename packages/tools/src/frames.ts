@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { toolFailure } from "@chorux/core";
 import type { ToolDefinition } from "./index";
 
 const exec = promisify(execFile);
@@ -32,6 +33,7 @@ export async function extractFrames(opts: {
   fps: number;
   maxFrames?: number;
   timecode?: boolean;
+  signal?: AbortSignal;
 }): Promise<ExtractedFrame[]> {
   const { videoPath, outDir, start } = opts;
   const maxFrames = opts.maxFrames ?? 30;
@@ -53,7 +55,7 @@ export async function extractFrames(opts: {
     "-vf", `fps=${fps}${draw}`,
     "-q:v", "3", pattern,
   ];
-  await exec("ffmpeg", args, { maxBuffer: 4 * 1024 * 1024 });
+  await exec("ffmpeg", args, { maxBuffer: 4 * 1024 * 1024, timeout: 60_000, signal: opts.signal });
   const files = readdirSync(outDir).filter((f) => f.endsWith(".jpg")).sort();
   return files.map((f, i) => ({
     path: join(outDir, f),
@@ -82,7 +84,7 @@ export const InspectVideoFramesTool: ToolDefinition<typeof FramesInput> = {
     const hash = createHash("sha1").update(`${video}:${start}:${end}:${input.fps}`).digest("hex").slice(0, 12);
     const outDir = join(ctx.tmpDir, "frames", hash);
     try {
-      const frames = await extractFrames({ videoPath: video, outDir, start, end, fps: input.fps ?? 4, maxFrames: 30 });
+      const frames = await extractFrames({ videoPath: video, outDir, start, end, fps: input.fps ?? 4, maxFrames: 30, signal: ctx.signal });
       if (!frames.length) return { content: `No frames extracted from ${video} between ${start}s and ${end}s.`, isError: true };
       return {
         content: `Extracted ${frames.length} frames from ${input.video_path} · ${fmtTime(start)} → ${fmtTime(end)} at ~${(input.fps ?? 4).toFixed(1)} fps:\n${frames.map((f, i) => `${i + 1}. [${fmtTime(f.time)}] ${f.path}`).join("\n")}`,
@@ -90,17 +92,27 @@ export const InspectVideoFramesTool: ToolDefinition<typeof FramesInput> = {
         metadata: { frames: frames.map((f) => ({ path: f.path, time: f.time })) },
       };
     } catch (err) {
+      if (ctx.signal.aborted) {
+        return {
+          content: `Frame extraction cancelled for ${input.video_path}.`,
+          isError: true,
+          failure: toolFailure("cancelled"),
+        };
+      }
       return { content: `ffmpeg frame extraction failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
   },
 };
 
 /** Probe duration/streams with ffprobe when available. */
-export async function probeVideo(path: string): Promise<{ duration: number; hasAudio: boolean; width?: number; height?: number }> {
+export async function probeVideo(
+  path: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<{ duration: number; hasAudio: boolean; width?: number; height?: number }> {
   try {
     const { stdout } = await exec("ffprobe", [
       "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path,
-    ], { maxBuffer: 2 * 1024 * 1024 });
+    ], { maxBuffer: 2 * 1024 * 1024, timeout: 15_000, signal: opts.signal });
     const data = JSON.parse(stdout) as { format?: { duration?: string }; streams?: Array<{ codec_type?: string; width?: number; height?: number }> };
     const video = data.streams?.find((s) => s.codec_type === "video");
     return {

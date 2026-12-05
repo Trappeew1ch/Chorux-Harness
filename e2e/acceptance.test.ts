@@ -137,6 +137,71 @@ afterAll(async () => {
   rmSync(workspace, { recursive: true, force: true });
 });
 
+test("the Chrome tab bridge only accepts its local extension and consumes its grant after a bot turn", async () => {
+  const { bots } = await api<{ bots: Array<{ id: string }> }>("/api/bots");
+  const route = `/api/bots/${bots[0]!.id}`;
+  const tabRoute = `${route}/social-tab`;
+  const header = { "x-chorux-social-tab": "1", "content-type": "application/json" };
+  const denied = await fetch(BASE + "/api/browser/social-tab", { headers: { origin: "https://www.threads.com" } });
+  expect(denied.status).toBe(403);
+  const manifest = JSON.parse(readFileSync(join(REPO, "apps/desktop/public/chrome-tab/manifest.json"), "utf8"));
+  const extensionId = new Bun.CryptoHasher("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex")
+    .slice(0, 32).replace(/./g, (hex) => String.fromCharCode(97 + Number.parseInt(hex, 16)));
+  const LocalWebSocket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
+  const socket = new LocalWebSocket(BASE.replace(/^http/, "ws") + "/api/browser/social-tab", {
+    headers: { origin: `chrome-extension://${extensionId}` },
+  });
+  const closed = new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("error", reject, { once: true });
+      socket.addEventListener("open", () => socket.send(JSON.stringify({ type: "offer", site: "Threads" })), { once: true });
+      socket.addEventListener("message", (event) => {
+        if (JSON.parse(String(event.data)).type === "waiting") resolve();
+      }, { once: true });
+    });
+    const waiting = await api<{ connected: boolean; offers: Array<{ id: string; site: string }> }>(tabRoute, { headers: header });
+    expect(waiting.connected).toBe(false);
+    expect(waiting.offers[0]?.site).toBe("Threads");
+    const approval = await api<{ connected: boolean }>(tabRoute, {
+      method: "POST", headers: header, body: JSON.stringify({ offerId: waiting.offers[0]!.id }),
+    });
+    expect(approval.connected).toBe(true);
+    const started = await api<{ sessionId: string; mode: string }>(`${route}/runs`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "Read this signed-in Threads page", useChromeTab: true }),
+    });
+    expect(started.mode).toBe("agent");
+    await closed;
+    expect((await api<{ connected: boolean }>(tabRoute, { headers: header })).connected).toBe(false);
+  } finally {
+    socket.close();
+    await api(tabRoute, { method: "DELETE", headers: header });
+  }
+});
+
+test("desktop drafts enter the sidebar only after the first message", async () => {
+  const sidebar = "/api/sessions?started=1";
+  const post = (body: unknown): RequestInit => ({
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const draft = await api<{ id: string }>("/api/sessions", post({ cwd: workspace, draft: true }));
+  try {
+    expect((await api<Array<{ id: string }>>(sidebar)).some((session) => session.id === draft.id)).toBe(false);
+    await api(`/api/sessions/${draft.id}`, { ...post({ effort: "high" }), method: "PATCH" });
+    expect((await api<Array<{ id: string }>>(sidebar)).some((session) => session.id === draft.id)).toBe(false);
+    await api(`/api/sessions/${draft.id}/messages`, post({ text: "Сделай сводку по доставке заказов за неделю" }));
+    const published = await waitUntil(async () =>
+      (await api<Array<{ id: string; title: string; meta: Record<string, unknown> }>>(sidebar))
+        .find((session) => session.id === draft.id), 15_000, "published desktop draft");
+    expect(published.meta.draft).toBeUndefined();
+    expect(published.title).not.toBe("New session");
+    expect(published.title.length).toBeLessThanOrEqual(70);
+  } finally {
+    await api(`/api/sessions/${draft.id}`, { method: "DELETE" });
+  }
+});
+
 describe("Acceptance: slash commands without modals", () => {
   test("/help, /effort, /skill and /goal all resolve inside the chat", async () => {
     const sessions = await api<Array<{ id: string; effort: string }>>("/api/sessions");

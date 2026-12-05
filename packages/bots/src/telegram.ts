@@ -97,6 +97,7 @@ export class TelegramLongPollBridge {
     private readonly onMessage: (msg: TelegramInboundMessage) => Promise<void> | void,
     private readonly onError?: (err: Error) => void,
     private readonly initialOffset = 0,
+    private readonly onOffset?: (offset: number) => void,
   ) {
     this.offset = initialOffset;
   }
@@ -186,6 +187,7 @@ export class TelegramLongPollBridge {
             allowed_updates: ["message"],
           }, (POLL_TIMEOUT_S + 15) * 1000);
           backoffMs = 2_000;
+          const prevOffset = this.offset;
           for (const u of updates ?? []) {
             if (u.update_id >= this.offset) this.offset = u.update_id + 1;
             const m = u.message;
@@ -202,6 +204,9 @@ export class TelegramLongPollBridge {
               ...(m?.from?.username ? { fromUsername: m.from.username } : {}),
               text,
             });
+          }
+          if (this.offset > prevOffset) {
+            try { this.onOffset?.(this.offset); } catch { /* ignore offset persistence errors */ }
           }
         } catch (err) {
           if (this.stopped) break;

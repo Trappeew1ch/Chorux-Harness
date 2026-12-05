@@ -105,9 +105,14 @@ export function modelProfile(input: ModelProfileInput): ModelProfile {
     : wire === "openai" ? documentedLevels(model)
     : wire === "chatgpt" ? input.reasoning ?? [] : wire === "gemini" ? geminiLevels(model) : [];
   const scope = createHash("sha256").update(JSON.stringify([1, input.connectionId, base, wire, mode, model, ...(wire === "gemini" ? [input.accountScope] : [])])).digest("hex");
-  const knownGemini = wire === "gemini" && (reasoning.length > 0 || /^gemini-2\.5-(pro|flash)(?:-|$)/.test(model));
-  const compact = wire === "compatible" && input.localRuntime;
   const modelId = model.replace(/^models\//, "");
+  const isUnsupportedGeminiSpecialty = /embedding|aqa|imagen|veo|-tts\b|-image\b|-live\b|robotics|computer-use/i.test(modelId);
+  const knownGemini = wire === "gemini" && !isUnsupportedGeminiSpecialty && (
+    reasoning.length > 0
+    || /^gemini-(?:2(?:\.0|\.5)?|3(?:\.\d+)?|4)-/.test(modelId)
+    || /^gemini-(?:flash|pro)-latest$/.test(modelId)
+  );
+  const compact = wire === "compatible" && input.localRuntime;
   const catalogProvider = catalogEndpoints.get(base) ?? (!input.baseUrl && (wire === "openai" || wire === "anthropic") ? wire : undefined);
   const models = !compact && catalogProvider ? catalog[catalogProvider] : undefined;
   const limits = models && Object.hasOwn(models, modelId) ? models[modelId] : undefined;

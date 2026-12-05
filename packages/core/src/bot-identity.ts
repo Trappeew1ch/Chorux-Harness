@@ -1,4 +1,4 @@
-export const BOT_SHAPES = ["round", "square", "triangle", "diamond"] as const;
+export const BOT_SHAPES = ["round", "square", "triangle", "diamond", "hex", "clover"] as const;
 export const BOT_GAZES = ["calm", "side", "bright", "focused"] as const;
 
 export interface BotAppearance {
@@ -40,22 +40,49 @@ export function botAppearance(bot: { id: string; name: string; role: string; app
   };
 }
 
-export function availableBotAppearance(preferred: BotAppearance, used: readonly BotAppearance[]): BotAppearance {
-  let hue = preferred.hue;
+function pickDistinct<T extends string>(preferred: T, pool: readonly T[], usedItems: readonly T[]): T {
+  const counts = new Map<T, number>(pool.map((item) => [item, 0]));
+  for (const item of usedItems) {
+    if (counts.has(item)) counts.set(item, (counts.get(item) ?? 0) + 1);
+  }
+  if ((counts.get(preferred) ?? 0) === 0) return preferred;
+  const startIdx = Math.max(0, pool.indexOf(preferred));
+  let best = preferred;
+  let minCount = Infinity;
+  for (let i = 1; i <= pool.length; i++) {
+    const candidate = pool[(startIdx + i) % pool.length];
+    const count = counts.get(candidate) ?? 0;
+    if (count < minCount) {
+      minCount = count;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+export function availableBotAppearance(
+  preferred: BotAppearance,
+  used: readonly BotAppearance[],
+  opts?: { varyShape?: boolean },
+): BotAppearance {
+  const varyShape = opts?.varyShape ?? true;
+  const shape = varyShape ? pickDistinct(preferred.shape, BOT_SHAPES, used.map((u) => u.shape)) : preferred.shape;
+  const gaze = varyShape ? pickDistinct(preferred.gaze, BOT_GAZES, used.map((u) => u.gaze)) : preferred.gaze;
+  let hue = snapSafeHue(preferred.hue);
   let widest = -1;
   // Candidates radiate around the safe color wheel so duplicates get visibly distinct colors.
   for (let variation = 0; variation < 24; variation++) {
     const candidate = snapSafeHue(preferred.hue + variation * 137.508);
     let clearance = Infinity;
-    for (const { hue } of used) {
-      const delta = Math.abs(hue - candidate);
+    for (const item of used) {
+      const delta = Math.abs(item.hue - candidate);
       clearance = Math.min(clearance, delta, 360 - delta);
     }
-    if (clearance >= 31) return { ...preferred, hue: candidate };
+    if (clearance >= 31) return { hue: candidate, shape, gaze };
     if (clearance > widest) {
       widest = clearance;
       hue = candidate;
     }
   }
-  return { ...preferred, hue };
+  return { hue, shape, gaze };
 }

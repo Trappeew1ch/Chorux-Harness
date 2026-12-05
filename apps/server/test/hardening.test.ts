@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +14,8 @@ import {
   registerSecretValue,
   sliceSafeUtf16,
 } from "@chorux/core";
+import { Storage } from "@chorux/storage";
+import { BackgroundProcesses, FileStateTracker, PermissionGate, PersistentShell, createToolRegistry, type ToolContext } from "@chorux/tools";
 import { McpManager } from "../src/mcp";
 import { appendStallRecord, mainStallStacksPath } from "../src/stall-monitor";
 import { analyzeWavPcm16, isLikelyWhisperHallucination, isWavSilent } from "../src/voice";
@@ -219,6 +221,91 @@ describe("HTTP server Host/Origin CSRF, symlink attachments, and webhook spill",
 
     const attachRes = await fetch(`${BASE}/api/attachment?path=${encodeURIComponent(linkPath)}`);
     expect(attachRes.status).toBe(404);
+
+    // /api/reveal blocks outside-root paths and symlink escapes inside workspace (403)
+    const outsideReveal = await fetch(`${BASE}/api/reveal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: outsideFile }),
+    });
+    expect(outsideReveal.status).toBe(403);
+
+    const wsSymlink = join(workspace, "out-link.txt");
+    symlinkSync(outsideFile, wsSymlink);
+    const symlinkReveal = await fetch(`${BASE}/api/reveal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: wsSymlink }),
+    });
+    expect(symlinkReveal.status).toBe(403);
+
+    const missingWorkspaceFile = await fetch(`${BASE}/api/reveal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: join(workspace, "missing.txt") }),
+    });
+    expect(missingWorkspaceFile.status).toBe(404);
+
+    // /api/sessions/:sessionId/upload returns 400 on malformed JSON paths instead of 500
+    const createdSession = await (await fetch(`${BASE}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd: workspace }),
+    })).json() as { id: string };
+    const badForm = new FormData();
+    badForm.set("paths", "{not-json");
+    badForm.set("file", new File(["hello"], "note.txt", { type: "text/plain" }));
+    const badUpload = await fetch(`${BASE}/api/sessions/${createdSession.id}/upload`, {
+      method: "POST",
+      body: badForm,
+    });
+    expect(badUpload.status).toBe(400);
+  });
+
+  test("FileOpsTool extract rejects archives containing symlinks", async () => {
+    const work = makeTempDir("chorux-archive-sym-");
+    const out = makeTempDir("chorux-archive-dest-");
+    const target = join(work, "real.txt");
+    writeFileSync(target, "real");
+    const link = join(work, "sym.txt");
+    symlinkSync(target, link);
+
+    const tgz = join(work, "bad.tar.gz");
+    const zip = join(work, "bad.zip");
+    expect(spawnSync("/usr/bin/tar", ["-czf", tgz, "-C", work, "sym.txt"]).status).toBe(0);
+    expect(spawnSync("/usr/bin/zip", ["-yq", zip, "sym.txt"], { cwd: work }).status).toBe(0);
+
+    const toolStorage = new Storage(":memory:");
+    const toolSession = toolStorage.createSession({ cwd: work, title: "archive-symlink" });
+    const registry = createToolRegistry();
+    const shell = new PersistentShell(work);
+    const ctx: ToolContext = {
+      cwd: work,
+      sessionId: toolSession.id,
+      signal: new AbortController().signal,
+      storage: toolStorage,
+      emit: () => {},
+      fileState: new FileStateTracker(toolStorage, toolSession.id),
+      permissions: new PermissionGate("yolo"),
+      planMode: { active: false },
+      shell,
+      background: new BackgroundProcesses(out),
+      tmpDir: out,
+      registry,
+    };
+
+    try {
+      const tarRun = await registry.execute("FileOps", { action: "extract", archive: tgz, dest: out }, ctx);
+      expect(tarRun.result.isError).toBe(true);
+      expect(tarRun.result.content).toContain("symbolic or hard link");
+
+      const zipRun = await registry.execute("FileOps", { action: "extract", archive: zip, dest: out }, ctx);
+      expect(zipRun.result.isError).toBe(true);
+      expect(zipRun.result.content).toContain("symbolic or hard link");
+    } finally {
+      shell.dispose();
+      toolStorage.close();
+    }
   });
 
   test("enforces 512 KiB webhook cap and spills >60k payloads to 0600 file", async () => {

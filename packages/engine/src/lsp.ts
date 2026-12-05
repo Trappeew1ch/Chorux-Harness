@@ -339,6 +339,10 @@ class LspClient {
     return this.diagnosticsByUri.get(uriKey) ?? [];
   }
 
+  cachedDiagnosticsEntries(): Array<{ uri: string; diagnostics: LspDiagnostic[] }> {
+    return [...this.diagnosticsByUri.entries()].map(([uri, diagnostics]) => ({ uri, diagnostics }));
+  }
+
   hasDoc(uriKey: string): boolean {
     return this.docs.has(uriKey);
   }
@@ -811,6 +815,32 @@ export class LspManager {
     }
 
     return statuses;
+  }
+
+  /** Return synchronous cached error/warning counts across all opened files for this workspace. */
+  cachedDiagnosticsSummary(): { errors: number; warnings: number; topFile?: string } {
+    let errors = 0;
+    let warnings = 0;
+    let topFile: string | undefined;
+    for (const client of this.clients.values()) {
+      for (const { uri, diagnostics } of client.cachedDiagnosticsEntries()) {
+        for (const diag of diagnostics) {
+          if (diag.severity === 1) {
+            errors++;
+            if (!topFile) {
+              try {
+                topFile = relative(this.primaryRoot, fileURLToPath(uri)) || uri;
+              } catch {
+                topFile = uri;
+              }
+            }
+          } else if (diag.severity === 2) {
+            warnings++;
+          }
+        }
+      }
+    }
+    return { errors, warnings, ...(topFile ? { topFile } : {}) };
   }
 
   /**

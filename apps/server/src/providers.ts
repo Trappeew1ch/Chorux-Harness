@@ -18,6 +18,32 @@ import { dataDir } from "./paths";
 
 const SETTINGS_KEY = "chorux:settings:v1";
 
+const NON_CHAT_GEMINI_MODEL_RE = /embedding|aqa|imagen|veo|-tts\b|-image\b|-live\b|robotics|computer-use/i;
+
+function geminiModelRank(id: string): number {
+  if (/^gemini-4/.test(id)) return 10;
+  if (/^gemini-3/.test(id)) return 20;
+  if (/^gemini-2\.5-pro/.test(id)) return 30;
+  if (/^gemini-2\.5-flash/.test(id)) return 31;
+  if (/^gemini-2\.5/.test(id)) return 32;
+  if (/^gemini-2\.0/.test(id)) return 40;
+  if (/^gemini-(?:pro|flash)-latest/.test(id)) return 50;
+  return 60;
+}
+
+export function filterAndSortGeminiModels(rawNames: string[]): string[] {
+  const unique = new Set<string>();
+  for (const raw of rawNames) {
+    const cleaned = raw.trim().replace(/^models\//, "");
+    if (!cleaned || NON_CHAT_GEMINI_MODEL_RE.test(cleaned)) continue;
+    unique.add(cleaned);
+  }
+  return [...unique].sort((a, b) => {
+    const diff = geminiModelRank(a) - geminiModelRank(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+}
+
 export interface ProviderTestResult {
   ok: boolean;
   latencyMs: number;
@@ -178,7 +204,10 @@ export class ProviderManager {
         provider.apiKey = undefined;
         changed = true;
       }
-      if (secret) this.secrets.set(provider.id, secret);
+      if (secret) {
+        registerSecretValue(secret);
+        this.secrets.set(provider.id, secret);
+      }
     }
     if (changed) this.persist();
   }
@@ -459,9 +488,19 @@ export class ProviderManager {
       : enabled[0]?.id ?? providers[0].id;
 
     const efforts: Effort[] = ["auto", "standard", "high", "xhigh", "ultracode"];
+    const nextIds = new Set(providers.map((p) => p.id));
+    for (const prev of existing.values()) {
+      if (!nextIds.has(prev.id)) {
+        if (this.secretStore.platform === "darwin" && prev.protocol !== "chatgpt") {
+          await this.secretStore.delete(providerKeyAccount(prev.id)).catch(() => undefined);
+        }
+        this.secrets.delete(prev.id);
+      }
+    }
     for (let index = 0; index < providers.length; index++) {
       const provider = providers[index];
       const raw = input.providers?.[index];
+      if (raw?.apiKey && !raw?.clearKey) registerSecretValue(raw.apiKey);
       if (this.secretStore.platform === "darwin" && provider.protocol !== "chatgpt") {
         const account = providerKeyAccount(provider.id);
         if (raw?.clearKey) {
@@ -656,35 +695,62 @@ export class ProviderManager {
     const base = (effective.baseUrl ?? preset?.baseUrl ?? "").replace(/\/+$/, "");
     if (!base) return { ok: false, latencyMs: Date.now() - started, error: "Base URL is required" };
     try {
-      const url = effective.protocol === "anthropic" ? `${base}/v1/models` : `${base}/models`;
+      const isGeminiNative = effective.protocol === "gemini";
+      const isGoogleOpenAi = effective.protocol === "openai" && base.includes("generativelanguage.googleapis.com");
+      const url = isGeminiNative
+        ? `${base}/models?pageSize=1000`
+        : isGoogleOpenAi
+          ? "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+          : effective.protocol === "anthropic"
+            ? `${base}/v1/models`
+            : `${base}/models`;
       const headers: Record<string, string> = { accept: "application/json" };
       if (key) {
         if (effective.protocol === "anthropic") headers["x-api-key"] = key;
-        else if (effective.protocol === "gemini") headers["x-goog-api-key"] = key;
+        else if (isGeminiNative || isGoogleOpenAi) headers["x-goog-api-key"] = key;
         else headers.authorization = `Bearer ${key}`;
       }
       if (effective.protocol === "anthropic") headers["anthropic-version"] = "2023-06-01";
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000), ...(effective.protocol === "gemini" ? { redirect: "error" } : {}) });
+      let res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000), ...(isGeminiNative || isGoogleOpenAi ? { redirect: "error" } : {}) });
+      if (!res.ok && isGoogleOpenAi) {
+        // Retry against OpenAI-compatible URL if direct v1beta catalog was rejected (e.g., proxy/custom gateway).
+        res = await fetch(`${base}/models`, {
+          headers: { accept: "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+          signal: AbortSignal.timeout(15_000),
+        });
+      }
       if (!res.ok) {
-        const body = effective.protocol === "gemini" ? "" : await res.text().catch(() => "");
+        let errDetail = "";
+        if (isGeminiNative || isGoogleOpenAi) {
+          const errJson = await res.json().catch(() => null) as { error?: { message?: string } } | null;
+          if (typeof errJson?.error?.message === "string") errDetail = errJson.error.message.slice(0, 240);
+        } else {
+          errDetail = (await res.text().catch(() => "")).slice(0, 240);
+        }
         return {
           ok: false, latencyMs: Date.now() - started,
-          error: `HTTP ${res.status} from ${url}${body ? `: ${body.slice(0, 240)}` : ""}`,
+          error: `HTTP ${res.status} from ${url}${errDetail ? `: ${errDetail}` : ""}`,
         };
       }
       const data = await res.json().catch(() => null) as {
         data?: Array<{ id?: string }>;
         models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
       } | null;
-      const models = effective.protocol === "gemini"
-        ? (data?.models ?? []).filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
-          .map((m) => m.name?.replace(/^models\//, "")).filter((name): name is string => Boolean(name))
-        : (data?.data ?? []).map((m) => m.id).filter((name): name is string => Boolean(name));
-      if (effective.protocol === "gemini" && !Array.isArray(data?.models)) {
+      if (isGeminiNative && !Array.isArray(data?.models)) {
         return { ok: false, latencyMs: Date.now() - started, error: "Gemini returned an invalid model catalog." };
       }
-      return { ok: true, latencyMs: Date.now() - started, models: models.length || effective.protocol === "gemini"
-        ? models.slice(0, 100) : preset?.models };
+      const rawModels = Array.isArray(data?.models)
+        ? data.models.filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
+          .map((m) => m.name?.replace(/^models\//, "")).filter((name): name is string => Boolean(name))
+        : (data?.data ?? []).map((m) => m.id).filter((name): name is string => Boolean(name));
+      const models = (isGeminiNative || isGoogleOpenAi)
+        ? filterAndSortGeminiModels(rawModels)
+        : rawModels;
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        models: models.length || isGeminiNative ? models.slice(0, 100) : preset?.models,
+      };
     } catch (err) {
       return {
         ok: false, latencyMs: Date.now() - started,
@@ -696,11 +762,28 @@ export class ProviderManager {
   async listModels(raw: ProviderInput): Promise<string[]> {
     const result = await this.testProvider(raw);
     if (!result.ok) {
+      const effective = this.effective(raw);
+      const hasKey = Boolean(this.keyFor(raw, effective));
       const preset = findPreset(raw.presetId ?? "custom");
-      if (preset?.models.length) return preset.models;
+      if (!hasKey && preset?.models.length) return preset.models;
       throw new Error(result.error ?? "Could not list models");
     }
-    return result.models ?? [];
+    const models = result.models ?? [];
+    if (models.length && raw.id) {
+      const saved = this.settings.providers.find((p) => p.id === raw.id);
+      if (saved) {
+        saved.models = [...models];
+        this.persist();
+      }
+    }
+    return models;
+  }
+
+  /** Fetch live models for a saved provider connection and persist them in settings. */
+  async refreshProviderModels(id: string): Promise<string[]> {
+    const saved = this.settings.providers.find((p) => p.id === id);
+    if (!saved) throw new Error("Provider not found");
+    return this.listModels(saved);
   }
 
   /* ---------------------------- OpenCode import ------------------------ */
@@ -779,6 +862,7 @@ export class ProviderManager {
         for (const providerId of imported) {
           const provider = this.settings.providers.find((item) => item.id === providerId);
           if (!provider?.apiKey) continue;
+          registerSecretValue(provider.apiKey);
           await this.secretStore.set(providerKeyAccount(provider.id), provider.apiKey);
           this.secrets.set(provider.id, provider.apiKey);
           provider.apiKey = undefined;

@@ -45,22 +45,117 @@ const READ_SAFE_PROACTIVE_TOOLS = new Set([
   "Wait",
 ]);
 
-function prefersRussian(storage: Storage, bot: BotProfile): boolean {
-  const recent = storage.listSessions(12);
+export function prefersRussian(storage: Storage, bot: BotProfile): boolean {
+  const hasCyrillic = (text: string) => /[а-яА-ЯёЁ]{2,}/.test(text);
+  const messageText = (m: ReturnType<Storage["listRecentMessages"]>[number]) =>
+    m.parts.filter((p) => p.type === "text").map((p) => (p as { text?: string }).text ?? "").join(" ");
+
+  if (bot.sessionId) {
+    const ownMsgs = storage.listRecentMessages(bot.sessionId, 12, { includeHidden: false });
+    const ownUserTexts = ownMsgs.filter((m) => m.role === "user").map(messageText);
+    if (ownUserTexts.some(hasCyrillic)) return true;
+  }
+  if (bot.notes && hasCyrillic(bot.notes)) return true;
+  if (bot.proactive?.focus && hasCyrillic(bot.proactive.focus)) return true;
+
+  const recent = storage.listSessions(15);
   for (const s of recent) {
-    const msgs = storage.listMessages(s.id).slice(-4);
+    const msgs = storage.listRecentMessages(s.id, 6, { includeHidden: false });
     for (const m of msgs) {
-      const txt = m.parts
-        .filter((p) => p.type === "text")
-        .map((p) => (p as { text?: string }).text ?? "")
-        .join(" ");
-      if (/[а-яА-ЯёЁ]{2,}/.test(txt)) return true;
+      if (m.role === "user" && hasCyrillic(messageText(m))) return true;
     }
   }
-  if (bot.notes && /[а-яА-ЯёЁ]{2,}/.test(bot.notes)) return true;
-  if (bot.proactive?.focus && /[а-яА-ЯёЁ]{2,}/.test(bot.proactive.focus)) return true;
+  for (const s of recent) {
+    const msgs = storage.listRecentMessages(s.id, 4, { includeHidden: true });
+    for (const m of msgs) {
+      if (hasCyrillic(messageText(m))) return true;
+    }
+  }
   const locale = (process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || "").toLowerCase();
   return locale.startsWith("ru");
+}
+
+export function recentVisibleChatSummary(storage: Storage, sessionId: string): string {
+  const recent = storage.listRecentMessages(sessionId, 6, { includeHidden: false });
+  if (!recent.length) return "";
+  const snippets: string[] = [];
+  let total = 0;
+  for (const m of recent) {
+    const text = stripLeakedToolMarkup(
+      m.parts
+        .filter((p) => p.type === "text")
+        .map((p) => (p as { text?: string }).text ?? "")
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    );
+    if (!text) continue;
+    const roleLabel = m.role === "user" ? "User" : "Bot";
+    const line = `- ${roleLabel}: ${text.slice(0, 240)}${text.length > 240 ? "…" : ""}`;
+    if (total + line.length > 1200) break;
+    snippets.push(line);
+    total += line.length;
+  }
+  return snippets.join("\n");
+}
+
+export function buildProactivePrompt(
+  bot: BotProfile,
+  trigger: ProactiveRunTrigger,
+  russian: boolean,
+  extra: { connectorLabel?: string; recentContext?: string } = {},
+): { taskInstruction: string; prompt: string } {
+  if (russian) {
+    const isOnboarding = trigger === "onboarding";
+    const isManual = trigger === "manual";
+    const taskInstruction = trigger === "connector" && extra.connectorLabel
+      ? `Только что подключён аккаунт «${extra.connectorLabel}». Аккуратно проверь его в режиме только чтения (через Connector или Browser) и выдели самые срочные или важные пункты.`
+      : isOnboarding
+        ? "Ты только что поприветствовал пользователя при первом запуске. Тихо проверь подключённые аккаунты (если есть), BotMemory, рабочую папку или открытые задачи #W в режиме только чтения и предложи 1–3 конкретных шага, с которых стоит начать."
+        : bot.isChief
+          ? `Фоновая ${isManual ? "ручная " : "24/7 "}проверка координатора.${bot.proactive?.focus ? ` Фокус: ${bot.proactive.focus}.` : ""} Проверь в режиме только чтения: появились ли реально НОВЫЕ отчёты/результаты от специалистов (выполненные работы #W, вышедшие посты, ошибки, блокеры) или свежие обновления в рабочей папке. Если всё уже обсуждалось в чате ниже и ничего нового не произошло — НЕ повторяй старое!`
+          : `Фоновая ${isManual ? "ручная " : "24/7 "}проверка.${bot.proactive?.focus ? ` Фокус: ${bot.proactive.focus}.` : ""} Тихо проверь в режиме только чтения подключённые аккаунты, входящие заметки/задачи #W или свежие изменения в рабочей папке. Пиши только если есть что-то реально НОВОЕ относительно недавнего чата.`;
+    const parts = [
+      "ЯЗЫК: Отвечай СТРОГО на русском языке. Не используй английский язык даже для вводных или служебных фраз.",
+      `[Проактивная проверка: ${trigger}]`,
+      taskInstruction,
+      ...(extra.recentContext?.trim() ? [`Недавний контекст чата (НЕ повторяй то, что уже обсуждалось или сообщалось выше):\n${extra.recentContext.trim()}`] : []),
+      "Тон и краткость: пиши живо и по делу (от первого лица, без воды — максимум 3–4 коротких пункта).",
+      "Безопасность: НЕ отправляй письма, НЕ публикуй посты, НЕ меняй файлы и НЕ запускай деструктивные команды — только чтение и анализ.",
+      "Правило анти-спама:",
+      "- Если с момента последних сообщений в чате нет ничего реально нового, срочного или изменившегося (и не нужно ничего нового делать), верни РОВНО `[NOTHING_NEW]` и ничего больше.",
+      isOnboarding
+        ? "- Иначе начни с живой фразы «Нашёл, с чего бы начал…» + 3–4 коротких пункта + 1 конкретное предложение следующего шага."
+        : "- НЕ пиши «Нашёл, с чего бы начал» и не делай вид, что задача только начинается — работа уже идёт. Начни сразу с короткой сути обновления (что именно изменилось, что сделали боты/что упало/что требует решения).",
+      "- При желании добавь в самом конце строку в формате: `SUGGESTIONS: Короткая кнопка 1 | точный промпт 1 ;; Короткая кнопка 2 | точный промпт 2` (до 3 кнопок).",
+    ];
+    return { taskInstruction, prompt: parts.join("\n\n") };
+  }
+
+  const isOnboarding = trigger === "onboarding";
+  const isManual = trigger === "manual";
+  const taskInstruction = trigger === "connector" && extra.connectorLabel
+    ? `Newly connected/granted account: "${extra.connectorLabel}". Inspect it safely in read-only mode (via Connector or Browser) to spot the most urgent or high-value items (unread emails, mentions, tasks, or open PRs/posts).`
+    : isOnboarding
+      ? "You just greeted a user on first run. Inspect their connected accounts (if any), BotMemory/workspace recent files, git status, or open #W works in read-only mode so you can proactively propose 1-3 concrete, valuable things to start with."
+      : bot.isChief
+        ? `Autonomous coordinator ${isManual ? "manual " : "24/7 "}pulse.${bot.proactive?.focus ? ` Focus area: ${bot.proactive.focus}.` : ""} Check in read-only mode whether specialist bots produced genuinely NEW completed works, published outputs, failures, or blockers since the recent chat. Do NOT repeat anything already reported.`
+        : `Autonomous ${isManual ? "manual " : "24/7 "}proactive pulse.${bot.proactive?.focus ? ` Focus area: ${bot.proactive.focus}.` : ""} Check connected accounts, open works/inbox notes, or workspace changes quietly in read-only mode. Only surface something genuinely NEW compared to the recent chat.`;
+
+  const parts = [
+    `[Proactive ${trigger.toUpperCase()} Scan]`,
+    taskInstruction,
+    ...(extra.recentContext?.trim() ? [`Recent chat context (DO NOT repeat what was already discussed or reported):\n${extra.recentContext.trim()}`] : []),
+    "Language & tone: Write in crisp, warm English (first person, concise companion tone, 3-4 tight bullets max).",
+    "Safety: DO NOT send emails, post publicly, modify repo files, or run destructive commands. Read/inspect only.",
+    "Anti-spam contract:",
+    "- If nothing genuinely new, urgent, or changed has happened since the recent messages below, respond with EXACTLY `[NOTHING_NEW]` and nothing else.",
+    isOnboarding
+      ? "- Otherwise write a short, natural message leading with what you found ('Here's what stood out...') + concise bullet points + 1 short closing offer."
+      : "- NEVER say 'Here's what stood out' or act as if work is just starting — jump straight to what specifically changed, finished, or needs a decision now.",
+    "- Optionally add one final line in exact format: `SUGGESTIONS: Short label 1 | exact prompt 1 ;; Short label 2 | exact prompt 2` (max 3 chips).",
+  ];
+  return { taskInstruction, prompt: parts.join("\n\n") };
 }
 
 function workspaceActivityFingerprint(cwd: string): string {
@@ -136,6 +231,12 @@ function parseProactiveOutput(
   }
   const body = bodyLines.join("\n").trim();
   if (!body || hasSkipMarker(body)) {
+    return { skip: true, body: "", suggestions: [] };
+  }
+  if (
+    (body.length < 160 && /^(?:i'll|i will|let me)\s+(?:run|do|check|perform|scan)\b/i.test(body))
+    || (body.length < 120 && /^(?:сейчас\s+)?(?:проверю|запущу\s+проверку|посмотрю)\b/i.test(body))
+  ) {
     return { skip: true, body: "", suggestions: [] };
   }
   if (suggestions.length === 0) {
@@ -239,8 +340,7 @@ export class BotProactiveCoordinator {
 
     const cwd = bot.cwd && existsSync(bot.cwd) ? bot.cwd : this.deps.defaultCwd();
     const session = this.deps.botConversation(bot, cwd);
-    const visibleMessages = this.deps.storage.listMessages(session.id)
-      .filter((m) => !m.meta?.hidden && m.meta?.kind !== "tool_results");
+    const visibleMessages = this.deps.storage.listRecentMessages(session.id, 6);
 
     const russian = prefersRussian(this.deps.storage, bot);
     const granted = this.deps.botConnectors.grantedForBot(bot.id);
@@ -411,31 +511,17 @@ export class BotProactiveCoordinator {
     const ctrl = new AbortController();
     this.activeAbortByBot.set(botId, ctrl);
     const checkedAt = this.clock();
+    this.saveBotProactive(bot.id, { lastCheckedAt: checkedAt });
 
     try {
       const granted = this.deps.botConnectors.grantedForBot(bot.id);
       const russian = prefersRussian(this.deps.storage, bot);
       const allowed = this.deps.allowedToolsForBot(bot, granted).filter((name) => READ_SAFE_PROACTIVE_TOOLS.has(name));
-      const langRule = russian
-        ? "Write in crisp, warm Russian (first person, friendly personal companion tone)."
-        : "Write in crisp, warm English (first person, friendly personal companion tone).";
-
-      const taskInstruction = trigger === "connector" && extra.connectorLabel
-        ? `Newly connected/granted account: "${extra.connectorLabel}". Inspect it safely in read-only mode (via Connector or Browser) to spot the most urgent or high-value items (unread emails, mentions, tasks, or open PRs/posts).`
-        : trigger === "onboarding"
-          ? "You just greeted a user on first run. Inspect their connected accounts (if any), BotMemory/workspace recent files, git status, or open #W works in read-only mode so you can proactively propose 1-3 concrete, valuable things to start with."
-          : `Autonomous 24/7 proactive pulse.${bot.proactive?.focus ? ` Focus area: ${bot.proactive.focus}.` : ""} Check connected accounts, open works/inbox notes, or workspace updates quietly in read-only mode. Only surface something genuinely new, timely, or helpful.`;
-
-      const prompt = [
-        `[Proactive ${trigger.toUpperCase()} Scan]`,
-        taskInstruction,
-        `Language & tone: ${langRule}`,
-        "Safety: DO NOT send emails, post publicly, modify repo files, or run destructive commands. Read/inspect only.",
-        "Anti-spam contract:",
-        "- If nothing genuinely new, urgent, or useful is found right now (or an account requires user login first and you've nothing else useful), respond with EXACTLY `[NOTHING_NEW]` and nothing else.",
-        "- Otherwise write a short, natural message leading with what you found ('Нашёл, с чего бы начал...' / 'Here's what stood out...') + concise bullet points + 1 short closing offer.",
-        "- Optionally add one final line in exact format: `SUGGESTIONS: Short label 1 | exact prompt 1 ;; Short label 2 | exact prompt 2` (max 3 chips).",
-      ].join("\n\n");
+      const recentContext = recentVisibleChatSummary(this.deps.storage, botSession.id);
+      const { taskInstruction, prompt } = buildProactivePrompt(bot, trigger, russian, {
+        ...extra,
+        recentContext,
+      });
 
       const worker = this.deps.storage.createSession({
         cwd,
@@ -477,7 +563,10 @@ export class BotProactiveCoordinator {
       const rawText = extractWorkerFinalText(this.deps.storage, worker.id);
       const parsed = parseProactiveOutput(botSession.id, rawText, russian);
       const nextHash = extra.expectedSignalHash ?? this.computeSignalDigest(bot, granted);
-      if (parsed.skip) {
+      const bodyHash = parsed.skip
+        ? undefined
+        : sha256(parsed.body.toLowerCase().replace(/\s+/g, " ").slice(0, 260)).slice(0, 16);
+      if (parsed.skip || (trigger === "autopilot" && bodyHash && bodyHash === bot.proactive?.lastProactiveBodyHash)) {
         this.saveBotProactive(bot.id, {
           lastCheckedAt: checkedAt,
           lastOutcome: "nothing_new",
@@ -499,6 +588,7 @@ export class BotProactiveCoordinator {
         lastProactiveAt: checkedAt,
         lastOutcome: "updated",
         lastSignalHash: nextHash,
+        lastProactiveBodyHash: bodyHash,
         lastError: undefined,
       });
       return { outcome: "updated", summary: parsed.body.slice(0, 200) };

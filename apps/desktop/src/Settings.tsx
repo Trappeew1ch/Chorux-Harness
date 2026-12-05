@@ -13,6 +13,7 @@ import type { RouteSlot } from "@chorux/core";
 import { api } from "./api";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { PixelMark } from "./PixelMark";
+import { CustomSelect } from "./CustomSelect";
 import { IntegrationsPanel } from "./Integrations";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { ChatGptConnection } from "./ChatGptConnection";
@@ -377,6 +378,7 @@ export function Settings(props: Props) {
         model: current.model || res.models[0] || "",
         modelLabel: current.modelLabel || current.model || res.models[0] || "",
       }, current.id);
+      props.onToast(`Loaded ${res.models.length} models`, "success");
     } catch (err) {
       props.onToast(err instanceof Error ? err.message : String(err), "error");
     } finally { setFetchingModels(false); }
@@ -571,22 +573,36 @@ export function Settings(props: Props) {
                 </label>
               )}
               {current.protocol === "openai" && (
-                <label className="mini-field span-2">
+                <div className="mini-field span-2">
                   <span>Compatibility mode</span>
-                  <select value={current.apiMode ?? "chat_completions"} onChange={(e) => update({ apiMode: e.target.value as "chat_completions" | "responses" })}>
-                    <option value="chat_completions">Chat Completions — most services</option>
-                    <option value="responses">Responses API — newer OpenAI models</option>
-                  </select>
-                </label>
+                  <CustomSelect
+                    size="sm"
+                    ariaLabel="Compatibility mode"
+                    value={current.apiMode ?? "chat_completions"}
+                    options={[
+                      { value: "chat_completions", label: "Chat Completions — most services" },
+                      { value: "responses", label: "Responses API — newer OpenAI models" },
+                    ]}
+                    onChange={(val) => update({ apiMode: val as "chat_completions" | "responses" })}
+                  />
+                </div>
               )}
-              {current.protocol === "openai" && <label className="mini-field span-2">
-                <span>Wire profile</span>
-                <select value={current.wireOverride ?? ""} onChange={(event) => update({ wireOverride: (event.target.value || undefined) as PublicProvider["wireOverride"], profile: undefined })}>
-                  <option value="">Automatic by endpoint</option>
-                  <option value="compatible">OpenAI-compatible</option>
-                  <option value="deepseek">DeepSeek-compatible reasoning</option>
-                </select>
-              </label>}
+              {current.protocol === "openai" && (
+                <div className="mini-field span-2">
+                  <span>Wire profile</span>
+                  <CustomSelect
+                    size="sm"
+                    ariaLabel="Wire profile"
+                    value={current.wireOverride ?? ""}
+                    options={[
+                      { value: "", label: "Automatic by endpoint" },
+                      { value: "compatible", label: "OpenAI-compatible" },
+                      { value: "deepseek", label: "DeepSeek-compatible reasoning" },
+                    ]}
+                    onChange={(val) => update({ wireOverride: (val || undefined) as PublicProvider["wireOverride"], profile: undefined })}
+                  />
+                </div>
+              )}
               <label className={classNames("mini-field", !custom && "span-2")}>
                 <span>API address</span>
                 <input
@@ -675,7 +691,8 @@ export function Settings(props: Props) {
           </nav>
         </aside>
 
-        <main className="settings-content" key={section}>
+        <main className="settings-content">
+          <div key={section} className="settings-section-stage morph-enter">
           <header className="settings-pane-head">
             <h1 className="settings-title">{currentSection.label}</h1>
             <div className="settings-actions">
@@ -698,24 +715,36 @@ export function Settings(props: Props) {
             <section className="settings-panel">
               <h2 className="settings-group-title">Execution defaults</h2>
               <div className="settings-group settings-defaults">
-                <label className="settings-choice">
+                <div className="settings-choice">
                   <div className="settings-choice-copy">
                     <span>Default connection</span>
                     <small>Primary provider and model used when starting a new session.</small>
                   </div>
-                  <select value={defaultId} onChange={(e) => setDefaultId(e.target.value)}>
-                    {drafts.filter((p) => p.enabled).map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                  </select>
-                </label>
-                <label className="settings-choice">
+                  <div style={{ minWidth: 200 }}>
+                    <CustomSelect
+                      size="sm"
+                      ariaLabel="Default connection"
+                      value={defaultId}
+                      options={drafts.filter((p) => p.enabled).map((p) => ({ value: p.id, label: p.label }))}
+                      onChange={(val) => setDefaultId(val)}
+                    />
+                  </div>
+                </div>
+                <div className="settings-choice">
                   <div className="settings-choice-copy">
                     <span>Thinking depth</span>
                     <small>Default reasoning budget before per-prompt overrides.</small>
                   </div>
-                  <select value={effort} onChange={(e) => setEffort(e.target.value as Effort)}>
-                    {EFFORTS.map((e) => <option key={e.value} value={e.value}>{e.label}</option>)}
-                  </select>
-                </label>
+                  <div style={{ minWidth: 160 }}>
+                    <CustomSelect
+                      size="sm"
+                      ariaLabel="Thinking depth"
+                      value={effort}
+                      options={EFFORTS.map((e) => ({ value: e.value, label: e.label }))}
+                      onChange={(val) => setEffort(val as Effort)}
+                    />
+                  </div>
+                </div>
                 <label className="settings-choice">
                   <div className="settings-choice-copy">
                     <span>Parallel workers</span>
@@ -987,20 +1016,21 @@ export function Settings(props: Props) {
                       </div>
                       <div className="route-controls">
                         {current && (
-                          <select
-                            className="route-effort"
-                            aria-label={`${ROUTE_LABELS[slot] ?? slot} reasoning`}
-                            value={routes[slot].effort ?? ""}
-                            onChange={(event) => {
-                              const effort = event.target.value as Effort | "";
-                              setRoutes((previous) => ({ ...previous, [slot]: { ...previous[slot], effort: effort || undefined } }));
-                            }}
-                          >
-                            <option value="">Default reasoning</option>
-                            {EFFORTS.filter((effort) => effort.value !== "ultracode").map((effort) => (
-                              <option key={effort.value} value={effort.value}>{effort.label}</option>
-                            ))}
-                          </select>
+                          <div style={{ minWidth: 138 }}>
+                            <CustomSelect
+                              size="sm"
+                              ariaLabel={`${ROUTE_LABELS[slot] ?? slot} reasoning`}
+                              value={routes[slot].effort ?? ""}
+                              options={[
+                                { value: "", label: "Default reasoning" },
+                                ...EFFORTS.filter((e) => e.value !== "ultracode").map((e) => ({ value: e.value, label: e.label })),
+                              ]}
+                              onChange={(val) => {
+                                const nextEffort = val as Effort | "";
+                                setRoutes((previous) => ({ ...previous, [slot]: { ...previous[slot], effort: nextEffort || undefined } }));
+                              }}
+                            />
+                          </div>
                         )}
                         <div className="route-picker">
                           <button className={classNames("route-current", open && "active")} onClick={() => { setRoutePicker(open ? null : slot); setRouteQuery(""); }}>
@@ -1241,6 +1271,7 @@ export function Settings(props: Props) {
               )}
             </section>
           )}
+          </div>
         </main>
       </div>
     </div>
@@ -1378,9 +1409,15 @@ function WorktreesSection(props: { sessionId: string; onToast: (text: string, ki
           <div className="settings-card">
             <div className="settings-card-head"><h2>Base branch</h2><GitBranch size={17} /></div>
             <div className="skillpack-share-row">
-              <select value={data.baseRef ?? data.config?.baseRef ?? "origin/main"} onChange={(e) => setStartFrom(e.target.value)}>
-                {data.refs.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
-              </select>
+              <div style={{ flex: 1, minWidth: 160 }}>
+                <CustomSelect
+                  size="sm"
+                  ariaLabel="Base branch"
+                  value={startFrom || data.baseRef || data.config?.baseRef || "origin/main"}
+                  options={data.refs.map((ref) => ({ value: ref, label: ref }))}
+                  onChange={(val) => setStartFrom(val)}
+                />
+              </div>
               <button className="primary-mini" disabled={busy} onClick={() => void act(() => api.saveWorktreeBaseRef(props.sessionId, startFrom || data.baseRef || "origin/main"))}>Save base</button>
             </div>
           </div>
@@ -1389,10 +1426,18 @@ function WorktreesSection(props: { sessionId: string; onToast: (text: string, ki
             <div className="settings-card-head"><h2>Create in the background</h2><Plus size={17} /></div>
             <div className="skillpack-share-row">
               <input value={worktreeId} onChange={(e) => setWorktreeId(e.target.value)} placeholder="worktree-id" />
-              <select value={startFrom} onChange={(e) => setStartFrom(e.target.value)}>
-                <option value="">Project default</option>
-                {data.refs.map((ref) => <option key={ref} value={ref}>{ref}</option>)}
-              </select>
+              <div style={{ minWidth: 160 }}>
+                <CustomSelect
+                  size="sm"
+                  ariaLabel="Start worktree from ref"
+                  value={startFrom}
+                  options={[
+                    { value: "", label: "Project default" },
+                    ...data.refs.map((ref) => ({ value: ref, label: ref })),
+                  ]}
+                  onChange={(val) => setStartFrom(val)}
+                />
+              </div>
               <button className="primary-mini" disabled={busy || !worktreeId.trim()} onClick={() => void act(async () => { await api.createWorktree(props.sessionId, worktreeId.trim(), startFrom || undefined); setWorktreeId(""); })}>Create</button>
             </div>
             {data.jobs.map((job) => (
@@ -1738,6 +1783,7 @@ function SkillPacksSection(props: { sessionId: string; skills: AvailableSkill[];
 function PersonaSection(props: { sessionId: string; onToast: (text: string, kind?: "info" | "error" | "success") => void }) {
   const [files, setFiles] = useState<{ agent: string; memory: string }>({ agent: "", memory: "" });
   const [templates, setTemplates] = useState<Array<{ id: string; label: string; description: string; content: string }>>([]);
+  const [templateId, setTemplateId] = useState("");
   const [tab, setTab] = useState<"agent" | "memory">("agent");
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -1777,16 +1823,26 @@ function PersonaSection(props: { sessionId: string; onToast: (text: string, kind
             </div>
           </div>
           {tab === "agent" && (
-            <label className="settings-choice persona-template">
+            <div className="settings-choice persona-template">
               <span>Start from a template</span>
-              <select defaultValue="" onChange={(e) => {
-                const template = templates.find((item) => item.id === e.target.value);
-                if (template) setFiles((prev) => ({ ...prev, agent: template.content }));
-              }}>
-                <option value="" disabled>Choose a starting point…</option>
-                {templates.map((template) => <option key={template.id} value={template.id}>{template.label} — {template.description}</option>)}
-              </select>
-            </label>
+              <div style={{ minWidth: 230 }}>
+                <CustomSelect
+                  size="sm"
+                  ariaLabel="Persona template"
+                  value={templateId}
+                  placeholder="Choose a starting point…"
+                  options={templates.map((template) => ({
+                    value: template.id,
+                    label: `${template.label} — ${template.description}`,
+                  }))}
+                  onChange={(val) => {
+                    setTemplateId(val);
+                    const template = templates.find((item) => item.id === val);
+                    if (template) setFiles((prev) => ({ ...prev, agent: template.content }));
+                  }}
+                />
+              </div>
+            </div>
           )}
           <textarea className="persona-textarea" value={files[tab]} onChange={(e) => setFiles((prev) => ({ ...prev, [tab]: e.target.value }))} spellCheck={false} placeholder={tab === "agent" ? "# Agent persona\n\n- Be concise and evidence-first." : "- Uses Bun\n- Prefers small, tested changes"} />
           <div className="persona-editor-foot">
@@ -1936,9 +1992,13 @@ function AutomationsSection(props: {
             <textarea value={draft.prompt ?? ""} placeholder="Rerun the flaky e2e specs and fix the worst one." onChange={(e) => setDraft({ ...draft, prompt: e.target.value })} /></div>
           <div className="field-row">
             <div className="field"><span>Schedule</span>
-              <select value={draft.scheduleKind ?? "daily"} onChange={(e) => setDraft({ ...draft, scheduleKind: e.target.value as AutomationScheduleKind })}>
-                {AUTOMATION_KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
-              </select></div>
+              <CustomSelect
+                size="sm"
+                ariaLabel="Automation schedule"
+                value={draft.scheduleKind ?? "daily"}
+                options={AUTOMATION_KINDS.map((k) => ({ value: k.value, label: k.label }))}
+                onChange={(val) => setDraft({ ...draft, scheduleKind: val as AutomationScheduleKind })}
+              /></div>
             {kind?.needsTime && (
               <div className="field"><span>Time (local)</span>
                 <input value={draft.scheduleTime ?? "09:00"} placeholder="09:00" onChange={(e) => setDraft({ ...draft, scheduleTime: e.target.value })} /></div>
@@ -1948,22 +2008,32 @@ function AutomationsSection(props: {
                 <input value={draft.cron ?? ""} placeholder="*/30 8-20 * * 1-5" onChange={(e) => setDraft({ ...draft, cron: e.target.value })} /></div>
             )}
             <div className="field"><span>Connection</span>
-              <select value={draft.providerId ?? ""} onChange={(e) => {
-                const provider = props.providers.find((p) => p.id === e.target.value);
-                setDraft({ ...draft, providerId: e.target.value, model: provider?.model ?? draft.model });
-              }}>
-                {props.providers.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-              </select></div>
+              <CustomSelect
+                size="sm"
+                ariaLabel="Automation connection"
+                value={draft.providerId ?? ""}
+                options={props.providers.map((p) => ({ value: p.id, label: p.label }))}
+                onChange={(val) => {
+                  const provider = props.providers.find((p) => p.id === val);
+                  setDraft({ ...draft, providerId: val, model: provider?.model ?? draft.model });
+                }}
+              /></div>
             <div className="field"><span>Model</span>
               <input list="automation-models" value={draft.model ?? ""} placeholder="Session default" onChange={(e) => setDraft({ ...draft, model: e.target.value })} />
               <datalist id="automation-models">
                 {(draftProvider?.models ?? []).map((m) => <option key={m} value={m} />)}
               </datalist></div>
             <div className="field"><span>Effort</span>
-              <select value={draft.effort ?? ""} onChange={(e) => setDraft({ ...draft, effort: e.target.value || null })}>
-                <option value="">session default</option>
-                {EFFORTS.filter((e) => e.value !== "ultracode").map((e) => <option key={e.value} value={e.value}>{e.label}</option>)}
-              </select></div>
+              <CustomSelect
+                size="sm"
+                ariaLabel="Automation effort"
+                value={draft.effort ?? ""}
+                options={[
+                  { value: "", label: "session default" },
+                  ...EFFORTS.filter((e) => e.value !== "ultracode").map((e) => ({ value: e.value, label: e.label })),
+                ]}
+                onChange={(val) => setDraft({ ...draft, effort: val || null })}
+              /></div>
           </div>
           <div className="field"><span>Precheck command</span>
             <input value={draft.precheck ?? ""} placeholder="git diff --quiet origin/main" onChange={(e) => setDraft({ ...draft, precheck: e.target.value })} /></div>

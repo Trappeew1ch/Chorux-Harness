@@ -6,6 +6,7 @@ import { api } from "./api";
 import { connectorBrandStyle, ConnectorBrandIcon } from "./BrandIcons";
 import type { BotConnectorAccess, BotConnectorPublic, BotGroup, BotProfile, TelegramBridgeConfig } from "./types";
 import { classNames } from "./util";
+import { CustomSelect } from "./CustomSelect";
 
 interface Props {
   botId?: string;
@@ -350,12 +351,23 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
                         </label>
                         {tgBridge?.enabled && (
                           <div className="bot-tg-bridge-row">
-                            <select
-                              aria-label="Telegram target"
+                            <CustomSelect
+                              size="sm"
+                              ariaLabel="Telegram target"
                               disabled={tgSaving}
                               value={`${tgBridge.targetKind}:${tgBridge.targetId}`}
-                              onChange={(e) => {
-                                const [kind, ...rest] = e.target.value.split(":");
+                              options={[
+                                ...tgBots.filter((b) => !b.isolated).map((b) => ({
+                                  value: `bot:${b.id}`,
+                                  label: `Bot: ${b.name}${b.isChief ? " (Chief)" : ""}`,
+                                })),
+                                ...tgGroups.map((g) => ({
+                                  value: `group:${g.id}`,
+                                  label: `Group: ${g.name} (${g.members.length})`,
+                                })),
+                              ]}
+                              onChange={(val) => {
+                                const [kind, ...rest] = val.split(":");
                                 const targetId = rest.join(":");
                                 if (!targetId) return;
                                 void saveTelegramBridge({
@@ -364,18 +376,7 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
                                   targetId,
                                 });
                               }}
-                            >
-                              {tgBots.filter((b) => !b.isolated).map((b) => (
-                                <option key={b.id} value={`bot:${b.id}`}>
-                                  Bot: {b.name}{b.isChief ? " (Chief)" : ""}
-                                </option>
-                              ))}
-                              {tgGroups.map((g) => (
-                                <option key={g.id} value={`group:${g.id}`}>
-                                  Group: {g.name} ({g.members.length})
-                                </option>
-                              ))}
-                            </select>
+                            />
                             <small>
                               {tgBridge.chatId
                                 ? `Chat ${tgBridge.chatId} linked`

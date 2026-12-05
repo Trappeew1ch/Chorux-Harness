@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-install-chrome-social-tab"
+description = "Prepare the bundled Chorux Social Tab extension and open Chrome's extension manager."
+commands.allow = ["install_chrome_social_tab"]

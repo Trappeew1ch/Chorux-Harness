@@ -17,6 +17,7 @@ import type {
   McpServerRuntimeStatus,
 } from "./types";
 import { classNames } from "./util";
+import { CustomSelect } from "./CustomSelect";
 
 const HOOK_EVENTS: LifecycleHookEvent[] = [
   "PreToolUse",
@@ -160,20 +161,32 @@ export function McpSettingsPanel({
               <span>Name</span>
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="github" required />
             </label>
-            <label>
+            <div className="bot-field">
               <span>Scope</span>
-              <select value={scope} onChange={(e) => setScope(e.target.value as "global" | "project")}>
-                <option value="global">Global (~/.chorux/mcp.json)</option>
-                <option value="project">Workspace (.chorux/mcp.json)</option>
-              </select>
-            </label>
-            <label>
+              <CustomSelect
+                size="sm"
+                ariaLabel="MCP scope"
+                value={scope}
+                options={[
+                  { value: "global", label: "Global (~/.chorux/mcp.json)" },
+                  { value: "project", label: "Workspace (.chorux/mcp.json)" },
+                ]}
+                onChange={(val) => setScope(val as "global" | "project")}
+              />
+            </div>
+            <div className="bot-field">
               <span>Transport</span>
-              <select value={transport} onChange={(e) => setTransport(e.target.value as "stdio" | "http")}>
-                <option value="stdio">stdio</option>
-                <option value="http">HTTP</option>
-              </select>
-            </label>
+              <CustomSelect
+                size="sm"
+                ariaLabel="MCP transport"
+                value={transport}
+                options={[
+                  { value: "stdio", label: "stdio" },
+                  { value: "http", label: "HTTP" },
+                ]}
+                onChange={(val) => setTransport(val as "stdio" | "http")}
+              />
+            </div>
           </div>
           {transport === "stdio" ? (
             <div className="mcp-form-grid">
@@ -368,10 +381,18 @@ export function HooksSettingsPanel({
           </p>
         </div>
         <div className="settings-actions-cluster">
-          <select value={scope} onChange={(e) => setScope(e.target.value as "project" | "global")}>
-            <option value="project">Workspace (.chorux/hooks.json)</option>
-            <option value="global">Global (~/.chorux/hooks.json)</option>
-          </select>
+          <div style={{ minWidth: 210 }}>
+            <CustomSelect
+              size="sm"
+              ariaLabel="Hooks scope"
+              value={scope}
+              options={[
+                { value: "project", label: "Workspace (.chorux/hooks.json)" },
+                { value: "global", label: "Global (~/.chorux/hooks.json)" },
+              ]}
+              onChange={(val) => setScope(val as "project" | "global")}
+            />
+          </div>
           <button type="button" className="primary-mini" disabled={busy} onClick={() => void save(hooks)}>
             Save hooks
           </button>

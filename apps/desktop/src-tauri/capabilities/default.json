@@ -10,6 +10,7 @@
     "allow-open-github-link",
     "allow-open-public-link",
     "allow-focus-main-window",
+    "allow-install-chrome-social-tab",
     "dialog:default",
     "dialog:allow-open",
     "dialog:allow-save",

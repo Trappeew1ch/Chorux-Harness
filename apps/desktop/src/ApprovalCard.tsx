@@ -1,8 +1,10 @@
-import { Check, FolderCheck, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { Check, FolderCheck, ShieldAlert, ShieldCheck, UserCheck, X } from "lucide-react";
 import { classNames } from "./util";
 
 export interface ApprovalMetadata {
   toolName?: string;
+  actor?: string;
+  account?: string;
   summary?: string;
   command?: string;
   filePath?: string;
@@ -42,9 +44,21 @@ function riskBadge(level?: ApprovalMetadata["riskLevel"]) {
 
 function parentDirOf(filePath?: string): string | undefined {
   if (!filePath) return undefined;
-  const idx = filePath.lastIndexOf("/");
+  const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
   if (idx <= 0) return undefined;
   return filePath.slice(0, idx);
+}
+
+function describeApprovalAction(approval: PendingApprovalView): string {
+  const meta = approval.meta;
+  const actor = meta?.actor?.trim() || "Agent";
+  const rawAction = (approval.title || meta?.toolName || "perform an action").trim();
+  const action = rawAction.charAt(0).toLowerCase() + rawAction.slice(1);
+  const account = meta?.account?.trim() || approval.integration?.trim();
+  const target = meta?.filePath ?? meta?.summary;
+  const accountClause = account ? ` via ${account}` : "";
+  const targetClause = target && !target.includes("\n") && target.length <= 120 ? ` (${target})` : "";
+  return `${actor} wants to ${action}${accountClause}${targetClause}.`;
 }
 
 export function ApprovalCard({ approval, onDecide }: Props) {
@@ -52,6 +66,8 @@ export function ApprovalCard({ approval, onDecide }: Props) {
   const badge = riskBadge(meta?.riskLevel);
   const pattern = meta?.suggestedPattern ?? meta?.pattern;
   const trustDir = meta?.outsideWorkspace ? parentDirOf(meta?.filePath) : undefined;
+  const plainStatement = describeApprovalAction(approval);
+  const technicalDetail = meta?.command || approval.detail || meta?.summary;
 
   return (
     <div className="ask-card approval-card" role="region" aria-label="Approval required">
@@ -62,6 +78,23 @@ export function ApprovalCard({ approval, onDecide }: Props) {
         {meta?.outsideWorkspace && <em className="approval-risk-pill is-warn">Outside workspace</em>}
       </div>
 
+      <p className="approval-summary-lead">{plainStatement}</p>
+
+      {(meta?.actor || meta?.account || approval.integration) && (
+        <div className="approval-reasons">
+          {meta?.actor && (
+            <span className="approval-reason-chip approval-actor-chip">
+              <UserCheck size={10} /> {meta.actor}
+            </span>
+          )}
+          {(meta?.account || approval.integration) && (
+            <span className="approval-reason-chip">
+              Account: {meta?.account ?? approval.integration}
+            </span>
+          )}
+        </div>
+      )}
+
       {meta?.riskReasons && meta.riskReasons.length > 0 && (
         <div className="approval-reasons">
           {meta.riskReasons.map((reason, i) => (
@@ -70,7 +103,7 @@ export function ApprovalCard({ approval, onDecide }: Props) {
         </div>
       )}
 
-      <pre className="approval-detail">{approval.detail}</pre>
+      {technicalDetail && <pre className="approval-detail">{technicalDetail}</pre>}
 
       {meta?.diffPreview && (
         <pre className="approval-diff-preview">{meta.diffPreview}</pre>

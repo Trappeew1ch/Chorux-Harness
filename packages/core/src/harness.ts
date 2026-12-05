@@ -4,6 +4,8 @@ export type ApprovalRiskLevel = "read-only" | "reversible-write" | "destructive-
 
 export interface ApprovalMetadata {
   toolName?: string;
+  actor?: string;
+  account?: string;
   summary?: string;
   command?: string;
   filePath?: string;

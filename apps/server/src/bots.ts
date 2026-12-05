@@ -36,6 +36,7 @@ export interface BotProactiveConfig {
   lastProactiveAt?: number;
   lastOutcome?: "updated" | "nothing_new" | "skipped" | "error";
   lastSignalHash?: string;
+  lastProactiveBodyHash?: string;
   lastError?: string;
 }
 
@@ -51,6 +52,7 @@ export interface BotProfile {
   approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
+  managerBotId?: string;
   notes?: string;
   sessionId?: string;
   appearance?: BotAppearance;
@@ -153,7 +155,7 @@ export function effectiveBotTools(
   const chiefOnly = new Set<string>(CHIEF_ONLY_BOT_TOOL_NAMES);
   const teamTools = DS_BOT_TOOL_NAMES.filter((toolName) => {
     if (chiefOnly.has(toolName) && !bot.isChief) return false;
-    if (bot.isolated && (toolName === "DelegateWork" || toolName === "CreateGroup" || toolName === "PostToGroup")) {
+    if (bot.isolated && (toolName === "DelegateWork" || toolName === "CreateGroup" || toolName === "PostToGroup" || toolName === "ShareBrowserSession")) {
       return false;
     }
     return true;
@@ -161,6 +163,7 @@ export function effectiveBotTools(
   return [...new Set([
     ...base,
     "Wait",
+    "Automations",
     ...teamTools,
     ...(opts.includeRead ? ["Read"] : []),
   ])];
@@ -308,10 +311,11 @@ function readAppearance(value: unknown): BotAppearance | undefined {
 export function createBotProfile(store: BotStore, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
-  proactive?: unknown;
+  proactive?: unknown; managerBotId?: string;
 }): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
   if ("error" in cleaned) return { error: cleaned.error };
+  const managerBotId = typeof input.managerBotId === "string" && input.managerBotId.trim() ? input.managerBotId.trim() : undefined;
   const bot: BotProfile = {
     id: id("bot"), name: cleaned.name, role: cleaned.role,
     ...(cleaned.model ? { model: cleaned.model } : {}),
@@ -322,12 +326,16 @@ export function createBotProfile(store: BotStore, input: {
     ...(cleaned.approvalPolicy ? { approvalPolicy: cleaned.approvalPolicy } : {}),
     ...(cleaned.isolated ? { isolated: true } : {}),
     ...(cleaned.isChief ? { isChief: true } : {}),
+    ...(managerBotId ? { managerBotId } : {}),
     ...(cleaned.proactive ? { proactive: cleaned.proactive } : {}),
     ...(cleaned.notes ? { notes: cleaned.notes } : {}),
     createdAt: now(), updatedAt: now(),
   };
-  const preferred = readAppearance(input.appearance) ?? botAppearance(bot);
-  bot.appearance = availableBotAppearance(preferred, store.listBots().map(botAppearance));
+  const explicitAppearance = readAppearance(input.appearance);
+  const preferred = explicitAppearance ?? botAppearance(bot);
+  bot.appearance = availableBotAppearance(preferred, store.listBots().map(botAppearance), {
+    varyShape: !explicitAppearance,
+  });
   store.saveBot(bot);
   return bot;
 }
@@ -422,11 +430,12 @@ export function botSystemContext(
     "- Bot-to-Bot delegation: use DelegateWork(to, goal, deliver_to) when another specialist bot needs to execute a concrete task or answer a question; never delegate thanks/acknowledgements (use NoteBot for silent zero-wake FYI notes, CancelWork to cancel silently). AskBack yields with a question; AnswerWork unblocks.",
     "- Persistent memory: call BotRemember to store durable user preferences, facts, or decisions in MEMORY.md or a [[topic]] file (never store secrets/keys), BotRecall to search topics by keyword, and BotForget to clean outdated entries.",
     "- Long 24/7 history & Wait: use ReadOwnChat / ReadGroupChat to inspect earlier turns or full tool outputs after compaction. Whenever waiting on a timer, deploy, URL, file, or shell condition, ALWAYS use Wait — never burn tokens polling.",
-    "- Response structure (critical): during multi-step tool execution, do NOT output long intermediate narrative updates before each tool call — either invoke tools silently or write at most one crisp status line. At the end of your work, deliver ONE clean, well-structured final report (lead conclusion, key verified facts/URLs, and 1-2 concrete next steps).",
+    "- Response style (critical): be concise by default. For routine replies, status updates, confirmations, or direct questions, answer in 1–4 short sentences without bloated headings or tables. Write a detailed structured plan or report ONLY when the task genuinely calls for depth (strategy, audit, multi-part research, or explicit request). Never narrate every tool call — execute silently and reply once with the outcome.",
     "- Browser & social automation (agent-browser model): when automating websites or accounts without an API connector, use Browser with the snapshot-and-ref loop (open -> snapshot -> act with @eN refs / find -> snapshot(delta:true)). @eN refs capture buttons, links, contenteditable composers (Threads, X, Instagram, LinkedIn), and icon hints cleanly without needing vision. Use tab_new (with labels like 'threads', 'ig', 'x'), tab_switch, and tab_close to drive multiple sites concurrently and close finished tabs to save memory. Use screenshot(annotate:true) only when you must inspect images or layout; if blocked by sign-in or 2FA, call Browser request_user so the user sees the Live Browser and takes over cleanly.",
+    "- Scheduled routines (Automations tool): whenever the operator asks for recurring or ongoing work (e.g. managing an account, posting daily/hourly, commenting, monitoring updates), you MUST create persistent scheduled routines using Automations(action: 'create', schedule_kind, schedule_time/cron, prompt, bot?). Never just write a markdown plan when a real schedule is needed — create the actual Automations entries so they run on schedule and appear in Bots -> Automations.",
     "- If operating in a Group Chat and nothing needs saying from your role, reply with exactly `[PASS]` to stay silent cleanly.",
-    "- Proactive companion & async hand-off (Dots standard): do not wait passively when the operator gives you access to accounts or a workspace. Think ahead, notice urgent inbox/GitHub/social items, open blockers, or overdue priorities, store useful context with BotRemember, and recommend concrete starting points. When the user asks you to look into something asynchronously ('посмотри и напиши как закончишь', 'следи 24/7', 'keep checking'), use background subagents / Wait / Automations or delegate cleanly, then deliver ONE high-signal report with clear next steps.",
-    "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps, and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
+    "- Proactive companion & async hand-off (Dots standard): act autonomously instead of waiting passively. Think ahead, notice blockers or overdue tasks, store durable context with BotRemember, create needed routines with Automations, and only ask the operator for missing external access (such as calling OfferChromeSocialTab or asking for an API token).",
+    "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps only when helpful, and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
   ];
   if (bot.proactive?.enabled) {
     lines.push(
@@ -436,7 +445,9 @@ export function botSystemContext(
   if (bot.isChief) {
     lines.push(
       "## Main Bot (Chief of Staff) powers",
-      "- You orchestrate the team: when the user asks for a new specialist or team workflow, check ListBots first, inspect real configured models with ListBotModels, and use CreateBot / UpdateBot / StopBot.",
+      "- You orchestrate the team end-to-end: when given a multi-track or ongoing goal (e.g. running accounts, content + research + engagement), check ListBots and ListBotModels first, spin up focused specialist bots with CreateBot, schedule their recurring tasks with Automations(action: 'create', bot: '<BotName>', ...), and kick off immediate execution with DelegateWork.",
+      "- Browser session sharing across non-isolated crew bots: when you create a specialist bot with CreateBot, any signed-in Chrome sessions you hold (e.g. Threads, X) are copied automatically into the new bot's Live Browser. You can also call ShareBrowserSession(to, from?, site?) anytime to copy signed-in browser sessions between non-isolated bots — NEVER tell the operator a specialist bot has no session when you or another crew bot already holds it; call ShareBrowserSession first.",
+      "- Organize the team and routines autonomously without asking permission for internal setup. Ask the operator ONLY for missing external credentials or signed-in tabs (call OfferChromeSocialTab when a website needs their Chrome session).",
       "- You manage multi-bot Group Chats with CreateGroup, UpdateGroup, DeleteGroup, PostToGroup, and shared GroupTodo.",
       "- Assign models or thinking levels only from ListBotModels (or when explicitly named by the operator).",
     );
@@ -564,7 +575,6 @@ export function parseBotRunInput(value: unknown): BotRunInput | { error: string 
     const rawMsg = typeof body.message === "string" ? body.message.trim() : "";
     if (!rawMsg && !attachments?.length) return { error: "Enter a message to start research." };
     const message = rawMsg || "Inspect the attached files and respond.";
-    if (message.length > 4_000) return { error: "Research messages can be up to 4,000 characters." };
     const url = sourceFromMessage(message);
     if (url && url.length > 2_000) return { error: "The source link is too long." };
     return {
@@ -576,7 +586,7 @@ export function parseBotRunInput(value: unknown): BotRunInput | { error: string 
     };
   }
   if (attachments?.length) {
-    const question = typeof body.question === "string" ? body.question.trim().slice(0, 4_000) : "";
+    const question = typeof body.question === "string" ? body.question.trim() : "";
     return {
       message: question || "Inspect the attached files and respond.",
       ...(question ? { question } : {}),
@@ -587,7 +597,7 @@ export function parseBotRunInput(value: unknown): BotRunInput | { error: string 
   const url = typeof body.url === "string" ? body.url.trim().slice(0, 2_000) : "";
   if (!url) return { error: "url required" };
   if (!/^https?:\/\//i.test(url)) return { error: "A public http(s) URL is required." };
-  const question = typeof body.question === "string" ? body.question.trim().slice(0, 4_000) : "";
+  const question = typeof body.question === "string" ? body.question.trim() : "";
   return { url, question: question || undefined, ...(mode ? { mode } : {}) };
 }
 

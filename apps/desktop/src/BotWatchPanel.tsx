@@ -5,6 +5,7 @@ import {
 import { api } from "./api";
 import type { Automation, AutomationScheduleKind, BotWatch } from "./types";
 import { formatDateTime } from "./util";
+import { CustomSelect } from "./CustomSelect";
 
 const INTERVALS = [
   { minutes: 5, label: "Every 5 minutes" },
@@ -80,7 +81,7 @@ interface Props {
 }
 
 export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: Props) {
-  const [tab, setTab] = useState<"watch" | "routines">(initialPrompt ? "routines" : "watch");
+  const [tab, setTab] = useState<"watch" | "routines">("routines");
   const [watch, setWatch] = useState<BotWatch | null>();
   const [draft, setDraft] = useState<{
     url: string;
@@ -269,13 +270,16 @@ export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: P
               <input type="text" inputMode="url" value={url} placeholder="https://…"
                 disabled={busy} maxLength={2048} onChange={(event) => setDraft({ url: event.target.value, intervalMinutes, instruction, autoAnalyze })} />
             </span></label>
-            <label>Check frequency<span className="bot-watch-field bot-watch-select">
-              <select value={intervalMinutes} disabled={busy}
-                onChange={(event) => setDraft({ url, intervalMinutes: Number(event.target.value), instruction, autoAnalyze })}>
-                {INTERVALS.map(({ minutes, label }) => <option key={minutes} value={minutes}>{label}</option>)}
-              </select>
-              <ChevronDown size={14} aria-hidden="true" />
-            </span></label>
+            <div className="bot-field">
+              <span>Check frequency</span>
+              <CustomSelect
+                ariaLabel="Check frequency"
+                value={String(intervalMinutes)}
+                disabled={busy}
+                options={INTERVALS.map(({ minutes, label }) => ({ value: String(minutes), label }))}
+                onChange={(val) => setDraft({ url, intervalMinutes: Number(val), instruction, autoAnalyze })}
+              />
+            </div>
             <label>AI focus when changed <span className="bot-optional">Optional</span>
               <textarea rows={2} maxLength={500} value={instruction} disabled={busy}
                 placeholder="e.g. Highlight pricing updates, changelog items, or breaking news and suggest next steps."
@@ -352,14 +356,15 @@ export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: P
                   placeholder="What should the bot check, draft, or report proactively?" maxLength={4000} required />
               </label>
               <div className="bot-routine-row-2">
-                <label>Schedule
-                  <span className="bot-watch-field bot-watch-select">
-                    <select value={rKind} onChange={(e) => setRKind(e.target.value as AutomationScheduleKind)}>
-                      {SCHEDULES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-                    </select>
-                    <ChevronDown size={14} aria-hidden="true" />
-                  </span>
-                </label>
+                <div className="bot-field">
+                  <span>Schedule</span>
+                  <CustomSelect
+                    ariaLabel="Schedule"
+                    value={rKind}
+                    options={SCHEDULES.map((item) => ({ value: item.value, label: item.label }))}
+                    onChange={(val) => setRKind(val as AutomationScheduleKind)}
+                  />
+                </div>
                 {rKind === "cron" ? (
                   <label>Cron
                     <input value={rCron} onChange={(e) => setRCron(e.target.value)} placeholder="0 9 * * *" />

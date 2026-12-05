@@ -1,4 +1,4 @@
-import type { PROVIDERS, LINEAGE, FAQ, HONEST, CHANGELOG, ROADMAP } from "./site";
+import type { PROVIDERS, LINEAGE, FAQ, HONEST, ChangelogEntry, CHANGELOG, ROADMAP } from "./site";
 
 export const PROVIDERS_RU = [
   {
@@ -43,11 +43,11 @@ export const PROVIDERS_RU = [
   },
   {
     label: "Google Gemini",
-    protocol: "OpenAI-compatible",
-    baseUrl: "generativelanguage.googleapis.com/v1beta/openai",
-    defaultModel: "gemini-2.5-pro",
+    protocol: "Gemini API",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    defaultModel: "gemini-4-hydrogen",
     env: "GEMINI_API_KEY",
-    note: "Большой контекст, удобно для сессий с тяжёлым ingest.",
+    note: "Нативный Gemini v1beta streaming, thinking, мультимодальные tool-вызовы и 1M контекст.",
   },
   {
     label: "xAI",
@@ -264,7 +264,30 @@ export const HONEST_RU = [
   },
 ] satisfies typeof HONEST;
 
-export const CHANGELOG_RU = [
+export const CHANGELOG_RU: ChangelogEntry[] = [
+  {
+    version: "0.3.0",
+    date: "2026-12-05",
+    tag: "крупный релиз",
+    title: "Нативный Gemini, глобальное обновление моделей, скорость движка и редизайн UI",
+    highlights: ["Нативный Gemini /v1beta", "Роутинг быстрых моделей", "LSP-диагностика", "26x CustomSelect", "Передача браузерных сессий"],
+    items: [
+      "Нативный Google Gemini и глобальное обновление моделей: пресет `google` переведён на нативный `/v1beta` (`gemini-4-hydrogen` по умолчанию), добавлена загрузка полного каталога `/v1beta/models?pageSize=1000` с умной фильтрацией, сохранение живого списка моделей для всех провайдеров (`POST /api/settings/providers/:providerId/models`) и виджет `Provider Quota` (запросы за сегодня, отсчёт до `00:00 PT`, парсинг 429 `RetryInfo`/`QuotaFailure` и ссылка на AI Studio).",
+      "Ускорение движка и роутинг быстрых моделей: добавлена очистка устаревших `tool_result` в памяти перед отправкой в LLM (`pruneStaleToolResults`) и маршрутизация фоновой компакции и лёгких сабагентов (`explore`, `research`, `summary`) на быстрые модели (`fastProviderForSession`).",
+      "UX уровня IDE и живая диагностика кода: добавлен эндпоинт `/api/sessions/:sessionId/diagnostics` и кнопка «Fix errors» над композером при ошибках LSP, сворачиваемые кластеры исследовательских вызовов (`ReadExploreCluster`) и строка чекпоинтов со статистикой diff (`+N / -M`) и двухшаговым подтверждением отката.",
+      "Единые графитовые селекты и надёжное медиа: все 26 нативных `<select>` по всему приложению заменены на портальный `CustomSelect`, внешние изображения/PDF из `/tmp` теперь копируются в `attachmentsDir/read-media/`, добавлены встроенные карточки `<video>` и аккуратные заглушки `ImageOff`/`Film`, а также исправлена вёрстка поповера контекста.",
+      "Боты, сессии браузера и стабильность: добавлено расширение Chrome Social Tab с передачей сессий (`ShareBrowserSession` и наследованием в `CreateBot`), исправлены падения `SingletonLock` / `The browser closed.`, устранён повтор проактивных отчётов автопилота, добавлена перестановка проектов перетаскиванием в сайдбаре и усилена безопасность Keychain/OAuth и голосового VAD.",
+    ],
+  },
+  {
+    version: "0.2.7",
+    date: "2026-12-04",
+    tag: "фикс",
+    title: "Исправление входа через ChatGPT на macOS",
+    items: [
+      "Вход в ChatGPT на macOS: крупные OAuth-сессии сохраняются атомарно в локальный файл с правами только для владельца при сохранении совместимости с Keychain и понятными сообщениями об ошибках.",
+    ],
+  },
   {
     version: "0.2.6",
     date: "2026-12-02",

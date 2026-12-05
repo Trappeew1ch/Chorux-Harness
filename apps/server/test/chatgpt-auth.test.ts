@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FakeKeychainRunner, MacKeychainSecretStore, PROVIDER_KEYCHAIN_SERVICE } from "@chorux/security";
 import { Storage } from "@chorux/storage";
 import { ChatGptAuth } from "../src/chatgpt-auth";
@@ -17,16 +20,22 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
   let refreshes = 0;
   let revoked = false;
   let blockRefresh = false;
+  let malformedMetadata = false;
   const clientId = "oaiapp_test";
   const scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
-  const auth = new ChatGptAuth(storage, secrets, "unused", {
+  const directory = await mkdtemp(join(tmpdir(), "chorux-chatgpt-"));
+  const file = join(directory, "chatgpt-plan-chatgpt.json");
+  const auth = new ChatGptAuth(storage, secrets, directory, {
     open: async (url) => { authorization = new URL(url); },
     request: async (url, init) => {
       const params = init?.body as URLSearchParams | undefined;
-      if (url.endsWith("/.well-known/openid-configuration")) return Response.json({
-        issuer: "https://auth.openai.com", jwks_uri: "https://auth.openai.com/jwks",
-        revocation_endpoint: "https://auth.openai.com/revoke",
-      });
+      if (url.endsWith("/.well-known/openid-configuration")) {
+        if (malformedMetadata) return new Response("<html>Temporarily unavailable</html>");
+        return Response.json({
+          issuer: "https://auth.openai.com", jwks_uri: "https://auth.openai.com/jwks",
+          revocation_endpoint: "https://auth.openai.com/revoke",
+        });
+      }
       if (url.endsWith("/jwks")) return Response.json({
         keys: [{ ...publicKey.export({ format: "jwk" }), kid: "key-1", use: "sig" }],
       });
@@ -48,7 +57,8 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
         const jwt = [
           encode({ alg: "RS256", kid: "key-1" }),
           encode({ iss: "https://auth.openai.com", aud: clientId, sub: "test-account",
-            nonce: authorization?.searchParams.get("nonce"), exp: Math.floor(Date.now() / 1000) + 60, email: "user@example.test" }),
+            nonce: authorization?.searchParams.get("nonce"), exp: Math.floor(Date.now() / 1000) + 60,
+            email: "user@example.test", profile: "x".repeat(4_000) }),
         ].join(".");
         return Response.json({
           access_token: "access-1", refresh_token: "refresh-1",
@@ -77,7 +87,7 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
 
   try {
     const manager = new ProviderManager(storage, { CHORUX_PROVIDER: "mock" }, { secretStore: secrets, chatGptAuth: auth });
-    async function completeSignIn() {
+    async function completeSignIn(expectedStatus = 200) {
       const query = authorization?.searchParams;
       const redirect = new URL(query?.get("redirect_uri") ?? "");
       expect(redirect.hostname).toBe("127.0.0.1");
@@ -87,11 +97,28 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
       expect((await fetch(redirect)).status).toBe(400);
       redirect.searchParams.set("state", query?.get("state") ?? "");
       if (query?.get("client_id") === "dynamic_agent_client") redirect.searchParams.set("client_id", clientId);
-      expect((await fetch(redirect)).status).toBe(200);
+      expect((await fetch(redirect)).status).toBe(expectedStatus);
       expect((await fetch(redirect)).status).toBe(400);
       for (let i = 0; i < 20 && (await auth.status("chatgpt")).pending; i++) await Bun.sleep(15);
     }
 
+    const legacyId = "chatgpt_legacy";
+    const legacyKey = `chatgpt-plan-${legacyId}`;
+    await secrets.set(legacyKey, JSON.stringify({
+      clientId, subject: "test-account",
+      tokens: { access: "legacy-access", refresh: "refresh-1", identity: "legacy-id", expiresAt: Date.now() + 3600_000, scope },
+    }));
+    expect(await auth.token(legacyId)).toBe("legacy-access");
+    expect(await auth.signOut(legacyId)).toBe(true);
+    expect(await secrets.get(legacyKey)).toBeNull();
+    expect((await new ChatGptAuth(storage, secrets, directory).status(legacyId)).connected).toBe(false);
+    revoked = false;
+    malformedMetadata = true;
+
+    await writeFile(file, '{"clientId":', { mode: 0o600 });
+    expect(await auth.status("chatgpt")).toMatchObject({
+      connected: false, error: "The saved ChatGPT session is unreadable. Sign in again to replace it.",
+    });
     await manager.startChatGpt("chatgpt");
     expect(authorization?.origin).toBe("https://auth.openai.com");
     expect(authorization?.searchParams.get("client_id")).toBe("dynamic_agent_client");
@@ -99,9 +126,19 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
     const host = authorization?.searchParams.get("ext_agent_host_id");
     expect(host).toMatch(/^urn:uuid:/);
     expect((await auth.status("chatgpt")).pending).toBe(true);
+    await completeSignIn(400);
+    expect(await auth.status("chatgpt")).toMatchObject({
+      connected: false, pending: false, error: "ChatGPT returned invalid JSON for authentication metadata. Try again.",
+    });
+    malformedMetadata = false;
+    await manager.startChatGpt("chatgpt");
     await completeSignIn();
-    expect(exchanges).toBe(1);
+    expect(exchanges).toBe(2);
     expect(await auth.status("chatgpt")).toMatchObject({ connected: true, pending: false, email: "user@example.test" });
+    expect((await stat(file)).size).toBeGreaterThan(4_000);
+    if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+    const restarted = new ChatGptAuth(storage, secrets, directory);
+    expect(await restarted.token("chatgpt")).toBe("access-1");
     const settings = await manager.refreshChatGpt("chatgpt");
     const connection = settings.providers.find((entry) => entry.id === "chatgpt")!;
     expect(connection.catalog).toEqual([
@@ -124,7 +161,7 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
     expect(authorization?.searchParams.get("client_id")).toBe(clientId);
     expect(authorization?.searchParams.get("ext_agent_host_id")).toBe(host);
     await completeSignIn();
-    expect(exchanges).toBe(2);
+    expect(exchanges).toBe(3);
     expect(await auth.signOut("chatgpt")).toBe(true);
     expect(revoked).toBe(true);
     expect((await auth.status("chatgpt")).connected).toBe(false);
@@ -132,5 +169,6 @@ test("ChatGPT sign-in verifies identity, loads account models, rotates the sessi
   } finally {
     auth.dispose();
     storage.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });

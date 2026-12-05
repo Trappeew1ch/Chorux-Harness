@@ -155,6 +155,7 @@ export class Storage {
         provider_id TEXT NOT NULL, session_id TEXT NOT NULL, day TEXT NOT NULL,
         tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
         cached_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+        requests INTEGER NOT NULL DEFAULT 0,
         ts INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(provider_id, session_id, day)
       );
@@ -171,6 +172,10 @@ export class Storage {
     }
     if (!columns.some((c) => c.name === "ts")) {
       this.db.exec(`ALTER TABLE usage ADD COLUMN ts INTEGER NOT NULL DEFAULT 0;`);
+    }
+    const usageAccountColumns = this.db.query(`PRAGMA table_info(usage_accounts)`).all() as Array<{ name: string }>;
+    if (!usageAccountColumns.some((c) => c.name === "requests")) {
+      this.db.exec(`ALTER TABLE usage_accounts ADD COLUMN requests INTEGER NOT NULL DEFAULT 0;`);
     }
     const automationColumns = this.db.query(`PRAGMA table_info(automations)`).all() as Array<{ name: string }>;
     if (!automationColumns.some((c) => c.name === "provider_id")) {
@@ -253,8 +258,16 @@ export class Storage {
     };
   }
 
-  listSessions(limit = 100): Session[] {
-    const rows = this.db.query(`SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?`).all(limit) as Row[];
+  listSessions(limit = 100, options?: { visible?: boolean; started?: boolean }): Session[] {
+    const visible = options?.visible ? `
+      AND coalesce(json_extract(meta, '$.hidden'), 0) = 0
+      AND coalesce(json_extract(meta, '$.archived'), 0) = 0
+      AND coalesce(json_extract(meta, '$.draft'), 0) = 0` : "";
+    const started = options?.started ? `
+      AND (title NOT IN ('New session', 'Welcome to Chorux')
+        OR EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id))` : "";
+    const rows = this.db.query(`SELECT * FROM sessions WHERE 1=1 ${visible} ${started} ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit) as Row[];
     return rows.map((r) => ({
       id: String(r.id), title: String(r.title), cwd: String(r.cwd),
       createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
@@ -366,6 +379,31 @@ export class Storage {
   getMessage(sessionId: string, messageId: string): ChatMessage | null {
     const row = this.db.query("SELECT * FROM messages WHERE session_id=? AND id=?").get(sessionId, messageId) as Row | null;
     return row ? this.messageFromRow(row) : null;
+  }
+
+  /** Indexed tail scan returning up to `limit` newest messages in chronological order. */
+  listRecentMessages(
+    sessionId: string,
+    limit: number,
+    opts?: { includeHidden?: boolean; includeToolResults?: boolean },
+  ): ChatMessage[] {
+    const cap = Math.max(1, Math.min(5000, Math.floor(limit)));
+    const whereHidden = opts?.includeHidden ? "" : "AND coalesce(json_extract(meta,'$.hidden'),0)=0";
+    const whereTools = opts?.includeToolResults ? "" : "AND coalesce(json_extract(meta,'$.kind'),'')!='tool_results'";
+    const rows = this.db.query(`
+      SELECT * FROM messages
+      WHERE session_id=? ${whereHidden} ${whereTools}
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT ?
+    `).all(sessionId, cap) as Row[];
+    return rows.reverse().map((row) => this.messageFromRow(row));
+  }
+
+  countAssistantMessagesSince(sessionId: string, sinceMs: number): number {
+    const row = this.db.query(
+      "SELECT count(*) AS count FROM messages WHERE session_id=? AND role='assistant' AND created_at>=?",
+    ).get(sessionId, sinceMs) as { count: number } | null;
+    return Number(row?.count ?? 0);
   }
 
   listMessagesSince(sessionId: string, at: number): ChatMessage[] {
@@ -491,6 +529,9 @@ export class Storage {
 
   replaceMessages(sessionId: string, messages: ChatMessage[]): void {
     const tx = this.db.transaction(() => {
+      if (this.ftsAvailable) {
+        this.db.query(`DELETE FROM messages_fts WHERE session_id=?`).run(sessionId);
+      }
       this.db.query(`DELETE FROM messages WHERE session_id=?`).run(sessionId);
       for (const m of messages) {
         this.db.query(`INSERT INTO messages (id,session_id,role,parts,created_at,turn,meta)
@@ -498,6 +539,7 @@ export class Storage {
           m.id, m.sessionId, m.role, JSON.stringify(m.parts), m.createdAt, m.turn ?? null,
           m.meta ? JSON.stringify(m.meta) : null,
         );
+        this.indexMessageFts(m);
       }
     });
     tx();
@@ -558,6 +600,27 @@ export class Storage {
   toolInput(sessionId: string, callId: string): unknown {
     const row = this.db.query("SELECT input FROM tool_calls WHERE session_id=? AND id=?").get(sessionId, callId) as Row | null;
     return parse(row?.input, null);
+  }
+
+  /** Batch-load recorded tool inputs for a session (or specific call ids) to avoid N+1 reads. */
+  toolInputsMap(sessionId: string, callIds?: readonly string[]): Map<string, unknown> {
+    const out = new Map<string, unknown>();
+    if (callIds && callIds.length === 0) return out;
+    if (!callIds) {
+      const rows = this.db.query("SELECT id, input FROM tool_calls WHERE session_id=?").all(sessionId) as Array<{ id: string; input: string | null }>;
+      for (const row of rows) out.set(String(row.id), parse(row.input, null));
+      return out;
+    }
+    const unique = [...new Set(callIds)];
+    for (let i = 0; i < unique.length; i += 400) {
+      const batch = unique.slice(i, i + 400);
+      const placeholders = batch.map(() => "?").join(",");
+      const rows = this.db.query(
+        `SELECT id, input FROM tool_calls WHERE session_id=? AND id IN (${placeholders})`,
+      ).all(sessionId, ...batch) as Array<{ id: string; input: string | null }>;
+      for (const row of rows) out.set(String(row.id), parse(row.input, null));
+    }
+    return out;
   }
 
   /* ------------------------------- file state ----------------------------- */
@@ -877,18 +940,24 @@ export class Storage {
         tokens_out=tokens_out+excluded.tokens_out, cached_tokens=cached_tokens+excluded.cached_tokens,
         cost_usd=cost_usd+excluded.cost_usd, ts=excluded.ts`)
       .run(sessionId, day, tokensIn, tokensOut, cachedTokens, costUsd, now());
-    this.db.query(`INSERT INTO usage_accounts (provider_id,session_id,day,tokens_in,tokens_out,cached_tokens,cost_usd,ts)
-      VALUES (?,?,?,?,?,?,?,?)
+    this.db.query(`INSERT INTO usage_accounts (provider_id,session_id,day,tokens_in,tokens_out,cached_tokens,cost_usd,requests,ts)
+      VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(provider_id,session_id,day) DO UPDATE SET tokens_in=tokens_in+excluded.tokens_in,
       tokens_out=tokens_out+excluded.tokens_out,cached_tokens=cached_tokens+excluded.cached_tokens,
-      cost_usd=cost_usd+excluded.cost_usd,ts=excluded.ts`)
-      .run(providerId, sessionId, day, tokensIn, tokensOut, cachedTokens, costUsd, now());
+      cost_usd=cost_usd+excluded.cost_usd,requests=requests+excluded.requests,ts=excluded.ts`)
+      .run(providerId, sessionId, day, tokensIn, tokensOut, cachedTokens, costUsd, 1, now());
   }
 
   usageByAccount(sinceMs = 24 * 60 * 60_000): Record<string, { tokens: number; costUsd: number }> {
     const rows = this.db.query(`SELECT provider_id, SUM(tokens_in+tokens_out+cached_tokens) AS tokens, SUM(cost_usd) AS cost
       FROM usage_accounts WHERE ts >= ? GROUP BY provider_id`).all(Date.now() - sinceMs) as Array<{ provider_id: string; tokens: number; cost: number }>;
     return Object.fromEntries(rows.map((row) => [row.provider_id, { tokens: Number(row.tokens), costUsd: Number(row.cost) }]));
+  }
+
+  usageByAccountDetailed(sinceMs = 24 * 60 * 60_000): Record<string, { tokens: number; costUsd: number; requests: number }> {
+    const rows = this.db.query(`SELECT provider_id, SUM(tokens_in+tokens_out+cached_tokens) AS tokens, SUM(cost_usd) AS cost, SUM(requests) AS requests
+      FROM usage_accounts WHERE ts >= ? GROUP BY provider_id`).all(Date.now() - sinceMs) as Array<{ provider_id: string; tokens: number; cost: number; requests: number }>;
+    return Object.fromEntries(rows.map((row) => [row.provider_id, { tokens: Number(row.tokens), costUsd: Number(row.cost), requests: Number(row.requests ?? 0) }]));
   }
 
   /** Tokens actually billed in the last `windowMs` (cache hits included at face value). */
@@ -959,35 +1028,38 @@ export class Storage {
   }
 
   /** Clone a conversation into a new fork. Messages get fresh ids. */
-  /** Update a message's meta (pinned chapters, etc). */
+  /** Update a message's meta (pinned chapters, reactions, etc). */
   updateMessageMeta(sessionId: string, messageId: string, meta: Record<string, unknown>): ChatMessage | null {
-    const row = this.db.query(`SELECT * FROM messages WHERE id=? AND session_id=?`).get(messageId, sessionId) as Row | null;
-    if (!row) return null;
-    const nextMeta = { ...parse(String(row.meta ?? "{}"), {}), ...meta };
-    this.db.query(`UPDATE messages SET meta=? WHERE id=?`).run(JSON.stringify(nextMeta), messageId);
-    return this.listMessages(sessionId).find((m) => m.id === messageId) ?? null;
+    const current = this.getMessage(sessionId, messageId);
+    if (!current) return null;
+    const nextMeta = { ...(current.meta ?? {}), ...meta };
+    this.db.query(`UPDATE messages SET meta=? WHERE id=? AND session_id=?`).run(JSON.stringify(nextMeta), messageId, sessionId);
+    const updated: ChatMessage = { ...current, meta: nextMeta };
+    this.indexMessageFts(updated);
+    return updated;
   }
 
   /** Edit a user message and drop everything after it — the chat restarts here. */
   editMessageAndTruncate(sessionId: string, messageId: string, text: string): ChatMessage | null {
-    const row = this.db.query(`SELECT * FROM messages WHERE id=? AND session_id=?`).get(messageId, sessionId) as Row | null;
-    if (!row) return null;
-    const message = this.listMessages(sessionId).find((m) => m.id === messageId);
+    const message = this.getMessage(sessionId, messageId);
     if (!message) return null;
     const parts: ChatMessage["parts"] = message.parts.filter((p) => p.type !== "text");
     if (text.trim()) parts.unshift({ type: "text", text });
-    this.db.query(`UPDATE messages SET parts=? WHERE id=?`).run(JSON.stringify(parts), messageId);
-    this.db.query(`DELETE FROM messages WHERE session_id=? AND created_at>?`).run(sessionId, Number(row.created_at));
-    this.db.query(`DELETE FROM tool_calls WHERE session_id=? AND started_at>?`).run(sessionId, Number(row.created_at));
-    this.touchSession(sessionId);
-    return this.listMessages(sessionId).find((m) => m.id === messageId) ?? null;
+    this.db.query(`UPDATE messages SET parts=? WHERE id=? AND session_id=?`).run(JSON.stringify(parts), messageId, sessionId);
+    const updated: ChatMessage = { ...message, parts };
+    this.indexMessageFts(updated);
+    this.truncateMessagesAfter(sessionId, { messageId, inclusive: false });
+    return updated;
   }
 
   /** Fork a conversation ending at a specific message. */
   forkSessionAtMessage(sourceId: string, messageId: string, title?: string): Session | null {
     const source = this.getSession(sourceId);
-    const sourceMessage = source ? this.listMessages(sourceId).find((m) => m.id === messageId) : null;
-    if (!source || !sourceMessage) return null;
+    const anchor = source
+      ? this.db.query(`SELECT created_at, rowid AS seq FROM messages WHERE session_id=? AND id=?`)
+          .get(sourceId, messageId) as { created_at: number; seq: number } | null
+      : null;
+    if (!source || !anchor) return null;
     const {
       unread: _unread, lastStatus: _lastStatus, lastFinishedAt: _lastFinishedAt,
       archived: _archived, archivedAt: _archivedAt, readAt: _readAt,
@@ -1007,17 +1079,23 @@ export class Storage {
         hidden: false,
       },
     });
-    for (const message of this.listMessages(sourceId)) {
+    const rows = this.db.query(`
+      SELECT * FROM messages WHERE session_id=? AND (created_at, rowid) <= (?,?)
+      ORDER BY created_at ASC, rowid ASC
+    `).all(sourceId, anchor.created_at, anchor.seq) as Row[];
+    let copiedCount = 0;
+    for (const row of rows) {
+      const message = this.messageFromRow(row);
       this.appendMessage({
         ...message,
         id: id("msg"),
         sessionId: fork.id,
         meta: { ...(message.meta ?? {}), forkedFromMessage: message.id },
       });
-      if (message.id === messageId) break;
+      copiedCount++;
     }
-    this.updateSession(fork.id, { meta: { ...fork.meta, forkedMessages: this.listMessages(fork.id).length } });
-    return fork;
+    this.updateSession(fork.id, { meta: { ...fork.meta, forkedMessages: copiedCount } });
+    return this.getSession(fork.id);
   }
 
   forkSession(sourceId: string, title?: string): Session | null {
@@ -1041,6 +1119,7 @@ export class Storage {
         hidden: false,
       },
     });
+    let copiedCount = 0;
     for (const message of this.listMessages(sourceId)) {
       this.appendMessage({
         ...message,
@@ -1048,8 +1127,9 @@ export class Storage {
         sessionId: fork.id,
         meta: { ...(message.meta ?? {}), forkedFromMessage: message.id },
       });
+      copiedCount++;
     }
-    this.updateSession(fork.id, { meta: { ...fork.meta, forkedMessages: this.listMessages(fork.id).length } });
+    this.updateSession(fork.id, { meta: { ...fork.meta, forkedMessages: copiedCount } });
     return this.getSession(fork.id);
   }
 

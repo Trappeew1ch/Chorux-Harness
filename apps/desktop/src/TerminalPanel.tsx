@@ -651,6 +651,7 @@ export function TerminalPanel({ sessionId, cwd }: TerminalPanelProps) {
         es = openResilientEventSource(`/api/pty/${encodeURIComponent(id)}/stream`, {
           staleTimeoutMs: 0,
           trackHealth: false,
+          cursorOf: () => (lastSeqRef.current > 0 ? String(lastSeqRef.current) : undefined),
           onMessage: handleEvent,
           events: {
             data: handleEvent,

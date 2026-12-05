@@ -1,0 +1,272 @@
+/* ==========================================================================
+   Chorux design tokens
+   Single source of truth for surfaces, depth, radii, type and motion.
+   Import before styles.css / bots.css so the legacy declarations win only
+   where they intentionally diverge.
+   ========================================================================== */
+
+/* ------------------------------- typeface -------------------------------- */
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/inter-cyrillic-wght-normal.woff2") format("woff2");
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/inter-latin-wght-normal.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* --------------------------- primitives + type --------------------------- */
+
+:root {
+  /* spacing scale */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+
+  /* concentric radius ladder, anchored at --r-base */
+  --r-xs: 6px; /* 10 - 4 */
+  --r-sm: 8px;
+  --r-base: 10px; /* buttons, inner controls */
+  --r-md: 12px;
+  --r-input: 14px; /* pill-friendly input fields */
+  --r-card: 16px; /* outer = 10px + 6px padding */
+  --r-dock: 18px; /* outer = 10px + 8px padding (composer / dock) */
+  --r-modal: 20px; /* outer = 10px + 10px padding or 12px + 8px */
+  --r-lg: var(--r-dock); /* legacy alias */
+  --r-pill: 9999px;
+  --radius: var(--r-base); /* legacy alias */
+
+  /* hairline borders */
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-subtle: rgba(255, 255, 255, 0.13);
+  --line: var(--border-hairline);
+  --line-soft: var(--border-subtle);
+
+  /* depth */
+  --surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --shadow-surface: 0 1px 2px rgba(0, 0, 0, 0.34),
+    0 12px 28px -14px rgba(0, 0, 0, 0.62);
+  --shadow-popover: 0 4px 12px rgba(0, 0, 0, 0.36),
+    0 22px 56px -12px rgba(0, 0, 0, 0.72);
+  --shadow-modal: 0 8px 24px rgba(0, 0, 0, 0.45),
+    0 28px 72px -12px rgba(0, 0, 0, 0.8);
+  --surface-shadow: var(--shadow-surface); /* legacy alias */
+  --pop-shadow: var(--shadow-popover); /* legacy alias */
+
+  /* type */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --tracking-display: -0.03em;
+
+  /* motion */
+  --m-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --m-morph: 260ms;
+  --m-in: 200ms;
+  --m-out: 150ms;
+  --m-press: 90ms;
+
+  --green: #6ee7a8;
+  --red: #f28482;
+
+  color-scheme: dark;
+}
+
+/* ------------------------------ surfaces --------------------------------- */
+
+:root,
+[data-theme="graphite"] {
+  --bg: #0a0a0b;
+  --bg-soft: #101012;
+  --panel: #17171a;
+  --panel-2: #1f1f23;
+  --panel-3: #27272d;
+  --inset: #070708;
+  --sidebar-surface: #0d0d0f;
+  --composer-surface: #17171a;
+  --surface-glow: 0%;
+
+  --ink: #f4f4f5;
+  --muted: #a1a1aa;
+  --dim: #7e7e87;
+  --text-muted: #a1a1aa;
+  --attention: #d4d4d8;
+
+  --accent: #e4e4e7;
+  --accent-warm: #d4d4d8;
+  --green: #6ee7a8;
+  --red: #f28482;
+}
+
+[data-theme="midnight"] {
+  --bg: #0b0d10;
+  --bg-soft: #101318;
+  --panel: #161a21;
+  --panel-2: #1d222b;
+  --panel-3: #262c37;
+  --inset: #08090c;
+  --sidebar-surface: linear-gradient(
+    180deg,
+    rgba(19, 21, 26, 0.96),
+    rgba(14, 16, 20, 0.98)
+  );
+  --composer-surface: linear-gradient(
+    180deg,
+    rgba(26, 29, 36, 0.94),
+    rgba(20, 22, 28, 0.96)
+  );
+  --surface-glow: 5%;
+
+  --ink: #f3f4f6;
+  --muted: #a9afb9;
+  --dim: #868e9e;
+  --text-muted: #a9afb9;
+  --attention: #c4cbd8;
+
+  --accent: #d4d4d8;
+  --accent-warm: #d4d4d8;
+}
+
+/* ------------------------------- utilities ------------------------------- */
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Sliding tab indicator: absolutely positioned pill driven by
+   useSlidingPill() through transform + width/height/opacity. */
+.sliding-tabs {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: var(--s-1);
+  isolation: isolate;
+}
+
+.sliding-tabs > .sliding-tab {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  background: none;
+  line-height: 1;
+  white-space: nowrap;
+  transition: color var(--m-in) var(--m-ease);
+}
+
+.sliding-tabs > .sliding-tab:hover {
+  color: var(--ink);
+}
+
+.sliding-tabs > .sliding-tab[aria-selected="true"],
+.sliding-tabs > .sliding-tab.active {
+  color: var(--ink);
+}
+
+.sliding-pill-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  width: 0;
+  height: 0;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  box-shadow: var(--surface-highlight);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width, height;
+  transition: transform var(--m-morph) var(--m-ease),
+    width var(--m-morph) var(--m-ease), height var(--m-morph) var(--m-ease),
+    opacity var(--m-in) ease;
+}
+
+/* Soft morph entrance / exit, shared by view switches and panels. */
+@keyframes morph-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+}
+
+@keyframes morph-exit {
+  from {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.99);
+    filter: blur(3px);
+  }
+}
+
+.morph-enter {
+  animation: morph-enter var(--m-in) var(--m-ease) both;
+}
+
+.morph-exit {
+  animation: morph-exit var(--m-out) var(--m-ease) both;
+  pointer-events: none;
+}
+
+.soft-panel {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-card);
+  background: var(--panel);
+  box-shadow: var(--surface-highlight), var(--shadow-surface);
+}
+
+.soft-panel.morph-enter {
+  animation: morph-enter var(--m-in) var(--m-ease) both;
+}
+
+/* --------------------------- reduced motion ------------------------------ */
+
+.app.ui-reduced-motion .morph-enter,
+.app.ui-reduced-motion .morph-exit {
+  animation: none;
+}
+
+.app.ui-reduced-motion .sliding-pill-indicator {
+  transition-duration: 0.001ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .morph-enter,
+  .morph-exit {
+    animation: none;
+  }
+
+  .sliding-pill-indicator {
+    transition: none;
+  }
+}

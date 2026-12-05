@@ -30,6 +30,7 @@ const inputSchema = z.discriminatedUnion("action", [
     enabled: z.boolean().optional().default(true),
     model: z.string().trim().max(120).optional(),
     effort: effortSchema.optional(),
+    bot: z.string().trim().max(80).optional().describe("Optional bot name or ID to own this scheduled routine (defaults to the calling bot when run inside a bot session)"),
   }),
   z.object({
     action: z.literal("update"),
@@ -96,7 +97,13 @@ export const AutomationsTool: ToolDefinition<typeof inputSchema> = {
   concurrency: "serial",
   async execute(input, ctx) {
     if (input.action === "list") {
-      const rows = ctx.storage.listAutomations().map(sanitizeAutomation);
+      const rows = ctx.storage.listAutomations().map((row) => {
+        const owner = ctx.automationOwner?.(row.id);
+        return {
+          ...sanitizeAutomation(row),
+          ...(owner ? { botId: owner.botId, botName: owner.botName } : {}),
+        };
+      });
       if (!rows.length) return { content: "No automations configured yet." };
       return { content: JSON.stringify(rows, null, 2), metadata: { count: rows.length } };
     }
@@ -172,9 +179,15 @@ export const AutomationsTool: ToolDefinition<typeof inputSchema> = {
       webhookSecret: existing?.webhookSecret ?? null,
     });
 
-    const summary = sanitizeAutomation(saved);
+    const linked = input.action === "create"
+      ? ctx.onAutomationCreated?.(saved, input.bot)
+      : ctx.automationOwner?.(saved.id);
+    const summary = {
+      ...sanitizeAutomation(saved),
+      ...(linked ? { botId: linked.botId, botName: linked.botName } : {}),
+    };
     return {
-      content: `${existing ? "Updated" : "Created"} automation "${saved.name}" (${saved.id}):\n${JSON.stringify(summary, null, 2)}`,
+      content: `${existing ? "Updated" : "Created"} automation "${saved.name}" (${saved.id})${linked ? ` for bot "${linked.botName}"` : ""}:\n${JSON.stringify(summary, null, 2)}`,
       metadata: { automation: summary },
     };
   },

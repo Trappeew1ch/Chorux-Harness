@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { closeBrowsers, getSessionBrowser, openSessionBrowser } from "../packages/tools/src/browser";
 
 const REPO = resolve(import.meta.dir, "..");
 const PORT = 5350 + Math.floor(Math.random() * 150);
@@ -12,6 +13,8 @@ let workspace = "";
 let server: ReturnType<typeof Bun.spawn> | null = null;
 let site: ReturnType<typeof Bun.serve> | null = null;
 let serverLog = "";
+let pointerClicks = 0;
+let pointerDoubleClicks = 0;
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, init);
@@ -40,6 +43,15 @@ beforeAll(async () => {
           { headers: { "content-type": "text/html; charset=utf-8" } },
         );
       }
+      if (url.pathname === "/pointer") {
+        return new Response(`<!doctype html><title>Pointer fixture</title>
+          <button style="position:fixed;right:20px;bottom:15px;width:32px;height:20px"
+            onclick="fetch('/pointer-click')" ondblclick="fetch('/pointer-double')">OK</button>`, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (url.pathname === "/pointer-click") pointerClicks++;
+      if (url.pathname === "/pointer-double") pointerDoubleClicks++;
       if (url.pathname === "/home") {
         const cookie = req.headers.get("cookie") ?? "";
         return new Response(
@@ -212,5 +224,76 @@ describe("Live Built-in Canvas Browser E2E", () => {
       body: JSON.stringify({ type: "close" }),
     });
     expect(closed.state.open).toBe(false);
+  }, 25_000);
+
+  test("clicks a small control near the bottom of the real Bots browser in both layouts", async () => {
+    const created = await api<{ bot: { id: string } }>("/api/bots", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Pointer Preview", role: "analyst", capabilities: ["web"] }),
+    });
+    const { sessionId } = await api<{ sessionId: string }>(`/api/bots/${created.bot.id}/session`, { method: "POST" });
+    await api(`/api/sessions/${sessionId}/browser/open`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: new URL("/pointer", site!.url).href }),
+    });
+
+    const viewerId = "bots-pointer-test-viewer";
+    const signal = AbortSignal.timeout(20_000);
+    try {
+      await openSessionBrowser(viewerId, workspace, BASE);
+      const viewer = getSessionBrowser(viewerId)!;
+      async function evaluate<T>(expression: string): Promise<T | undefined> {
+        const { result } = await viewer.page("Runtime.evaluate", { expression, returnByValue: true }, signal);
+        return (result as { value?: T }).value;
+      }
+      async function waitFor<T>(check: () => T | undefined | Promise<T | undefined>, label: string): Promise<T> {
+        const deadline = Date.now() + 6_000;
+        while (Date.now() < deadline) {
+          const value = await check();
+          if (value !== undefined) return value;
+          await Bun.sleep(50);
+        }
+        throw new Error(`Timed out waiting for ${label}.`);
+      }
+      async function clickElement(selector: string) {
+        const query = JSON.stringify(selector);
+        await waitFor(() => evaluate(`document.querySelector(${query}) ? true : undefined`), selector);
+        await evaluate(`document.querySelector(${query}).click()`);
+      }
+      async function clickFrame(selector: string, count = 1) {
+        const query = JSON.stringify(selector);
+        const point = await waitFor(() => evaluate<{ x: number; y: number; ratio: number; imageRatio: number }>(`(() => {
+          const img = document.querySelector(${query});
+          if (!img?.naturalWidth) return;
+          const rect = img.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          return {
+            x: rect.right - rect.width * 36 / img.naturalWidth,
+            y: rect.bottom - rect.height * 25 / img.naturalHeight,
+            ratio: rect.width / rect.height,
+            imageRatio: img.naturalWidth / img.naturalHeight,
+          };
+        })()`), selector);
+        expect(point.ratio).toBeCloseTo(point.imageRatio, 2);
+        for (let clickCount = 1; clickCount <= count; clickCount++) {
+          const coords = { x: point.x, y: point.y, button: "left", clickCount };
+          await viewer.page("Input.dispatchMouseEvent", { type: "mousePressed", ...coords }, signal);
+          await viewer.page("Input.dispatchMouseEvent", { type: "mouseReleased", ...coords }, signal);
+        }
+      }
+
+      await clickElement('button[title="Bots: your bot crew"]');
+      await clickElement('[aria-label="Open Pointer Preview"]');
+      await clickElement('button[aria-label="Live browser"]');
+      await clickFrame(".bot-inspector .live-browser-canvas-wrap img");
+      await waitFor(() => pointerClicks === 1 ? true : undefined, "click from the bot inspector");
+      await clickElement('.bot-inspector button[aria-label="Expand browser"]');
+      await clickFrame(".bot-browser-modal .live-browser-canvas-wrap img", 2);
+      await waitFor(() => pointerClicks === 3 && pointerDoubleClicks === 1 ? true : undefined, "double-click from the expanded browser");
+    } finally {
+      closeBrowsers(viewerId);
+    }
   }, 25_000);
 });

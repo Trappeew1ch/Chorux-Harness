@@ -62,6 +62,9 @@ export const api = {
   providerModels: (provider: Partial<PublicProvider> & { apiKey?: string; clearKey?: boolean }) =>
     fetch("/api/settings/models", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider }) })
       .then((r) => json<{ models: string[] }>(r)),
+  refreshProviderModels: (providerId: string) =>
+    fetch(`/api/settings/providers/${encodeURIComponent(providerId)}/models`, { method: "POST" })
+      .then((r) => json<{ models: string[] }>(r)),
   importOpenCode: () =>
     fetch("/api/settings/import-opencode", { method: "POST" })
       .then((r) => json<{
@@ -70,7 +73,7 @@ export const api = {
         provider?: string; providerLabel?: string; model?: string; mock?: boolean;
       }>(r)),
 
-  sessions: () => fetch("/api/sessions").then((r) => json<Session[]>(r)),
+  sessions: () => fetch("/api/sessions?started=1").then((r) => json<Session[]>(r)),
   archivedSessions: () => fetch("/api/sessions/archived").then((r) => json<Session[]>(r)),
   bots: () => fetch("/api/bots").then((r) => json<{ bots: BotProfile[] }>(r)).then((r) => r.bots),
   createBot: (input: { name: string } & Partial<Omit<import("./types").NewBotProfile, "name">>) =>
@@ -98,9 +101,30 @@ export const api = {
   ensureBotSession: (botId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/session`, { method: "POST" })
       .then((r) => json<{ sessionId: string }>(r)).then((res) => res.sessionId),
-  runBot: (botId: string, input: { message?: string; mode?: "auto" | "research" | "agent"; attachments?: Attachment[] }) =>
+  socialTabStatus: (botId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/social-tab`, { headers: { "x-chorux-social-tab": "1" } })
+      .then((r) => json<{
+        connected: boolean;
+        offers: Array<{ id: string; site: string; url?: string; title?: string; cookieCount?: number; mode?: "handoff" | "snapshot" }>;
+        imported?: Array<{ site: string; host: string; url: string; title?: string; cookieCount: number; importedAt: number }>;
+      }>(r)),
+  acceptSocialTab: (botId: string, offerId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/social-tab`, {
+      method: "POST",
+      headers: { "x-chorux-social-tab": "1", "content-type": "application/json" },
+      body: JSON.stringify({ offerId }),
+    }).then((r) => json<{
+      connected: boolean;
+      mode?: "browser_import" | "legacy_read_only";
+      sessionId?: string;
+      imported?: { site: string; url: string; title?: string; cookieCount: number };
+    }>(r)),
+  revokeSocialTab: (botId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/social-tab`, { method: "DELETE", headers: { "x-chorux-social-tab": "1" } })
+      .then((r) => json<{ ok: boolean }>(r)),
+  runBot: (botId: string, input: { message?: string; useChromeTab?: boolean; mode?: "auto" | "research" | "agent"; attachments?: Attachment[] }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) })
-      .then((r) => json<{ sessionId: string; url?: string; mode?: string }>(r)),
+      .then((r) => json<{ sessionId: string; url?: string; mode?: string; steered?: boolean }>(r)),
   ensureChief: () =>
     fetch("/api/bots/ensure-chief", { method: "POST" })
       .then((r) => json<{ bot: BotProfile }>(r)).then((res) => res.bot),
@@ -202,6 +226,28 @@ export const api = {
   botRoutines: (botId: string, signal?: AbortSignal) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/routines`, { signal })
       .then((r) => json<{ routines: import("./types").Automation[] }>(r)).then(({ routines }) => routines),
+  botAutomations: (signal?: AbortSignal) =>
+    fetch("/api/bots/automations", { signal })
+      .then((r) => json<{
+        automations: Array<import("./types").Automation & {
+          botId: string;
+          botName: string;
+          botRole: string;
+          botAppearance: import("../../../packages/core/src/bot-identity").BotAppearance;
+        }>;
+        proactive: Array<{
+          botId: string;
+          botName: string;
+          botRole: string;
+          botAppearance: import("../../../packages/core/src/bot-identity").BotAppearance;
+          enabled: boolean;
+          intervalMinutes: number;
+          focus?: string;
+          lastCheckedAt?: number;
+          lastProactiveAt?: number;
+          lastOutcome?: string;
+        }>;
+      }>(r)),
   createBotRoutine: (botId: string, input: {
     name: string; prompt: string; scheduleKind: import("./types").AutomationScheduleKind; scheduleTime: string;
     cron?: string | null; precheck?: string | null; enabled?: boolean;
@@ -353,7 +399,7 @@ export const api = {
     background: import("./types").BackgroundTask[];
     swarm?: import("./types").SwarmRun | null;
   }>(r)),
-  createSession: (input: { cwd?: string; title?: string; mode?: import("./types").SessionMode }) =>
+  createSession: (input: { cwd?: string; title?: string; draft?: boolean; mode?: import("./types").SessionMode }) =>
     fetch("/api/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<Session>(r)),
   sessionImports: (signal?: AbortSignal) =>
     fetch("/api/session-imports", { signal, headers: { "x-chorux-session-import": "1" } })
@@ -414,6 +460,8 @@ export const api = {
     fetch(`/api/sessions/${id}/messages/${messageId}/edit`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }) }).then((r) => json<{ ok: boolean }>(r)),
   pinMessage: (id: string, messageId: string, pinned: boolean) =>
     fetch(`/api/sessions/${id}/messages/${messageId}/pin`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pinned }) }).then((r) => json<{ ok: boolean }>(r)),
+  reactMessage: (id: string, messageId: string, reaction: string) =>
+    fetch(`/api/sessions/${id}/messages/${messageId}/reaction`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reaction }) }).then((r) => json<{ ok: boolean; reactions: Record<string, number> }>(r)),
   backgroundStop: (id: string, taskId: string) =>
     fetch(`/api/sessions/${id}/background/${taskId}/stop`, { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
   backgroundStart: (id: string, command: string) =>
@@ -431,12 +479,33 @@ export const api = {
   routes: () => fetch("/api/routes").then((r) => json<Record<string, Partial<RouteSlot>>>(r)),
   recentModels: () => fetch("/api/recent-models").then((r) => json<string[]>(r)),
   plan: () => fetch("/api/plan").then((r) => json<{ tokens5h?: number; tokensWeek?: number; reset5hAt?: number; resetWeekAt?: number }>(r)),
-  accounts: () => fetch("/api/accounts").then((r) => json<{ active: string; accounts: Array<{ id: string; label: string; model: string; default: boolean }> }>(r)),
+  accounts: () => fetch("/api/accounts").then((r) => json<{
+    active: string;
+    accounts: Array<{
+      id: string;
+      label: string;
+      model: string;
+      default: boolean;
+      todayTokens?: number;
+      todayCostUsd?: number;
+      todayRequests?: number;
+      resetInMs?: number | null;
+      isGoogle?: boolean;
+      dailyResetInMs?: number | null;
+      usageUrl?: string;
+      limitRequests?: number;
+      remainingRequests?: number;
+      limitTokens?: number;
+      remainingTokens?: number;
+    }>;
+  }>(r)),
   savePlan: (plan: { tokens5h?: number; tokensWeek?: number }) =>
     fetch("/api/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(plan) }).then((r) => json<{ tokens5h?: number; tokensWeek?: number }>(r)),
   usageWindow: () => fetch("/api/usage-window").then((r) => json<import("./types").UsageWindow>(r)),
   workspaceFiles: (id: string, query: string, signal: AbortSignal) =>
     fetch(`/api/sessions/${id}/workspace-files?q=${encodeURIComponent(query)}`, { signal }).then((r) => json<Array<{ path: string; name: string }>>(r)),
+  diagnostics: (id: string) =>
+    fetch(`/api/sessions/${id}/diagnostics`).then((r) => json<{ errors: number; warnings: number; topFile?: string }>(r)),
   file: (path: string, sessionId?: string) => fetch(`/api/file?path=${encodeURIComponent(path)}${sessionId ? "&session=" + encodeURIComponent(sessionId) : ""}`).then((r) => json<import("./types").FileView>(r)),
   voiceStatus: () => fetch("/api/voice/status").then((r) => json<import("./types").VoiceStatus>(r)),
   voiceStart: () => fetch("/api/voice/start", { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),

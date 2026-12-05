@@ -580,6 +580,11 @@ export type ChoruxEvent =
       detail: string;
       integration?: IntegrationId;
       toolName?: string;
+      actor?: string;
+      account?: string;
+      summary?: string;
+      command?: string;
+      filePath?: string;
       pattern?: string;
       suggestedPattern?: string;
       diffPreview?: string;
@@ -698,6 +703,13 @@ export function registerSecretValue(value: string | undefined | null): void {
     }
   }
   REGISTERED_SECRETS.add(trimmed);
+  const authMatch = /^(?:Bearer|Basic|Token)\s+(.+)$/i.exec(trimmed);
+  if (authMatch?.[1]) {
+    const inner = authMatch[1].trim();
+    if (inner.length >= 8 && !IGNORED_LITERALS.has(inner.toLowerCase())) {
+      REGISTERED_SECRETS.add(inner);
+    }
+  }
 }
 
 /** Mask secret keys, bearer headers, query tokens, registered secret values, and URL credentials. */
@@ -776,11 +788,14 @@ export function sliceSafeUtf16(text: string, maxChars: number): string {
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
+export { toggleReactionMap } from "./reactions";
+
 export * from "./persona";
 export * from "./automations";
 export * from "./connectors";
 export * from "./sleep-wake";
 export * from "./session-kind";
+export * from "./voice-guard";
 export * from "./dsml";
 export * from "./process-group";
 

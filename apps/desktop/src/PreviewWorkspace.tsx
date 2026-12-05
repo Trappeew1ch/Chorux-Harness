@@ -90,7 +90,13 @@ export function PreviewWorkspace({ state, onActivate, onClose, onOpen, hideTabBa
     {state.tabs.map((tab) => {
       const selected = tab.id === active?.id;
       if (!selected && tab.kind === "file") return null;
-      return <div key={tab.id} className="preview-tab-content" role="tabpanel" aria-label={titleFor(tab)} hidden={!selected}>
+      return <div
+        key={tab.id}
+        className={classNames("preview-tab-content", selected ? "is-active" : "is-hidden")}
+        role="tabpanel"
+        aria-label={titleFor(tab)}
+        aria-hidden={!selected}
+      >
         {render(tab, selected)}
       </div>;
     })}

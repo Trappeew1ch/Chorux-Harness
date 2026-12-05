@@ -15,7 +15,7 @@ import {
   screenshotBrowser,
   type ToolContext,
 } from "../src";
-import { BROWSER_SESSION_COOKIE_TTL_SECONDS, collectPersistentCookieUpgrades } from "../src/browser";
+import { BROWSER_SESSION_COOKIE_TTL_SECONDS, collectPersistentCookieUpgrades, normalizeImportedCookie } from "../src/browser";
 
 const hasChrome = Boolean(await screenshotBrowser());
 
@@ -207,5 +207,58 @@ describe("agent-browser CDP engine", () => {
     expect(upgrades).toHaveLength(1);
     expect(upgrades[0].name).toBe("sid");
     expect(upgrades[0].expires).toBe(Math.floor(nowMs / 1000) + BROWSER_SESSION_COOKIE_TTL_SECONDS);
+  });
+
+  test("normalizeImportedCookie maps sameSite, handles hostOnly/__Host-, and extends session cookies", () => {
+    const nowMs = 1_700_000_000_000;
+    const expectedExpiry = Math.floor(nowMs / 1000) + BROWSER_SESSION_COOKIE_TTL_SECONDS;
+
+    const regular = normalizeImportedCookie({
+      name: "sessionid",
+      value: "secret",
+      domain: ".threads.com",
+      path: "/",
+      secure: true,
+      httpOnly: true,
+      sameSite: "no_restriction",
+      session: true,
+    }, nowMs);
+    expect(regular).toEqual({
+      name: "sessionid",
+      value: "secret",
+      domain: ".threads.com",
+      path: "/",
+      secure: true,
+      httpOnly: true,
+      sameSite: "None",
+      expires: expectedExpiry,
+    });
+
+    const hostPrefix = normalizeImportedCookie({
+      name: "__Host-csrf",
+      value: "tok",
+      domain: ".x.com",
+      path: "/ignored",
+      secure: true,
+      sameSite: "lax",
+      expirationDate: 1_800_000_000,
+    }, nowMs);
+    expect(hostPrefix).toEqual({
+      name: "__Host-csrf",
+      value: "tok",
+      url: "https://x.com/",
+      path: "/",
+      secure: true,
+      httpOnly: false,
+      sameSite: "Lax",
+      expires: 1_800_000_000,
+    });
+
+    expect(normalizeImportedCookie({
+      name: "__Host-bad",
+      value: "x",
+      domain: "x.com",
+      secure: false,
+    }, nowMs)).toBeUndefined();
   });
 });

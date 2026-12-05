@@ -377,15 +377,32 @@ export const FileOpsTool: ToolDefinition<typeof FileOpsSchema> = {
           const info = await stat(archive).catch(() => undefined);
           if (!info?.isFile()) return { content: `Archive file not found: ${archive}`, isError: true };
           const isTar = /(\.tar\.gz|\.tgz|\.tar)$/i.test(archive);
-          const listRes = isTar
-            ? await execCommand("/usr/bin/tar", ["-tf", archive], { timeoutMs: 15_000, signal: ctx.signal })
-            : await execCommand("/usr/bin/unzip", ["-Z1", archive], { timeoutMs: 15_000, signal: ctx.signal });
-          if (listRes.exitCode !== 0) {
-            return { content: listRes.stderr.trim() || `Could not inspect archive: ${archive}`, isError: true };
+          const [listRes, verboseRes] = await Promise.all([
+            isTar
+              ? execCommand("/usr/bin/tar", ["-tf", archive], { timeoutMs: 15_000, signal: ctx.signal })
+              : execCommand("/usr/bin/unzip", ["-Z1", archive], { timeoutMs: 15_000, signal: ctx.signal }),
+            isTar
+              ? execCommand("/usr/bin/tar", ["-tvf", archive], { timeoutMs: 15_000, signal: ctx.signal })
+              : execCommand("/usr/bin/unzip", ["-Z", archive], { timeoutMs: 15_000, signal: ctx.signal }),
+          ]);
+          if (listRes.exitCode !== 0 || verboseRes.exitCode !== 0) {
+            return {
+              content: (listRes.stderr || verboseRes.stderr).trim() || `Could not inspect archive: ${archive}`,
+              isError: true,
+            };
           }
           const unsafe = hasUnsafeArchiveEntry(listRes.stdout.split(/\r?\n/));
           if (unsafe) {
             return { content: `Blocked unsafe archive entry path: ${unsafe}`, isError: true };
+          }
+          const symlinkLine = verboseRes.stdout
+            .split(/\r?\n/)
+            .find((line) => /^[lh][rwxstST-]{9}\s/.test(line.trim()));
+          if (symlinkLine) {
+            return {
+              content: `Blocked archive containing symbolic or hard link entry: ${symlinkLine.trim()}`,
+              isError: true,
+            };
           }
           await mkdir(dest, { recursive: true });
           const extractRes = isTar

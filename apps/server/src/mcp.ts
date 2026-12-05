@@ -188,6 +188,30 @@ export function removeMcpServerConfig(cwd: string, name: string, scope: "global"
   return listConfiguredMcpServers(cwd);
 }
 
+/** Remove an MCP server entry and revoke its Keychain OAuth token if no remaining entry shares the URL. */
+export async function removeMcpServerConfigWithCleanup(
+  cwd: string,
+  name: string,
+  scope: "global" | "project",
+): Promise<McpServerConfigEntry[]> {
+  const path = scope === "global" ? globalMcpConfigPath() : projectMcpConfigPath(cwd);
+  const before = readConfigFile(path, scope);
+  const removedUrls = before
+    .filter((s) => s.name === name && s.url)
+    .map((s) => s.url!);
+  const nextList = removeMcpServerConfig(cwd, name, scope);
+  if (removedUrls.length) {
+    const remainingUrls = new Set(nextList.map((s) => s.url).filter((u): u is string => Boolean(u)));
+    const oauthStore = new KeychainOAuthStore();
+    for (const url of removedUrls) {
+      if (!remainingUrls.has(url)) {
+        await oauthStore.delete(url).catch(() => undefined);
+      }
+    }
+  }
+  return nextList;
+}
+
 export function importExternalMcpServers(cwd: string, scope: "global" | "project" = "global"): {
   imported: string[];
   skipped: string[];
@@ -218,6 +242,22 @@ export function importExternalMcpServers(cwd: string, scope: "global" | "project
   return { imported, skipped, servers: listConfiguredMcpServers(cwd) };
 }
 
+function registerEntrySecrets(entry: McpServerConfigEntry): void {
+  for (const value of Object.values(entry.env ?? {})) registerSecretValue(value);
+  for (const value of Object.values(entry.headers ?? {})) registerSecretValue(value);
+  if (entry.url) {
+    try {
+      const parsed = new URL(entry.url);
+      if (parsed.password) registerSecretValue(parsed.password);
+      for (const [k, v] of parsed.searchParams.entries()) {
+        if (/^(?:token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|auth|credential)$/i.test(k)) {
+          registerSecretValue(v);
+        }
+      }
+    } catch { /* ignore malformed URL */ }
+  }
+}
+
 async function connectConfiguredEntries(entries: McpServerConfigEntry[]): Promise<{
   registry?: McpRegistry;
   errors: Map<string, string>;
@@ -225,6 +265,7 @@ async function connectConfiguredEntries(entries: McpServerConfigEntry[]): Promis
   // Project entries shadow global entries of the same name when active
   const merged = new Map<string, McpServerConfigEntry>();
   for (const s of entries) {
+    registerEntrySecrets(s);
     if (s.enabled === false) continue;
     if (s.scope === "global" && !merged.has(s.name)) merged.set(s.name, s);
     if (s.scope === "project") merged.set(s.name, s);
@@ -261,7 +302,7 @@ async function connectConfiguredEntries(entries: McpServerConfigEntry[]): Promis
     try {
       connected.push({ name: server.name, client: await connectMcpClient(config) });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redact(err instanceof Error ? err.message : String(err));
       errors.set(server.name, msg);
       console.error(`[chorux] MCP server ${server.name} failed to connect:`, msg);
     }
@@ -349,8 +390,7 @@ export class McpManager {
     const slot = this.caches.get(k);
     const stubs = slot?.registry?.stubs() ?? [];
     return entries.map((entry) => {
-      for (const value of Object.values(entry.env ?? {})) registerSecretValue(value);
-      for (const value of Object.values(entry.headers ?? {})) registerSecretValue(value);
+      registerEntrySecrets(entry);
       const { env, headers, ...safeEntry } = entry;
       const envKeys = env ? Object.keys(env).sort() : [];
       const headerKeys = headers ? Object.keys(headers).sort() : [];

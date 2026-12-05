@@ -2,8 +2,8 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.2.6",
-  channel: "bots beta",
+  version: "0.3.0",
+  channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
   repoUrl: REPOSITORY_URL,
@@ -63,11 +63,11 @@ export const PROVIDERS = [
   },
   {
     label: "Google Gemini",
-    protocol: "OpenAI-compatible",
-    baseUrl: "generativelanguage.googleapis.com/v1beta/openai",
-    defaultModel: "gemini-2.5-pro",
+    protocol: "Gemini API",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    defaultModel: "gemini-4-hydrogen",
     env: "GEMINI_API_KEY",
-    note: "Large context, useful for ingest-heavy sessions.",
+    note: "Native Gemini v1beta streaming, thinking, multimodal tool calling & 1M context.",
   },
   {
     label: "xAI",
@@ -249,7 +249,39 @@ export const HONEST = [
   { area: "OS sandbox", chorux: "Not yet — dangerous commands ask first", other: "Varies; often the same gap" },
 ];
 
-export const CHANGELOG = [
+export interface ChangelogEntry {
+  version: string;
+  date: string;
+  tag: string;
+  title?: string;
+  highlights?: string[];
+  items: string[];
+}
+
+export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.3.0",
+    date: "2026-12-05",
+    tag: "major release",
+    title: "Native Google Gemini, Engine Speed, Bots Reliability & UI Overhaul",
+    highlights: ["Native Gemini /v1beta", "Fast-Model Routing", "Live LSP Diagnostics", "26x CustomSelect", "Social Tab Sharing"],
+    items: [
+      "Native Google Gemini & Global Model Refresh: switched the `google` preset to native `/v1beta` (`gemini-4-hydrogen` default), queried `/v1beta/models?pageSize=1000` with chat-model filtering, persisted live refreshed models for every provider via `POST /api/settings/providers/:providerId/models`, and added `Provider Quota` telemetry (`todayRequests`, `00:00 PT` daily reset countdown, Google 429 `RetryInfo`/`QuotaFailure` parsing, and `AI Studio usage` link).",
+      "Core Engine Speed & Fast-Model Routing: added in-memory stale tool-result pruning (`pruneStaleToolResults`) before LLM requests and routed background compaction plus light exploration/research/summary subagents through `fastProviderForSession`.",
+      "IDE-Grade Chat UX & Live Workspace Diagnostics: exposed cached workspace diagnostics (`GET /api/sessions/:sessionId/diagnostics`) with a one-click `Fix errors` banner in Composer, grouped consecutive exploration calls into expandable `ReadExploreCluster` pills, and added inline `+N / -M` diff stats with two-step revert confirmation on checkpoints.",
+      "Unified Custom Graphite Selectors & Media Reliability: replaced all 26 native `<select>` elements with a portal-based `CustomSelect` (keyboard navigation, auto-flip, and portal click guards), persisted external `ReadTool` media into `attachmentsDir/read-media/`, added inline `<video>` playback cards and clean `ImageOff`/`Film` missing badges, and refined composer & Context Window layouts.",
+      "Bots, Browser Session Inheritance & Hardening: shipped the Chrome Social Tab extension with `ShareBrowserSession` inheritance across `CreateBot`, fixed `SingletonLock` / `The browser closed.` recovery, prevented repetitive autopilot updates, added drag-to-reorder sidebar projects, and tightened ChatGPT/Keychain security, FTS5 search, and VAD voice guardrails.",
+    ],
+  },
+  {
+    version: "0.2.7",
+    date: "2026-12-04",
+    tag: "fix",
+    title: "macOS ChatGPT OAuth Sign-In Fix",
+    items: [
+      "ChatGPT sign-in on macOS: stored oversized OAuth sessions atomically in an owner-only local file while preserving Keychain compatibility and surfacing clear errors for damaged auth records.",
+    ],
+  },
   {
     version: "0.2.6",
     date: "2026-12-02",

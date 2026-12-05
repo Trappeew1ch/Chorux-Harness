@@ -1,6 +1,6 @@
 [package]
 name = "chorux-desktop"
-version = "0.2.6"
+version = "0.3.0"
 description = "Chorux — desktop-native coding agent"
 edition = "2021"
 rust-version = "1.77"

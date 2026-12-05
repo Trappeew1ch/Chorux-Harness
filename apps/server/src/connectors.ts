@@ -787,13 +787,36 @@ export class BotConnectorsManager {
     };
   }
 
+  private async stopLoginWindow(id: string): Promise<void> {
+    const proc = this.loginWindows.get(id);
+    if (!proc) return;
+    this.loginWindows.delete(id);
+    if (typeof proc.pid !== "number") {
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => { if (!settled) { settled = true; resolve(); } };
+      proc.once("exit", done);
+      try { proc.kill("SIGTERM"); } catch { done(); }
+      const force = setTimeout(() => {
+        if (!settled) {
+          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        }
+        done();
+      }, 350);
+      force.unref?.();
+    });
+  }
+
   async disconnect(id: string): Promise<BotConnectorPublic> {
     const existing = this.getRecord(id);
     if (!existing) throw new Error("Connector not found.");
-    const proc = this.loginWindows.get(id);
-    if (proc) {
-      this.loginWindows.delete(id);
-      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+    await this.stopLoginWindow(id);
+    if (this.deps.onCloseProfileBrowser) {
+      this.deps.onCloseProfileBrowser(id);
+      await Bun.sleep(200);
     }
     await this.secrets.delete(this.secretKey(id)).catch(() => undefined);
     try { rmSync(this.profileDirFor(id), { recursive: true, force: true }); } catch { /* ignore */ }

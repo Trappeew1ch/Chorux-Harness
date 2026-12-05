@@ -67,6 +67,51 @@ async fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn install_chrome_social_tab(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+
+        let resources = app.path().resource_dir().map_err(|error| error.to_string())?;
+        let bundled = resources.join("ui").join("chrome-tab");
+        let source = if bundled.join("manifest.json").is_file() {
+            bundled
+        } else {
+            dev_root().ok_or("Chrome extension files are unavailable")?
+                .join("apps/desktop/public/chrome-tab")
+        };
+
+        let folder = app.path().app_data_dir().map_err(|error| error.to_string())?.join("Chorux Social Tab");
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        for entry in std::fs::read_dir(source).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry.file_type().map_err(|error| error.to_string())?.is_file() {
+                std::fs::copy(entry.path(), folder.join(entry.file_name())).map_err(|error| error.to_string())?;
+            }
+        }
+
+        let path = folder.to_string_lossy().into_owned();
+        let mut clipboard = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn().map_err(|error| error.to_string())?;
+        clipboard.stdin.take().ok_or("Clipboard unavailable")?.write_all(path.as_bytes()).map_err(|error| error.to_string())?;
+        if !clipboard.wait().map_err(|error| error.to_string())?.success() {
+            return Err("Could not copy the extension folder.".into());
+        }
+        let status = Command::new("/usr/bin/open").args(["-a", "Google Chrome", "chrome://extensions/"])
+            .status().map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err("Google Chrome could not open. Install Chrome, then try again.".into());
+        }
+        Ok(path)
+    }).await.map_err(|error| error.to_string())?;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Download the extension to install it on this platform.".into())
+    }
+}
+
 async fn open_web_url(url: tauri::Url) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
@@ -173,7 +218,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![open_github_link, open_public_link, focus_main_window])
+        .invoke_handler(tauri::generate_handler![open_github_link, open_public_link, focus_main_window, install_chrome_social_tab])
         .manage(ServerProcess {
             child: Mutex::new(None),
             exiting: Arc::clone(&exiting),

@@ -45,7 +45,15 @@ export interface ContextMeterProps {
     default: boolean;
     todayTokens?: number;
     todayCostUsd?: number;
+    todayRequests?: number;
     resetInMs?: number | null;
+    isGoogle?: boolean;
+    dailyResetInMs?: number | null;
+    usageUrl?: string;
+    limitRequests?: number;
+    remainingRequests?: number;
+    limitTokens?: number;
+    remainingTokens?: number;
   }>;
   onSwitchAccount?: (id: string) => void;
 }
@@ -316,23 +324,46 @@ export function ContextMeter(props: ContextMeterProps) {
             </div>
           )}
 
-          {(props.accounts?.length ?? 0) > 1 && props.onSwitchAccount && (
+          {(props.accounts?.length ?? 0) >= 1 && (
             <div className="ctx-accounts">
-              <span>Account</span>
+              <span>{props.accounts!.length > 1 ? "Accounts" : "Provider Quota"}</span>
               <div className="ctx-account-list">
-                {props.accounts!.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    className={classNames("ctx-account", a.default && "active")}
-                    title={`${a.label} · ${a.model}${a.default ? " — active" : " — switch new sessions to this account"}${a.resetInMs ? ` · ${fmtReset(a.resetInMs)}` : ""}`}
-                    onClick={() => { if (!a.default) props.onSwitchAccount!(a.id); }}
-                  >
-                    {a.label}
-                    <small>{fmtTokens(a.todayTokens ?? 0)} today{a.resetInMs ? ` · ${fmtCountdown(a.resetInMs)}` : ""}</small>
-                  </button>
-                ))}
+                {props.accounts!.map((a) => {
+                  const canSwitch = (props.accounts?.length ?? 0) > 1 && Boolean(props.onSwitchAccount);
+                  const limitLabel = a.limitRequests ? ` / ${a.limitRequests} req` : "";
+                  const resetLabel = a.resetInMs
+                    ? `cooldown ${fmtCountdown(a.resetInMs)}`
+                    : a.dailyResetInMs
+                      ? `resets in ${fmtCountdown(a.dailyResetInMs)}`
+                      : "";
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      className={classNames("ctx-account", a.default && "active")}
+                      disabled={!canSwitch && a.default}
+                      title={`${a.label} · ${a.model}${a.default ? " — active" : canSwitch ? " — switch new sessions to this account" : ""}${resetLabel ? ` · ${resetLabel}` : ""}`}
+                      onClick={() => { if (canSwitch && !a.default) props.onSwitchAccount!(a.id); }}
+                    >
+                      {a.label}
+                      <small>
+                        {fmtTokens(a.todayTokens ?? 0)} tok · {a.todayRequests ?? 0}{limitLabel} req today
+                        {resetLabel ? ` · ${resetLabel}` : ""}
+                      </small>
+                    </button>
+                  );
+                })}
               </div>
+              {props.accounts!.some((a) => a.isGoogle && a.usageUrl) && (
+                <div className="ctx-account-quota-foot">
+                  <span>Daily free-tier quota resets at 00:00 PT (local count + live 429 cooldown)</span>
+                  <a
+                    href={props.accounts!.find((a) => a.isGoogle && a.usageUrl)!.usageUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >AI Studio usage ↗</a>
+                </div>
+              )}
             </div>
           )}
 

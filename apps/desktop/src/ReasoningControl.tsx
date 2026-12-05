@@ -1,4 +1,5 @@
 import { CHATGPT_USAGE_URL, REASONING_LABELS } from "./ChatGptConnection";
+import { CustomSelect } from "./CustomSelect";
 import type { ChatGptReasoning, ModelConnection } from "./types";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -24,7 +25,7 @@ interface Props {
   maxWorkers?: number;
   onChangeModel: (model: string) => void;
   onChangeEffort: (effort: Effort) => void;
-  onRefreshModels?: () => void;
+  onRefreshModels?: () => Promise<void> | void;
   connections?: ModelConnection[];
   connectionId?: string;
   onChangeConnection: (id: string) => void;
@@ -40,6 +41,7 @@ export function ReasoningControl(props: Props) {
   const [query, setQuery] = useState("");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [confirmUltra, setConfirmUltra] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const pointsRef = useRef<HTMLDivElement>(null);
@@ -85,7 +87,9 @@ export function ReasoningControl(props: Props) {
   useEffect(() => {
     if (!open) return;
     const close = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
+      const target = event.target as Element | null;
+      if (target?.closest?.("[data-custom-select-menu]")) return;
+      if (!rootRef.current?.contains(target)) {
         setOpen(false); setModelOpen(false);
       }
     };
@@ -240,22 +244,36 @@ export function ReasoningControl(props: Props) {
           {modelOpen && (
             <div className="model-picker">
               {props.connections && props.connections.length > 1 && (
-                <label className="reasoning-connection">
+                <div className="reasoning-connection">
                   <span>Connection</span>
-                  <select aria-label="Connection" value={props.connectionId ?? ""} onChange={(event) => {
-                    props.onChangeConnection(event.target.value);
-                    closePicker();
-                  }}>
-                    {!props.connections.some((item) => item.id === props.connectionId) && <option value="">Choose connection</option>}
-                    {props.connections.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-                  </select>
-                </label>
+                  <CustomSelect
+                    size="sm"
+                    ariaLabel="Connection"
+                    value={props.connectionId ?? ""}
+                    placeholder="Choose connection"
+                    options={props.connections.map((entry) => ({ value: entry.id, label: entry.label }))}
+                    onChange={(nextId) => {
+                      props.onChangeConnection(nextId);
+                      setQuery("");
+                    }}
+                  />
+                </div>
               )}
               <div className="model-search">
                 <Search size={12} />
                 <input aria-label="Search models" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search models" autoFocus />
                 {props.onRefreshModels && (
-                  <button className="model-refresh" onClick={props.onRefreshModels} title="Refresh model list">Refresh</button>
+                  <button
+                    className="model-refresh"
+                    type="button"
+                    disabled={refreshing}
+                    onClick={() => {
+                      if (refreshing || !props.onRefreshModels) return;
+                      setRefreshing(true);
+                      void Promise.resolve(props.onRefreshModels()).finally(() => setRefreshing(false));
+                    }}
+                    title="Refresh model list"
+                  >{refreshing ? "Refreshing…" : "Refresh"}</button>
                 )}
               </div>
               <div className="model-list">

@@ -2,6 +2,23 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.3.0
+
+### Native Google Gemini, Global Model Refresh, Core Engine Speed, Bots Reliability & Desktop Polish
+- **Native Google Gemini & Live Model Discovery**: switched the `google` preset to the native Gemini API (`/v1beta`, `gemini-4-hydrogen` default), fixed Google AI Studio model catalog fetching across OpenAI-compat and native modes (`/v1beta/models?pageSize=1000` with chat-model filtering and smart version sorting), fixed provider model refresh persistence across all connections (`POST /api/settings/providers/:providerId/models`), and surfaced real API errors instead of hiding behind hardcoded preset fallbacks.
+- **Google Quota & Rate-Limit Telemetry**: added per-provider request counts (`usage_accounts.requests` / `usageByAccountDetailed`), Google 429 JSON error parsing (`RetryInfo.retryDelay` and `QuotaFailure.violations`), daily Free Tier `00:00 America/Los_Angeles` reset countdowns, and a direct **AI Studio usage ↗** link inside the Context Window popover.
+- **Core Engine Speed & Smart Routing**: added in-memory stale tool-result pruning (`pruneStaleToolResults`) before LLM requests to keep long sessions lean without mutating stored history, and routed background compaction and lightweight subagents (`explore`, `research`, `summary`, `search`, `triage`) to fast flash-tier models (`fastProviderForSession`).
+- **IDE-Grade Chat UX & Live Workspace Diagnostics**: added live LSP workspace diagnostics (`GET /api/sessions/:sessionId/diagnostics`) with a one-click **Fix errors** banner above the composer, collapsible read/explore tool clusters (`ReadExploreCluster`), inline `+N / -M` diff stats and two-step revert confirmation (`Confirm revert`) on checkpoints, plus persisted media attachments (`attachmentsDir/read-media/`), inline `<video>` players, and clean `ImageOff`/`Film` missing-file cards.
+- **Custom Graphite Dropdowns & Composer Polish**: replaced all 26 native `<select>` elements across Settings, Bots, Swarm, Connectors, and the model switcher with a unified portal-based `<CustomSelect>` (keyboard navigation, auto-flip, portal outside-click protection so switching providers keeps the model list open), redesigned rounded `24px` composer bar, and fixed Context Window popover button/account stacking.
+- **Bots, Browser Sessions & Sidebar Ergonomics**: added Chrome Social Tab live session sharing (`ShareBrowserSession` + automatic inheritance across delegated bots), fixed headless Chromium `SingletonLock` / `"The browser closed."` errors, eliminated duplicate proactive autopilot chatter via visible-chat fingerprinting, mirrored worker activity inside bot feeds and scheduled manager reports, and added drag-to-reorder sidebar projects with borderless pinned threads.
+- **Hardening, Security & Stability**: normalized OS/tool security checks (SSR-safe `ReadTool` containment, Keychain & OAuth token hardening), unified FTS5 search & VAD voice guardrails, improved ChatGPT auth error handling and Ultracode / Chat mode routing.
+
+## 0.2.7
+
+### ChatGPT Sign-In Fix
+- Fixed ChatGPT sign-in on macOS when the OAuth session exceeded the command length accepted by the Keychain CLI by storing sessions atomically in an owner-only file while keeping Keychain compatibility.
+- Added clear diagnostics for malformed authentication responses and allowed replacing damaged OAuth records cleanly.
+
 ## 0.2.6
 
 ### Bot Timeline Polish, Telegram Bubble Clustering & Taste-System UI Refactor

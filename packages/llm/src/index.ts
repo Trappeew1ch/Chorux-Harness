@@ -3,6 +3,7 @@ import {
   normalizeObjectToolSchema,
   onSystemWake,
   parseDsmlToolCalls,
+  redact,
   StreamMarkupFilter,
   type Effort,
   type TextPart,
@@ -381,6 +382,48 @@ export function rateLimitInfoFromHeaders(headers: Headers, receivedAt = Date.now
   return info;
 }
 
+/** Parse Google Gemini 429 JSON bodies (RetryInfo.retryDelay & QuotaFailure.violations). */
+export function rateLimitInfoFromGoogleBody(bodyText: string, receivedAt = Date.now()): ProviderRateLimitInfo | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return undefined;
+  }
+  const root = Array.isArray(parsed) ? parsed[0] : parsed;
+  const errObj = (root && typeof root === "object" ? (root as { error?: unknown }).error : undefined) as
+    | { details?: Array<Record<string, unknown>> }
+    | undefined;
+  const details = Array.isArray(errObj?.details) ? errObj.details : [];
+  if (!details.length) return undefined;
+
+  const info: ProviderRateLimitInfo = { headers: {} };
+  let hasData = false;
+  for (const detail of details) {
+    if (!detail || typeof detail !== "object") continue;
+    if (typeof detail.retryDelay === "string") {
+      const win = resetWindow(detail.retryDelay, receivedAt);
+      if (win.resetAfterMs !== undefined) {
+        info.retryAfterMs = win.resetAfterMs;
+        info.requests = { ...(info.requests ?? {}), reset: detail.retryDelay, ...win };
+        hasData = true;
+      }
+    }
+    if (Array.isArray(detail.violations)) {
+      for (const v of detail.violations as Array<Record<string, unknown>>) {
+        const limitNum = Number(v?.quotaValue);
+        const metric = String(v?.quotaMetric ?? "").toLowerCase();
+        const isTokenMetric = metric.includes("token");
+        const bucket = isTokenMetric ? (info.tokens ??= {}) : (info.requests ??= {});
+        if (Number.isFinite(limitNum) && limitNum > 0) bucket.limit = limitNum;
+        bucket.remaining = 0;
+        hasData = true;
+      }
+    }
+  }
+  return hasData ? info : undefined;
+}
+
 function retryAfterValue(raw: string | undefined, now = Date.now(), capMs = 15 * 60_000): number | undefined {
   if (!raw) return undefined;
   const seconds = Number(raw);
@@ -470,7 +513,7 @@ export async function fetchWithRetry(
           ? failure
           : new ProviderFailure("unavailable", "Could not reach the model endpoint.");
       }
-      console.warn(`[llm] transient request failure, retrying (${attempt + 1}/${attempts}): ${err instanceof Error ? err.message : String(err)}`);
+      console.warn(`[llm] transient request failure, retrying (${attempt + 1}/${attempts}): ${redact(err instanceof Error ? err.message : String(err))}`);
       const waitMs = backoff(attempt);
       opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, reason: failure.message });
       await sleep(waitMs, signals, true);
@@ -483,7 +526,11 @@ export async function fetchWithRetry(
     }
 
     // Capture quota state from every response, including failed and exhausted attempts.
-    const rateLimit = rateLimitInfoFromHeaders(res.headers);
+    let rateLimit = rateLimitInfoFromHeaders(res.headers);
+    if (!rateLimit && res.status === 429) {
+      const bodyText = await res.clone().text().catch(() => "");
+      if (bodyText) rateLimit = rateLimitInfoFromGoogleBody(bodyText);
+    }
     if (rateLimit) opts.onRateLimit?.(rateLimit);
 
     if (!RETRYABLE_STATUS.has(res.status) || attempt === attempts - 1 || (res.status === 429 && opts.skipRetryOnRateLimit)) return res;

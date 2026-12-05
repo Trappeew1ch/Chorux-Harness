@@ -313,11 +313,15 @@ export function riskAssessmentForTool(
   const args = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
   const suggestedPattern = suggestAllowPattern(toolName, args, cwd);
 
+  const account = [args.account, args.profile, args.profileLabel, args.connection]
+    .find((v): v is string => typeof v === "string" && v.trim().length > 0)?.trim();
+
   if (toolName === "Bash") {
     const command = typeof args.command === "string" ? args.command : "";
     const shell = classifyShellCommand(command);
     return {
       toolName,
+      ...(account ? { account } : {}),
       summary: typeof args.description === "string" && args.description.trim()
         ? args.description.trim()
         : command.slice(0, 200),
@@ -345,8 +349,15 @@ export function riskAssessmentForTool(
   if (isExternalNetwork) {
     const categories = ["network"];
     if (risk !== "read-only") categories.push(risk === "reversible-write" ? "write" : "destructive");
+    const targetDesc = typeof args.url === "string" ? args.url
+      : typeof args.query === "string" ? args.query
+        : typeof args.source === "string" ? args.source
+          : typeof args.service === "string" ? args.service
+            : typeof args.action === "string" ? args.action : undefined;
     return {
       toolName,
+      ...(account ? { account } : {}),
+      ...(targetDesc ? { summary: targetDesc.slice(0, 200) } : {}),
       suggestedPattern,
       riskLevel: "external",
       riskReasons: ["Tool reaches external network or third-party resources."],
@@ -357,6 +368,7 @@ export function riskAssessmentForTool(
   if (toolName === "Screenshot" && args.target === "screen") {
     return {
       toolName,
+      summary: "Capture the macOS display",
       suggestedPattern,
       riskLevel: "external",
       riskReasons: ["Captures contents of the macOS display."],
@@ -373,7 +385,9 @@ export function riskAssessmentForTool(
       : [risk === "read-only" ? "Reads a file inside the workspace." : "Modifies a file inside the workspace."];
     return {
       toolName,
+      ...(account ? { account } : {}),
       filePath: pathInfo?.abs,
+      ...(pathInfo?.abs ? { summary: `${risk === "read-only" ? "Read" : "Modify"} ${pathInfo.abs}` } : {}),
       outsideWorkspace,
       suggestedPattern,
       riskLevel: risk as ApprovalRiskLevel,
@@ -384,6 +398,7 @@ export function riskAssessmentForTool(
 
   return {
     toolName,
+    ...(account ? { account } : {}),
     suggestedPattern,
     riskLevel: risk as ApprovalRiskLevel,
     riskReasons: [

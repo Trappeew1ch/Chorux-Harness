@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createProvider, modelProfile, reasoningLevel, type LlmRequest } from "../src/index";
+import { createProvider, modelProfile, rateLimitInfoFromGoogleBody, reasoningLevel, type LlmRequest } from "../src/index";
 
 interface Capture { path: string; body: any }
 
@@ -197,4 +197,36 @@ test("DeepSeek sends the selected wire effort and replays only same-scope reason
   const chatGpt = modelProfile({ protocol: "chatgpt", model: "gpt-5.3-codex", reasoning: ["low", "medium", "high", "xhigh"] });
   expect(reasoningLevel(chatGpt, "standard")).toBe("low");
   expect(reasoningLevel(chatGpt, "high")).toBe("high");
+});
+
+test("rateLimitInfoFromGoogleBody parses RetryInfo delay and QuotaFailure limits", () => {
+  const body = JSON.stringify({
+    error: {
+      code: 429,
+      message: "Quota exceeded for quota metric 'Generate Requests'",
+      status: "RESOURCE_EXHAUSTED",
+      details: [
+        {
+          "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+          violations: [
+            {
+              quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+              quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+              quotaValue: "250",
+            },
+          ],
+        },
+        {
+          "@type": "type.googleapis.com/google.rpc.RetryInfo",
+          retryDelay: "42s",
+        },
+      ],
+    },
+  });
+  const parsed = rateLimitInfoFromGoogleBody(body, 1_700_000_000_000);
+  expect(parsed).toBeDefined();
+  expect(parsed?.retryAfterMs).toBe(42_000);
+  expect(parsed?.requests?.limit).toBe(250);
+  expect(parsed?.requests?.remaining).toBe(0);
+  expect(parsed?.requests?.resetAfterMs).toBe(42_000);
 });

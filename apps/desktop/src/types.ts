@@ -593,6 +593,11 @@ export interface ApprovalRequest {
   title: string;
   detail: string;
   toolName?: string;
+  actor?: string;
+  account?: string;
+  summary?: string;
+  command?: string;
+  filePath?: string;
   pattern?: string;
   suggestedPattern?: string;
   diffPreview?: string;
@@ -695,6 +700,11 @@ export type ChoruxEvent =
       detail: string;
       integration?: import("@chorux/core").IntegrationId;
       toolName?: string;
+      actor?: string;
+      account?: string;
+      summary?: string;
+      command?: string;
+      filePath?: string;
       pattern?: string;
       suggestedPattern?: string;
       diffPreview?: string;

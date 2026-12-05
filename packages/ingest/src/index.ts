@@ -4,6 +4,13 @@ import { basename, extname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { id, type Attachment } from "@chorux/core";
+import {
+  MAX_VOICE_AUDIO_BYTES,
+  analyzeWavPcm16,
+  isLikelyWhisperHallucination,
+  isWavSilent,
+  type WavPcmMetrics,
+} from "@chorux/core/voice-guard";
 import { walkFiles, probeVideo, fmtTime } from "@chorux/tools";
 
 const exec = promisify(execFile);
@@ -164,7 +171,7 @@ export async function prepareImage(imagePath: string, outDir: string, maxDim = 1
     const { stdout } = await exec("ffprobe", [
       "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
       "-of", "csv=s=x:p=0", imagePath,
-    ]);
+    ], { timeout: 30_000 });
     const [w, h] = stdout.trim().split("x").map(Number);
     width = w; height = h;
   } catch { /* best-effort */ }
@@ -180,7 +187,7 @@ export async function prepareImage(imagePath: string, outDir: string, maxDim = 1
       "-hide_banner", "-loglevel", "error", "-y", "-i", imagePath,
       "-vf", `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`,
       "-q:v", "3", out,
-    ]);
+    ], { timeout: 60_000 });
     return { path: out, mediaType: "image/jpeg", width, height };
   } catch (err) {
     if (width && height && width <= maxDim && height <= maxDim) {
@@ -362,13 +369,31 @@ export function videoAttachment(analysis: VideoAnalysis): Attachment {
 /* Local transcription adapters                                        */
 /* ------------------------------------------------------------------ */
 
+/** Decode a 16-bit PCM WAV and return its energy metrics when it is small enough to inspect. */
+function readWavMetrics(audioPath: string): WavPcmMetrics | null {
+  try {
+    if (statSync(audioPath).size > MAX_VOICE_AUDIO_BYTES) return null;
+    return analyzeWavPcm16(readFileSync(audioPath));
+  } catch {
+    return null;
+  }
+}
+
 export async function localTranscriber(audioPath: string): Promise<string | undefined> {
+  // Cheap local VAD first: never burn a whisper/OpenAI call on silent audio.
+  const metrics = readWavMetrics(audioPath);
+  if (isWavSilent(metrics)) return undefined;
+
   for (const bin of ["whisper-cli", "whisper"]) {
     try {
       const outDir = join(audioPath, "..");
       await exec(bin, ["--model", "base", "--output_format", "txt", "--output_dir", outDir, audioPath], { timeout: 10 * 60_000 });
       const txt = audioPath.replace(/\.[^.]+$/, ".txt");
-      if (existsSync(txt)) return readFileSync(txt, "utf8").trim();
+      if (existsSync(txt)) {
+        const text = readFileSync(txt, "utf8").trim();
+        if (isLikelyWhisperHallucination(text, metrics?.durationSec)) return undefined;
+        if (text) return text;
+      }
     } catch { /* try next */ }
   }
   const key = process.env.OPENAI_API_KEY;
@@ -383,7 +408,9 @@ export async function localTranscriber(audioPath: string): Promise<string | unde
     });
     if (!res.ok) return undefined;
     const data = await res.json() as { text?: string };
-    return data.text;
+    const text = data.text?.trim();
+    if (!text || isLikelyWhisperHallucination(text, metrics?.durationSec)) return undefined;
+    return text;
   } catch { return undefined; }
 }
 

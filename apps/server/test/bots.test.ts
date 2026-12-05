@@ -3,10 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "@chorux/storage";
+import { BOT_SHAPES, availableBotAppearance } from "@chorux/core";
+import { AutomationsTool, ShareBrowserSessionTool, type ToolContext } from "@chorux/tools";
 import {
   BOTS_KV_KEY, allowedToolsForBot, botConversationHistory, botRunPrompt, botSystemContext, cleanBotInput,
-  createBotProfile, listFromKv, mentionedTeammates, parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
+  createBotProfile, effectiveBotTools, listFromKv, mentionedTeammates, parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
 } from "../src/bots";
+import { BotTeamService } from "../src/bot-team-service";
+import { buildProactivePrompt, prefersRussian, recentVisibleChatSummary } from "../src/bot-proactive";
 
 function tempStorage() {
   const folder = mkdtempSync(join(tmpdir(), "chorux-bots-"));
@@ -149,6 +153,9 @@ describe("bot runs", () => {
   test("accepts research questions without a link and keeps the legacy request format", () => {
     const message = "Which primary sources explain the history of public libraries?";
     expect(parseBotRunInput({ message })).toEqual({ message, url: undefined, question: message });
+    const longMessage = "Подробный контекст. ".repeat(310) + "Сохрани последнюю строку.";
+    expect(parseBotRunInput({ message: longMessage })).toMatchObject({ message: longMessage, question: longMessage });
+    expect(parseBotRunInput({ url: "https://example.com", question: longMessage })).toMatchObject({ question: longMessage });
     expect(parseBotRunInput({ message: " " })).toEqual({ error: "Enter a message to start research." });
     expect(parseBotRunInput({ url: "https://example.com", question: " pricing? " }))
       .toEqual({ url: "https://example.com", question: "pricing?" });
@@ -231,5 +238,173 @@ describe("bot runs", () => {
       if ("error" in patchedPolicy) throw new Error("unexpected policy patch error");
       expect(botSystemContext(patchedPolicy)).toContain("Strict read-only policy");
     } finally { storage.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  test("availableBotAppearance assigns distinct shapes across 6 created bots", () => {
+    const used: ReturnType<typeof availableBotAppearance>[] = [];
+    for (let i = 0; i < BOT_SHAPES.length; i++) {
+      const next = availableBotAppearance({ hue: 30, shape: "round", gaze: "calm" }, used);
+      used.push(next);
+    }
+    const shapes = new Set(used.map((u) => u.shape));
+    expect(shapes.size).toBe(BOT_SHAPES.length);
+  });
+
+  test("effectiveBotTools includes Automations for all bots", () => {
+    expect(effectiveBotTools({ role: "custom", capabilities: ["web", "browser"] })).toContain("Automations");
+    expect(effectiveBotTools({ role: "chief", capabilities: ["web", "browser", "delegate"], isChief: true })).toContain("Automations");
+  });
+
+  test("AutomationsTool create forwards bot target to onAutomationCreated and records owner metadata", async () => {
+    const { folder, storage } = tempStorage();
+    try {
+      let capturedBotRef: string | undefined;
+      const ctx = {
+        sessionId: "ses_test",
+        cwd: folder,
+        storage,
+        permissions: { mode: "yolo", isPathTrusted: () => true },
+        onAutomationCreated: (_row: { id: string }, botRef?: string) => {
+          capturedBotRef = botRef;
+          return { botId: "bot_threads", botName: "ThreadsBot" };
+        },
+      } as unknown as ToolContext;
+      const res = await AutomationsTool.execute({
+        action: "create",
+        name: "Daily Threads Post",
+        prompt: "Post 1 viral thread",
+        schedule_kind: "daily",
+        schedule_time: "10:00",
+        bot: "ThreadsBot",
+        reuse_session: true,
+        enabled: true,
+      }, ctx);
+      expect(res.isError).toBeUndefined();
+      expect(capturedBotRef).toBe("ThreadsBot");
+      expect(res.content).toContain('for bot "ThreadsBot"');
+      expect((res.metadata?.automation as { botId?: string; botName?: string })?.botName).toBe("ThreadsBot");
+    } finally {
+      storage.close();
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("prefersRussian detects Russian from bot session/notes and emits strict Russian proactive prompt", () => {
+    const { folder, storage } = tempStorage();
+    try {
+      const store = adapter(storage);
+      const created = createBotProfile(store, { name: "Chief", role: "chief", notes: "Координатор команды" });
+      if ("error" in created) throw new Error("unexpected create error");
+      const sess = storage.createSession({ cwd: folder, title: "bot: Chief", meta: { kind: "bot", botId: created.id } });
+      created.sessionId = sess.id;
+      storage.appendMessage({
+        id: "m1",
+        sessionId: sess.id,
+        role: "user",
+        createdAt: Date.now(),
+        parts: [{ type: "text", text: "Привет, проверь мои задачи" }],
+      });
+      const isRu = prefersRussian(storage, created);
+      expect(isRu).toBe(true);
+      const recentContext = recentVisibleChatSummary(storage, sess.id);
+      expect(recentContext).toContain("Привет, проверь мои задачи");
+      const { prompt: autoPrompt } = buildProactivePrompt(created, "autopilot", isRu, { recentContext });
+      expect(autoPrompt).toContain("Отвечай СТРОГО на русском языке");
+      expect(autoPrompt).toContain("НЕ пиши «Нашёл, с чего бы начал»");
+      expect(autoPrompt).toContain("Недавний контекст чата");
+      expect(autoPrompt).not.toContain("Here's what stood out");
+      const { prompt: onboardPrompt } = buildProactivePrompt(created, "onboarding", isRu);
+      expect(onboardPrompt).toContain("Нашёл, с чего бы начал");
+    } finally {
+      storage.close();
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("Chief automatically inherits sessions on CreateBot and ShareBrowserSession copies sessions between non-isolated bots", async () => {
+    const { folder, storage } = tempStorage();
+    try {
+      const store = adapter(storage);
+      const chief = createBotProfile(store, { name: "Chief", role: "team-lead", isChief: true, capabilities: ["web", "browser", "delegate"] });
+      const isolated = createBotProfile(store, { name: "VaultPrivate", role: "ops", isolated: true, capabilities: ["browser"] });
+      if ("error" in chief || "error" in isolated) throw new Error("unexpected create error");
+
+      const chiefSess = storage.createSession({ cwd: folder, title: "bot: Chief", meta: { kind: "bot", botId: chief.id } });
+      chief.sessionId = chiefSess.id;
+      store.saveBot(chief);
+
+      const copyCalls: Array<{ from: string; to: string; site?: string }> = [];
+      const team = new BotTeamService({
+        storage,
+        engine: {} as never,
+        botStore: store,
+        botConnectors: {
+          grantedForBot: () => [],
+          bridgeForBot: () => undefined,
+          browserProfilesForBot: () => [],
+        } as never,
+        memoryDir: join(folder, "mem"),
+        defaultCwd: () => folder,
+        sessionProvider: () => ({} as never),
+        botConversation: (bot, cwd) => {
+          const s = bot.sessionId ? storage.getSession(bot.sessionId) : null;
+          if (s) return s;
+          const createdSess = storage.createSession({ cwd, title: `bot: ${bot.name}`, meta: { kind: "bot", botId: bot.id } });
+          bot.sessionId = createdSess.id;
+          store.saveBot(bot);
+          return createdSess;
+        },
+        syncBotSession: () => undefined,
+        sessionRunning: () => false,
+        listProvidersPublic: () => [],
+        broadcast: () => undefined,
+        markFinished: () => undefined,
+        importedSessionsForBot: (botId) => (
+          botId === chief.id
+            ? [{ site: "Threads", host: "www.threads.com", url: "https://www.threads.com/@bogduw", cookieCount: 4 }]
+            : []
+        ),
+        copyBrowserSessions: async (fromBotId, toBot, site) => {
+          copyCalls.push({ from: fromBotId, to: toBot.id, site });
+          return { copiedSites: ["Threads"], cookieCount: 4 };
+        },
+      });
+
+      expect(effectiveBotTools({ role: "custom", capabilities: ["browser"] })).toContain("ShareBrowserSession");
+      expect(effectiveBotTools({ role: "custom", capabilities: ["browser"], isolated: true })).not.toContain("ShareBrowserSession");
+
+      const runtime = team.toolRuntimeForSession(chiefSess);
+      expect(runtime).toBeDefined();
+      const listed = await runtime!.listBotsAndGroups();
+      expect(listed).toContain("sessions: Threads");
+
+      const createdRes = await runtime!.createBot({
+        name: "Bogduw Personal",
+        role: "content",
+        instructions: "Manage personal Threads.",
+      });
+      expect(createdRes.isError).toBeUndefined();
+      expect(createdRes.content).toContain("Inherited browser sessions from Chief: Threads (4 cookies)");
+      expect(copyCalls).toHaveLength(1);
+      const createdSpecialist = store.listBots().find((b) => b.name === "Bogduw Personal");
+      expect(createdSpecialist?.managerBotId).toBe(chief.id);
+
+      const ctx = {
+        sessionId: chiefSess.id,
+        cwd: folder,
+        storage,
+        botRuntime: runtime,
+      } as unknown as ToolContext;
+
+      const sharedRes = await ShareBrowserSessionTool.execute({ to: "Bogduw Personal", site: "Threads" }, ctx);
+      expect(sharedRes.isError).toBeUndefined();
+      expect(sharedRes.content).toContain("Copied browser session (Threads, 4 cookies) from Chief into Bogduw Personal");
+
+      const blockedRes = await ShareBrowserSessionTool.execute({ to: "VaultPrivate" }, ctx);
+      expect(blockedRes.isError).toBe(true);
+    } finally {
+      storage.close();
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 });

@@ -101,12 +101,21 @@ export interface ResilientSseOptions {
   onMessage?: (ev: MessageEvent) => void;
   /** Named SSE event listeners (e.g. `chorux`, `ready`, `caught-up`). */
   events?: Record<string, (ev: MessageEvent) => void>;
+  /** Optional cursor extractor fallback when server SSE frames omit `id:`. */
+  cursorOf?: (ev: MessageEvent) => string | undefined;
   /** Called on transient SSE error. */
   onError?: () => void;
   /** Heartbeat staleness threshold (ms). 0 disables heartbeat staleness check (for streams without `ping`). */
   staleTimeoutMs?: number;
   /** Report disconnected stream to global connection-health badge (default true). */
   trackHealth?: boolean;
+}
+
+export function appendAfterCursor(url: string, cursor: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  const cleaned = url.replace(/([?&])after=[^&]*(&|$)/, (_, prefix: string, trailing: string) => (trailing ? prefix : ""));
+  const joiner = cleaned.includes("?") ? "&" : sep === "?" && !cleaned.includes("?") ? "?" : "&";
+  return `${cleaned}${cleaned.endsWith("?") || cleaned.endsWith("&") ? "" : joiner}after=${encodeURIComponent(cursor)}`;
 }
 
 /**
@@ -128,6 +137,7 @@ export function openResilientEventSource(
   let openedOnce = false;
   let lastActivityAt = Date.now();
   let errCount = 0;
+  let lastCursor: string | undefined;
 
   const trackHealth = opts.trackHealth !== false;
   const staleMs = opts.staleTimeoutMs ?? 45_000;
@@ -161,14 +171,24 @@ export function openResilientEventSource(
     const base = offlineNow
       ? 30_000
       : immediate
-        ? 180
+        ? 220
         : Math.min(12_000, 600 * 2 ** Math.min(errCount, 4));
-    const jitter = immediate ? 1 : 0.7 + Math.random() * 0.6;
+    // Randomized jitter prevents simultaneous wake storms across open streams.
+    const jitter = immediate ? 0.55 + Math.random() * 1.45 : 0.7 + Math.random() * 0.6;
     const delay = Math.max(100, Math.round(base * jitter));
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
       if (!closed) connect();
     }, delay);
+  };
+
+  const recordCursor = (ev: MessageEvent) => {
+    if (typeof ev.lastEventId === "string" && ev.lastEventId) {
+      lastCursor = ev.lastEventId;
+      return;
+    }
+    const extracted = opts.cursorOf?.(ev);
+    if (extracted) lastCursor = extracted;
   };
 
   const touch = () => {
@@ -180,7 +200,8 @@ export function openResilientEventSource(
     detachSource();
     if (retryTimer !== null) { window.clearTimeout(retryTimer); retryTimer = null; }
     touch();
-    const es = new EventSource(url);
+    const targetUrl = openedOnce && lastCursor ? appendAfterCursor(url, lastCursor) : url;
+    const es = new EventSource(targetUrl);
     source = es;
 
     es.addEventListener("open", () => {
@@ -202,6 +223,7 @@ export function openResilientEventSource(
       es.onmessage = (ev) => {
         if (closed || source !== es) return;
         touch();
+        recordCursor(ev);
         fn(ev);
       };
     }
@@ -211,7 +233,9 @@ export function openResilientEventSource(
         es.addEventListener(name, (raw) => {
           if (closed || source !== es) return;
           touch();
-          fn(raw as MessageEvent);
+          const me = raw as MessageEvent;
+          recordCursor(me);
+          fn(me);
         });
       }
     }

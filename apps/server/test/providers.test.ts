@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "@chorux/storage";
 import { ProviderManager, FallbackProvider } from "../src/providers";
-import { FakeKeychainRunner, MacKeychainSecretStore, PROVIDER_KEYCHAIN_SERVICE } from "@chorux/security";
+import { redact } from "@chorux/core";
+import { FakeKeychainRunner, MacKeychainSecretStore, PROVIDER_KEYCHAIN_SERVICE, providerKeyAccount } from "@chorux/security";
 import { ProviderFailure, type LlmRequest, type LlmProvider, type LlmStreamEvent } from "@chorux/llm";
 
 let dir = "";
@@ -300,5 +301,82 @@ describe("provider settings", () => {
     });
     expect(restricted.every((c) => c.settings.id === "google_conn")).toBe(true);
     expect(restricted[0].provider.model).toBe("gemini-2.5-flash");
+  });
+
+  test("removing a provider deletes its Keychain secret and active secrets stay redacted", async () => {
+    const storage = new Storage(":memory:");
+    cleanups.push(() => storage.close());
+    const store = keychain();
+    const manager = new ProviderManager(storage, {}, { secretStore: store });
+    await manager.save({
+      defaultProviderId: "prov_keep",
+      providers: [
+        {
+          id: "prov_keep",
+          presetId: "opencode",
+          label: "Keep",
+          protocol: "openai",
+          baseUrl: "https://opencode.ai/zen/v1",
+          apiKey: "secret_keep_key_123456",
+          model: "deepseek-v4.1-flash",
+          enabled: true,
+        },
+        {
+          id: "prov_drop",
+          presetId: "openai",
+          label: "Drop",
+          protocol: "openai",
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: "secret_drop_key_654321",
+          model: "gpt-4o",
+          enabled: true,
+        },
+      ],
+    });
+    expect(await store.exists(providerKeyAccount("prov_keep"))).toBe(true);
+    expect(await store.exists(providerKeyAccount("prov_drop"))).toBe(true);
+    expect(redact("header Authorization=secret_keep_key_123456")).not.toContain("secret_keep_key_123456");
+
+    await manager.save({
+      defaultProviderId: "prov_keep",
+      providers: [manager.get().providers.find((p) => p.id === "prov_keep")!],
+    });
+    expect(await store.exists(providerKeyAccount("prov_keep"))).toBe(true);
+    expect(await store.exists(providerKeyAccount("prov_drop"))).toBe(false);
+  });
+
+  test("refreshProviderModels persists refreshed model lists on saved providers", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/v1/models") {
+          return Response.json({ data: [{ id: "model-alpha" }, { id: "model-beta" }] });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    cleanups.push(() => server.stop());
+    const storage = new Storage(":memory:");
+    cleanups.push(() => storage.close());
+    const manager = new ProviderManager(storage, {}, { secretStore: keychain() });
+    await manager.save({
+      defaultProviderId: "prov_refresh",
+      providers: [
+        {
+          id: "prov_refresh",
+          presetId: "custom",
+          label: "Custom Live",
+          protocol: "openai",
+          baseUrl: `http://127.0.0.1:${server.port}/v1`,
+          apiKey: "sk-test-123456",
+          model: "stale-model",
+          models: ["stale-model"],
+          enabled: true,
+        },
+      ],
+    });
+    const refreshed = await manager.refreshProviderModels("prov_refresh");
+    expect(refreshed).toEqual(["model-alpha", "model-beta"]);
+    expect(manager.get().providers.find((p) => p.id === "prov_refresh")?.models).toEqual(["model-alpha", "model-beta"]);
   });
 });

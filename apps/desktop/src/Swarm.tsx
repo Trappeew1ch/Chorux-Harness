@@ -7,6 +7,7 @@ import { api } from "./api";
 import { renderHighlightedLine } from "./syntax";
 import { DiffView } from "./ToolCard";
 import { baseName, classNames } from "./util";
+import { CustomSelect } from "./CustomSelect";
 
 export interface IntegrationConflictEntry {
   path: string;
@@ -156,9 +157,20 @@ function WorkerCard({ worker, sessionId, onChanged, onOpenWorker }: {
           </button>
         )}
         <div className="worker-status-row">
-          <select value={worker.status ?? "todo"} disabled={saving || !sessionId} onChange={(e) => void save(e.target.value as "todo" | "in-review" | "done")}>
-            <option value="todo">Todo</option><option value="in-review">In review</option><option value="done">Done</option>
-          </select>
+          <div style={{ minWidth: 110 }}>
+            <CustomSelect
+              size="sm"
+              ariaLabel="Worker status"
+              value={worker.status ?? "todo"}
+              disabled={saving || !sessionId}
+              options={[
+                { value: "todo", label: "Todo" },
+                { value: "in-review", label: "In review" },
+                { value: "done", label: "Done" },
+              ]}
+              onChange={(val) => void save(val as "todo" | "in-review" | "done")}
+            />
+          </div>
           <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Status note" />
           <button type="button" className="ghost-mini" disabled={saving || !sessionId} onClick={() => void save(worker.status ?? "todo")}>Save</button>
         </div>

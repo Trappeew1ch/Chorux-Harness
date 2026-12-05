@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readlink, rm, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -255,17 +255,35 @@ export interface BrowserLiveState {
   attentionReason?: string;
 }
 
+interface BrowserFrame {
+  data: string;
+  width: number;
+  height: number;
+  browserId: string;
+  tabId: string;
+}
+
 export type BrowserViewerEvent =
-  | { type: "frame"; data: string; width: number; height: number }
+  | ({ type: "frame" } & BrowserFrame)
   | { type: "thumb"; data: string; width: number; height: number; at: number }
   | { type: "action"; action: BrowserActionInfo }
   | ({ type: "state" } & BrowserLiveState);
 
 export type BrowserViewerMode = "live" | "thumb";
 
+interface BrowserPointerPosition {
+  x: number;
+  y: number;
+  browserId?: string;
+  tabId?: string;
+}
+
 export type BrowserInputCommand =
-  | { type: "mouse"; eventType: "mouseMoved" | "mousePressed" | "mouseReleased"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: number }
-  | { type: "wheel"; x: number; y: number; deltaX: number; deltaY: number }
+  | (BrowserPointerPosition & {
+    type: "mouse"; eventType: "mouseMoved" | "mousePressed" | "mouseReleased";
+    button?: "left" | "right" | "middle"; buttons?: number; clickCount?: number; modifiers?: number;
+  })
+  | (BrowserPointerPosition & { type: "wheel"; deltaX: number; deltaY: number })
   | { type: "key"; eventType: "keyDown" | "keyUp"; key: string; modifiers?: number }
   | { type: "text"; text: string }
   | { type: "navigate"; url: string }
@@ -364,6 +382,76 @@ export interface CdpCookieLike {
   partitionKey?: unknown;
 }
 
+export interface ImportedBrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+  sameSite?: string;
+  expirationDate?: number;
+  session?: boolean;
+  hostOnly?: boolean;
+}
+
+function normalizeCookieSameSite(raw?: string): "Strict" | "Lax" | "None" | undefined {
+  const lower = raw?.trim().toLowerCase();
+  if (lower === "strict") return "Strict";
+  if (lower === "lax") return "Lax";
+  if (lower === "no_restriction" || lower === "none") return "None";
+  return undefined;
+}
+
+export function normalizeImportedCookie(
+  cookie: ImportedBrowserCookie,
+  nowMs = Date.now(),
+): (CdpCookieLike & { url?: string }) | undefined {
+  const name = cookie.name?.trim();
+  const domain = cookie.domain?.trim();
+  if (!name || !domain) return undefined;
+  const secure = Boolean(cookie.secure);
+  if ((name.startsWith("__Host-") || name.startsWith("__Secure-")) && !secure) {
+    return undefined;
+  }
+  const path = name.startsWith("__Host-") ? "/" : (cookie.path?.trim() || "/");
+  const sameSite = normalizeCookieSameSite(cookie.sameSite);
+  if (sameSite === "None" && !secure) return undefined;
+
+  const isSession = cookie.session === true || typeof cookie.expirationDate !== "number" || cookie.expirationDate <= 0;
+  const expires = isSession
+    ? Math.floor(nowMs / 1000) + BROWSER_SESSION_COOKIE_TTL_SECONDS
+    : cookie.expirationDate;
+
+  const isHostOnly = Boolean(cookie.hostOnly) || name.startsWith("__Host-");
+  if (isHostOnly) {
+    const cleanHost = domain.replace(/^\.+/, "");
+    if (!cleanHost) return undefined;
+    const scheme = secure ? "https" : "http";
+    return {
+      name,
+      value: cookie.value ?? "",
+      url: `${scheme}://${cleanHost}${path.startsWith("/") ? path : `/${path}`}`,
+      path,
+      secure,
+      httpOnly: Boolean(cookie.httpOnly),
+      ...(sameSite ? { sameSite } : {}),
+      expires,
+    };
+  }
+
+  return {
+    name,
+    value: cookie.value ?? "",
+    domain,
+    path,
+    secure,
+    httpOnly: Boolean(cookie.httpOnly),
+    ...(sameSite ? { sameSite } : {}),
+    expires,
+  };
+}
+
 export function collectPersistentCookieUpgrades(cookies: readonly CdpCookieLike[], nowMs = Date.now()): CdpCookieLike[] {
   const nextExpiry = Math.floor(nowMs / 1000) + BROWSER_SESSION_COOKIE_TTL_SECONDS;
   const upgrades: CdpCookieLike[] = [];
@@ -408,7 +496,7 @@ class BrowserSession {
   private idle?: ReturnType<typeof setTimeout>;
   private active?: AbortController;
   private viewers = new Set<{ fn: (event: BrowserViewerEvent) => void; mode: BrowserViewerMode }>();
-  private lastFrame?: { data: string; width: number; height: number };
+  private lastFrame?: BrowserFrame;
   private lastThumb?: { data: Buffer; base64: string; width: number; height: number; at: number };
   private lastThumbCaptureAt = 0;
   private screencastActive = false;
@@ -615,7 +703,7 @@ class BrowserSession {
     this.viewers.add(entry);
     if (mode === "live") clearTimeout(this.idle);
     try { listener({ type: "state", ...this.getMergedState() }); } catch { /* ignore */ }
-    if (mode === "live" && this.lastFrame) {
+    if (mode === "live" && this.lastFrame && this.lastFrame.tabId === this.activeTabId) {
       try { listener({ type: "frame", ...this.lastFrame }); } catch { /* ignore */ }
     } else if (mode === "thumb" && this.lastThumb) {
       try {
@@ -670,16 +758,25 @@ class BrowserSession {
       if (this.screencastTabCdp && this.screencastTabCdp !== tab.cdpSessionId) {
         void this.send("Page.stopScreencast", {}, AbortSignal.timeout(1_500), this.screencastTabCdp).catch(() => undefined);
       }
+      if (!this.screencastActive || tab !== this.activeTab) return;
       this.screencastTabCdp = tab.cdpSessionId;
       await this.send("Page.startScreencast", { format: "jpeg", quality: 82, maxWidth: 1440, maxHeight: 1000 }, signal, tab.cdpSessionId).catch(() => undefined);
-      const shot = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 82 }, signal, tab.cdpSessionId).catch(() => undefined);
-      if (shot && typeof shot.data === "string") {
-        this.lastFrame = { data: shot.data, width: 1440, height: 1000 };
-        this.storeThumbBase64(shot.data, 1440, 1000);
-        this.emitViewer({ type: "frame", ...this.lastFrame });
+      // A background or static page may not produce a screencast frame immediately.
+      const metrics = await this.send("Page.getLayoutMetrics", {}, signal, tab.cdpSessionId);
+      const viewport = metrics.cssVisualViewport as { clientWidth?: number; clientHeight?: number } | undefined;
+      if (viewport?.clientWidth && viewport.clientHeight) {
+        const shot = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 82 }, signal, tab.cdpSessionId);
+        if (typeof shot.data === "string") this.publishFrame(tab, shot.data, viewport.clientWidth, viewport.clientHeight);
       }
       await this.refreshLocation(signal).catch(() => undefined);
     } catch { /* closed */ }
+  }
+
+  private publishFrame(tab: BrowserTabRecord, data: string, width: number, height: number) {
+    if (!this.screencastActive || tab !== this.activeTab || tab.cdpSessionId !== this.screencastTabCdp) return;
+    this.lastFrame = { data, width, height, browserId: this.browserId, tabId: tab.tabId };
+    if (Date.now() - this.lastThumbCaptureAt >= 450) this.storeThumbBase64(data, width, height);
+    this.emitViewer({ type: "frame", ...this.lastFrame });
   }
 
   private storeThumbBase64(base64: string, width = 1440, height = 1000) {
@@ -929,27 +1026,31 @@ class BrowserSession {
         broadcastSessionState(this.sessionId, merged);
         return { ok: true as const, state: merged };
       }
-      if (command.type === "mouse") {
+      if (command.type === "mouse" || command.type === "wheel") {
+        if (!Number.isFinite(command.x) || !Number.isFinite(command.y)) throw new Error("Invalid browser pointer position.");
+        const tab = await this.ensureTab(signal);
+        const wrongTab = command.tabId && command.tabId !== tab.tabId;
+        const wrongBrowser = command.browserId && (command.browserId !== this.browserId || getSessionBrowser(this.sessionId) !== this);
+        if (wrongTab || wrongBrowser) return { ok: true as const, state: this.getMergedState() };
+        const point = { x: Math.max(0, command.x), y: Math.max(0, command.y) };
+        if (command.type === "wheel") {
+          await this.send("Input.dispatchMouseEvent", {
+            type: "mouseWheel", ...point, deltaX: command.deltaX, deltaY: command.deltaY,
+          }, signal, tab.cdpSessionId);
+          return { ok: true as const, state: this.getMergedState() };
+        }
         this.attentionReason = undefined;
-        await this.page("Input.dispatchMouseEvent", {
+        await this.send("Input.dispatchMouseEvent", {
           type: command.eventType,
-          x: Math.max(0, Math.min(1440, Math.round(command.x))),
-          y: Math.max(0, Math.min(1000, Math.round(command.y))),
+          ...point,
           button: command.button ?? (command.eventType === "mouseMoved" ? "none" : "left"),
+          buttons: command.buttons,
           clickCount: command.clickCount ?? (command.eventType === "mouseMoved" ? 0 : 1),
           modifiers: command.modifiers ?? 0,
-        }, signal);
+        }, signal, tab.cdpSessionId);
         if (command.eventType === "mouseReleased") {
           setTimeout(() => { void this.refreshLocation(AbortSignal.timeout(3_000)); }, 150);
         }
-      } else if (command.type === "wheel") {
-        await this.page("Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: Math.max(0, Math.min(1440, Math.round(command.x))),
-          y: Math.max(0, Math.min(1000, Math.round(command.y))),
-          deltaX: command.deltaX,
-          deltaY: command.deltaY,
-        }, signal);
       } else if (command.type === "text") {
         this.attentionReason = undefined;
         await this.page("Input.insertText", { text: command.text }, signal);
@@ -1041,6 +1142,75 @@ class BrowserSession {
         await this.send("Network.setCookies", { cookies: upgrades }, AbortSignal.timeout(2_500));
       }
     } catch { /* best-effort cookie persistence */ }
+  }
+
+  async setCookies(cookies: Array<CdpCookieLike & { url?: string }>, signal: AbortSignal = AbortSignal.timeout(8_000)): Promise<number> {
+    if (!cookies.length) return 0;
+    const tab = await this.ensureTab(signal);
+    const targetSession = tab.cdpSessionId;
+    try {
+      await this.send("Network.setCookies", { cookies }, signal, targetSession);
+      return cookies.length;
+    } catch {
+      let applied = 0;
+      for (const cookie of cookies) {
+        try {
+          const res = await this.send("Network.setCookie", cookie, signal, targetSession) as { success?: boolean };
+          if (res?.success !== false) applied++;
+        } catch {
+          /* skip individual rejected cookie */
+        }
+      }
+      return applied;
+    }
+  }
+
+  async getAllCookies(signal: AbortSignal = AbortSignal.timeout(8_000)): Promise<ImportedBrowserCookie[]> {
+    let rawCookies: CdpCookieLike[] | undefined;
+    try {
+      const res = await this.send("Storage.getCookies", {}, signal) as { cookies?: CdpCookieLike[] };
+      if (Array.isArray(res?.cookies)) rawCookies = res.cookies;
+    } catch { /* fall back to page-level Network.getAllCookies */ }
+    if (!rawCookies) {
+      try {
+        const res = await this.page("Network.getAllCookies", {}, signal) as { cookies?: CdpCookieLike[] };
+        if (Array.isArray(res?.cookies)) rawCookies = res.cookies;
+      } catch {
+        rawCookies = [];
+      }
+    }
+    const out: ImportedBrowserCookie[] = [];
+    for (const c of rawCookies ?? []) {
+      if (!c.name || !c.domain) continue;
+      const isSession = c.session === true || typeof c.expires !== "number" || c.expires <= 0;
+      out.push({
+        name: c.name,
+        value: c.value ?? "",
+        domain: c.domain,
+        ...(c.path ? { path: c.path } : {}),
+        ...(typeof c.secure === "boolean" ? { secure: c.secure } : {}),
+        ...(typeof c.httpOnly === "boolean" ? { httpOnly: c.httpOnly } : {}),
+        ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+        ...(typeof c.expires === "number" && c.expires > 0 ? { expirationDate: c.expires } : {}),
+        ...(isSession ? { session: true } : {}),
+      });
+    }
+    return out;
+  }
+
+  async waitForExit(timeoutMs = 500): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    await new Promise<void>((resolveExit) => {
+      const timer = setTimeout(() => {
+        this.child.off("close", onClose);
+        resolveExit();
+      }, timeoutMs);
+      const onClose = () => {
+        clearTimeout(timer);
+        resolveExit();
+      };
+      this.child.once("close", onClose);
+    });
   }
 
   private recordTelemetry(event: ProtocolResult, tab?: BrowserTabRecord) {
@@ -1184,13 +1354,9 @@ class BrowserSession {
               void this.send("Page.screencastFrameAck", { sessionId: ackId }, AbortSignal.timeout(2_000), scSession).catch(() => undefined);
             }
             const meta = data.params.metadata;
-            const width = meta?.deviceWidth ?? 1440;
-            const height = meta?.deviceHeight ?? 1000;
-            this.lastFrame = { data: data.params.data, width, height };
-            if (Date.now() - this.lastThumbCaptureAt >= 450) {
-              this.storeThumbBase64(data.params.data, width, height);
+            if (eventTab && meta?.deviceWidth && meta.deviceHeight) {
+              this.publishFrame(eventTab, data.params.data, meta.deviceWidth, meta.deviceHeight);
             }
-            this.emitViewer({ type: "frame", ...this.lastFrame });
           } else if (data.method === "Page.frameNavigated" && data.params?.frame && !data.params.frame.parentId && eventTab) {
             const isBfcache = data.params.navigationType === "BackForwardCacheRestore";
             eventTab.refMap.onNavigated(data.params.frame.loaderId, isBfcache);
@@ -1369,6 +1535,62 @@ function matchBrowserProfile(ctx: ToolContext, url: URL, explicitConnector?: str
   }));
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
+
+async function cleanupStaleSingletonLocks(profileDir: string): Promise<void> {
+  const lockPath = join(profileDir, "SingletonLock");
+  let shouldUnlink = false;
+  try {
+    const linkTarget = await readlink(lockPath);
+    const match = /-(\d+)$/.exec(linkTarget);
+    const pid = match ? Number(match[1]) : NaN;
+    if (!Number.isInteger(pid) || !isProcessAlive(pid)) {
+      shouldUnlink = true;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      // Lock symlink already gone; still remove any orphaned socket/cookie files.
+      await unlink(join(profileDir, "SingletonSocket")).catch(() => undefined);
+      await unlink(join(profileDir, "SingletonCookie")).catch(() => undefined);
+      return;
+    }
+    if (code === "EINVAL") {
+      shouldUnlink = true;
+    }
+  }
+  if (!shouldUnlink) return;
+  await unlink(lockPath).catch(() => undefined);
+  await unlink(join(profileDir, "SingletonSocket")).catch(() => undefined);
+  await unlink(join(profileDir, "SingletonCookie")).catch(() => undefined);
+}
+
+async function closeConflictingProfileBrowsers(profileDir: string, excludeSlotKey: string): Promise<void> {
+  const conflicts = [...browsers.values()].filter(
+    (b) => !b.closed && b.profileDir === profileDir && b.slotKey !== excludeSlotKey,
+  );
+  if (conflicts.length === 0) return;
+
+  // Give any active tool run on the same profile up to 3s to finish cleanly before reclaiming the lock.
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && conflicts.some((b) => !b.closed && b.isActiveToolRun())) {
+    await Bun.sleep(100);
+  }
+
+  for (const b of conflicts) {
+    b.close();
+  }
+  await Promise.all(conflicts.map((b) => b.waitForExit(500)));
+}
+
 function evictIdleBrowserIfFull() {
   for (const [id, b] of browsers) if (b.closed) unregisterBrowserSlot(id);
   if (browsers.size < MAX_OPEN_BROWSERS) return;
@@ -1415,6 +1637,10 @@ async function browserFor(
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to use the browser.");
 
   const persistentDir = profile?.dir ?? (opts.persistentDefaultDir ? join(opts.persistentDefaultDir, slotName.replace(/[^a-zA-Z0-9._-]+/g, "_")) : undefined);
+  if (persistentDir) {
+    await closeConflictingProfileBrowsers(persistentDir, slotKey);
+    await cleanupStaleSingletonLocks(persistentDir);
+  }
   try {
     const browser = await launchBrowser(executable, {
       slotKey,
@@ -1739,6 +1965,169 @@ export async function openSessionBrowser(
   const state = buildMergedSessionState(sessionId) ?? browser.getState();
   opts?.emit?.({ type: "browser.state", sessionId, ...state });
   return state;
+}
+
+const DOMAIN_MATCH_ALIASES: Array<readonly string[]> = [
+  ["threads.com", "threads.net"],
+  ["x.com", "twitter.com"],
+];
+
+function expandDomainMatches(domains: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of domains) {
+    const clean = raw.trim().toLowerCase().replace(/^\.+/, "");
+    if (!clean) continue;
+    out.add(clean);
+    for (const group of DOMAIN_MATCH_ALIASES) {
+      if (group.some((d) => clean === d || clean.endsWith(`.${d}`))) {
+        for (const alias of group) out.add(alias);
+      }
+    }
+  }
+  return [...out];
+}
+
+function cookieMatchesDomains(cookieDomain: string, targets: readonly string[]): boolean {
+  const clean = cookieDomain.trim().toLowerCase().replace(/^\.+/, "");
+  if (!clean) return false;
+  return targets.some((t) => clean === t || clean.endsWith(`.${t}`) || t.endsWith(`.${clean}`));
+}
+
+export async function exportCookiesFromBrowserProfile(
+  sessionId: string,
+  cwd: string,
+  opts: { defaultProfileDir: string; domains?: string[] },
+): Promise<ImportedBrowserCookie[]> {
+  const defaultDir = join(opts.defaultProfileDir, "default");
+  const filterDomains = opts.domains?.length ? expandDomainMatches(opts.domains) : undefined;
+  const filterCookies = (list: ImportedBrowserCookie[]) =>
+    filterDomains?.length ? list.filter((c) => cookieMatchesDomains(c.domain, filterDomains)) : list;
+
+  const existing = [...browsers.values()].find((b) => !b.closed && b.profileDir === defaultDir);
+  if (existing) {
+    try {
+      const cookies = await existing.getAllCookies(AbortSignal.timeout(8_000));
+      return filterCookies(cookies);
+    } catch { /* fall through to temporary read */ }
+  }
+
+  if (!existsSync(defaultDir)) return [];
+  const executable = await screenshotBrowser();
+  if (!executable) return [];
+
+  await cleanupStaleSingletonLocks(defaultDir);
+  let temp: BrowserSession | undefined;
+  try {
+    temp = await launchBrowser(executable, {
+      slotKey: `export:${sessionId}:${randomUUID()}`,
+      sessionId: `export:${sessionId}`,
+      browserId: "export",
+      headed: false,
+      downloadDir: join(cwd, ".chorux", "tmp", "downloads"),
+      captureTelemetry: false,
+      profileDir: defaultDir,
+      persistentProfile: true,
+    });
+    const cookies = await temp.getAllCookies(AbortSignal.timeout(8_000));
+    return filterCookies(cookies);
+  } catch {
+    return [];
+  } finally {
+    temp?.close();
+    if (temp) await temp.waitForExit(400);
+  }
+}
+
+export async function importSessionToBrowser(
+  sessionId: string,
+  cwd: string,
+  payload: {
+    url: string;
+    label?: string;
+    cookies: ImportedBrowserCookie[];
+    localStorage?: Record<string, string>;
+  },
+  opts?: {
+    browserProfiles?: BrowserVaultProfile[];
+    defaultProfileDir?: string;
+    emit?: (event: ChoruxEvent) => void;
+  },
+): Promise<{ state: BrowserLiveState; importedCookies: number; url: string }> {
+  if (opts?.emit) activeBrowserEmitHooks.set(sessionId, opts.emit);
+  const target = httpUrl(payload.url);
+  const profiles = opts?.browserProfiles ?? [];
+  const host = target.hostname.toLowerCase();
+  const profile = profiles.find((p) => p.domains.some((d) => {
+    const clean = d.toLowerCase();
+    return host === clean || host.endsWith(`.${clean}`);
+  }));
+  const normalized = payload.cookies
+    .map((c) => normalizeImportedCookie(c))
+    .filter((c): c is CdpCookieLike & { url?: string } => Boolean(c));
+
+  const runAttempt = async (): Promise<{ state: BrowserLiveState; importedCookies: number; url: string }> => {
+    const browser = await browserFor(sessionId, cwd, undefined, profile, {
+      persistentDefaultDir: opts?.defaultProfileDir,
+    });
+
+    const importedCookies = await browser.setCookies(normalized, AbortSignal.timeout(10_000));
+
+    const currentTab = browser.activeTab;
+    const currentHost = (() => {
+      try { return currentTab?.url ? new URL(currentTab.url).hostname.toLowerCase() : undefined; }
+      catch { return undefined; }
+    })();
+    const reuseActive = !currentTab || !currentTab.url || currentHost === host;
+
+    if (reuseActive) {
+      await browser.dispatchInput({ type: "navigate", url: target.href });
+      if (payload.label && browser.activeTab && !browser.activeTab.label) {
+        browser.activeTab.label = payload.label;
+      }
+    } else {
+      const existingLabel = payload.label && browser.findTab(payload.label) ? undefined : payload.label;
+      await browser.createTab(target.href, existingLabel);
+    }
+
+    const lsEntries = Object.entries(payload.localStorage ?? {});
+    if (lsEntries.length > 0 && browser.activeTab) {
+      try {
+        const serialized = JSON.stringify(lsEntries);
+        const expectedOrigin = JSON.stringify(target.origin);
+        const applied = await browser.evaluateOnTab<boolean>(
+          browser.activeTab,
+          `(() => {
+            if (location.origin !== ${expectedOrigin}) return false;
+            for (const [k, v] of ${serialized}) {
+              try { localStorage.setItem(k, v); } catch {}
+            }
+            return true;
+          })()`,
+          AbortSignal.timeout(4_000),
+        ).catch(() => false);
+        if (applied) {
+          await browser.dispatchInput({ type: "reload" });
+        }
+      } catch { /* best-effort localStorage injection */ }
+    }
+
+    await browser.refreshThumbnail(AbortSignal.timeout(3_000), true).catch(() => undefined);
+    const state = buildMergedSessionState(sessionId) ?? browser.getState();
+    opts?.emit?.({ type: "browser.state", sessionId, ...state });
+    return { state, importedCookies, url: target.href };
+  };
+
+  try {
+    return await runAttempt();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/browser closed/i.test(msg)) {
+      closeBrowsers(sessionId);
+      await Bun.sleep(150);
+      return await runAttempt();
+    }
+    throw err;
+  }
 }
 
 /** Close any active embedded browser slots bound to a specific Browser Vault connector profile. */
