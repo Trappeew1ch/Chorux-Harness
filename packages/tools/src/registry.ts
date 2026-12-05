@@ -1,5 +1,5 @@
 import { UpdatePlanTool } from "./work";
-import { RepoMapTool } from "./repo-map";
+import { FindSymbolTool, RepoMapTool } from "./repo-map";
 import { ToolRegistry } from "./index";
 import { ReadTool, EditTool, WriteTool, GlobTool, GrepTool, NotebookEditTool } from "./files";
 import { BashTool, TaskOutputTool } from "./shell";
@@ -39,7 +39,7 @@ export function createToolRegistry(): ToolRegistry {
     EnterPlanModeTool, ExitPlanModeTool, UpdatePlanTool,
     // Collaboration & interaction
     TaskOutputTool, TaskInputTool, TeamCreateTool, TeamDeleteTool, SendMessageTool, AskUserQuestionTool,
-    WebSearchTool, WebFetchTool, RepoMapTool, NotebookEditTool, SkillTool, InstallSkillTool, ToolSearchTool,
+    WebSearchTool, WebFetchTool, RepoMapTool, FindSymbolTool, NotebookEditTool, SkillTool, InstallSkillTool, ToolSearchTool,
     AdvisorTool, WorkflowTool,
     // OS, desktop, productivity & LSP
     MacAutomationTool, DesktopControlTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,

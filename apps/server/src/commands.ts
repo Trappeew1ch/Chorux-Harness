@@ -26,6 +26,7 @@ export const COMMANDS: CommandInfo[] = [
   { name: "doctor", usage: "/doctor [model|browser|fal|supabase|cli-hub]", description: "Check the configured model, browser runtime, or integration from this chat" },
   { name: "connect", usage: "/connect [fal|supabase|cli-hub]", description: "Connect services and add optional tools from this chat" },
   { name: "skill", usage: "/skill <name> [arguments]", description: "Load an installed skill's instructions into this turn" },
+  { name: "create-skill", usage: "/create-skill [name]", description: "Turn this session or a workflow into a reusable SKILL.md" },
   { name: "effort", usage: "/effort auto|standard|high|xhigh|ultracode", description: "Set the reasoning budget for this session" },
   { name: "compact", usage: "/compact", description: "Summarize older conversation and keep recent messages" },
   { name: "plan", usage: "/plan <task>", description: "Enter read-only plan mode, research, then propose a plan" },

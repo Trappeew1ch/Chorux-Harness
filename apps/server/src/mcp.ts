@@ -212,6 +212,30 @@ export async function removeMcpServerConfigWithCleanup(
   return nextList;
 }
 
+export function previewExternalMcpServers(cwd: string, scope: "global" | "project" = "global"): {
+  candidates: Array<{ name: string; source: string; status: "new" | "installed" }>;
+} {
+  const candidates = [
+    join(homedir(), ".claude.json"),
+    join(homedir(), ".claude", "mcp.json"),
+    join(homedir(), ".cursor", "mcp.json"),
+    join(homedir(), ".config", "opencode", "opencode.json"),
+    join(resolve(cwd), ".mcp.json"),
+  ];
+  const existing = new Set(listConfiguredMcpServers(cwd).filter((s) => s.scope === scope).map((s) => s.name));
+  const seen = new Set<string>();
+  const out: Array<{ name: string; source: string; status: "new" | "installed" }> = [];
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    for (const server of readConfigFile(file, scope)) {
+      if (seen.has(server.name)) continue;
+      seen.add(server.name);
+      out.push({ name: server.name, source: file, status: existing.has(server.name) ? "installed" : "new" });
+    }
+  }
+  return { candidates: out };
+}
+
 export function importExternalMcpServers(cwd: string, scope: "global" | "project" = "global"): {
   imported: string[];
   skipped: string[];
@@ -220,6 +244,7 @@ export function importExternalMcpServers(cwd: string, scope: "global" | "project
   const candidates = [
     join(homedir(), ".claude.json"),
     join(homedir(), ".claude", "mcp.json"),
+    join(homedir(), ".cursor", "mcp.json"),
     join(homedir(), ".config", "opencode", "opencode.json"),
     join(resolve(cwd), ".mcp.json"),
   ];

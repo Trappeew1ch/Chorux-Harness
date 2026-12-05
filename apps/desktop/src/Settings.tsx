@@ -34,6 +34,7 @@ interface Props {
   activeId?: string;
   extensions?: Extensions;
   onConfigChanged?: () => void;
+  onOpenSkillStudio?: () => void;
   onOpenInAppBrowserLogin?: (connector: { id: string; label: string; loginUrl?: string }) => Promise<boolean>;
 }
 
@@ -164,6 +165,8 @@ export function Settings(props: Props) {
   const [archiveLoading, setArchiveLoading] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [ecoScan, setEcoScan] = useState<Awaited<ReturnType<typeof api.ecosystemScan>> | null>(null);
+  const [ecoImporting, setEcoImporting] = useState(false);
   const autoFetched = useRef<Set<string>>(new Set());
   const revealProvider = useRef(false);
   const editorRow = useRef<HTMLDivElement>(null);
@@ -176,6 +179,9 @@ export function Settings(props: Props) {
     void api.permissions().then((p) => setDefaultPermissions(p.default)).catch(() => undefined);
     void api.routes().then(setRoutes).catch(() => undefined);
     void api.updateStatus().then(setUpdateStatus).catch(() => undefined);
+    if (props.activeId) {
+      void api.ecosystemScan(props.activeId).then(setEcoScan).catch(() => undefined);
+    }
     void api.recentModels().then(setRecentModels).catch(() => undefined);
     void api.plan().then(setPlanLimits).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -472,6 +478,74 @@ export function Settings(props: Props) {
     } finally {
       setCheckingUpdate(false);
     }
+  }
+
+  async function handleEcosystemImport() {
+    if (!props.activeId || ecoImporting) return;
+    setEcoImporting(true);
+    try {
+      const res = await api.ecosystemImport(props.activeId, { rules: true, skills: true, mcp: true });
+      const total = res.importedRules.length + res.importedSkills.length + res.importedMcp.length;
+      props.onToast(
+        total > 0
+          ? `Imported ${res.importedRules.length} rules, ${res.importedSkills.length} skills, ${res.importedMcp.length} MCP servers`
+          : "Everything detected is already imported",
+        total > 0 ? "success" : "info",
+      );
+      setEcoScan(await api.ecosystemScan(props.activeId));
+      props.onConfigChanged?.();
+    } catch (err) {
+      props.onToast(err instanceof Error ? err.message : "Ecosystem import failed", "error");
+    } finally {
+      setEcoImporting(false);
+    }
+  }
+
+  function applyRoutingPreset(kind: "balanced" | "economy" | "quality") {
+    const enabled = data?.settings.providers.filter((p) => p.enabled) ?? [];
+    if (!enabled.length) {
+      props.onToast("Enable at least one provider first.", "error");
+      return;
+    }
+    const candidates: Array<{ providerId: string; model: string }> = [];
+    for (const p of enabled) {
+      const list = [...new Set([p.model, ...(p.models ?? [])].filter(Boolean))];
+      for (const m of list) candidates.push({ providerId: p.id, model: m });
+    }
+    const def = enabled.find((p) => p.id === defaultId) ?? enabled[0];
+    const findMatch = (re: RegExp) => candidates.find((c) => re.test(c.model)) ?? candidates.find((c) => c.providerId === def.id);
+    const fast = findMatch(/flash|hydrogen|haiku|mini|nano/i) ?? { providerId: def.id, model: def.model };
+    const strong = findMatch(/opus|sonnet-5|pro|gpt-5\.4|hydrogen|3\.8-flash/i) ?? { providerId: def.id, model: def.model };
+
+    const next: Record<string, Partial<RouteSlot>> = kind === "economy"
+      ? {
+          architect: { ...fast, effort: "high" },
+          worker: { ...fast, effort: "standard" },
+          verifier: { ...fast, effort: "standard" },
+          evaluator: { ...fast, effort: "standard" },
+          advisor: { ...strong, effort: "high" },
+        }
+      : kind === "quality"
+        ? {
+            architect: { ...strong, effort: "xhigh" },
+            worker: { ...strong, effort: "high" },
+            verifier: { ...strong, effort: "high" },
+            evaluator: { ...strong, effort: "high" },
+            advisor: { ...strong, effort: "xhigh" },
+          }
+        : {
+            architect: { ...strong, effort: "high" },
+            worker: { ...fast, effort: "auto" },
+            verifier: { ...fast, effort: "standard" },
+            evaluator: { ...strong, effort: "standard" },
+            advisor: { ...strong, effort: "high" },
+          };
+
+    setRoutes(next);
+    void api.saveRoutes(next).then((saved) => {
+      setRoutes(saved);
+      props.onToast(`Applied ${kind === "economy" ? "Speed / Economy" : kind === "quality" ? "Max Quality" : "Balanced"} preset`, "success");
+    }).catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
   }
 
   async function handleInstallUpdate() {
@@ -853,6 +927,51 @@ export function Settings(props: Props) {
                   </div>
                 )}
               </div>
+
+              {props.activeId && (
+                <>
+                  <h2 className="settings-group-title" style={{ marginTop: 26 }}>Migration &amp; Skill Studio</h2>
+                  <div className="settings-group">
+                    <div className="settings-row">
+                      <div>
+                        <b>Import from Claude Code / Cursor</b>
+                        <span>Bring over project instructions (<code>CLAUDE.md</code>, <code>.cursorrules</code>), local skills, and MCP configs cleanly.</span>
+                        {ecoScan && (
+                          <div className="ecosystem-import-chips">
+                            <span>Rules: {ecoScan.rules.length} ({ecoScan.rules.filter((r) => !r.imported).length} new)</span>
+                            <span>Skills: {ecoScan.skills.length} ({ecoScan.skills.filter((s) => !s.alreadyInstalled).length} new)</span>
+                            <span>MCP: {ecoScan.mcp.length} ({ecoScan.mcp.filter((m) => m.status === "new").length} new)</span>
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="ghost-mini"
+                        disabled={ecoImporting}
+                        onClick={() => void handleEcosystemImport()}
+                      >
+                        {ecoImporting ? <Loader2 size={12} className="spin" /> : <PackageOpen size={12} />}
+                        {ecoImporting ? "Importing…" : "Import detected"}
+                      </button>
+                    </div>
+                    {props.onOpenSkillStudio && (
+                      <div className="settings-row">
+                        <div>
+                          <b>Save active session as a Skill</b>
+                          <span>Turn recent prompts, shell commands, and verification steps into a reusable <code>SKILL.md</code>.</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="ghost-mini"
+                          onClick={() => { props.onClose(); props.onOpenSkillStudio?.(); }}
+                        >
+                          <Zap size={12} /> Open Skill Studio
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </section>
           )}
 
@@ -1097,7 +1216,23 @@ export function Settings(props: Props) {
 
           {section === "routing" && (
             <section className="settings-panel">
-              <h2 className="settings-group-title">Role routing</h2>
+              <h2 className="settings-group-title">Mixer presets</h2>
+              <div className="route-presets">
+                <button type="button" className="route-preset-card" onClick={() => applyRoutingPreset("balanced")}>
+                  <b>Balanced</b>
+                  <span>Flagship model plans &amp; reviews; fast flash model executes &amp; verifies.</span>
+                </button>
+                <button type="button" className="route-preset-card" onClick={() => applyRoutingPreset("economy")}>
+                  <b>Speed / Economy</b>
+                  <span>Flash models handle coding &amp; checks; stronger model steps in as Advisor only.</span>
+                </button>
+                <button type="button" className="route-preset-card" onClick={() => applyRoutingPreset("quality")}>
+                  <b>Max Quality</b>
+                  <span>Highest-reasoning flagship model across planning, editing, checks, and review.</span>
+                </button>
+              </div>
+
+              <h2 className="settings-group-title" style={{ marginTop: 22 }}>Role routing</h2>
               <div className="settings-group settings-route-list">
                 {Object.keys(ROUTE_HINTS).map((slot) => {
                   const current = routes[slot]?.model ?? "";

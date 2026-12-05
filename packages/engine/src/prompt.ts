@@ -18,7 +18,7 @@ const execFileAsync = promisify(execFile);
  * read-only Task subagents, Advisor, and read-only Automations queries.
  */
 export const CHAT_TOOL_NAMES = [
-  "Read", "Glob", "Grep", "RepoMap", "Lsp",
+  "Read", "Glob", "Grep", "RepoMap", "FindSymbol", "Lsp",
   "WebSearch", "WebFetch", "Browser", "Screenshot", "InspectVideoFrames", "ShowInCanvas",
   "Skill", "Task", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate",
   "EnterPlanMode", "ExitPlanMode", "Advisor", "Automations",

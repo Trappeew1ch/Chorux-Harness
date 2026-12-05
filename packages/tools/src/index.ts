@@ -882,6 +882,7 @@ export function appendBgLog(path: string, chunk: string): void {
 }
 
 export * from "./files";
+export { FindSymbolTool, RepoMapTool, searchWorkspaceSymbols, type SymbolSearchHit } from "./repo-map";
 export { invalidateSearchIndex, searchFiles } from "./file-search-client";
 export * from "./shell";
 export * from "./tasks";

@@ -1,5 +1,5 @@
 import type { ToolResult } from "@chorux/core";
-import type { mapRepository } from "./repo-map";
+import type { findSymbolResult, mapRepository } from "./repo-map";
 import type { globFiles, grepFiles, searchWorkspacePaths } from "./files";
 
 // The compiled sidecar embeds the worker as a second Bun entry point.
@@ -8,7 +8,13 @@ const workerEntry = typeof CHORUX_COMPILED_SIDECAR !== "undefined" && CHORUX_COM
   ? new URL("./packages/tools/src/file-search-worker.js", import.meta.url)
   : new URL("./file-search-worker.ts", import.meta.url);
 
-type Inputs = { glob: Parameters<typeof globFiles>[0]; grep: Parameters<typeof grepFiles>[0]; paths: Parameters<typeof searchWorkspacePaths>[0]; map: Parameters<typeof mapRepository>[0] };
+type Inputs = {
+  glob: Parameters<typeof globFiles>[0];
+  grep: Parameters<typeof grepFiles>[0];
+  paths: Parameters<typeof searchWorkspacePaths>[0];
+  map: Parameters<typeof mapRepository>[0];
+  symbols: Parameters<typeof findSymbolResult>[0];
+};
 
 let worker: Worker | undefined;
 let pending: Promise<unknown> = Promise.resolve();

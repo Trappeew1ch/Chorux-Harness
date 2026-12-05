@@ -38,6 +38,7 @@ import { ContextMeter } from "./ContextMeter";
 import { FilesPanel } from "./FilesPanel";
 import { TerminalPanel } from "./TerminalPanel";
 import { ShortcutsModal } from "./ShortcutsModal";
+import { SkillStudioModal } from "./SkillStudioModal";
 import { ensureNotificationPermission, isWindowFocused, sendChoruxNotification } from "./notifications";
 import { RewindModal } from "./RewindModal";
 import type { BtwState } from "./BtwPopover";
@@ -340,6 +341,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionImportOpen, setSessionImportOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [skillStudioOpen, setSkillStudioOpen] = useState(false);
   const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [rewindOpen, setRewindOpen] = useState(false);
@@ -2471,6 +2473,10 @@ export default function App() {
           } },
           { id: "session-import", title: "Import a conversation",
             description: "Continue a Codex, Claude Code or OpenCode chat", kind: "action" as const, run: openSessionImport },
+          ...(activeId ? [{ id: "skill-studio", title: "Save session as Skill",
+            description: "Package this chat workflow into .chorux/skills", kind: "action" as const, run: () => {
+              setSearchOpen(false); setSettingsOpen(false); setSkillStudioOpen(true);
+            } }] : []),
           { id: "preview", title: "Open Canvas", description: "Launcher & preview", kind: "action" as const, run: () => openCanvas("home") },
           { id: "diff", title: "Open changes", description: "Canvas diff", kind: "action" as const, run: () => openCanvas("diff") },
           ...(running ? [{ id: "stop", title: "Stop agent", description: "Stop the active run", kind: "action" as const, run: stopActiveRun }] : []),
@@ -2719,6 +2725,7 @@ export default function App() {
           activeId={activeId}
           extensions={activeExtensions}
           onConfigChanged={() => { void refreshConfig(); void refreshExtensions(); }}
+          onOpenSkillStudio={activeId ? () => setSkillStudioOpen(true) : undefined}
           onOpenInAppBrowserLogin={activeId ? async (connector) => {
             try {
               const sid = workspaceMode === "bots" && selectedBot?.sessionId ? selectedBot.sessionId : activeId;
@@ -3315,6 +3322,16 @@ export default function App() {
 
       {!tabVisible && <div className="hidden-note">Chorux keeps working while this tab is hidden.</div>}
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <SkillStudioModal
+        open={skillStudioOpen}
+        sessionId={activeId}
+        onClose={() => setSkillStudioOpen(false)}
+        onSaved={(name) => {
+          void refreshExtensions();
+          toast(`Saved skill /${name}`, "success");
+        }}
+        onToast={toast}
+      />
       <RewindModal
         open={rewindOpen}
         checkpoints={checkpoints}

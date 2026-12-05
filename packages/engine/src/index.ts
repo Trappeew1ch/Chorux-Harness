@@ -6,6 +6,7 @@ export * from "./prompt";
 export * from "./suggestions";
 export { captureEvidenceBasis, currentCheckEvidence, evidenceNeedsRefresh, isNonCodeArtifact } from "./evidence";
 export { verificationTargets } from "./project-profile";
+export { findAffectedTests, type AffectedTestsReport } from "./affected-tests";
 export * from "./lsp";
 export {
   checkFileDiagnostics,

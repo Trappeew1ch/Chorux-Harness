@@ -19,13 +19,14 @@ import {
   botAppearance,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
-import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
+import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, findAffectedTests, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
 import { PROVIDER_PRESETS, contextWindowFor, isReasoningLevel, ProviderFailure, REASONING_LEVELS, type LlmProvider } from "@chorux/llm";
 import { completeText } from "./llm-once";
 import { reviewHash, type RuntimeContributions } from "@chorux/plugins";
 import { builtinGuides, skillPackCatalogStatus, skillPackServiceFor } from "./skillpacks";
 import { catalogPluginFor, pluginCatalogFor, pluginContributionsFor, pluginManagerFor, preparePluginFor } from "./plugins";
 import { importSkill, installRequestedSkill, listSkills, publicSkill } from "./skills";
+import { applyEcosystemImport, scanEcosystem } from "./ecosystem-import";
 import { importExternalMcpServers, McpManager, removeMcpServerConfigWithCleanup, saveMcpServerConfig } from "./mcp";
 import { PtyManager } from "./pty";
 import { buildInsightsReport } from "./insights";
@@ -41,10 +42,10 @@ import {
 import { UltracodeRuntime, WorktreeManager, settleUnfinishedWorkers, type UltracodeAgentOptions, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
 import {
-  browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, exportCookiesFromBrowserProfile, findSkill, getSessionBrowser, getSessionBrowserState,
+  browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, discoverSkills, exportCookiesFromBrowserProfile, findSkill, getSessionBrowser, getSessionBrowserState,
   getSessionBrowserThumb, importSessionToBrowser, listActiveBrowserSessions, openSessionBrowser, probeBrowser, projectToolDenial,
   readBrowserSmoke, readSkill, switchSessionBrowserSlotOrTab, SHIP_WORKFLOW, VERIFY_WORKFLOW,
-  DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, shellExecutable,
+  DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, searchWorkspaceSymbols, shellExecutable,
   type BrowserInputCommand, type BrowserViewerEvent, type BrowserViewerMode, type ToolRegistry,
 } from "@chorux/tools";
 import { defaultCwd, ensureDirs, dataDir, attachmentsDir } from "./paths";
@@ -1247,7 +1248,11 @@ async function handleCommand(
     const prompt = (verify ? "Verify the pending change in this project." : "Investigate the problem in this project.")
       + (command.args ? "\nFocus: " + command.args.slice(0, 4000) : "");
     const targets = verify ? verificationTargets(storage, session.cwd, readWork(storage, session.id)?.files ?? []) : "";
-    const systemContext = verify ? [VERIFY_WORKFLOW, targets].filter(Boolean).join("\n\n") : DIAGNOSE_WORKFLOW;
+    const affected = verify ? findAffectedTests(session.cwd) : undefined;
+    const affectedNote = affected?.suggestedCommand
+      ? `Targeted affected test command (run before any broad suite):\n\`${affected.suggestedCommand}\`\nModified files: ${affected.changedFiles.slice(0, 12).join(", ")}`
+      : "";
+    const systemContext = verify ? [VERIFY_WORKFLOW, targets, affectedNote].filter(Boolean).join("\n\n") : DIAGNOSE_WORKFLOW;
     const allowedTools = ["Read", "Glob", "Grep", "Bash", "Browser", "Screenshot", "ToolSearch", "UpdatePlan"];
     launchTrackedEngineRun(
       session.id,
@@ -1612,6 +1617,23 @@ async function handleCommand(
       "Create or update `.chorux/AGENT.md` (and starter project notes in `MEMORY.md` if empty) with crisp, practical instructions and verified commands for future sessions.",
     ].join("\n"), { hiddenPrompt: true, effort: "high", mode: "build" }).catch((err) => {
       broadcast({ type: "error", sessionId: session.id, message: `Init failed: ${err instanceof Error ? err.message : String(err)}` });
+    });
+    return { status: 202, body: { handled: true, started: true } };
+  }
+
+  if (command.name === "create-skill") {
+    appendCommandUser(session, command.raw, attachments);
+    if (running) return reply("Wait for the current run to finish before creating a skill.");
+    const hint = command.args.trim();
+    const skillPrompt = [
+      "Turn the requested workflow (or the successful steps already discovered in this conversation) into a clean, reusable Chorux skill.",
+      hint ? `Requested skill focus / slug: ${hint}` : "Infer a clear lowercase kebab-case slug from our conversation.",
+      "Inspect existing skills first (`Skill` tool) so you follow the project conventions and do not duplicate an existing slug.",
+      "Write `.chorux/skills/<slug>/SKILL.md` with valid YAML frontmatter (`name`, `description`) and crisp, step-by-step instructions plus concrete verification commands.",
+      "Dry-check any referenced script/command if needed, then summarize where the skill was saved and how to run it via `/skill <slug>`.",
+    ].join("\n");
+    void engine.run(session.id, skillPrompt, { hiddenPrompt: true, effort: "high", mode: "build", attachments }).catch((err) => {
+      broadcast({ type: "error", sessionId: session.id, message: `Skill creation failed: ${err instanceof Error ? err.message : String(err)}` });
     });
     return { status: 202, body: { handled: true, started: true } };
   }
@@ -2314,6 +2336,115 @@ app.post("/api/sessions/:sessionId/skills/import", async (c) => {
   } catch (err) { return c.json({ error: err instanceof Error ? err.message : String(err) }, 400); }
 });
 
+app.post("/api/sessions/:sessionId/skills/draft-from-session", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const recent = storage.listRecentMessages(session.id, 30).filter((m) => !m.meta?.hidden);
+  const userPrompts: string[] = [];
+  const commands = new Set<string>();
+  const touchedFiles = new Set<string>();
+  for (const msg of recent) {
+    for (const part of msg.parts) {
+      if (msg.role === "user" && part.type === "text" && part.text.trim()) {
+        userPrompts.push(part.text.trim().replace(/\s+/g, " ").slice(0, 200));
+      }
+      if (part.type === "tool_call") {
+        const input = part.input as Record<string, unknown>;
+        if (part.name === "Bash" && typeof input.command === "string") {
+          commands.add(input.command.trim().slice(0, 140));
+        }
+        if ((part.name === "Edit" || part.name === "Write") && typeof input.file_path === "string") {
+          touchedFiles.add(relative(session.cwd, resolve(session.cwd, input.file_path)) || input.file_path);
+        }
+      }
+    }
+  }
+  const rawTitle = (session.title && session.title !== "New chat" ? session.title : userPrompts[0]) || "workflow";
+  const baseSlug = rawTitle
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40) || "custom-workflow";
+  const existing = new Set(discoverSkills(session.cwd).map((s) => s.name.toLowerCase()));
+  let slug = baseSlug;
+  let n = 2;
+  while (existing.has(slug)) slug = `${baseSlug}-${n++}`;
+
+  const desc = (userPrompts[0] || `Reusable workflow distilled from "${rawTitle}"`).slice(0, 140).replace(/"/g, "'");
+  const lines = [
+    "---",
+    `name: ${slug}`,
+    `description: "${desc}"`,
+    "---",
+    "",
+    `# ${rawTitle}`,
+    "",
+    "## Goal",
+    userPrompts[0] || "Repeat this verified workflow cleanly in the current workspace.",
+    "",
+    ...(touchedFiles.size ? ["## Key files", ...[...touchedFiles].slice(0, 8).map((f) => `- \`${f}\``), ""] : []),
+    ...(commands.size ? ["## Commands & verification", "```bash", ...[...commands].slice(0, 6), "```", ""] : []),
+    "## Guardrails",
+    "- Read target files and confirm current state before modifying.",
+    "- Run relevant tests and typechecks after edits to confirm everything passes.",
+  ];
+  return c.json({ slug, name: slug, description: desc, content: lines.join("\n") });
+});
+
+app.post("/api/sessions/:sessionId/skills/save", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { slug?: unknown; content?: unknown };
+  const rawSlug = typeof body?.slug === "string" ? body.slug.trim().toLowerCase() : "";
+  const content = typeof body?.content === "string" ? body.content : "";
+  if (!/^[a-z0-9][a-z0-9-_]{0,60}$/.test(rawSlug)) {
+    return c.json({ error: "Skill slug must match /^[a-z0-9][a-z0-9-_]{0,60}$/." }, 400);
+  }
+  if (!content.trim() || Buffer.byteLength(content) > 256 * 1024) {
+    return c.json({ error: "Provide non-empty SKILL.md Markdown content (max 256 KB)." }, 400);
+  }
+  try {
+    const root = resolve(session.cwd);
+    const skillDir = join(root, ".chorux", "skills", rawSlug);
+    mkdirSync(skillDir, { recursive: true });
+    const filePath = join(skillDir, "SKILL.md");
+    writeFileSync(filePath, content, "utf8");
+    extensionsChanged(session.cwd);
+    const saved = discoverSkills(session.cwd).find((s) => s.name.toLowerCase() === rawSlug);
+    return c.json({ skill: saved ? publicSkill(saved) : { name: rawSlug, description: "", path: filePath } }, 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/sessions/:sessionId/ecosystem/scan", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  try {
+    return c.json(scanEcosystem(session.cwd));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/ecosystem/import", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { rules?: boolean; skills?: boolean; mcp?: boolean };
+  try {
+    const res = applyEcosystemImport(session.cwd, {
+      rules: body.rules !== false,
+      skills: body.skills !== false,
+      mcp: body.mcp !== false,
+    });
+    if (res.importedMcp.length) await mcpManager.reload(session.cwd).catch(() => undefined);
+    extensionsChanged(session.cwd);
+    return c.json(res);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
 app.get("/api/sessions/:sessionId/plugins", async (c) => {
   const session = sessionOr404(c);
   if (!session) return c.json({ error: "Session not found" }, 404);
@@ -2529,6 +2660,20 @@ app.get("/api/sessions/:sessionId/diagnostics", (c) => {
   } catch {
     return c.json({ errors: 0, warnings: 0 });
   }
+});
+
+app.get("/api/sessions/:sessionId/symbols", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const q = (c.req.query("q") ?? "").trim().slice(0, 160);
+  const limit = Math.max(1, Math.min(50, Number(c.req.query("limit")) || 20));
+  return c.json({ symbols: searchWorkspaceSymbols(session.cwd, q, { limit }) });
+});
+
+app.get("/api/sessions/:sessionId/affected-tests", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(findAffectedTests(session.cwd));
 });
 
 function canvasFile(raw: string, sessionId?: string) {

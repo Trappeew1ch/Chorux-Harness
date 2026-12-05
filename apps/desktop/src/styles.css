@@ -5750,3 +5750,182 @@ pre.has-lines { padding-left: 0; }
   gap: 4px;
   flex: none;
 }
+
+/* ==================== Workhorse Speed, Ecosystem & Skill Studio ==================== */
+.messages .message, .messages .tool-group {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+.route-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.route-preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  text-align: left;
+  transition: border-color .15s, background .15s;
+}
+.route-preset-card:hover {
+  border-color: var(--line-soft);
+  background: var(--panel-2);
+}
+.route-preset-card b {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink);
+}
+.route-preset-card span {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.ecosystem-import-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+.ecosystem-import-chips span {
+  font-size: 10.5px !important;
+  font-family: var(--mono);
+  color: var(--ink) !important;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.skill-studio-modal {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--line-soft);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+}
+.skill-studio-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.skill-studio-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--ink);
+}
+.skill-studio-title svg {
+  margin-top: 2px;
+  color: var(--green);
+  flex: none;
+}
+.skill-studio-title b {
+  display: block;
+  font-size: 14px;
+  font-weight: 550;
+}
+.skill-studio-title span {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.skill-studio-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 28px 12px;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.skill-studio-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.skill-studio-field label {
+  font-size: 11px;
+  color: var(--dim);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.skill-studio-slug-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.skill-studio-slug-row input {
+  flex: 1;
+  min-width: 180px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.skill-studio-slug-row input:focus {
+  outline: none;
+  border-color: var(--line-soft);
+}
+.skill-studio-slug-row code {
+  font-size: 11px;
+  color: var(--muted);
+}
+.skill-studio-err {
+  font-size: 11px;
+  color: #e3b3a3;
+}
+.skill-studio-editor {
+  width: 100%;
+  min-height: 240px;
+  max-height: 46vh;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.skill-studio-editor:focus {
+  outline: none;
+  border-color: var(--line-soft);
+}
+.skill-studio-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.skill-studio-hint {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.skill-studio-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}

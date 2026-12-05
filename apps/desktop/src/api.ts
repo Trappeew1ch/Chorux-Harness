@@ -528,6 +528,23 @@ export const api = {
     fetch(`/api/sessions/${id}/workspace-files?q=${encodeURIComponent(query)}`, { signal }).then((r) => json<Array<{ path: string; name: string }>>(r)),
   diagnostics: (id: string) =>
     fetch(`/api/sessions/${id}/diagnostics`).then((r) => json<{ errors: number; warnings: number; topFile?: string }>(r)),
+  affectedTests: (id: string) =>
+    fetch(`/api/sessions/${id}/affected-tests`).then((r) => json<{ changedFiles: string[]; testFiles: string[]; runner: string; suggestedCommand: string | null }>(r)),
+  ecosystemScan: (id: string) =>
+    fetch(`/api/sessions/${id}/ecosystem/scan`).then((r) => json<{
+      rules: Array<{ path: string; label: string; bytes: number; imported: boolean }>;
+      skills: Array<{ name: string; path: string; folder: string; source: string; alreadyInstalled: boolean }>;
+      mcp: Array<{ path: string; name: string; status: string }>;
+    }>(r)),
+  ecosystemImport: (id: string, opts: { rules?: boolean; skills?: boolean; mcp?: boolean }) =>
+    fetch(`/api/sessions/${id}/ecosystem/import`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(opts) })
+      .then((r) => json<{ importedRules: string[]; importedSkills: string[]; importedMcp: string[]; skipped: string[] }>(r)),
+  draftSkillFromSession: (id: string) =>
+    fetch(`/api/sessions/${id}/skills/draft-from-session`, { method: "POST" })
+      .then((r) => json<{ slug: string; name: string; description: string; content: string }>(r)),
+  saveSkillFromStudio: (id: string, payload: { slug: string; content: string }) =>
+    fetch(`/api/sessions/${id}/skills/save`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) })
+      .then((r) => json<{ skill: { name: string; description: string; path: string } }>(r)),
   file: (path: string, sessionId?: string) => fetch(`/api/file?path=${encodeURIComponent(path)}${sessionId ? "&session=" + encodeURIComponent(sessionId) : ""}`).then((r) => json<import("./types").FileView>(r)),
   voiceStatus: () => fetch("/api/voice/status").then((r) => json<import("./types").VoiceStatus>(r)),
   voiceStart: () => fetch("/api/voice/start", { method: "POST" }).then((r) => json<{ ok: boolean }>(r)),
