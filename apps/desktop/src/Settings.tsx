@@ -447,12 +447,6 @@ export function Settings(props: Props) {
     }
   }
 
-  if (!data) {
-    return <div className="settings-page"><div className="settings-loading"><Loader2 size={16} className="spin" /> Loading settings…</div></div>;
-  }
-
-  const currentSection = NAV_ITEMS.find((item) => item.id === section)!;
-
   const installPhase = updateStatus?.install.phase;
   useEffect(() => {
     if (!installPhase || installPhase === "idle" || installPhase === "error") return;
@@ -461,6 +455,12 @@ export function Settings(props: Props) {
     }, 700);
     return () => clearInterval(id);
   }, [installPhase]);
+
+  if (!data) {
+    return <div className="settings-page"><div className="settings-loading"><Loader2 size={16} className="spin" /> Loading settings…</div></div>;
+  }
+
+  const currentSection = NAV_ITEMS.find((item) => item.id === section)!;
 
   async function handleCheckUpdates() {
     if (checkingUpdate) return;
