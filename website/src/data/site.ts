@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.3.0",
+  version: "0.3.1",
   channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -259,6 +259,19 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.3.1",
+    date: "2026-12-05",
+    tag: "release",
+    title: "In-App Auto-Updater, FindSymbol, Skill Studio & Cost-Quality Mixer",
+    highlights: ["Auto-Updater", "FindSymbol Index", "Affected Tests", "Claude/Cursor Import", "Skill Studio", "Mixer Presets"],
+    items: [
+      "In-App GitHub Auto-Updater: checks GitHub Releases every hour, verifies `SHA256SUMS`, shows a sidebar update badge and Settings progress bar, and performs atomic macOS `.dmg` or Windows `.exe` upgrades in 1 click.",
+      "Instant Symbol Index (`FindSymbol`) & Affected Tests: locates TS/JS/Python/Rust/Go definitions in milliseconds via the search worker (`FindSymbol`) and targets `/verify` runs to directly impacted `*.test.*` / `*.spec.*` / `test_*.py` files first.",
+      "Zero-Setup Claude Code / Cursor Migration & Skill Studio: imports project rules, Cursor/Claude skills, and MCP configs idempotently in 1 click, and packages any chat session into `.chorux/skills/<slug>/SKILL.md` via `/create-skill` or `Save session as Skill`.",
+      "Cost-Quality Mixer Presets & UI Polish: added `Balanced`, `Speed / Economy`, and `Max Quality` routing presets, enabled `content-visibility: auto` on long transcripts, and fixed the `Settings.tsx` hook-order crash.",
+    ],
+  },
   {
     version: "0.3.0",
     date: "2026-12-05",

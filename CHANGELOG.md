@@ -2,6 +2,16 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.3.1
+
+### In-App Auto-Updater, Instant Symbol Index, Ecosystem Import, Skill Studio & Cost-Quality Mixer
+- **In-App GitHub Auto-Updater**: added hourly background release checks (`GET /api/update/status`, `POST /api/update/check`, `POST /api/update/install`) with SHA-256 verification against `SHA256SUMS`, streaming download progress, atomic `.dmg` app swap & quarantine cleanup on macOS, detached `.exe` launch on Windows, Settings controls (`Settings → General → App updates`), and a sidebar `Update vX.Y.Z` indicator.
+- **Instant Symbol Index (`FindSymbol`)**: added worker-backed `FindSymbol` (`core: true`, available in both `Chat` and `Build` modes) and `GET /api/sessions/:sessionId/symbols` with ranked TS/JS, Python, Rust, and Go declarations plus a 5s `git ls-files` cache.
+- **Targeted Affected-Test Verification**: added `findAffectedTests` mapping changed source files to matching `*.test.*` / `*.spec.*` / `test_*.py` suites, wired into `/verify` and `GET /api/sessions/:sessionId/affected-tests`.
+- **1-Click Claude Code / Cursor Ecosystem Import**: scans `CLAUDE.md`, `.cursorrules`, `.cursor/rules/*.mdc`, Cursor/Claude skills, and MCP configs (`~/.claude.json`, `~/.cursor/mcp.json`, `.mcp.json`) and imports them idempotently from `Settings → General → Migration & Skill Studio`.
+- **Skill Studio & Cost-Quality Mixer Presets**: added `/create-skill`, `POST /skills/draft-from-session`, `POST /skills/save`, and `SkillStudioModal` (`⌘K → Save session as Skill`), plus **Balanced**, **Speed / Economy**, and **Max Quality** routing presets in `Settings → Role routing`.
+- **Settings & Transcript Polish**: added `content-visibility: auto` optimization for long session transcripts and fixed React hook ordering inside `Settings.tsx`.
+
 ## 0.3.0
 
 ### Native Google Gemini, Global Model Refresh, Core Engine Speed, Bots Reliability & Desktop Polish

@@ -121,11 +121,9 @@ export function Changelog() {
             <div className="log log-timeline">
               {filtered.map((entry, idx) => {
                 const isLatest = entry.version === entries[0]?.version && idx === 0 && !query.trim();
-                const releaseHref = entry.version === "0.3.0"
-                  ? `${SITE.releasesUrl}/tag/v0.3.0`
-                  : entry.version.startsWith("0.2.")
-                    ? `${SITE.releasesUrl}/tag/bots-beta-${entry.version}`
-                    : `${SITE.releasesUrl}/tag/v${entry.version}`;
+                const releaseHref = entry.version.startsWith("0.2.")
+                  ? `${SITE.releasesUrl}/tag/bots-beta-${entry.version}`
+                  : `${SITE.releasesUrl}/tag/v${entry.version}`;
                 return (
                   <article
                     className={`log-entry${isLatest ? " featured" : ""}`}

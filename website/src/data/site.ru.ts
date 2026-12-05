@@ -266,6 +266,19 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU: ChangelogEntry[] = [
   {
+    version: "0.3.1",
+    date: "2026-12-05",
+    tag: "релиз",
+    title: "Автообновление из GitHub, FindSymbol, Skill Studio и пресеты роутинга",
+    highlights: ["Автообновление", "Индекс FindSymbol", "Точечные тесты", "Импорт Claude/Cursor", "Skill Studio", "Пресеты роутинга"],
+    items: [
+      "Встроенное автообновление из GitHub: проверка новых релизов раз в час и по кнопке в Настройках, сверка `SHA256SUMS`, загрузка с прогрессом и установка `.dmg` на macOS / `.exe` на Windows в 1 клик (с бейджем `Update` в сайдбаре).",
+      "Мгновенный индекс символов (`FindSymbol`) и точечные тесты: поиск функций/классов по TS/JS, Python, Rust и Go на фоновом воркере за миллисекунды, а `/verify` автоматически подбирает и запускает только затронутые тесты.",
+      "Миграция из Claude Code / Cursor в 1 клик и Skill Studio: перенос правил (`CLAUDE.md`, `.cursorrules`, `.cursor/rules`), скиллов и MCP-конфигов, плюс упаковка любого удачного диалога в переиспользуемый `SKILL.md` через `/create-skill` или `Save session as Skill`.",
+      "Пресеты роутинга «Цена / Качество» и плавность ленты: добавлены готовые профили `Balanced`, `Speed / Economy` и `Max Quality`, включён `content-visibility: auto` для длинных тредов и исправлено открытие экрана Settings.",
+    ],
+  },
+  {
     version: "0.3.0",
     date: "2026-12-05",
     tag: "крупный релиз",
