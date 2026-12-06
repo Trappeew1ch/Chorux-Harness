@@ -32,6 +32,14 @@ import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { LiveUsageBadge } from "./AgentStatus";
 import { Markdown } from "./Markdown";
 import { AnimatedView, useSlidingPill } from "./MotionPrimitives";
+import {
+  computeBottomScrollTop,
+  isScrollbarPointerDown,
+  isUpwardScrollKey,
+  readScrollMetrics,
+  resolveScrollStick,
+  type ScrollMetrics,
+} from "./scroll-stick";
 import type { AttachmentRef } from "./tool-types";
 import type {
   ApprovalRequest, AskRequest, Attachment, Automation, BotApprovalPolicy, BotCapability, BotGroup, BotProactiveInterval, BotProfile,
@@ -1815,6 +1823,20 @@ function BotConversation({
   const attachWrapRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
   const [followBottom, setFollowBottom] = useState(true);
+  const followBottomRef = useRef(true);
+  const botLastMetricsRef = useRef<ScrollMetrics | null>(null);
+  const botProgrammaticUntilRef = useRef(0);
+  const botUserUpUntilRef = useRef(0);
+  const botTouchStartYRef = useRef<number | null>(null);
+  const setBotFollow = useCallback((next: boolean) => {
+    followBottomRef.current = next;
+    setFollowBottom(next);
+  }, []);
+  const pinBotToBottom = useCallback((el: HTMLDivElement) => {
+    botProgrammaticUntilRef.current = performance.now() + 140;
+    el.scrollTop = computeBottomScrollTop(el);
+    botLastMetricsRef.current = readScrollMetrics(el);
+  }, []);
   const [olderMessages, setOlderMessages] = useState<ChatMessage[]>([]);
   const [olderCursor, setOlderCursor] = useState<string | undefined>(undefined);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -1949,8 +1971,12 @@ function BotConversation({
     setAskQueue([]);
     setApproval(null);
     setStatusNotice(undefined);
-    setFollowBottom(true);
-  }, [sessionId]);
+    botLastMetricsRef.current = null;
+    botProgrammaticUntilRef.current = 0;
+    botUserUpUntilRef.current = 0;
+    botTouchStartYRef.current = null;
+    setBotFollow(true);
+  }, [sessionId, bot.id, setBotFollow]);
 
   const loadSessionDetail = useCallback(async (signal?: AbortSignal) => {
     if (!sessionId) {
@@ -2124,14 +2150,14 @@ function BotConversation({
           const req = parsed as unknown as AskRequest;
           if (req.requestId) {
             setAskQueue((prev) => prev.some((q) => q.requestId === req.requestId) ? prev : [...prev, req]);
-            setFollowBottom(true);
+            setBotFollow(true);
           }
         } else if (parsed.type === "approval.request") {
           needsRefresh = false;
           const req = parsed as unknown as ApprovalRequest;
           if (req.requestId) {
             setApproval(req);
-            setFollowBottom(true);
+            setBotFollow(true);
           }
         } else if (parsed.type === "browser.state") {
           needsRefresh = false;
@@ -2242,20 +2268,47 @@ function BotConversation({
   useLayoutEffect(() => {
     const el = threadRef.current;
     if (!el || !botPrependRef.current) return;
+    botProgrammaticUntilRef.current = performance.now() + 140;
     el.scrollTop = botPrependRef.current.top + el.scrollHeight - botPrependRef.current.height;
+    botLastMetricsRef.current = readScrollMetrics(el);
     botPrependRef.current = undefined;
-    setFollowBottom(false);
-  }, [messages.length, olderCursor]);
+    setBotFollow(false);
+  }, [messages.length, olderCursor, setBotFollow]);
 
   useLayoutEffect(() => {
     fitTextareaHeight(composerRef.current);
   }, [draft]);
 
-  useEffect(() => {
-    if (followBottom && !botPrependRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: "auto" });
-    }
-  }, [messages.length, followBottom, working]);
+  useLayoutEffect(() => {
+    const el = threadRef.current;
+    if (!el || !followBottomRef.current || botPrependRef.current) return;
+    pinBotToBottom(el);
+  }, [messages, liveTools, working, works, workNotes, approval, ask, statusNotice, followBottom, pinBotToBottom]);
+
+  useLayoutEffect(() => {
+    const el = threadRef.current;
+    if (!el) return;
+    let frame: number | undefined;
+    const fit = () => {
+      if (!followBottomRef.current || botPrependRef.current) return;
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (followBottomRef.current && !botPrependRef.current && threadRef.current) {
+          pinBotToBottom(threadRef.current);
+        }
+      });
+    };
+    const resizeObserver = new ResizeObserver(fit);
+    resizeObserver.observe(el);
+    const mutationObserver = new MutationObserver(fit);
+    mutationObserver.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      resizeObserver.disconnect();
+      mutationObserver.disconnect();
+    };
+  }, [sessionId, bot.id, messages.length, pinBotToBottom]);
 
   const filteredMentions = useMemo(() => {
     if (mentionQuery === null || teammates.length === 0) return [];
@@ -2347,7 +2400,9 @@ function BotConversation({
     setSending(true);
     setSendError(undefined);
     setStatusNotice(undefined);
-    setFollowBottom(true);
+    botUserBrowsedUpRef.current = false;
+    setBotFollow(true);
+    if (threadRef.current) pinBotToBottom(threadRef.current);
     const optimisticId = `local_bot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const optimisticMsg: ChatMessage = {
       id: optimisticId,
@@ -2908,24 +2963,59 @@ function BotConversation({
             <div
               className="bot-thread"
               ref={threadRef}
+              onLoadCapture={() => {
+                const el = threadRef.current;
+                if (el && followBottomRef.current && !botPrependRef.current) pinBotToBottom(el);
+              }}
+              onPointerDown={(event) => {
+                if (isScrollbarPointerDown(event)) botUserUpUntilRef.current = performance.now() + 600;
+              }}
+              onTouchStart={(event) => {
+                botTouchStartYRef.current = event.touches[0]?.clientY ?? null;
+              }}
+              onTouchMove={(event) => {
+                const y = event.touches[0]?.clientY;
+                if (y !== undefined && botTouchStartYRef.current !== null && y > botTouchStartYRef.current + 4) {
+                  botUserUpUntilRef.current = performance.now() + 300;
+                }
+                if (y !== undefined) botTouchStartYRef.current = y;
+              }}
+              onKeyDown={(event) => {
+                if (isUpwardScrollKey(event.key)) botUserUpUntilRef.current = performance.now() + 300;
+              }}
               onScroll={(event) => {
                 const el = event.currentTarget;
-                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                const atBottom = distFromBottom < 48;
-                setFollowBottom(atBottom);
-                if (!atBottom && el.scrollTop < 180) {
+                const next = readScrollMetrics(el);
+                const prev = botLastMetricsRef.current ?? next;
+                botLastMetricsRef.current = next;
+                const nowMs = performance.now();
+                const resolved = resolveScrollStick({
+                  wasStuck: followBottomRef.current,
+                  prev,
+                  next,
+                  inProgrammatic: nowMs < botProgrammaticUntilRef.current,
+                  recentUserUp: nowMs < botUserUpUntilRef.current,
+                });
+                if (resolved.rePin && !botPrependRef.current) {
+                  setBotFollow(true);
+                  pinBotToBottom(el);
+                  return;
+                }
+                setBotFollow(resolved.stick);
+                if (!resolved.stick && el.scrollTop < 180 && (resolved.scrolledUpByUser || botUserBrowsedUpRef.current)) {
                   botUserBrowsedUpRef.current = true;
                   void loadOlderBotMessages();
-                } else if (atBottom && el.scrollTop > 160) {
+                } else if (resolved.stick && (el.scrollTop > 160 || el.scrollHeight <= el.clientHeight + 160)) {
                   botUserBrowsedUpRef.current = false;
                 }
               }}
               onWheel={(event) => {
                 const el = event.currentTarget;
                 if (event.deltaY >= -2) return;
+                botUserUpUntilRef.current = performance.now() + 300;
                 botUserBrowsedUpRef.current = true;
                 if (el.scrollTop < 180) {
-                  setFollowBottom(false);
+                  setBotFollow(false);
                   void loadOlderBotMessages();
                 }
               }}
@@ -3265,7 +3355,11 @@ function BotConversation({
             <button
               type="button"
               className="bot-jump-bottom"
-              onClick={() => { setFollowBottom(true); bottomRef.current?.scrollIntoView({ behavior: smoothScrollBehavior() }); }}
+              onClick={() => {
+                botUserBrowsedUpRef.current = false;
+                setBotFollow(true);
+                if (threadRef.current) pinBotToBottom(threadRef.current);
+              }}
               aria-label="Jump to latest"
             >
               <ArrowDown size={14} />

@@ -28,6 +28,14 @@ import { PlanProgressBar, type PlanStepItem } from "./PlanProgressBar";
 import { BtwPopover, type BtwState } from "./BtwPopover";
 import { classNames, fmtDuration, fmtTokens, timeAgo } from "./util";
 import type { ChatViews, ChatScrollPosition } from "./chat-view";
+import {
+  computeBottomScrollTop,
+  isScrollbarPointerDown,
+  isUpwardScrollKey,
+  readScrollMetrics,
+  resolveScrollStick,
+  type ScrollMetrics,
+} from "./scroll-stick";
 
 interface Props {
   sessionId?: string;
@@ -892,6 +900,10 @@ export function Chat(props: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   const previousScrollTop = useRef<number | undefined>(undefined);
+  const lastMetrics = useRef<ScrollMetrics | null>(null);
+  const programmaticUntil = useRef(0);
+  const userUpUntil = useRef(0);
+  const touchStartY = useRef<number | null>(null);
   const prepend = useRef<{ height: number; top: number } | undefined>(undefined);
   const historyRequested = useRef<string | undefined>(undefined);
   const userBrowsedUp = useRef(false);
@@ -900,6 +912,20 @@ export function Chat(props: Props) {
   useLayoutEffect(() => () => {
     if (positionFrame.current !== undefined) cancelAnimationFrame(positionFrame.current);
   }, []);
+
+  const pinToBottom = useCallback((el: HTMLDivElement) => {
+    programmaticUntil.current = performance.now() + 140;
+    el.scrollTop = computeBottomScrollTop(el);
+    previousScrollTop.current = el.scrollTop;
+    lastMetrics.current = readScrollMetrics(el);
+  }, []);
+
+  useLayoutEffect(() => {
+    lastMetrics.current = null;
+    programmaticUntil.current = 0;
+    userUpUntil.current = 0;
+    touchStartY.current = null;
+  }, [props.sessionId]);
 
   function rememberPosition(el: HTMLDivElement, id: string) {
     if (positionFrame.current !== undefined) return;
@@ -970,25 +996,36 @@ export function Chat(props: Props) {
     const el = scrollRef.current;
     if (!el || props.loading || (!props.messages.length && !props.running)) return;
     if (prepend.current && props.olderCursor !== historyRequested.current) {
+      programmaticUntil.current = performance.now() + 140;
       el.scrollTop = prepend.current.top + el.scrollHeight - prepend.current.height;
       previousScrollTop.current = el.scrollTop;
+      lastMetrics.current = readScrollMetrics(el);
       prepend.current = undefined;
       stick.current = false;
     } else if (!restored.current) {
       const saved = props.sessionId ? props.chatViews.scroll(props.sessionId) : undefined;
       if (!props.messages.length && saved && !saved.atBottom) return;
       stick.current = saved?.atBottom ?? true;
-      const anchor = saved?.anchor && document.getElementById(`msg-${saved.anchor.id}`);
-      const anchoredTop = anchor && el.contains(anchor) && saved?.anchor
-        ? el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.anchor.offset
-        : undefined;
-      el.scrollTop = stick.current ? el.scrollHeight : anchoredTop ?? saved?.top ?? 0;
-      previousScrollTop.current = el.scrollTop;
-      if (!stick.current) userBrowsedUp.current = true;
+      if (stick.current) {
+        pinToBottom(el);
+      } else {
+        const anchor = saved?.anchor && document.getElementById(`msg-${saved.anchor.id}`);
+        const anchoredTop = anchor && el.contains(anchor) && saved?.anchor
+          ? el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.anchor.offset
+          : undefined;
+        programmaticUntil.current = performance.now() + 140;
+        el.scrollTop = anchoredTop ?? saved?.top ?? 0;
+        previousScrollTop.current = el.scrollTop;
+        lastMetrics.current = readScrollMetrics(el);
+        userBrowsedUp.current = true;
+      }
       restored.current = true;
-    } else if (stick.current) el.scrollTop = el.scrollHeight;
+    } else if (stick.current) {
+      pinToBottom(el);
+    }
   }, [props.sessionId, props.chatViews, props.loading, props.messages, props.olderCursor,
-      props.liveTools, props.running, props.suggestions, props.ask, props.backgroundCount]);
+      props.liveTools, props.running, props.suggestions, props.ask, props.backgroundCount,
+      props.transcriptEnd, props.plan, pinToBottom]);
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
@@ -1004,18 +1041,22 @@ export function Chat(props: Props) {
       if (frame !== undefined) return;
       frame = requestAnimationFrame(() => {
         frame = undefined;
-        if (restored.current && stick.current && !prepend.current) scroll.scrollTop = scroll.scrollHeight;
+        if (restored.current && stick.current && !prepend.current) pinToBottom(scroll);
       });
     };
     fit();
-    const observer = new ResizeObserver(fit);
-    observer.observe(transcript);
-    if (composer) observer.observe(composer);
+    const resizeObserver = new ResizeObserver(fit);
+    resizeObserver.observe(scroll);
+    resizeObserver.observe(transcript);
+    if (composer) resizeObserver.observe(composer);
+    const mutationObserver = new MutationObserver(fit);
+    mutationObserver.observe(transcript, { childList: true, subtree: true, characterData: true });
     return () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
-      observer.disconnect();
+      resizeObserver.disconnect();
+      mutationObserver.disconnect();
     };
-  }, [hasComposer]);
+  }, [hasComposer, pinToBottom]);
 
   function renderChat(content: ReactNode, placeholder = false) {
     return (
@@ -1025,23 +1066,62 @@ export function Chat(props: Props) {
         aria-label="Conversation history"
         tabIndex={0}
         ref={scrollRef}
+        onLoadCapture={() => {
+          const el = scrollRef.current;
+          if (el && restored.current && stick.current && !prepend.current) pinToBottom(el);
+        }}
+        onPointerDown={(event) => {
+          if (isScrollbarPointerDown(event)) userUpUntil.current = performance.now() + 600;
+        }}
+        onTouchStart={(event) => {
+          touchStartY.current = event.touches[0]?.clientY ?? null;
+        }}
+        onTouchMove={(event) => {
+          const y = event.touches[0]?.clientY;
+          if (y !== undefined && touchStartY.current !== null && y > touchStartY.current + 4) {
+            userUpUntil.current = performance.now() + 300;
+          }
+          if (y !== undefined) touchStartY.current = y;
+        }}
+        onKeyDown={(event) => {
+          if (isUpwardScrollKey(event.key)) userUpUntil.current = performance.now() + 300;
+        }}
         onScroll={(event) => {
           const el = event.currentTarget;
           if (!restored.current) return;
-          const previous = previousScrollTop.current ?? el.scrollTop;
-          previousScrollTop.current = el.scrollTop;
-          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-          const scrolledUp = el.scrollTop < previous;
-          if (scrolledUp) userBrowsedUp.current = true;
-          const atBottom = distFromBottom < 48 && (!scrolledUp || el.scrollHeight - el.clientHeight <= 48);
-          stick.current = el.scrollTop < 160 && userBrowsedUp.current ? false : atBottom;
-          if (atBottom && el.scrollTop > 160) userBrowsedUp.current = false;
+          const next = readScrollMetrics(el);
+          const prev = lastMetrics.current ?? {
+            top: previousScrollTop.current ?? next.top,
+            height: next.height,
+            clientHeight: next.clientHeight,
+          };
+          lastMetrics.current = next;
+          previousScrollTop.current = next.top;
+          const nowMs = performance.now();
+          const resolved = resolveScrollStick({
+            wasStuck: stick.current,
+            prev,
+            next,
+            inProgrammatic: nowMs < programmaticUntil.current,
+            recentUserUp: nowMs < userUpUntil.current,
+          });
+          if (resolved.rePin && !prepend.current) {
+            stick.current = true;
+            pinToBottom(el);
+            return;
+          }
+          if (resolved.scrolledUpByUser) userBrowsedUp.current = true;
+          stick.current = el.scrollTop < 160 && userBrowsedUp.current && !resolved.rePin ? false : resolved.stick;
+          if (stick.current && (el.scrollTop > 160 || el.scrollHeight <= el.clientHeight + 160)) {
+            userBrowsedUp.current = false;
+          }
           if (props.sessionId && !(props.onReturnToLatest && stick.current)) rememberPosition(el, props.sessionId);
-          if (el.scrollTop < 240 && (scrolledUp || userBrowsedUp.current)) requestOlder();
+          if (el.scrollTop < 240 && (resolved.scrolledUpByUser || userBrowsedUp.current)) requestOlder();
         }}
         onWheel={(event) => {
           const el = event.currentTarget;
           if (!restored.current || event.deltaY >= -2) return;
+          userUpUntil.current = performance.now() + 300;
           userBrowsedUp.current = true;
           if (el.scrollTop < 240) {
             stick.current = false;

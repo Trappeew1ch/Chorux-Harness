@@ -5752,10 +5752,6 @@ pre.has-lines { padding-left: 0; }
 }
 
 /* ==================== Workhorse Speed, Ecosystem & Skill Studio ==================== */
-.messages .message, .messages .tool-group {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
 
 .route-presets {
   display: grid;

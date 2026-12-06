@@ -21,6 +21,14 @@ import { LiveBrowserMiniCard } from "./LiveBrowserMiniCard";
 import { LiveBrowserPanel, type BrowserLiveState } from "./LiveBrowserPanel";
 import { Markdown } from "./Markdown";
 import { AnimatedView, useSlidingPill } from "./MotionPrimitives";
+import {
+  computeBottomScrollTop,
+  isScrollbarPointerDown,
+  isUpwardScrollKey,
+  readScrollMetrics,
+  resolveScrollStick,
+  type ScrollMetrics,
+} from "./scroll-stick";
 import type {
   ApprovalRequest, AskRequest, Attachment, BotGroup, BotGroupReplyMode, BotProfile, ChatMessage, ChoruxEvent,
   LiveRunUsage, RunProgress, Session, SessionDetail,
@@ -373,6 +381,20 @@ function ActiveGroupRoom({
 
   const dragDepth = useRef(0);
   const [followBottom, setFollowBottom] = useState(true);
+  const followBottomRef = useRef(true);
+  const lastMetricsRef = useRef<ScrollMetrics | null>(null);
+  const programmaticUntilRef = useRef(0);
+  const userUpUntilRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
+  const setGroupFollow = useCallback((next: boolean) => {
+    followBottomRef.current = next;
+    setFollowBottom(next);
+  }, []);
+  const pinGroupToBottom = useCallback((el: HTMLDivElement) => {
+    programmaticUntilRef.current = performance.now() + 140;
+    el.scrollTop = computeBottomScrollTop(el);
+    lastMetricsRef.current = readScrollMetrics(el);
+  }, []);
   const threadRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -481,7 +503,7 @@ function ActiveGroupRoom({
           multiple: ev.multiple,
         };
         setAskQueue((prev) => prev.some((q) => q.requestId === req.requestId) ? prev : [...prev, req]);
-        setFollowBottom(true);
+        setGroupFollow(true);
       } else if (ev.type === "approval.request") {
         setApproval({
           requestId: ev.requestId,
@@ -502,7 +524,7 @@ function ActiveGroupRoom({
           categories: ev.categories,
           outsideWorkspace: ev.outsideWorkspace,
         });
-        setFollowBottom(true);
+        setGroupFollow(true);
       } else if (ev.type === "browser.state") {
         setLiveBrowser({
           open: Boolean(ev.open),
@@ -541,14 +563,45 @@ function ActiveGroupRoom({
   }, [sessionId, loadSession, onSessionChange]);
 
   useLayoutEffect(() => {
+    lastMetricsRef.current = null;
+    programmaticUntilRef.current = 0;
+    userUpUntilRef.current = 0;
+    touchStartYRef.current = null;
+    setGroupFollow(true);
+  }, [group.id, sessionId, setGroupFollow]);
+
+  useLayoutEffect(() => {
     fitTextareaHeight(composerRef.current);
   }, [draft]);
 
-  useEffect(() => {
-    if (!followBottom) return;
+  useLayoutEffect(() => {
+    if (!followBottomRef.current) return;
     const el = threadRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, working, followBottom]);
+    if (el) pinGroupToBottom(el);
+  }, [messages, working, approval, ask, statusNotice, followBottom, pinGroupToBottom]);
+
+  useLayoutEffect(() => {
+    const el = threadRef.current;
+    if (!el) return;
+    let frame: number | undefined;
+    const fit = () => {
+      if (!followBottomRef.current) return;
+      if (frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (followBottomRef.current && threadRef.current) pinGroupToBottom(threadRef.current);
+      });
+    };
+    const resizeObserver = new ResizeObserver(fit);
+    resizeObserver.observe(el);
+    const mutationObserver = new MutationObserver(fit);
+    mutationObserver.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      resizeObserver.disconnect();
+      mutationObserver.disconnect();
+    };
+  }, [group.id, sessionId, messages.length, pinGroupToBottom]);
 
   const mentionCandidates = useMemo(() => [
     { id: "all", name: "all", subtitle: "Invite every member to respond" },
@@ -614,7 +667,8 @@ function ActiveGroupRoom({
     setSending(true);
     setSendError(undefined);
     setStatusNotice(undefined);
-    setFollowBottom(true);
+    setGroupFollow(true);
+    if (threadRef.current) pinGroupToBottom(threadRef.current);
     const optimisticId = `local_grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const optimisticMsg: ChatMessage = {
       id: optimisticId,
@@ -926,10 +980,49 @@ function ActiveGroupRoom({
             <div
               className="bot-thread"
               ref={threadRef}
+              onLoadCapture={() => {
+                const el = threadRef.current;
+                if (el && followBottomRef.current) pinGroupToBottom(el);
+              }}
+              onPointerDown={(event) => {
+                if (isScrollbarPointerDown(event)) userUpUntilRef.current = performance.now() + 600;
+              }}
+              onTouchStart={(event) => {
+                touchStartYRef.current = event.touches[0]?.clientY ?? null;
+              }}
+              onTouchMove={(event) => {
+                const y = event.touches[0]?.clientY;
+                if (y !== undefined && touchStartYRef.current !== null && y > touchStartYRef.current + 4) {
+                  userUpUntilRef.current = performance.now() + 300;
+                }
+                if (y !== undefined) touchStartYRef.current = y;
+              }}
+              onKeyDown={(event) => {
+                if (isUpwardScrollKey(event.key)) userUpUntilRef.current = performance.now() + 300;
+              }}
+              onWheel={(event) => {
+                if (event.deltaY < -2) userUpUntilRef.current = performance.now() + 300;
+              }}
               onScroll={(event) => {
                 const el = event.currentTarget;
-                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-                setFollowBottom(distFromBottom <= 80);
+                const next = readScrollMetrics(el);
+                const prev = lastMetricsRef.current ?? next;
+                lastMetricsRef.current = next;
+                const nowMs = performance.now();
+                const resolved = resolveScrollStick({
+                  wasStuck: followBottomRef.current,
+                  prev,
+                  next,
+                  inProgrammatic: nowMs < programmaticUntilRef.current,
+                  recentUserUp: nowMs < userUpUntilRef.current,
+                  threshold: 80,
+                });
+                if (resolved.rePin) {
+                  setGroupFollow(true);
+                  pinGroupToBottom(el);
+                  return;
+                }
+                setGroupFollow(resolved.stick);
               }}
             >
               {groupTimeline.map((entry, entryIdx) => {
@@ -1187,8 +1280,8 @@ function ActiveGroupRoom({
               type="button"
               className="bot-jump-bottom"
               onClick={() => {
-                setFollowBottom(true);
-                bottomRef.current?.scrollIntoView({ behavior: smoothScrollBehavior() });
+                setGroupFollow(true);
+                if (threadRef.current) pinGroupToBottom(threadRef.current);
               }}
               aria-label="Jump to latest"
             >
