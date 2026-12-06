@@ -24,6 +24,7 @@ import { TaskInputTool } from "./pty-tool";
 import { AutomationsTool } from "./automations";
 import { WaitTool } from "./wait";
 import { DS_BOT_TOOLS } from "./bot-tools";
+import { WatchersTool } from "./watchers";
 
 /**
  * Core tools and capabilities available through ToolSearch.
@@ -45,8 +46,8 @@ export function createToolRegistry(): ToolRegistry {
     MacAutomationTool, DesktopControlTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
     // Multimodal
     InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectorTool, ConnectIntegrationTool, ShowInCanvasTool,
-    // Scheduled automations, zero-token waiting, and DS-Bot team runtime
-    AutomationsTool, WaitTool, ...DS_BOT_TOOLS,
+    // Scheduled automations, zero-token waiting, Watchers, and DS-Bot team runtime
+    AutomationsTool, WaitTool, WatchersTool, ...DS_BOT_TOOLS,
   ]);
 }
 

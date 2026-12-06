@@ -303,9 +303,16 @@ pub fn run() {
     app.run(move |handle, event| {
         if let RunEvent::Exit = event {
             exiting.store(true, Ordering::SeqCst);
-            if let Ok(mut guard) = handle.state::<ServerProcess>().child.lock() {
-                if let Some(mut child) = guard.take() {
-                    graceful_stop_child(&mut child);
+            let keep_alive = handle
+                .path()
+                .app_data_dir()
+                .map(|dir| dir.join("keep-alive").exists())
+                .unwrap_or(false);
+            if !keep_alive {
+                if let Ok(mut guard) = handle.state::<ServerProcess>().child.lock() {
+                    if let Some(mut child) = guard.take() {
+                        graceful_stop_child(&mut child);
+                    }
                 }
             }
         }

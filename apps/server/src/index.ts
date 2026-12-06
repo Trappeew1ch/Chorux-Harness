@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { createSecretStore } from "@chorux/security";
+import { createSecretStore, CredentialVault, createVaultSecretStore } from "@chorux/security";
 import type { Context } from "hono";
 import { cors } from "hono/cors";
 import { createMiddleware } from "hono/factory";
@@ -16,7 +16,7 @@ import {
   type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunPhase, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
   consolidateMemory, detectBuildIntent, estimateTokens, id, isStandardChatSession, killProcessGroup, now, normalizeSessionMode, onSystemWake, redact, redactUrl, redactUserPaths, registerProcessGroupCleanup, sha256, sliceSafeUtf16, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
-  botAppearance,
+  botAppearance, buildWatcherPrompt, compileRecordingToSkill, type InboxItemStatus, type WakeCatchUpRecord, type WatcherKind, type WatcherRecord,
 } from "@chorux/core";
 import { beginWork, changeWork, finishWork, readWork, viewWork, Storage } from "@chorux/storage";
 import { autoCompactAt, captureEvidenceBasis, CHAT_SYSTEM_PROMPT, CHAT_TOOL_NAMES, currentCheckEvidence, evidenceNeedsRefresh, findAffectedTests, loadLifecycleHooks, LspManager, QueryEngine, saveLifecycleHooks, ShadowGit, STATIC_SYSTEM_PROMPT, verificationTargets, type EngineRunOptions } from "@chorux/engine";
@@ -42,9 +42,9 @@ import {
 import { UltracodeRuntime, WorktreeManager, settleUnfinishedWorkers, type UltracodeAgentOptions, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
 import {
-  browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, discoverSkills, exportCookiesFromBrowserProfile, findSkill, getSessionBrowser, getSessionBrowserState,
+  browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, discoverSkills, exportCookiesFromBrowserProfile, findSkill, getBrowserRecording, getSessionBrowser, getSessionBrowserState,
   getSessionBrowserThumb, importSessionToBrowser, listActiveBrowserSessions, openSessionBrowser, probeBrowser, projectToolDenial,
-  readBrowserSmoke, readSkill, switchSessionBrowserSlotOrTab, SHIP_WORKFLOW, VERIFY_WORKFLOW,
+  readBrowserSmoke, readSkill, startBrowserRecording, stopBrowserRecording, switchSessionBrowserSlotOrTab, SHIP_WORKFLOW, VERIFY_WORKFLOW,
   DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, searchWorkspaceSymbols, shellExecutable,
   type BrowserInputCommand, type BrowserViewerEvent, type BrowserViewerMode, type ToolRegistry,
 } from "@chorux/tools";
@@ -75,6 +75,9 @@ import {
 import { MainStallStackMonitor } from "./stall-monitor";
 import { AppUpdater } from "./updater";
 import { analyzeWavPcm16, isLikelyWhisperHallucination, isWavSilent, MAX_VOICE_AUDIO_BYTES } from "./voice";
+import { PowerManager } from "./power";
+import { installLaunchAgent, launchAgentStatus, uninstallLaunchAgent } from "./daemon";
+import { WatcherRunner } from "./watchers";
 
 /* ------------------------------------------------------------------ */
 /* Bootstrap                                                           */
@@ -165,6 +168,12 @@ function sessionProvider(session: Session) {
   }
   catch { return unavailableProvider(session.model ?? settings.model, "This chat's connection could not be configured"); }
 }
+
+const WAKE_HISTORY_KV_KEY = "runtime:wake_history";
+const vaultSecrets = ephemeralRunner ? createSecretStore({ platform: "linux" }) : createVaultSecretStore(dataDir());
+const vault = new CredentialVault({ store: storage, secrets: vaultSecrets });
+const powerManager = new PowerManager(storage, dataDir());
+let watcherRunner!: WatcherRunner;
 
 const socialTabs = new SocialTabs();
 const registry: ToolRegistry = createToolRegistry().register(socialTabs.tool()).register(SocialTabOfferTool);
@@ -334,6 +343,28 @@ const engine: QueryEngine = new QueryEngine({
   defaultBrowserProfileDirForSession: (session) => typeof session.meta?.botId === "string"
     ? join(dataDir(), "browser-profiles", "bots", session.meta.botId) : undefined,
   botRuntimeForSession: (session, signal) => botTeamService?.toolRuntimeForSession(session, signal),
+  vault,
+  watcherManager: ephemeralRunner ? undefined : {
+    list: async () => storage.listWatchers(),
+    inbox: async (status) => ({ items: storage.listInboxItems({ status, limit: 100 }), unreadCount: storage.unreadInboxCount() }),
+    create: async (input) => {
+      const created = storage.saveWatcher(input);
+      broadcast({ type: "watcher.updated", watcher: created });
+      return created;
+    },
+    update: async (watcherId, patch) => {
+      const existing = storage.getWatcher(watcherId);
+      if (!existing) return null;
+      const updated = storage.saveWatcher({ ...existing, ...patch, id: existing.id });
+      broadcast({ type: "watcher.updated", watcher: updated });
+      return updated;
+    },
+    check: async (watcherId) => {
+      const res = await watcherRunner.checkWatcher(watcherId, { force: true });
+      return { ok: res.ok, changed: res.changed, inboxItemId: res.inboxItem?.id, error: res.error };
+    },
+    delete: async (watcherId) => storage.deleteWatcher(watcherId),
+  },
   lspForWorkspace: (cwd) => getLspManager(cwd),
   ptyInput: {
     write: (taskId, data) => ptyManager.write(taskId, data),
@@ -494,7 +525,7 @@ function eventVisibleToSession(event: ChoruxEvent, sessionId: string): boolean {
 }
 
 function sidebarEventData(event: ChoruxEvent, data: string): string | undefined {
-  if (event.type === "desktop.notify") return data;
+  if (event.type === "desktop.notify" || event.type === "power.updated" || event.type === "watcher.updated" || event.type === "inbox.updated") return data;
   if (event.type === "session.updated") return event.session.meta?.draft ? undefined : data;
   if (event.type !== "turn.start" && event.type !== "turn.end" && event.type !== "ask.request"
       && event.type !== "approval.request" && event.type !== "swarm.run") return undefined;
@@ -4684,6 +4715,54 @@ app.post("/api/sessions/:sessionId/browser/input", async (c) => {
   }
 });
 
+/* ------------------- Teach-a-Task Browser Recording ------------------ */
+
+app.get("/api/sessions/:sessionId/browser/recording", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  return c.json(getBrowserRecording(session.id));
+});
+
+app.post("/api/sessions/:sessionId/browser/recording/start", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { title?: string };
+  try {
+    const recording = startBrowserRecording(session.id, typeof body.title === "string" ? body.title : undefined);
+    const state = getSessionBrowserState(session.id);
+    if (state) broadcast({ type: "browser.state", sessionId: session.id, ...state });
+    return c.json({ active: true, recording });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not start recording." }, 400);
+  }
+});
+
+app.post("/api/sessions/:sessionId/browser/recording/stop", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const recording = stopBrowserRecording(session.id);
+  return c.json({ active: false, recording });
+});
+
+app.post("/api/sessions/:sessionId/browser/recording/compile", async (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json().catch(() => ({})) as { name?: string; description?: string };
+  const current = getBrowserRecording(session.id);
+  const recording = current.active ? stopBrowserRecording(session.id) : current.recording;
+  if (!recording) return c.json({ error: "No browser recording found for this session." }, 404);
+  const compiled = compileRecordingToSkill(recording, {
+    name: typeof body.name === "string" ? body.name : undefined,
+    description: typeof body.description === "string" ? body.description : undefined,
+  });
+  const skillDir = join(session.cwd, ".chorux", "skills", compiled.slug);
+  mkdirSync(skillDir, { recursive: true });
+  const skillPath = join(skillDir, "SKILL.md");
+  writeFileSync(skillPath, compiled.skillMd, "utf8");
+  extensionsChanged(session.cwd);
+  return c.json({ ...compiled, path: skillPath }, 201);
+});
+
 app.patch("/api/sessions/:sessionId", async (c) => {
   const session = sessionOr404(c);
   if (!session) return c.json({ error: "Session not found" }, 404);
@@ -6779,6 +6858,298 @@ app.post("/api/automations/:id/run", (c) => {
   return c.json({ started: true }, 202);
 });
 
+/* ---------------- Credential Vault, Power, Watchers & Inbox ----------- */
+
+async function triggerBotPromptRun(
+  botId: string,
+  prompt: string,
+  opts?: { ignorePower?: boolean; source?: string },
+): Promise<{ ok: boolean; sessionId?: string; skipped?: boolean; error?: string }> {
+  const bot = botStore.getBot(botId);
+  if (!bot) return { ok: false, error: "Bot not found." };
+  if (!opts?.ignorePower) {
+    const power = await powerManager.canRunBot();
+    if (!power.allowed) return { ok: true, skipped: true };
+  }
+  const cwd = bot.cwd && existsSync(bot.cwd) ? bot.cwd : defaultCwd();
+  const session = ownedBotSession(bot) ?? botConversation(bot, cwd);
+  if (sessionRunning(session.id)) {
+    return { ok: false, skipped: true, sessionId: session.id, error: "This bot already has an active run." };
+  }
+  const systemContext = botTeamService.systemContextForBot(bot, prompt);
+  const allowedTools = effectiveBotTools(bot, botConnectors.grantedForBot(bot.id));
+  const resolvedEffort = bot.effort && bot.effort !== "ultracode" ? bot.effort : "high";
+  launchTrackedEngineRun(
+    session.id,
+    prompt,
+    {
+      systemContext,
+      provider: sessionProvider(session),
+      effort: resolvedEffort,
+      allowedTools,
+      finalizeOnBudget: true,
+    },
+    {
+      kind: "bot-agent",
+      prompt,
+      effort: resolvedEffort,
+      allowedTools,
+      systemContext,
+      botId: bot.id,
+    },
+  );
+  return { ok: true, sessionId: session.id };
+}
+
+watcherRunner = new WatcherRunner({
+  storage,
+  powerAllowsBackground: async () => {
+    const { status } = await powerManager.getStatus();
+    return !status.botsPaused;
+  },
+  onWatcherUpdated: (watcher) => {
+    broadcast({ type: "watcher.updated", watcher });
+  },
+  onInboxCreated: (item) => {
+    broadcast({ type: "inbox.updated", item, unreadCount: storage.unreadInboxCount() });
+  },
+  runBot: (botId, prompt, opts) => triggerBotPromptRun(botId, prompt, opts),
+});
+
+app.get("/api/vault/credentials", (c) => c.json(vault.list()));
+
+app.post("/api/vault/credentials", async (c) => {
+  if (c.req.header("x-chorux-vault") !== "1") return c.json({ error: "Missing vault header" }, 400);
+  const body = await c.req.json().catch(() => ({})) as {
+    id?: string;
+    label?: string;
+    domains?: string[] | string;
+    username?: string;
+    password?: string;
+    clearPassword?: boolean;
+    totpSecret?: string;
+    clearTotp?: boolean;
+    notes?: string;
+  };
+  try {
+    const domains = Array.isArray(body.domains)
+      ? body.domains
+      : String(body.domains ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    const saved = await vault.save({
+      id: body.id,
+      label: String(body.label ?? ""),
+      domains,
+      username: String(body.username ?? ""),
+      password: typeof body.password === "string" ? body.password : undefined,
+      clearPassword: Boolean(body.clearPassword),
+      totpSecret: typeof body.totpSecret === "string" ? body.totpSecret : undefined,
+      clearTotp: Boolean(body.clearTotp),
+      notes: typeof body.notes === "string" ? body.notes : undefined,
+    });
+    return c.json(saved, body.id ? 200 : 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not save credential." }, 400);
+  }
+});
+
+app.delete("/api/vault/credentials/:id", async (c) => {
+  if (c.req.header("x-chorux-vault") !== "1") return c.json({ error: "Missing vault header" }, 400);
+  const deleted = await vault.delete(c.req.param("id"));
+  if (!deleted) return c.json({ error: "Credential not found" }, 404);
+  return c.json({ ok: true });
+});
+
+app.post("/api/vault/credentials/:id/totp-preview", async (c) => {
+  if (c.req.header("x-chorux-vault") !== "1") return c.json({ error: "Missing vault header" }, 400);
+  const preview = await vault.previewTotp(c.req.param("id"));
+  if (!preview) return c.json({ error: "2FA TOTP secret not configured for this credential." }, 404);
+  return c.json(preview);
+});
+
+app.get("/api/power", async (c) => {
+  const { settings, status } = await powerManager.getStatus(undefined, true);
+  const wakeHistory = storage.getKV<WakeCatchUpRecord[]>(WAKE_HISTORY_KV_KEY, []);
+  return c.json({ settings, status, wakeHistory, launchAgent: launchAgentStatus() });
+});
+
+app.post("/api/power", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const settings = powerManager.saveSettings(body);
+  const { status } = await powerManager.getStatus(undefined, true);
+  broadcast({ type: "power.updated", settings, status });
+  return c.json({ settings, status, launchAgent: launchAgentStatus() });
+});
+
+app.post("/api/runtime/launch-agent", async (c) => {
+  if (c.req.header("x-chorux-runtime") !== "1") return c.json({ error: "Missing runtime header" }, 400);
+  const body = await c.req.json().catch(() => ({})) as { enabled?: boolean };
+  try {
+    const res = body.enabled
+      ? await installLaunchAgent({ port: PORT, dataDir: dataDir(), cwd: defaultCwd(), uiDir: distDir })
+      : await uninstallLaunchAgent();
+    return c.json(res);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : "Could not configure LaunchAgent." }, 400);
+  }
+});
+
+app.post("/api/runtime/shutdown", (c) => {
+  if (c.req.header("x-chorux-runtime") !== "1") return c.json({ error: "Missing runtime header" }, 400);
+  setTimeout(() => {
+    process.kill(process.pid, "SIGTERM");
+  }, 100);
+  return c.json({ shuttingDown: true });
+});
+
+app.get("/api/watchers", (c) => {
+  return c.json({ watchers: storage.listWatchers() });
+});
+
+app.post("/api/watchers", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    name?: string;
+    kind?: WatcherKind;
+    target?: string;
+    botId?: string | null;
+    intervalSec?: number;
+    enabled?: boolean;
+    autoRun?: boolean;
+    promptTemplate?: string | null;
+  };
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const kind = (["url_change", "rss_feed", "github_repo", "webhook"].includes(String(body.kind))
+    ? body.kind
+    : "url_change") as WatcherKind;
+  const target = typeof body.target === "string" ? body.target.trim() : "";
+  if (!name) return c.json({ error: "Watcher name is required." }, 400);
+  if (!target && kind !== "webhook") return c.json({ error: "Watcher target is required." }, 400);
+  const watcher = storage.saveWatcher({
+    name,
+    kind,
+    target: target || "webhook",
+    botId: body.botId ?? null,
+    intervalSec: body.intervalSec,
+    enabled: body.enabled,
+    autoRun: body.autoRun,
+    promptTemplate: body.promptTemplate ?? null,
+  });
+  broadcast({ type: "watcher.updated", watcher });
+  return c.json(watcher, 201);
+});
+
+app.patch("/api/watchers/:id", async (c) => {
+  const existing = storage.getWatcher(c.req.param("id"));
+  if (!existing) return c.json({ error: "Watcher not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as {
+    name?: string;
+    kind?: WatcherKind;
+    target?: string;
+    botId?: string | null;
+    intervalSec?: number;
+    enabled?: boolean;
+    autoRun?: boolean;
+    promptTemplate?: string | null;
+  };
+  const watcher = storage.saveWatcher({
+    id: existing.id,
+    name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : existing.name,
+    kind: body.kind ?? existing.kind,
+    target: typeof body.target === "string" ? body.target.trim() : existing.target,
+    botId: body.botId !== undefined ? body.botId : existing.botId ?? null,
+    intervalSec: body.intervalSec ?? existing.intervalSec,
+    enabled: body.enabled ?? existing.enabled,
+    autoRun: body.autoRun ?? existing.autoRun,
+    promptTemplate: body.promptTemplate !== undefined ? body.promptTemplate : existing.promptTemplate ?? null,
+  });
+  broadcast({ type: "watcher.updated", watcher });
+  return c.json(watcher);
+});
+
+app.delete("/api/watchers/:id", (c) => {
+  const ok = storage.deleteWatcher(c.req.param("id"));
+  if (!ok) return c.json({ error: "Watcher not found." }, 404);
+  return c.json({ ok: true });
+});
+
+app.post("/api/watchers/:id/check", async (c) => {
+  const result = await watcherRunner.checkWatcher(c.req.param("id"), { force: true });
+  if (!result.ok && result.error === "Watcher not found.") return c.json(result, 404);
+  return c.json(result, result.ok ? 200 : 400);
+});
+
+app.post("/api/watchers/:id/webhook", async (c) => {
+  const payload = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const result = await watcherRunner.triggerWebhook(c.req.param("id"), payload);
+  if (!result.ok && result.error === "Watcher not found.") return c.json(result, 404);
+  return c.json(result, result.ok ? 200 : 400);
+});
+
+app.get("/api/inbox", (c) => {
+  const status = c.req.query("status") as InboxItemStatus | undefined;
+  const items = storage.listInboxItems({ status, limit: 100 });
+  return c.json({ items, unreadCount: storage.unreadInboxCount() });
+});
+
+app.patch("/api/inbox/:id", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { status?: InboxItemStatus };
+  const status = body.status && ["unread", "read", "acted", "dismissed"].includes(body.status) ? body.status : undefined;
+  const updated = storage.updateInboxItem(c.req.param("id"), { status });
+  if (!updated) return c.json({ error: "Inbox item not found." }, 404);
+  broadcast({ type: "inbox.updated", item: updated, unreadCount: storage.unreadInboxCount() });
+  return c.json(updated);
+});
+
+app.delete("/api/inbox/:id", (c) => {
+  const ok = storage.deleteInboxItem(c.req.param("id"));
+  if (!ok) return c.json({ error: "Inbox item not found." }, 404);
+  broadcast({ type: "inbox.updated", unreadCount: storage.unreadInboxCount() });
+  return c.json({ ok: true });
+});
+
+app.post("/api/inbox/:id/act", async (c) => {
+  const item = storage.getInboxItem(c.req.param("id"));
+  if (!item) return c.json({ error: "Inbox item not found." }, 404);
+  const body = await c.req.json().catch(() => ({})) as { botId?: string };
+  const targetBotId = body.botId?.trim() || item.botId;
+  const watcher: WatcherRecord = (item.watcherId ? storage.getWatcher(item.watcherId) : null) ?? {
+    id: item.watcherId ?? "manual",
+    name: item.source,
+    kind: "url_change",
+    target: item.url ?? item.source,
+    intervalSec: 300,
+    enabled: true,
+    autoRun: false,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+  const prompt = buildWatcherPrompt(watcher, { title: item.title, summary: item.summary, url: item.url });
+
+  if (targetBotId && botStore.getBot(targetBotId)) {
+    const res = await triggerBotPromptRun(targetBotId, prompt, { ignorePower: true, source: `inbox:${item.id}` });
+    const updated = storage.updateInboxItem(item.id, {
+      status: res.ok ? "acted" : item.status,
+      sessionId: res.sessionId,
+    });
+    if (updated) broadcast({ type: "inbox.updated", item: updated, unreadCount: storage.unreadInboxCount() });
+    return c.json({ ok: res.ok, sessionId: res.sessionId, item: updated ?? item, error: res.error }, res.ok ? 202 : 400);
+  }
+
+  const session = storage.createSession({
+    cwd: defaultCwd(),
+    title: item.title.slice(0, 60),
+    meta: { mode: "build" },
+  });
+  broadcast({ type: "session.updated", session: sessionView(session) });
+  launchTrackedEngineRun(session.id, prompt, { effort: "high", provider: sessionProvider(session) }, {
+    kind: "engine",
+    prompt,
+    effort: "high",
+  });
+  const updated = storage.updateInboxItem(item.id, { status: "acted", sessionId: session.id });
+  if (updated) broadcast({ type: "inbox.updated", item: updated, unreadCount: storage.unreadInboxCount() });
+  return c.json({ ok: true, sessionId: session.id, item: updated ?? item }, 202);
+});
+
 /* --------------------------- preview proxy --------------------------- */
 
 const bridgeScript = (port: string) => `<script>
@@ -6968,10 +7339,14 @@ const automationTimer = setInterval(() => {
   const wokeByGap = nowTick - lastAutomationTickAt > 75_000;
   lastAutomationTickAt = nowTick;
   void automationRunner.tick(wokeByGap ? { wokeFromSleep: true } : {}).catch(() => undefined);
-  for (const bot of botStore.listBots()) {
-    void botWatchRunner.check(bot.id).catch((err) => console.error("Bot watch failed:", err));
-  }
-  void botProactive.tick(wokeByGap ? { wokeFromSleep: true } : {}).catch((err) => console.error("Bot proactive tick failed:", err));
+  void watcherRunner.tick().catch(() => undefined);
+  void powerManager.canRunBot().then((power) => {
+    if (!power.allowed) return;
+    for (const bot of botStore.listBots()) {
+      void botWatchRunner.check(bot.id).catch((err) => console.error("Bot watch failed:", err));
+    }
+    void botProactive.tick(wokeByGap ? { wokeFromSleep: true } : {}).catch((err) => console.error("Bot proactive tick failed:", err));
+  }).catch(() => undefined);
   const lastTidy = storage.getKV<number>("memory:tidy:last", 0);
   if (Date.now() - lastTidy < 24 * 60 * 60_000) return;
   try {
@@ -7008,11 +7383,31 @@ if (!ephemeralRunner) {
     }
     const settle = setTimeout(() => {
       if (shuttingDown) return;
+      const wokeAt = now();
+      const affectedBotIds = botStore.listBots().filter((b) => b.proactive?.enabled).map((b) => b.id);
+      void powerManager.canRunBot().then((power) => {
+        const wakeRecord: WakeCatchUpRecord = {
+          sleptAt: wokeAt - gapMs,
+          wokeAt,
+          durationMs: gapMs,
+          affectedBotIds,
+          summary: !power.allowed
+            ? `Wake catch-up paused (${power.reason ?? "battery saver"})`
+            : affectedBotIds.length
+              ? `Resumed ${affectedBotIds.length} proactive bot(s) after sleep`
+              : "System woke from sleep; watchers & automations checked",
+        };
+        if (power.allowed) {
+          for (const bot of botStore.listBots()) {
+            void botWatchRunner.check(bot.id).catch(() => undefined);
+          }
+          void botProactive.tick({ wokeFromSleep: true }).catch(() => undefined);
+        }
+        const history = storage.getKV<WakeCatchUpRecord[]>(WAKE_HISTORY_KV_KEY, []);
+        storage.setKV(WAKE_HISTORY_KV_KEY, [wakeRecord, ...history].slice(0, 12));
+      }).catch(() => undefined);
       void automationRunner.tick({ wokeFromSleep: true }).catch(() => undefined);
-      for (const bot of botStore.listBots()) {
-        void botWatchRunner.check(bot.id).catch(() => undefined);
-      }
-      void botProactive.tick({ wokeFromSleep: true }).catch(() => undefined);
+      void watcherRunner.tick().catch(() => undefined);
     }, 3_500);
     settle.unref?.();
   });

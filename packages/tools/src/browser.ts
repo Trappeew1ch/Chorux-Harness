@@ -7,15 +7,19 @@ import { join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import {
+  id,
   killProcessGroup,
   onSystemWake,
   redact,
   redactUrl,
   registerProcessGroupCleanup,
+  sanitizeRecordedStep,
   type BrowserActionInfo,
   type BrowserTabInfo,
   type BrowserVaultProfile,
   type ChoruxEvent,
+  type RecordedAction,
+  type TeachRecording,
   type ToolResult,
 } from "@chorux/core";
 import type { ToolContext, ToolDefinition } from "./index";
@@ -169,6 +173,17 @@ const inputSchema = z.discriminatedUnion("action", [
     action: z.literal("screenshot"),
     annotate: z.boolean().optional().describe("Overlay @eN bounding boxes & labels onto screenshot (useful for vision models)"),
     fullPage: z.boolean().optional(),
+    ...targetFields,
+  }),
+  z.object({
+    action: z.literal("list_credentials"),
+    all: z.boolean().optional().describe("Include entries for other domains too (without secrets)"),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({
+    action: z.literal("fill_credential"),
+    credential_id: z.string().trim().min(1).max(120),
+    field: z.enum(["username", "password", "totp"]),
     ...targetFields,
   }),
   z.object({ action: z.literal("close"), browser: z.string().trim().min(1).max(60).optional() }),
@@ -524,6 +539,7 @@ class BrowserSession {
   private pendingStateTimer?: ReturnType<typeof setTimeout>;
   private lastCookieExtendAt = 0;
   private stealthUa?: string;
+  public recording: TeachRecording | null = null;
   lastActivityAt = Date.now();
   closed = false;
 
@@ -988,6 +1004,89 @@ class BrowserSession {
     }
   }
 
+  startRecording(title = "Recorded task"): TeachRecording {
+    const rec: TeachRecording = {
+      id: id("rec"),
+      sessionId: this.sessionId,
+      title: title.trim() || "Recorded task",
+      startUrl: this.activeTab?.url || undefined,
+      startedAt: Date.now(),
+      steps: [],
+    };
+    this.recording = rec;
+    return rec;
+  }
+
+  stopRecording(): TeachRecording | null {
+    if (!this.recording) return null;
+    this.recording.stoppedAt = Date.now();
+    const finished = this.recording;
+    this.recording = null;
+    return finished;
+  }
+
+  private recordTeachStep(step: Omit<RecordedAction, "seq"> & { inputType?: string }): void {
+    if (!this.recording) return;
+    const safe = sanitizeRecordedStep(step);
+    const prev = this.recording.steps[this.recording.steps.length - 1];
+    const targetPrev = prev?.selector ?? prev?.label ?? prev?.refText ?? "";
+    const targetCur = safe.selector ?? safe.label ?? safe.refText ?? "";
+    if (
+      safe.kind === "type"
+      && prev?.kind === "type"
+      && !prev.masked
+      && !safe.masked
+      && targetPrev.length > 0
+      && targetPrev === targetCur
+    ) {
+      prev.text = `${prev.text ?? ""}${safe.text ?? ""}`;
+      prev.timestamp = safe.timestamp;
+      return;
+    }
+    const seq = this.recording.steps.length + 1;
+    this.recording.steps.push({ ...safe, seq });
+    if (this.recording.steps.length > 500) this.recording.steps.shift();
+  }
+
+  private async describePointTarget(x: number, y: number, signal: AbortSignal) {
+    if (!this.activeTab) return undefined;
+    try {
+      return await this.evaluateOnTab<{ selector?: string; label?: string; refText?: string; inputType?: string } | undefined>(
+        this.activeTab,
+        `(() => {
+          const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
+          if (!el) return undefined;
+          const t = el instanceof HTMLElement ? (el.innerText || el.textContent || "").trim().slice(0, 60) : "";
+          const aria = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || "";
+          const inputType = el instanceof HTMLInputElement ? (el.type || "text").toLowerCase() : undefined;
+          const idAttr = el.id ? "#" + CSS.escape(el.id) : undefined;
+          const nameAttr = el.getAttribute("name") ? el.tagName.toLowerCase() + '[name="' + el.getAttribute("name") + '"]' : undefined;
+          return { selector: idAttr || nameAttr || el.tagName.toLowerCase(), label: aria || undefined, refText: t || undefined, inputType };
+        })()`,
+        signal,
+      );
+    } catch { return undefined; }
+  }
+
+  private async describeFocusedTarget(signal: AbortSignal) {
+    if (!this.activeTab) return undefined;
+    try {
+      return await this.evaluateOnTab<{ selector?: string; label?: string; inputType?: string } | undefined>(
+        this.activeTab,
+        `(() => {
+          const el = document.activeElement;
+          if (!el) return undefined;
+          const aria = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || "";
+          const inputType = el instanceof HTMLInputElement ? (el.type || "text").toLowerCase() : undefined;
+          const idAttr = el.id ? "#" + CSS.escape(el.id) : undefined;
+          const nameAttr = el.getAttribute("name") ? el.tagName.toLowerCase() + '[name="' + el.getAttribute("name") + '"]' : undefined;
+          return { selector: idAttr || nameAttr || el.tagName.toLowerCase(), label: aria || undefined, inputType };
+        })()`,
+        signal,
+      );
+    } catch { return undefined; }
+  }
+
   dispatchInput(command: BrowserInputCommand, outputDir?: string): Promise<{ ok: true; state: BrowserLiveState; screenshotPath?: string }> {
     const task = this.inputQueue.then(async () => {
       if (this.closed) throw new Error("Browser closed.");
@@ -1001,6 +1100,7 @@ class BrowserSession {
         return { ok: true as const, state: merged };
       }
       if (command.type === "tab_new") {
+        if (this.recording) this.recordTeachStep({ kind: "tab", timestamp: Date.now(), action: "new", url: command.url });
         await this.createTab(command.url, command.label, signal);
         await this.refreshThumbnail(signal, true).catch(() => undefined);
         const merged = this.getMergedState();
@@ -1040,6 +1140,18 @@ class BrowserSession {
           return { ok: true as const, state: this.getMergedState() };
         }
         this.attentionReason = undefined;
+        if (this.recording && command.eventType === "mousePressed" && (command.button ?? "left") === "left") {
+          const target = await this.describePointTarget(point.x, point.y, signal);
+          this.recordTeachStep({
+            kind: "click",
+            timestamp: Date.now(),
+            url: this.activeTab?.url,
+            selector: target?.selector,
+            label: target?.label,
+            refText: target?.refText,
+            inputType: target?.inputType,
+          });
+        }
         await this.send("Input.dispatchMouseEvent", {
           type: command.eventType,
           ...point,
@@ -1053,11 +1165,43 @@ class BrowserSession {
         }
       } else if (command.type === "text") {
         this.attentionReason = undefined;
+        if (this.recording && command.text) {
+          const target = await this.describeFocusedTarget(signal);
+          this.recordTeachStep({
+            kind: "type",
+            timestamp: Date.now(),
+            selector: target?.selector,
+            label: target?.label,
+            inputType: target?.inputType,
+            text: command.text,
+          });
+        }
         await this.page("Input.insertText", { text: command.text }, signal);
       } else if (command.type === "key") {
         this.attentionReason = undefined;
         const k = resolveCdpKey(command.key);
         const mod = command.modifiers ?? 0;
+        if (this.recording && command.eventType === "keyDown") {
+          const target = await this.describeFocusedTarget(signal);
+          if (command.key.length === 1 && !mod) {
+            this.recordTeachStep({
+              kind: "type",
+              timestamp: Date.now(),
+              selector: target?.selector,
+              label: target?.label,
+              inputType: target?.inputType,
+              text: command.key,
+            });
+          } else {
+            this.recordTeachStep({
+              kind: "key",
+              timestamp: Date.now(),
+              selector: target?.selector,
+              label: target?.label,
+              key: k.key,
+            });
+          }
+        }
         const commands = (mod & (2 | 4)) && command.key.toLowerCase() === "a" ? ["selectAll"] : undefined;
         await this.page("Input.dispatchKeyEvent", {
           type: command.eventType === "keyDown" ? (k.text && !mod ? "keyDown" : "rawKeyDown") : "keyUp",
@@ -1075,17 +1219,20 @@ class BrowserSession {
       } else if (command.type === "navigate") {
         this.attentionReason = undefined;
         const target = httpUrl(command.url);
+        if (this.recording) this.recordTeachStep({ kind: "navigate", timestamp: Date.now(), url: target.href });
         const { errorText } = await this.page("Page.navigate", { url: target.href }, signal);
         if (typeof errorText === "string") throw new Error(errorText);
         if (this.activeTab) await this.waitReady(this.activeTab, signal);
         await this.refreshLocation(signal);
         await this.refreshThumbnail(signal, true).catch(() => undefined);
       } else if (command.type === "reload") {
+        if (this.recording) this.recordTeachStep({ kind: "history", timestamp: Date.now(), action: "reload" });
         await this.page("Page.reload", {}, signal);
         if (this.activeTab) await this.waitReady(this.activeTab, signal);
         await this.refreshLocation(signal);
         await this.refreshThumbnail(signal, true).catch(() => undefined);
       } else if (command.type === "history") {
+        if (this.recording) this.recordTeachStep({ kind: "history", timestamp: Date.now(), action: command.delta < 0 ? "back" : "forward" });
         const hist = await this.page("Page.getNavigationHistory", {}, signal) as {
           currentIndex?: number;
           entries?: Array<{ id: number; url: string }>;
@@ -2130,6 +2277,37 @@ export async function importSessionToBrowser(
   }
 }
 
+const completedRecordingsBySession = new Map<string, TeachRecording>();
+
+export function startBrowserRecording(sessionId: string, title?: string): TeachRecording {
+  const browser = getSessionBrowser(sessionId);
+  if (!browser || browser.closed) {
+    throw new Error("Open the browser first before starting Teach-a-Task recording.");
+  }
+  const rec = browser.startRecording(title);
+  completedRecordingsBySession.set(sessionId, rec);
+  return rec;
+}
+
+export function stopBrowserRecording(sessionId: string): TeachRecording | null {
+  const browser = getSessionBrowser(sessionId);
+  const finished = browser && !browser.closed ? browser.stopRecording() : null;
+  if (finished) {
+    completedRecordingsBySession.set(sessionId, finished);
+    return finished;
+  }
+  const prev = completedRecordingsBySession.get(sessionId);
+  if (prev && !prev.stoppedAt) prev.stoppedAt = Date.now();
+  return prev ?? null;
+}
+
+export function getBrowserRecording(sessionId: string): { active: boolean; recording: TeachRecording | null } {
+  const browser = getSessionBrowser(sessionId);
+  const live = browser && !browser.closed ? browser.recording : null;
+  if (live) return { active: true, recording: live };
+  return { active: false, recording: completedRecordingsBySession.get(sessionId) ?? null };
+}
+
 /** Close any active embedded browser slots bound to a specific Browser Vault connector profile. */
 export function closeBrowserProfile(profileId: string): void {
   for (const browser of [...browsers.values()]) {
@@ -2162,10 +2340,10 @@ export function closeBrowsers(sessionId?: string, browserSlot?: string) {
 }
 
 const INTERACTIVE_ACTIONS = new Set([
-  "click", "fill", "type", "press_key", "select", "check", "uncheck", "hover", "upload", "eval",
+  "click", "fill", "type", "fill_credential", "press_key", "select", "check", "uncheck", "hover", "upload", "eval",
 ]);
 const READONLY_PROFILE_BLOCKED = new Set([
-  "fill", "type", "press_key", "select", "check", "uncheck", "upload", "eval",
+  "fill", "type", "fill_credential", "press_key", "select", "check", "uncheck", "upload", "eval",
 ]);
 
 function describeTarget(input: { ref?: string; selector?: string }): string {
@@ -2533,6 +2711,67 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         }
 
         const tab = await ensureActiveTab();
+
+        if (input.action === "list_credentials") {
+          if (!ctx.vault) {
+            return { content: JSON.stringify({ matches: [], note: "Credential Vault is unavailable in this runtime." }, null, 2) };
+          }
+          const pageUrl = tab.url ?? "";
+          const matches = input.all ? ctx.vault.list() : ctx.vault.findForUrl(pageUrl);
+          return {
+            content: JSON.stringify({
+              url: pageUrl,
+              matches: matches.map((m) => ({
+                id: m.id,
+                label: m.label,
+                domains: m.domains,
+                username: m.username,
+                hasPassword: m.hasPassword,
+                hasTotp: m.hasTotp,
+              })),
+            }, null, 2),
+          };
+        }
+
+        if (input.action === "fill_credential") {
+          if (!ctx.vault) throw new Error("Credential Vault is unavailable in this runtime.");
+          const pageUrl = tab.url ?? "";
+          const resolvedCred = await ctx.vault.resolveField(input.credential_id, input.field, pageUrl);
+          if (!resolvedCred.ok) throw new Error(resolvedCred.error);
+          const secretValue = resolvedCred.value;
+          if (input.ref || input.selector) {
+            await session.evaluateOnTab(tab, pageGuard, signal);
+            const target = describeTarget(input);
+            const { resolved, geom } = await resolveAndCheck(session, tab, target, signal);
+            try {
+              if (!geom.editable || geom.readOnly) {
+                throw new Error(`Element ${resolved.label} is not an editable text field.`);
+              }
+              actionRect = {
+                x: geom.x, y: geom.y, width: geom.width, height: geom.height,
+                target: resolved.label,
+                detail: `[vault:${input.field}]`,
+              };
+              await clearAndTypeText(session, tab, resolved.objectId, geom, secretValue, true, signal);
+            } finally {
+              await releaseObject(session.send, tab.cdpSessionId, resolved.objectId, signal);
+            }
+          } else {
+            await session.page("Input.insertText", { text: secretValue }, signal);
+            actionRect = { x: 0, y: 0, width: 0, height: 0, target: "activeElement", detail: `[vault:${input.field}]` };
+          }
+          session.recordAction({ action: "fill_credential", target: actionRect?.target ?? "field", detail: `[vault:${input.field}]`, url: pageUrl, tabId: tab.tabId, at: Date.now(), status: "done" });
+          await emitMergedState(true);
+          return {
+            content: JSON.stringify({
+              ok: true,
+              field: input.field,
+              credentialId: input.credential_id,
+              url: pageUrl,
+              note: "Filled securely from Credential Vault without exposing the secret value.",
+            }, null, 2),
+          };
+        }
 
         if (input.action === "snapshot" || input.action === "inspect") {
           await session.evaluateOnTab(tab, pageGuard, signal);

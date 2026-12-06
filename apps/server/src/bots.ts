@@ -164,6 +164,7 @@ export function effectiveBotTools(
     ...base,
     "Wait",
     "Automations",
+    "Watchers",
     ...teamTools,
     ...(opts.includeRead ? ["Read"] : []),
   ])];

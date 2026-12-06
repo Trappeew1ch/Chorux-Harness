@@ -2,6 +2,15 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.4.0
+
+### Credential Vault & 2FA TOTP, Watchers & Proactive Inbox, Laptop Power Mode, Teach-a-Task & Direct Bot Delete
+- **Encrypted Credential Vault & Live 2FA TOTP (`Settings → Credential Vault`)**: stores login credentials and Base32 TOTP authenticator secrets in OS Keychain / AES-256-GCM storage with domain-matching rules and zero-leak Browser actions (`list_credentials`, `fill_credential`), so bots can sign in to accounts without exposing passwords in prompts or tool logs.
+- **24/7 Watchers & Proactive Inbox (`Settings → Watchers & Inbox` + `Watchers` tool)**: monitors public web page diffs (`url_change`), RSS/Atom feeds (`rss_feed`), GitHub repo events (`github_repo`), and incoming webhooks, raising alerts into `/api/inbox` and optionally triggering assigned bots automatically.
+- **Laptop Power Modes, Wake Catch-Up & macOS Daemon (`Settings → Power & Daemon`)**: adds `Performance`, `Balanced`, and `Eco` battery modes, macOS Low Power Mode & battery-threshold auto-pausing, sleep/wake catch-up history, `Keep running when window closes`, and 1-click macOS LaunchAgent daemon installation (`com.chorux.daemon`).
+- **Teach-a-Task Browser Recording (`Live Browser → Teach`)**: records interactive clicks, navigation, and masked typing directly from the built-in browser (`POST /api/sessions/:sessionId/browser/recording/*`) and compiles workflows into reusable `.chorux/skills/<slug>/SKILL.md` skills.
+- **Direct Bot Deletion UX & Harness Ergonomics**: added hover delete + inline confirmation buttons right on every bot card in the Bots sidebar roster and workspace header bar (alongside Details), enriched subshell `PATH` (`~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), broadened direct check commands (`bun x`/`npx`/`pnpm exec`), and added CLI `--effort` / `--mode` flags.
+
 ## 0.3.1
 
 ### In-App Auto-Updater, Instant Symbol Index, Ecosystem Import, Skill Studio & Cost-Quality Mixer

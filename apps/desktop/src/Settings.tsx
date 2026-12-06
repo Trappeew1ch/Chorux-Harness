@@ -2,12 +2,12 @@ import { isBotSession } from "./util";
 import { ProjectPolicySettings } from "./ProjectPolicySettings";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, Archive, Bot, Check, ChevronDown, Clock3, Cpu, Download,
+  ArrowLeft, Archive, BatteryCharging, Bell, Bot, Check, ChevronDown, Clock3, Cpu, Download,
   Eye, EyeOff, FileText, Flame, FolderOpen, GitBranch, KeyRound, Loader2, MessageCircle, Monitor, PackageOpen, Palette, Plug, Plus, Puzzle, RefreshCw,
   Route, Search, Settings2, ShieldCheck, ShieldQuestion, SlidersHorizontal, Trash2, Zap,
 } from "lucide-react";
 import type {
-  Automation, AutomationScheduleKind, AvailableSkill, Effort, Extensions, InstalledPlugin, InstalledSkillPack, PermissionMode, PluginReview, ProviderPreset, PublicProvider, PublicSettings, Session, SessionDetail, SettingsResponse, SkillPackCatalogEntry, SkillPackReview, SkillPackShare, UiPrefs,
+  Automation, AutomationScheduleKind, AvailableSkill, BotProfile, Effort, Extensions, InstalledPlugin, InstalledSkillPack, PermissionMode, PluginReview, ProviderPreset, PublicProvider, PublicSettings, Session, SessionDetail, SettingsResponse, SkillPackCatalogEntry, SkillPackReview, SkillPackShare, UiPrefs,
 } from "./types";
 import type { RouteSlot } from "@chorux/core";
 import { api, type UpdateStatus } from "./api";
@@ -18,6 +18,9 @@ import { IntegrationsPanel } from "./Integrations";
 import { ConnectorsPanel } from "./ConnectorsPanel";
 import { ChatGptConnection } from "./ChatGptConnection";
 import { McpSettingsPanel, HooksSettingsPanel } from "./McpHooksSettings";
+import { VaultSettings } from "./VaultSettings";
+import { PowerSettings } from "./PowerSettings";
+import { WatchersSettings } from "./WatchersSettings";
 import { desktopNotificationStatus, sendSampleChoruxNotification, type NotificationStatus } from "./notifications";
 import { baseName, classNames, formatDateTime } from "./util";
 
@@ -36,6 +39,8 @@ interface Props {
   onConfigChanged?: () => void;
   onOpenSkillStudio?: () => void;
   onOpenInAppBrowserLogin?: (connector: { id: string; label: string; loginUrl?: string }) => Promise<boolean>;
+  bots?: BotProfile[];
+  onOpenSession?: (sessionId: string) => void;
 }
 
 interface Draft extends PublicProvider {
@@ -43,12 +48,13 @@ interface Draft extends PublicProvider {
   changedFallbacks?: boolean;
 }
 
-export type SettingsSection = "general" | "providers" | "permissions" | "routing" | "mcp" | "hooks" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "automations" | "archive";
+export type SettingsSection = "general" | "providers" | "permissions" | "vault" | "routing" | "mcp" | "hooks" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "power" | "automations" | "watchers" | "archive";
 
 export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof Settings2 }> = [
   { id: "general", label: "General", Icon: SlidersHorizontal },
   { id: "providers", label: "Providers", Icon: Plug },
   { id: "permissions", label: "Safety", Icon: ShieldCheck },
+  { id: "vault", label: "Credential Vault", Icon: KeyRound },
   { id: "routing", label: "Model roles", Icon: Route },
   { id: "mcp", label: "MCP servers", Icon: Cpu },
   { id: "hooks", label: "Hooks", Icon: Zap },
@@ -58,15 +64,17 @@ export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof
   { id: "plugins", label: "Plugins", Icon: Puzzle },
   { id: "worktrees", label: "Worktrees", Icon: GitBranch },
   { id: "interface", label: "Appearance", Icon: Palette },
+  { id: "power", label: "Power & Daemon", Icon: BatteryCharging },
   { id: "automations", label: "Automations", Icon: Clock3 },
+  { id: "watchers", label: "Watchers & Inbox", Icon: Bell },
   { id: "archive", label: "History", Icon: Archive },
 ];
 
 const NAV_GROUPS: SettingsSection[][] = [
-  ["general", "interface"],
-  ["providers", "routing", "permissions"],
+  ["general", "interface", "power"],
+  ["providers", "routing", "permissions", "vault"],
   ["mcp", "hooks", "persona", "skillpacks", "plugins", "integrations", "worktrees"],
-  ["automations", "archive"],
+  ["automations", "watchers", "archive"],
 ];
 const THEMES: Array<{ id: UiPrefs["theme"]; label: string }> = [
   { id: "graphite", label: "Graphite" },
@@ -1471,6 +1479,28 @@ export function Settings(props: Props) {
                 onBusy={setAutomationBusy}
                 onToast={props.onToast}
                 onSessionsChanged={props.onSessionsChanged}
+              />
+            </section>
+          )}
+
+          {section === "vault" && (
+            <section className="settings-panel">
+              <VaultSettings onToast={props.onToast} />
+            </section>
+          )}
+
+          {section === "power" && (
+            <section className="settings-panel">
+              <PowerSettings onToast={props.onToast} />
+            </section>
+          )}
+
+          {section === "watchers" && (
+            <section className="settings-panel">
+              <WatchersSettings
+                bots={props.bots ?? []}
+                onToast={props.onToast}
+                onOpenSession={props.onOpenSession}
               />
             </section>
           )}

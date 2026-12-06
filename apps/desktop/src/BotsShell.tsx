@@ -106,6 +106,7 @@ interface RosterProps {
   defaultModel?: string;
   onSelect: (id: string) => void;
   onCreate: () => void;
+  onRemove?: (id: string) => Promise<void>;
   onSelectGroup?: (id: string) => void;
   onCreateGroup?: () => void;
   onEnsureChief?: () => Promise<void> | void;
@@ -750,6 +751,7 @@ export function BotsRoster({
   loadError,
   onSelect,
   onCreate,
+  onRemove,
   onSelectGroup,
   onEnsureChief,
   onRetry,
@@ -761,6 +763,8 @@ export function BotsRoster({
   onOpenAutomations,
 }: RosterProps) {
   const [addingChief, setAddingChief] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pinnedKeys, setPinnedKeys] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem("chorux:pinned-bots");
@@ -992,15 +996,58 @@ export function BotsRoster({
                     </span>
                   </button>
                   {!compact && (
-                    <button
-                      type="button"
-                      className={classNames("bot-card-pin", isPinned && "pinned")}
-                      onClick={(e) => { e.stopPropagation(); togglePinKey(itemKey); }}
-                      title={isPinned ? "Unpin bot" : "Pin bot to top"}
-                      aria-label={isPinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
-                    >
-                      <Pin size={11} />
-                    </button>
+                    <div className="bot-card-actions" onClick={(e) => e.stopPropagation()}>
+                      {confirmDeleteId === bot.id && onRemove ? (
+                        <span className="bot-card-delete-confirm">
+                          <button
+                            type="button"
+                            className="bot-card-confirm-btn danger"
+                            disabled={deletingId === bot.id}
+                            onClick={async () => {
+                              setDeletingId(bot.id);
+                              try {
+                                await onRemove(bot.id);
+                              } finally {
+                                setDeletingId(null);
+                                setConfirmDeleteId(null);
+                              }
+                            }}
+                          >
+                            {deletingId === bot.id ? "…" : "Delete"}
+                          </button>
+                          <button
+                            type="button"
+                            className="bot-card-confirm-btn cancel"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <>
+                          {onRemove && (
+                            <button
+                              type="button"
+                              className="bot-card-delete"
+                              onClick={() => setConfirmDeleteId(bot.id)}
+                              title="Delete bot"
+                              aria-label={`Delete ${bot.name}`}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={classNames("bot-card-pin", isPinned && "pinned")}
+                            onClick={() => togglePinKey(itemKey)}
+                            title={isPinned ? "Unpin bot" : "Pin bot to top"}
+                            aria-label={isPinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
+                          >
+                            <Pin size={11} />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
               );
@@ -2671,6 +2718,26 @@ function BotConversation({
           >
             <SlidersHorizontal size={15} />
           </button>
+          {!confirmRemove ? (
+            <button
+              type="button"
+              className="bot-head-icon-btn"
+              onClick={() => setConfirmRemove(true)}
+              aria-label={`Delete ${bot.name}`}
+              title="Delete bot"
+            >
+              <Trash2 size={15} />
+            </button>
+          ) : (
+            <span className="bot-head-delete-confirm">
+              <button type="button" className="bot-card-confirm-btn danger" onClick={() => void onRemove(bot.id)}>
+                Delete
+              </button>
+              <button type="button" className="bot-card-confirm-btn cancel" onClick={() => setConfirmRemove(false)}>
+                Cancel
+              </button>
+            </span>
+          )}
         </div>
       </header>
 

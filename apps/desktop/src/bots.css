@@ -1180,7 +1180,7 @@
   padding: 10px 15px;
   border-radius: 18px 18px 5px 18px;
   background: #232327;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 0;
   color: var(--ink);
   box-shadow: none;
 }
@@ -1321,8 +1321,8 @@
 .bot-msg.assistant.group .bot-assistant-bubble {
   padding: 10px 14px;
   border-radius: 16px 16px 16px 5px;
-  background: #151517;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: var(--panel);
+  border: 0;
   box-shadow: none;
 }
 
@@ -1656,15 +1656,15 @@
   gap: 8px;
   padding: 12px 12px 10px 14px;
   border-radius: 24px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid rgba(255, 255, 255, 0.055);
   background: var(--composer-surface);
-  box-shadow: var(--surface-highlight), var(--shadow-surface);
-  transition: background var(--m-in) var(--m-ease);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 14px 40px -16px rgba(0, 0, 0, 0.72);
+  transition: border-color var(--m-in) var(--m-ease), background var(--m-in) var(--m-ease), box-shadow var(--m-in) var(--m-ease);
 }
 
 .bot-composer:focus-within {
-  border-color: var(--border-subtle);
-  box-shadow: var(--surface-highlight), var(--shadow-surface);
+  border-color: rgba(255, 255, 255, 0.095);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 14px 40px -16px rgba(0, 0, 0, 0.72);
 }
 
 .bot-composer textarea {
@@ -5998,10 +5998,18 @@ button.bot-msg-doc-card:hover {
   flex: 0 0 auto;
 }
 
-.bot-card-pin {
+.bot-card-actions {
   position: absolute;
   right: 8px;
   top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  z-index: 2;
+}
+
+.bot-card-pin,
+.bot-card-delete {
   width: 20px;
   height: 20px;
   padding: 0;
@@ -6019,6 +6027,8 @@ button.bot-msg-doc-card:hover {
 
 .bot-card-row:hover .bot-card-pin,
 .bot-card-row:focus-within .bot-card-pin,
+.bot-card-row:hover .bot-card-delete,
+.bot-card-row:focus-within .bot-card-delete,
 .bot-card-pin.pinned {
   opacity: 1;
 }
@@ -6028,14 +6038,65 @@ button.bot-msg-doc-card:hover {
   background: rgba(255, 255, 255, 0.08);
 }
 
+.bot-card-delete:hover {
+  color: #f39191;
+  background: rgba(221, 124, 124, 0.14);
+}
+
 .bot-card-pin.pinned {
   color: var(--ink);
   opacity: 0.85;
 }
 
+.bot-card-delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid rgba(221, 124, 124, 0.28);
+}
+
+.bot-card-confirm-btn {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 1.2;
+}
+
+.bot-card-confirm-btn.danger {
+  color: #fff;
+  background: rgba(214, 88, 88, 0.9);
+}
+
+.bot-card-confirm-btn.danger:hover {
+  background: rgba(224, 98, 98, 1);
+}
+
+.bot-card-confirm-btn.cancel {
+  color: var(--muted);
+}
+
+.bot-card-confirm-btn.cancel:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.06);
+}
+
 .bot-card-row:hover .bot-card-time,
 .bot-card-row.pinned .bot-card-time {
-  margin-right: 20px;
+  margin-right: 40px;
+}
+
+.bot-head-delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: rgba(221, 124, 124, 0.09);
+  border: 1px solid rgba(221, 124, 124, 0.28);
 }
 
 .bot-proactive-badge {

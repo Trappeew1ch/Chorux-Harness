@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.3.1",
+  version: "0.4.0",
   channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -259,6 +259,19 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.4.0",
+    date: "2026-12-06",
+    tag: "release",
+    title: "Credential Vault & 2FA TOTP, Watchers & Inbox, Power Mode, Teach-a-Task & Direct Bot Delete",
+    highlights: ["Credential Vault + TOTP", "Watchers & Inbox", "Power & LaunchAgent", "Teach-a-Task", "Direct Bot Delete"],
+    items: [
+      "Encrypted Credential Vault & Live 2FA TOTP: stores logins and Base32 TOTP authenticator secrets in OS Keychain / AES-256-GCM storage with domain-matching rules and zero-leak Browser actions (`list_credentials`, `fill_credential`).",
+      "24/7 Watchers & Proactive Inbox (`Watchers` tool + `Settings → Watchers & Inbox`): monitors web page diffs, RSS/Atom feeds, GitHub events, and incoming webhooks, routing alerts to Inbox or triggering bots automatically.",
+      "Laptop Power Modes, Wake Catch-Up & macOS Daemon: adds `Performance`, `Balanced`, and `Eco` battery modes, Low Power Mode auto-pause, sleep/wake catch-up history, and 1-click macOS LaunchAgent daemon installation.",
+      "Teach-a-Task Browser Recording (`Live Browser → Teach`) & Direct Bot Deletion: records interactive browser actions into reusable `SKILL.md` skills and adds quick hover delete + inline confirm buttons directly on Bots roster cards and workspace headers.",
+    ],
+  },
   {
     version: "0.3.1",
     date: "2026-12-05",

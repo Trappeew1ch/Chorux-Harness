@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { ChatMessage, ChoruxEvent, ModelRouteUse, RunSummary, Session, WorkRun } from "@chorux/core";
 
-const usage = `chorux start [--session ID | --cwd PATH] [--detach] "task"
+const usage = `chorux start [--session ID | --cwd PATH] [--effort auto|standard|high|xhigh] [--mode chat|build] [--detach] "task"
 chorux stream SESSION [--after CURSOR] [--json]
 chorux status SESSION
 chorux cancel SESSION
@@ -66,7 +66,8 @@ async function main(): Promise<number> {
     args: process.argv.slice(2), allowPositionals: true,
     options: {
       url: { type: "string" }, timeout: { type: "string" }, after: { type: "string" }, cwd: { type: "string" },
-      session: { type: "string" }, detach: { type: "boolean" }, json: { type: "boolean" },
+      session: { type: "string" }, effort: { type: "string" }, mode: { type: "string" },
+      detach: { type: "boolean" }, json: { type: "boolean" },
       transcript: { type: "boolean" }, "prompt-file": { type: "string" }, help: { type: "boolean", short: "h" },
     },
   });
@@ -109,7 +110,12 @@ async function main(): Promise<number> {
     });
   }
 
-  async function follow(path: string, cursor = 0): Promise<number> {
+  let lastSessionId: string | undefined;
+  let lastCursor = 0;
+
+  async function follow(path: string, cursor = 0, sid?: string): Promise<number> {
+    if (sid) lastSessionId = sid;
+    lastCursor = cursor;
     let attempts = 0;
     while (!signal.aborted) {
       try {
@@ -133,6 +139,7 @@ async function main(): Promise<number> {
           if (frame.event !== "chorux" || frame.id === undefined || frame.id <= cursor) continue;
           attempts = 0;
           cursor = frame.id;
+          lastCursor = cursor;
           const event = JSON.parse(frame.data) as ChoruxEvent;
           if (values.json) serial({ cursor, event });
           else if (event.type === "message.delta") process.stdout.write(event.text);
@@ -160,18 +167,34 @@ async function main(): Promise<number> {
       if (values.session && values.cwd) throw new Error("Choose an existing session or a workspace path.");
       const text = values["prompt-file"] ? await readFile(resolve(values["prompt-file"]), "utf8") : args.join(" ");
       if (!text.trim()) throw new Error("Provide a task or --prompt-file.");
-      const id = values.session ?? (await request<Session>("/api/sessions", "POST", { cwd: resolve(values.cwd ?? process.cwd()) })).id;
+      const effort = values.effort?.trim() || undefined;
+      if (effort && !["auto", "standard", "high", "xhigh"].includes(effort)) {
+        throw new Error(`Invalid --effort "${effort}". Expected auto, standard, high, or xhigh.`);
+      }
+      const mode = values.mode?.trim() || undefined;
+      if (mode && !["chat", "build"].includes(mode)) {
+        throw new Error(`Invalid --mode "${mode}". Expected chat or build.`);
+      }
+      const id = values.session ?? (await request<Session>("/api/sessions", "POST", {
+        cwd: resolve(values.cwd ?? process.cwd()),
+        ...(effort ? { effort } : {}),
+        ...(mode ? { mode } : {}),
+      })).id;
       const path = idPath(id);
       const before = await session(path);
       if (before.running) throw new Error("This session already has an active run.");
-      const sent = await request<{ started?: boolean }>(path + "/messages", "POST", { text }, true);
+      const sent = await request<{ started?: boolean }>(path + "/messages", "POST", {
+        text,
+        ...(effort ? { effort } : {}),
+      }, true);
       if (values.detach || sent.started === false) { serial({ sessionId: id, ...sent }); return 0; }
       process.stderr.write(`Session ${id}\n`);
-      return await follow(path, before.sequence);
+      return await follow(path, before.sequence, id);
     }
 
-    const path = idPath(args[0] ?? values.session);
-    if (action === "stream") return await follow(path, integer(values.after, 0, "event cursor"));
+    const sid = args[0] ?? values.session;
+    const path = idPath(sid);
+    if (action === "stream") return await follow(path, integer(values.after, 0, "event cursor"), sid);
     if (action === "status") { display(await session(path)); return 0; }
     if (action === "cancel") {
       await request(path + "/abort", "POST");
@@ -203,6 +226,11 @@ async function main(): Promise<number> {
       return 0;
     }
     throw new Error(`Unknown command ${action}. Use --help.`);
+  } catch (error) {
+    if (signal.aborted && error instanceof Error && error.name === "TimeoutError" && lastSessionId) {
+      throw new Error(`Timed out after ${seconds}s (session still running). Resume with: chorux stream ${lastSessionId} --after ${lastCursor}`);
+    }
+    throw error;
   } finally { process.removeListener("SIGINT", onInterrupt); }
 }
 

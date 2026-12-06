@@ -110,7 +110,13 @@ export async function captureEvidenceBasis(cwd: string, cancel?: AbortSignal): P
 
 const PYTHON_CHECK = /^(?:python(?:3(?:\.\d+)?)?[ \t]+-m|uv[ \t]+run(?:[ \t]+--locked)?|poetry[ \t]+run)[ \t]+(pytest|ruff)(?:[ \t]+[\w./@=:+,-]+)*$/;
 const NODE_TEST = /^node[ \t]+--test(?:[ \t]+[\w./@=:+,-]+)*$/;
-const SIMPLE_CHECK = /^(?:(?:bun|npm|pnpm|yarn|uv|cargo|make)[ \t]+(?:run[ \t]+)?(test[\w:-]*|typecheck|lint|check|build|verify|bench(?:mark)?|e2e|smoke)|go[ \t]+(test|vet|build)|(pytest|vitest|jest|tsc|eslint|ruff))(?:[ \t]+[\w./@=:+,-]+)*$/i;
+const EXEC_RUNNER = /(?:[\w.~$/-]+\/)?(?:bun|npm|pnpm|yarn|uv|cargo|make)/;
+const EXEC_WRAPPER = /(?:[\w.~$/-]+\/)?(?:bun[ \t]+x|bunx|npx|pnpm[ \t]+exec)/;
+const DIRECT_BINARY = /(?:[\w.~$/-]+\/)?(pytest|vitest|jest|tsc|eslint|ruff)/;
+const SIMPLE_CHECK = new RegExp(
+  `^(?:${EXEC_RUNNER.source}[ \\t]+(?:run[ \\t]+)?(test[\\w:-]*|typecheck|lint|check|build|verify|bench(?:mark)?|e2e|smoke)|${EXEC_WRAPPER.source}[ \\t]+(tsc|vitest|jest|playwright|eslint|ruff)|go[ \\t]+(test|vet|build)|${DIRECT_BINARY.source})(?:[ \\t]+[\\w./@=:+,-]+)*$`,
+  "i",
+);
 
 export function directCheck(input: unknown): { label: string; command: string; key: string } | undefined {
   const args = input as { command?: unknown; run_in_background?: unknown } | null;
@@ -119,7 +125,7 @@ export function directCheck(input: unknown): { label: string; command: string; k
   if (/^make[ \t]/.test(command) && /[ \t](?:--(?:just-print|recon|touch|question)|-[^- \t]*[ntq][^ \t]*)(?:[ \t]|$)/.test(command)) return undefined;
   if (/(?:^|[ \t])(?:--help|--version|--dry-run|--list(?:Tests|-tests)?|--collect-only|--no-run|--no-execute|-[nqVh])(?:[ \t]|$)/.test(command)) return undefined;
   const match = SIMPLE_CHECK.exec(command);
-  const label = match?.[1] ?? match?.[2] ?? match?.[3] ?? PYTHON_CHECK.exec(command)?.[1]
+  const label = match?.[1] ?? match?.[2] ?? match?.[3] ?? match?.[4] ?? PYTHON_CHECK.exec(command)?.[1]
     ?? (NODE_TEST.test(command) ? "test" : undefined);
   return label ? { label, command, key: sha256(command) } : undefined;
 }

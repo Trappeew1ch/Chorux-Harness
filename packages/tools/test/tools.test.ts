@@ -241,7 +241,7 @@ describe("Plan mode & registry", () => {
 
   test("Workflow is discoverable without adding a core tool", () => {
     expect(registry.names()).toContain("Workflow");
-    expect(registry.core().map((t) => t.name).sort()).toEqual(["Bash", "Edit", "Glob", "Grep", "Read", "Task", "Write"]);
+    expect(registry.core().map((t) => t.name).sort()).toEqual(["Bash", "Edit", "FindSymbol", "Glob", "Grep", "Read", "Task", "Write"]);
   });
 
   test("ToolSearch returns a lazy schema", async () => {

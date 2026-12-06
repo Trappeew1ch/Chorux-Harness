@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { searchFiles } from "../src/file-search-client";
 
-type MapMeta = { source: string; elapsedMs: number; files: Array<{ path: string; digest: string; symbols: Array<{ name: string; line: number }> }> };
+type MapMeta = { source: string; elapsedMs: number; files: Array<{ path: string; digest: string; symbols: Array<{ name: string; kind: string; line: number }> }> };
 
 test("maps verified workspace paths and refreshes a same-size declaration", async () => {
   const folder = mkdtempSync(join(tmpdir(), "chorux-map-"));
@@ -24,7 +24,7 @@ test("maps verified workspace paths and refreshes a same-size declaration", asyn
     const initial = first.metadata as MapMeta;
     expect(first.isError).toBeUndefined();
     expect(initial.source).toBe("git paths + live files");
-    expect(initial.files[0]?.symbols).toEqual([{ name: "Alpha", line: 2 }]);
+    expect(initial.files[0]?.symbols).toEqual([{ name: "Alpha", kind: "function", line: 2 }]);
     expect(first.content).toContain("imports ./part");
     expect(initial.elapsedMs).toBeLessThan(1350);
 
@@ -32,7 +32,7 @@ test("maps verified workspace paths and refreshes a same-size declaration", asyn
     utimesSync(source, date, date);
     const second = await searchFiles("map", { query: "bravo", limit: 10 }, folder, AbortSignal.timeout(2300));
     const changed = second.metadata as MapMeta;
-    expect(changed.files[0]?.symbols).toEqual([{ name: "Bravo", line: 2 }]);
+    expect(changed.files[0]?.symbols).toEqual([{ name: "Bravo", kind: "function", line: 2 }]);
     expect(changed.files[0]?.digest).not.toBe(initial.files[0]?.digest);
 
     const restricted = await searchFiles("map", { query: "OutsideSymbol", limit: 10 }, folder, AbortSignal.timeout(2300));

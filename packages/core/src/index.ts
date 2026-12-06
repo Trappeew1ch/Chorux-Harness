@@ -5,6 +5,11 @@ export * from "./recipes";
 export * from "./failures";
 export * from "./project-policy";
 export * from "./performance";
+export * from "./memory";
+export * from "./teach";
+export * from "./watchers";
+export * from "./power";
+export type { CredentialEntryPublic, CredentialSecretField, CredentialVaultPort } from "./computer";
 import type { RuntimeFailure } from "./failures";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -595,6 +600,9 @@ export type ChoruxEvent =
     }
   | { type: "hook.fired"; sessionId: string; record: import("./harness").HookExecutionRecord }
   | { type: "desktop.notify"; sessionId?: string; title: string; message: string; subtitle?: string; sound?: string }
+  | { type: "power.updated"; settings: import("./power").PowerSettings; status: import("./power").PowerStatus }
+  | { type: "watcher.updated"; watcher: import("./watchers").WatcherRecord }
+  | { type: "inbox.updated"; item?: import("./watchers").InboxItemRecord; unreadCount?: number }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
 
 export * from "./harness";

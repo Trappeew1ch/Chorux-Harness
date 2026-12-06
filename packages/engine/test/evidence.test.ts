@@ -45,6 +45,9 @@ test("distinguishes a Git tree and ignores private runtime files", async () => {
 
 test("accepts direct foreground checks and rejects shell lists and dry runs", () => {
   expect(directCheck({ command: "bun run typecheck" })?.label).toBe("typecheck");
+  expect(directCheck({ command: "bun x tsc -p tsconfig.json --noEmit" })?.label).toBe("tsc");
+  expect(directCheck({ command: "/Users/dev/.bun/bin/bun test packages/core/test" })?.label).toBe("test");
+  expect(directCheck({ command: "./node_modules/.bin/tsc --noEmit" })?.label).toBe("tsc");
   expect(directCheck({ command: "go test ./..." })?.label).toBe("test");
   expect(directCheck({ command: "node --test example.test.js" })?.label).toBe("test");
   expect(directCheck({ command: "node --test example.test.js || true" })).toBeUndefined();

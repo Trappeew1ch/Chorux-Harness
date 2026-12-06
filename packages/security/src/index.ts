@@ -7,3 +7,4 @@ export * from "./sandbox/bubblewrap";
 export * from "./sandbox/index";
 export * from "./sandbox/runner";
 export { FakeKeychainRunner, type FakeKeychainCall } from "./testing";
+export * from "./vault";

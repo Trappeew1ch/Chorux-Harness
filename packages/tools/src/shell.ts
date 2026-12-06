@@ -34,6 +34,22 @@ export function shellExecutable(env: Record<string, string | undefined>): string
   return bash;
 }
 
+function enrichedEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  if (process.platform === "win32") return env;
+  const home = env.HOME || homedir();
+  const extra = [
+    join(home, ".bun", "bin"),
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    join(home, ".local", "bin"),
+    join(home, ".cargo", "bin"),
+  ].filter((dir) => existsSync(dir));
+  const current = (env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(":").filter(Boolean);
+  const merged = [...new Set([...current, ...extra])].join(":");
+  return { ...env, PATH: merged, HOME: home };
+}
+
 function prepareShellSpawn(
   argv: string[],
   cwd: string,
@@ -42,11 +58,12 @@ function prepareShellSpawn(
   trustedPaths: readonly string[] = [],
   projectRoot = cwd,
 ) {
+  const baseEnv = enrichedEnv(env);
   const windows = process.platform === "win32";
   const envKeys = windows ? [...SHELL_ENV_KEYS, ...WINDOWS_SHELL_ENV_KEYS] : SHELL_ENV_KEYS;
   if (!sandboxed || windows) {
     const shellEnv = Object.fromEntries(
-      envKeys.filter((key) => env[key] !== undefined).map((key) => [key, env[key]!]),
+      envKeys.filter((key) => baseEnv[key] !== undefined).map((key) => [key, baseEnv[key]!]),
     );
     return { executable: argv[0], args: argv.slice(1), env: shellEnv };
   }
@@ -69,12 +86,12 @@ function prepareShellSpawn(
     readOnlyPaths: existing(home, "/opt/homebrew", "/usr/local"),
     trustedPaths: validTrusted,
     allowNetwork: true,
-    env,
+    env: baseEnv,
     envAllowList: SHELL_ENV_KEYS,
   });
   return preparation.supported
     ? { executable: preparation.executable, args: [...preparation.argv], env: preparation.env }
-    : { executable: argv[0], args: argv.slice(1), env };
+    : { executable: argv[0], args: argv.slice(1), env: baseEnv };
 }
 
 function killShellProcess(proc: ChildProcess | null, signal: NodeJS.Signals): void {

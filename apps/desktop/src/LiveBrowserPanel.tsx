@@ -1,11 +1,11 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Activity, ArrowLeft, ArrowRight, Camera, Check, ExternalLink, Globe2, Lock, Maximize2, Play, Plus, RefreshCw, ShieldAlert, X,
+  Activity, ArrowLeft, ArrowRight, Camera, Check, Circle, ExternalLink, Globe2, Lock, Maximize2, Play, Plus, RefreshCw, ShieldAlert, Square, X,
 } from "lucide-react";
 import { api, browserStreamUrl } from "./api";
 import { openResilientEventSource } from "./resilience";
-import type { BrowserActionInfo, BrowserLiveState, BrowserTabInfo } from "./types";
+import type { BrowserActionInfo, BrowserLiveState, BrowserTabInfo, TeachRecording } from "./types";
 import { classNames } from "./util";
 
 export type { BrowserLiveState };
@@ -108,6 +108,54 @@ export function LiveBrowserPanel({
   const [actions, setActions] = useState<BrowserActionInfo[]>(() => state?.recentActions ?? []);
   const [overlayAction, setOverlayAction] = useState<BrowserActionInfo | null>(null);
   const [showActivity, setShowActivity] = useState(false);
+  const [recordingActive, setRecordingActive] = useState(false);
+  const [recording, setRecording] = useState<TeachRecording | null>(null);
+  const [teachName, setTeachName] = useState("");
+  const [teachSaving, setTeachSaving] = useState(false);
+  const [teachSavedLabel, setTeachSavedLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!sessionId || !liveState.open) {
+      setRecordingActive(false);
+      return;
+    }
+    void api.browserRecording(sessionId).then((res) => {
+      setRecordingActive(res.active);
+      setRecording(res.recording);
+    }).catch(() => undefined);
+  }, [sessionId, liveState.open]);
+
+  async function toggleTeachRecording() {
+    if (!sessionId) return;
+    if (recordingActive) {
+      const res = await api.browserRecordingStop(sessionId).catch(() => null);
+      setRecordingActive(false);
+      if (res?.recording) setRecording(res.recording);
+      return;
+    }
+    setTeachSavedLabel(null);
+    const res = await api.browserRecordingStart(sessionId, teachName.trim() || undefined).catch(() => null);
+    if (res) {
+      setRecordingActive(res.active);
+      setRecording(res.recording);
+    }
+  }
+
+  async function saveTaughtSkill() {
+    if (!sessionId || teachSaving) return;
+    setTeachSaving(true);
+    try {
+      const compiled = await api.browserRecordingCompile(sessionId, { name: teachName.trim() || undefined });
+      setRecordingActive(false);
+      setRecording(null);
+      setTeachName("");
+      setTeachSavedLabel(`Saved skill "${compiled.name}" (${compiled.slug})`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save skill.");
+    } finally {
+      setTeachSaving(false);
+    }
+  }
 
   const imgRef = useRef<HTMLImageElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -450,6 +498,17 @@ export function LiveBrowserPanel({
               {snapped ? <Check size={12} /> : <Camera size={12} />}
             </button>
           )}
+          {sessionId && liveState.open && !compact && (
+            <button
+              type="button"
+              className={classNames("ghost-mini teach-rec-btn", recordingActive && "recording")}
+              title={recordingActive ? "Stop recording steps (Teach-a-Task)" : "Record actions to create a reusable Skill"}
+              onClick={() => void toggleTeachRecording()}
+            >
+              {recordingActive ? <Square size={10} /> : <Circle size={10} />}
+              <span>{recordingActive ? "Stop" : "Teach"}</span>
+            </button>
+          )}
           {onContinueInChat && liveState.open && !running && !liveState.attentionReason && (
             <button
               type="button"
@@ -495,6 +554,23 @@ export function LiveBrowserPanel({
           )}
         </div>
       </div>
+
+      {liveState.open && !recordingActive && recording && recording.steps.length > 0 && (
+        <div className="computer-teach-bar">
+          <span>Recorded {recording.steps.length} steps</span>
+          <input
+            value={teachName}
+            placeholder="Skill name (e.g. post-update)"
+            onChange={(e) => setTeachName(e.target.value)}
+          />
+          <button type="button" className="primary-mini" disabled={teachSaving} onClick={() => void saveTaughtSkill()}>
+            {teachSaving ? "Saving…" : "Save as Skill"}
+          </button>
+          <button type="button" className="ghost-mini" onClick={() => setRecording(null)}>Discard</button>
+        </div>
+      )}
+
+      {teachSavedLabel && <div className="computer-teach-saved">{teachSavedLabel}</div>}
 
       {liveState.attentionReason && (
         <div className="live-browser-attention" role="status">

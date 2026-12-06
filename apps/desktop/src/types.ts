@@ -6,7 +6,9 @@ import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type {
   BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic, BotConnectorSessionState, BotConnectorStatus,
-  LiveRunUsage, ModelRouteUse, RunProgress, RunSummary, WorkRun,
+  CompiledSkill, CredentialEntryPublic, InboxItemRecord, InboxItemStatus,
+  LiveRunUsage, ModelRouteUse, PowerMode, PowerSettings, PowerStatus,
+  RunProgress, RunSummary, TeachRecording, WakeCatchUpRecord, WatcherKind, WatcherRecord, WorkRun,
 } from "@chorux/core";
 
 export type Effort = "auto" | "standard" | "high" | "xhigh" | "ultracode";

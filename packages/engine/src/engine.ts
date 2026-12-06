@@ -84,6 +84,8 @@ export interface EngineDeps {
   browserProfilesForSession?: (session: Session) => BrowserVaultProfile[] | undefined;
   defaultBrowserProfileDirForSession?: (session: Session) => string | undefined;
   botRuntimeForSession?: (session: Session, signal: AbortSignal) => BotToolRuntime | undefined;
+  vault?: import("@chorux/core").CredentialVaultPort;
+  watcherManager?: ToolContext["watcherManager"];
   desktopNotify?: (session: Session, payload: { title: string; message: string; subtitle?: string; sound?: string }) => boolean | Promise<boolean>;
 }
 
@@ -1621,6 +1623,8 @@ export class QueryEngine {
       defaultBrowserProfileDir: this.deps.defaultBrowserProfileDirForSession?.(session),
       browserVisionCapable: rt.browserVisionCapable,
       botRuntime: this.deps.botRuntimeForSession?.(session, signal),
+      vault: this.deps.vault,
+      watcherManager: this.deps.watcherManager,
       spawnAgent: this.spawner
         ? (spec) => this.spawner!(spec, { sessionId: session.id })
         : undefined,

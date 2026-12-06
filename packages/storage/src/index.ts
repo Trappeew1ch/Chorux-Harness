@@ -3,7 +3,8 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   type AutomationInput, type AutomationRow, type AutomationStatePatch,
-  type ChatMessage, type GoalContract, type Session, type TaskRecord,
+  type ChatMessage, type CredentialEntryPublic, type GoalContract, type InboxItemRecord, type InboxItemStatus,
+  type Session, type TaskRecord, type WatcherKind, type WatcherRecord,
   type Effort, now, id, redactValue, sliceSafeUtf16,
 } from "@chorux/core";
 
@@ -165,6 +166,49 @@ export class Storage {
         cost_usd REAL NOT NULL DEFAULT 0,
         PRIMARY KEY(session_id, day)
       );
+      CREATE TABLE IF NOT EXISTS credentials (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        domains TEXT NOT NULL DEFAULT '[]',
+        username TEXT NOT NULL DEFAULT '',
+        has_password INTEGER NOT NULL DEFAULT 0,
+        has_totp INTEGER NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS watchers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        bot_id TEXT,
+        interval_sec INTEGER NOT NULL DEFAULT 300,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        auto_run INTEGER NOT NULL DEFAULT 0,
+        prompt_template TEXT,
+        last_checked_at INTEGER,
+        last_hash TEXT,
+        last_seen_id TEXT,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        watcher_id TEXT,
+        bot_id TEXT,
+        session_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        url TEXT,
+        status TEXT NOT NULL DEFAULT 'unread',
+        payload TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_items(status, created_at DESC);
     `);
     const columns = this.db.query(`PRAGMA table_info(usage)`).all() as Array<{ name: string }>;
     if (!columns.some((c) => c.name === "cached_tokens")) {
@@ -1288,6 +1332,290 @@ export class Storage {
         costUsd: Number(totalsRow.c ?? 0),
       },
     };
+  }
+
+  /* --------------------------- credentials --------------------------- */
+
+  private toCredentialEntry(row: Row): CredentialEntryPublic {
+    return {
+      id: String(row.id),
+      label: String(row.label),
+      domains: parse<string[]>(row.domains, []),
+      username: String(row.username ?? ""),
+      hasPassword: Boolean(row.has_password),
+      hasTotp: Boolean(row.has_totp),
+      notes: String(row.notes ?? ""),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listCredentials(): CredentialEntryPublic[] {
+    const rows = this.db.query(`SELECT * FROM credentials ORDER BY updated_at DESC, label ASC`).all() as Row[];
+    return rows.map((row) => this.toCredentialEntry(row));
+  }
+
+  getCredential(credentialId: string): CredentialEntryPublic | null {
+    const row = this.db.query(`SELECT * FROM credentials WHERE id=?`).get(credentialId) as Row | null;
+    return row ? this.toCredentialEntry(row) : null;
+  }
+
+  saveCredential(input: {
+    id?: string;
+    label: string;
+    domains: string[];
+    username: string;
+    hasPassword: boolean;
+    hasTotp: boolean;
+    notes?: string;
+  }): CredentialEntryPublic {
+    const t = now();
+    const existing = input.id ? this.getCredential(input.id) : null;
+    const credId = existing?.id ?? input.id ?? id("cred");
+    const createdAt = existing?.createdAt ?? t;
+    const notes = input.notes ?? existing?.notes ?? "";
+    if (existing) {
+      this.db.query(`
+        UPDATE credentials
+        SET label=?, domains=?, username=?, has_password=?, has_totp=?, notes=?, updated_at=?
+        WHERE id=?
+      `).run(
+        input.label,
+        JSON.stringify(input.domains),
+        input.username,
+        input.hasPassword ? 1 : 0,
+        input.hasTotp ? 1 : 0,
+        notes,
+        t,
+        credId,
+      );
+    } else {
+      this.db.query(`
+        INSERT INTO credentials (id, label, domains, username, has_password, has_totp, notes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        credId,
+        input.label,
+        JSON.stringify(input.domains),
+        input.username,
+        input.hasPassword ? 1 : 0,
+        input.hasTotp ? 1 : 0,
+        notes,
+        createdAt,
+        t,
+      );
+    }
+    return this.getCredential(credId)!;
+  }
+
+  deleteCredential(credentialId: string): boolean {
+    const res = this.db.query(`DELETE FROM credentials WHERE id=?`).run(credentialId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  /* ------------------------------ watchers ------------------------------ */
+
+  private toWatcher(row: Row): WatcherRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      kind: String(row.kind) as WatcherKind,
+      target: String(row.target),
+      botId: row.bot_id ? String(row.bot_id) : undefined,
+      intervalSec: Math.max(30, Number(row.interval_sec ?? 300)),
+      enabled: Boolean(row.enabled),
+      autoRun: Boolean(row.auto_run),
+      promptTemplate: row.prompt_template ? String(row.prompt_template) : undefined,
+      lastCheckedAt: row.last_checked_at ? Number(row.last_checked_at) : undefined,
+      lastHash: row.last_hash ? String(row.last_hash) : undefined,
+      lastSeenId: row.last_seen_id ? String(row.last_seen_id) : undefined,
+      lastError: row.last_error ? String(row.last_error) : undefined,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listWatchers(): WatcherRecord[] {
+    const rows = this.db.query(`SELECT * FROM watchers ORDER BY created_at DESC`).all() as Row[];
+    return rows.map((row) => this.toWatcher(row));
+  }
+
+  getWatcher(watcherId: string): WatcherRecord | null {
+    const row = this.db.query(`SELECT * FROM watchers WHERE id=?`).get(watcherId) as Row | null;
+    return row ? this.toWatcher(row) : null;
+  }
+
+  saveWatcher(input: {
+    id?: string;
+    name: string;
+    kind: WatcherKind;
+    target: string;
+    botId?: string | null;
+    intervalSec?: number;
+    enabled?: boolean;
+    autoRun?: boolean;
+    promptTemplate?: string | null;
+  }): WatcherRecord {
+    const t = now();
+    const existing = input.id ? this.getWatcher(input.id) : null;
+    const watcherId = existing?.id ?? input.id ?? id("watch");
+    const intervalSec = Math.max(30, Number(input.intervalSec ?? existing?.intervalSec ?? 300));
+    const enabled = input.enabled !== undefined ? input.enabled : (existing?.enabled ?? true);
+    const autoRun = input.autoRun !== undefined ? input.autoRun : (existing?.autoRun ?? false);
+    const botId = input.botId === null ? null : (input.botId ?? existing?.botId ?? null);
+    const promptTemplate = input.promptTemplate === null ? null : (input.promptTemplate ?? existing?.promptTemplate ?? null);
+
+    if (existing) {
+      this.db.query(`
+        UPDATE watchers
+        SET name=?, kind=?, target=?, bot_id=?, interval_sec=?, enabled=?, auto_run=?, prompt_template=?, updated_at=?
+        WHERE id=?
+      `).run(
+        input.name,
+        input.kind,
+        input.target,
+        botId,
+        intervalSec,
+        enabled ? 1 : 0,
+        autoRun ? 1 : 0,
+        promptTemplate,
+        t,
+        watcherId,
+      );
+    } else {
+      this.db.query(`
+        INSERT INTO watchers (id, name, kind, target, bot_id, interval_sec, enabled, auto_run, prompt_template, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        watcherId,
+        input.name,
+        input.kind,
+        input.target,
+        botId,
+        intervalSec,
+        enabled ? 1 : 0,
+        autoRun ? 1 : 0,
+        promptTemplate,
+        t,
+        t,
+      );
+    }
+    return this.getWatcher(watcherId)!;
+  }
+
+  updateWatcherState(
+    watcherId: string,
+    patch: { lastCheckedAt?: number; lastHash?: string; lastSeenId?: string; lastError?: string | null },
+  ): WatcherRecord | null {
+    const existing = this.getWatcher(watcherId);
+    if (!existing) return null;
+    const t = now();
+    this.db.query(`
+      UPDATE watchers
+      SET last_checked_at=?, last_hash=?, last_seen_id=?, last_error=?, updated_at=?
+      WHERE id=?
+    `).run(
+      patch.lastCheckedAt ?? existing.lastCheckedAt ?? null,
+      patch.lastHash !== undefined ? patch.lastHash : (existing.lastHash ?? null),
+      patch.lastSeenId !== undefined ? patch.lastSeenId : (existing.lastSeenId ?? null),
+      patch.lastError === null ? null : (patch.lastError !== undefined ? patch.lastError : (existing.lastError ?? null)),
+      t,
+      watcherId,
+    );
+    return this.getWatcher(watcherId);
+  }
+
+  deleteWatcher(watcherId: string): boolean {
+    const res = this.db.query(`DELETE FROM watchers WHERE id=?`).run(watcherId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  /* -------------------------------- inbox -------------------------------- */
+
+  private toInboxItem(row: Row): InboxItemRecord {
+    return {
+      id: String(row.id),
+      source: String(row.source),
+      watcherId: row.watcher_id ? String(row.watcher_id) : undefined,
+      botId: row.bot_id ? String(row.bot_id) : undefined,
+      sessionId: row.session_id ? String(row.session_id) : undefined,
+      title: String(row.title),
+      summary: String(row.summary ?? ""),
+      url: row.url ? String(row.url) : undefined,
+      status: String(row.status) as InboxItemStatus,
+      payload: row.payload ? parse<Record<string, unknown>>(row.payload, {}) : undefined,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listInboxItems(opts: { status?: InboxItemStatus; limit?: number } = {}): InboxItemRecord[] {
+    const limit = opts.limit ?? 100;
+    const rows = opts.status
+      ? (this.db.query(`SELECT * FROM inbox_items WHERE status=? ORDER BY created_at DESC LIMIT ?`).all(opts.status, limit) as Row[])
+      : (this.db.query(`SELECT * FROM inbox_items ORDER BY created_at DESC LIMIT ?`).all(limit) as Row[]);
+    return rows.map((row) => this.toInboxItem(row));
+  }
+
+  getInboxItem(itemId: string): InboxItemRecord | null {
+    const row = this.db.query(`SELECT * FROM inbox_items WHERE id=?`).get(itemId) as Row | null;
+    return row ? this.toInboxItem(row) : null;
+  }
+
+  unreadInboxCount(): number {
+    const row = this.db.query(`SELECT COUNT(*) AS n FROM inbox_items WHERE status='unread'`).get() as { n?: number } | null;
+    return Number(row?.n ?? 0);
+  }
+
+  createInboxItem(input: {
+    id?: string;
+    source: string;
+    watcherId?: string;
+    botId?: string;
+    sessionId?: string;
+    title: string;
+    summary: string;
+    url?: string;
+    status?: InboxItemStatus;
+    payload?: Record<string, unknown>;
+  }): InboxItemRecord {
+    const t = now();
+    const itemId = input.id ?? id("inb");
+    this.db.query(`
+      INSERT INTO inbox_items (id, source, watcher_id, bot_id, session_id, title, summary, url, status, payload, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      itemId,
+      input.source,
+      input.watcherId ?? null,
+      input.botId ?? null,
+      input.sessionId ?? null,
+      input.title,
+      input.summary,
+      input.url ?? null,
+      input.status ?? "unread",
+      input.payload ? JSON.stringify(input.payload) : null,
+      t,
+      t,
+    );
+    return this.getInboxItem(itemId)!;
+  }
+
+  updateInboxItem(
+    itemId: string,
+    patch: { status?: InboxItemStatus; sessionId?: string },
+  ): InboxItemRecord | null {
+    const existing = this.getInboxItem(itemId);
+    if (!existing) return null;
+    const t = now();
+    this.db.query(`UPDATE inbox_items SET status=?, session_id=?, updated_at=? WHERE id=?`)
+      .run(patch.status ?? existing.status, patch.sessionId ?? existing.sessionId ?? null, t, itemId);
+    return this.getInboxItem(itemId);
+  }
+
+  deleteInboxItem(itemId: string): boolean {
+    const res = this.db.query(`DELETE FROM inbox_items WHERE id=?`).run(itemId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   close(): void {

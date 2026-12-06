@@ -1670,7 +1670,9 @@ export default function App() {
   async function removeBotProfile(id: string) {
     await api.deleteBot(id);
     setBots((previous) => previous?.filter((bot) => bot.id !== id) ?? previous);
+    setSelectedBotId((cur) => (cur === id ? undefined : cur));
     void refreshBots();
+    void refreshSessions();
   }
 
   const botRosterProps = {
@@ -1685,6 +1687,7 @@ export default function App() {
     defaultModel: config?.model,
     onSelect: selectBot,
     onCreate: openCreateBot,
+    onRemove: removeBotProfile,
     onSelectGroup: selectGroup,
     onCreateGroup: openCreateGroup,
     onEnsureChief: ensureChiefBot,
@@ -2716,6 +2719,11 @@ export default function App() {
         <Settings key={settingsSection}
           workspaceMode={workspaceMode}
           initialSection={settingsSection}
+          bots={bots ?? []}
+          onOpenSession={(sid) => {
+            setSettingsOpen(false);
+            selectSession(sid);
+          }}
           prefs={prefs}
           onPrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
           onSessionsChanged={() => void refreshSessions()}

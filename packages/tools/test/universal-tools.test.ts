@@ -61,7 +61,7 @@ describe("Registry & ToolSearch discovery", () => {
 
   test("registers all 8 new tools as deferred without changing CORE_TOOL_NAMES", () => {
     expect(CORE_TOOL_NAMES).toEqual(["Read", "Edit", "Write", "Glob", "Grep", "Bash", "Task"]);
-    expect(registry.core().map((t) => t.name).sort()).toEqual([...CORE_TOOL_NAMES].sort());
+    expect(registry.core().map((t) => t.name).sort()).toEqual([...CORE_TOOL_NAMES, "FindSymbol"].sort());
     const deferredNames = registry.deferred().map((t) => t.name);
     for (const name of newToolNames) {
       expect(registry.names()).toContain(name);

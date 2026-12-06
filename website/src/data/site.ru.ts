@@ -266,6 +266,19 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU: ChangelogEntry[] = [
   {
+    version: "0.4.0",
+    date: "2026-12-06",
+    tag: "релиз",
+    title: "Credential Vault и 2FA TOTP, Watchers & Inbox, режимы питания, Teach-a-Task и удаление ботов",
+    highlights: ["Credential Vault + TOTP", "Watchers & Inbox", "Питание и демон", "Teach-a-Task", "Быстрое удаление ботов"],
+    items: [
+      "Зашифрованный Credential Vault и живой 2FA TOTP: хранит логины, пароли и Base32 TOTP-секреты в Keychain / AES-256-GCM с привязкой к доменам и нулевой утечкой в промпты (`list_credentials`, `fill_credential`).",
+      "Watchers & Proactive Inbox 24/7 (`Settings → Watchers & Inbox` + инструмент `Watchers`): отслеживают изменения страниц, RSS/Atom, события GitHub и входящие вебхуки с автоматическим запуском ботов.",
+      "Режимы питания ноутбука, Wake Catch-Up и macOS-демон: профили `Performance`, `Balanced`, `Eco`, пауза в Low Power Mode, отчёт пробуждений и установка `LaunchAgent` в 1 клик.",
+      "Teach-a-Task (`Live Browser → Teach`) и удобное удаление ботов: запись браузерных действий в переиспользуемые скиллы `SKILL.md` и быстрое удаление с подтверждением прямо с карточек в списке ботов и из шапки.",
+    ],
+  },
+  {
     version: "0.3.1",
     date: "2026-12-05",
     tag: "релиз",

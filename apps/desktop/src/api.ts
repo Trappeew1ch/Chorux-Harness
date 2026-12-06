@@ -668,6 +668,86 @@ export const api = {
   removeTrustedPath: (path: string) => removeTrustedPath(path),
   insights: (days = 30) => fetchInsights(days),
 
+  browserRecording: (id: string) =>
+    fetch(`/api/sessions/${id}/browser/recording`).then((r) => json<{ active: boolean; recording: import("./types").TeachRecording | null }>(r)),
+  browserRecordingStart: (id: string, title?: string) =>
+    fetch(`/api/sessions/${id}/browser/recording/start`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(title ? { title } : {}),
+    }).then((r) => json<{ active: boolean; recording: import("./types").TeachRecording }>(r)),
+  browserRecordingStop: (id: string) =>
+    fetch(`/api/sessions/${id}/browser/recording/stop`, { method: "POST" }).then((r) => json<{ active: boolean; recording: import("./types").TeachRecording | null }>(r)),
+  browserRecordingCompile: (id: string, input: { name?: string; description?: string } = {}) =>
+    fetch(`/api/sessions/${id}/browser/recording/compile`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+    }).then((r) => json<import("./types").CompiledSkill & { path: string }>(r)),
+
+  vaultList: () => fetch("/api/vault/credentials").then((r) => json<import("./types").CredentialEntryPublic[]>(r)),
+  vaultSave: (input: {
+    id?: string;
+    label: string;
+    domains: string[];
+    username: string;
+    password?: string;
+    clearPassword?: boolean;
+    totpSecret?: string;
+    clearTotp?: boolean;
+    notes?: string;
+  }) =>
+    fetch("/api/vault/credentials", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-chorux-vault": "1" },
+      body: JSON.stringify(input),
+    }).then((r) => json<import("./types").CredentialEntryPublic>(r)),
+  vaultDelete: (id: string) =>
+    fetch(`/api/vault/credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "x-chorux-vault": "1" },
+    }).then((r) => json<{ ok: boolean }>(r)),
+  vaultTotpPreview: (id: string) =>
+    fetch(`/api/vault/credentials/${encodeURIComponent(id)}/totp-preview`, {
+      method: "POST",
+      headers: { "x-chorux-vault": "1" },
+    }).then((r) => json<{ code: string; remainingSec: number }>(r)),
+
+  power: () => fetch("/api/power").then((r) => json<{
+    settings: import("./types").PowerSettings;
+    status: import("./types").PowerStatus;
+    wakeHistory: import("./types").WakeCatchUpRecord[];
+    launchAgent: { supported: boolean; installed: boolean; plistPath: string };
+  }>(r)),
+  savePower: (patch: Partial<import("./types").PowerSettings>) =>
+    fetch("/api/power", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<{
+      settings: import("./types").PowerSettings;
+      status: import("./types").PowerStatus;
+      launchAgent: { supported: boolean; installed: boolean; plistPath: string };
+    }>(r)),
+  setLaunchAgent: (enabled: boolean) =>
+    fetch("/api/runtime/launch-agent", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-chorux-runtime": "1" },
+      body: JSON.stringify({ enabled }),
+    }).then((r) => json<{ installed: boolean; plistPath: string }>(r)),
+  shutdownRuntime: () =>
+    fetch("/api/runtime/shutdown", { method: "POST", headers: { "x-chorux-runtime": "1" } }).then((r) => json<{ shuttingDown: boolean }>(r)),
+
+  watchers: () => fetch("/api/watchers").then((r) => json<{ watchers: import("./types").WatcherRecord[] }>(r)),
+  createWatcher: (input: Record<string, unknown>) =>
+    fetch("/api/watchers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<import("./types").WatcherRecord>(r)),
+  updateWatcher: (id: string, patch: Record<string, unknown>) =>
+    fetch(`/api/watchers/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<import("./types").WatcherRecord>(r)),
+  deleteWatcher: (id: string) =>
+    fetch(`/api/watchers/${encodeURIComponent(id)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
+  checkWatcher: (id: string) =>
+    fetch(`/api/watchers/${encodeURIComponent(id)}/check`, { method: "POST" }).then((r) => json<{ ok: boolean; changed?: boolean; inboxItem?: import("./types").InboxItemRecord; error?: string }>(r)),
+  inbox: (status?: import("./types").InboxItemStatus) =>
+    fetch(`/api/inbox${status ? `?status=${encodeURIComponent(status)}` : ""}`).then((r) => json<{ items: import("./types").InboxItemRecord[]; unreadCount: number }>(r)),
+  updateInbox: (id: string, patch: { status: import("./types").InboxItemStatus }) =>
+    fetch(`/api/inbox/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<import("./types").InboxItemRecord>(r)),
+  deleteInbox: (id: string) =>
+    fetch(`/api/inbox/${encodeURIComponent(id)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
+  actInbox: (id: string, botId?: string) =>
+    fetch(`/api/inbox/${encodeURIComponent(id)}/act`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(botId ? { botId } : {}) }).then((r) => json<{ ok: boolean; sessionId?: string; item?: import("./types").InboxItemRecord }>(r)),
+
   suggestions: (detail: SessionDetail): Suggestion[] => detail.suggestions ?? [],
   messages: (detail: SessionDetail): ChatMessage[] => detail.messages ?? [],
 };

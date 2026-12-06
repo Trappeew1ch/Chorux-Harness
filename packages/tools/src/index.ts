@@ -134,6 +134,25 @@ export interface ToolContext {
   hasSteering?: () => boolean;
   /** Team coordination, memory, and group-chat bridge for Bots sessions. */
   botRuntime?: import("./bot-tools").BotToolRuntime;
+  /** Zero-leak Credential Vault port for browser autofill & 2FA TOTP. */
+  vault?: import("@chorux/core").CredentialVaultPort;
+  /** Bridge to manage proactive Watchers & Inbox directly from chat. */
+  watcherManager?: {
+    list(): Promise<import("@chorux/core").WatcherRecord[]>;
+    inbox(status?: import("@chorux/core").InboxItemStatus): Promise<{ items: import("@chorux/core").InboxItemRecord[]; unreadCount: number }>;
+    create(input: {
+      name: string;
+      kind: import("@chorux/core").WatcherKind;
+      target: string;
+      botId?: string | null;
+      intervalSec?: number;
+      autoRun?: boolean;
+      promptTemplate?: string | null;
+    }): Promise<import("@chorux/core").WatcherRecord>;
+    update(id: string, patch: { enabled?: boolean; autoRun?: boolean; intervalSec?: number }): Promise<import("@chorux/core").WatcherRecord | null>;
+    check(id: string): Promise<{ ok: boolean; changed?: boolean; inboxItemId?: string; error?: string }>;
+    delete(id: string): Promise<boolean>;
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -895,6 +914,7 @@ export {
   closeBrowserProfile,
   closeBrowsers,
   exportCookiesFromBrowserProfile,
+  getBrowserRecording,
   getSessionBrowser,
   getSessionBrowserState,
   getSessionBrowserThumb,
@@ -904,6 +924,8 @@ export {
   openSessionBrowser,
   probeBrowser,
   readBrowserSmoke,
+  startBrowserRecording,
+  stopBrowserRecording,
   switchSessionBrowserSlotOrTab,
   type BrowserInputCommand,
   type BrowserLiveState,
@@ -911,6 +933,7 @@ export {
   type BrowserViewerMode,
   type ImportedBrowserCookie,
 } from "./browser";
+export * from "./watchers";
 export { ConnectorTool } from "./connectors";
 export * from "./search";
 export * from "./frames";
