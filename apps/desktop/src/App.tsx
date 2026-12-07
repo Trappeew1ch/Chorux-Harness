@@ -2148,7 +2148,7 @@ export default function App() {
   }
 
   const selectedSession = detail?.session.id === activeId ? detail?.session : sessions.find((session) => session.id === activeId);
-  const untitledSession = !selectedSession || selectedSession.title === "Welcome to Chorux" || selectedSession.title === "New session";
+  const untitledSession = !selectedSession || ["Welcome to Chorux", "New session", "New chat", "Новый разговор", "New conversation", "Новый чат"].includes(selectedSession.title);
   const composerWorkspace = activeId ? selectedSession?.cwd : newChat.cwd ?? stats?.lastProject ?? config?.defaultCwd;
   const projectName = composerWorkspace ? baseName(composerWorkspace) : "Chorux";
   const sessionTitle = untitledSession ? "New session" : selectedSession.title;

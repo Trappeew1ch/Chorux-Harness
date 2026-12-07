@@ -3,6 +3,7 @@ import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { BotFace } from "./BotFace";
+import { suggestBotNameOptions, suggestUniqueBotName } from "./bot-names";
 import { CustomSelect } from "./CustomSelect";
 export { BotFace } from "./BotFace";
 import {
@@ -10,7 +11,7 @@ import {
   CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Compass, Copy, Crown,
   FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, Link2, Loader2,
   Lock, Mic, MicOff, PanelLeft, Paperclip, Pin, Plus, Radar, RotateCcw, Search,
-  Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Wrench, X,
+  Settings2, ShieldCheck, Shuffle, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
 import { api, attachmentUrl } from "./api";
 import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
@@ -1087,8 +1088,10 @@ function CreateBot({
   onOpenSettings?: () => void;
   canCancel: boolean;
 }) {
+  const existingNames = useMemo(() => bots.map((b) => b.name), [bots]);
   const [template, setTemplate] = useState<RoleTemplate>(TEMPLATES[0]);
-  const [name, setName] = useState("");
+  const [name, setName] = useState(() => suggestUniqueBotName(TEMPLATES[0].role, bots.map((b) => b.name)));
+  const [nameEdited, setNameEdited] = useState(false);
   const [notes, setNotes] = useState(TEMPLATES[0].notes);
   const [notesEdited, setNotesEdited] = useState(false);
   const [providerId, setProviderId] = useState<string | undefined>(undefined);
@@ -1098,6 +1101,7 @@ function CreateBot({
   const [cwd, setCwd] = useState<string>("");
   const [isolated, setIsolated] = useState(false);
   const [approvalPolicy, setApprovalPolicy] = useState<BotApprovalPolicy>("auto");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [hueOffset, setHueOffset] = useState(0);
   const [shapeStep, setShapeStep] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -1118,11 +1122,42 @@ function CreateBot({
     };
   }, [baseAppearance, hueOffset, shapeStep]);
 
+  const nameOptions = useMemo(
+    () => suggestBotNameOptions(template.role, existingNames, name, 3),
+    [template.role, existingNames, name],
+  );
+
+  const activeCaps = useMemo(
+    () => (isolated ? capabilities.filter((c) => c !== "delegate") : capabilities),
+    [capabilities, isolated],
+  );
+
+  const advancedSummary = useMemo(() => {
+    const capLabels = CAPABILITY_META
+      .filter((c) => activeCaps.includes(c.id))
+      .map((c) => c.short);
+    const approvalLabel = APPROVAL_META.find((a) => a.id === approvalPolicy)?.label ?? "Auto";
+    const parts = [
+      capLabels.length ? capLabels.join(" · ") : "Chat only",
+      approvalLabel,
+      ...(isolated ? ["Private"] : []),
+    ];
+    return parts.join("  •  ");
+  }, [activeCaps, approvalPolicy, isolated]);
+
   function pickTemplate(next: RoleTemplate) {
     setTemplate(next);
     setEffort(next.effort);
     setCapabilities([...next.capabilities]);
     if (!notesEdited) setNotes(next.notes);
+    if (!nameEdited) {
+      setName(suggestUniqueBotName(next.role, existingNames));
+    }
+  }
+
+  function shuffleName() {
+    setName(suggestUniqueBotName(template.role, existingNames, [name]));
+    setNameEdited(false);
   }
 
   function toggleCap(cap: BotCapability) {
@@ -1144,7 +1179,7 @@ function CreateBot({
     try {
       const cleanedCaps = isolated ? capabilities.filter((c) => c !== "delegate") : capabilities;
       await onCreate({
-        name: name.trim() || template.label,
+        name: name.trim() || suggestUniqueBotName(template.role, existingNames),
         role: template.role,
         model: model || undefined,
         providerId: providerId || undefined,
@@ -1163,6 +1198,8 @@ function CreateBot({
     }
   }
 
+  const displayName = name.trim() || template.label;
+
   return (
     <div className="bot-create-scroll">
       <form className="bot-create" style={portraitColor(appearance)} onSubmit={(event) => void submit(event)}>
@@ -1174,18 +1211,57 @@ function CreateBot({
               setHueOffset((offset) => (offset + 47) % 360);
               setShapeStep((step) => step + 1);
             }}
-            title="Click to cycle shape & color"
+            title="Click to customize shape & hue"
+            aria-label="Customize bot emblem"
           >
             <div className="bot-create-halo">
-              <BotFace appearance={appearance} size={64} />
+              <BotFace appearance={appearance} size={58} />
             </div>
-            <span className="bot-orb-hint">Click shape</span>
           </button>
-          <div className="bot-create-head">
-            <span className="bot-eyebrow">Create specialized agent</span>
-            <h2>Give this bot a clear role, model & boundary</h2>
-            <p>Each bot owns a persistent workspace room, model override, proactive routines, and tool permissions.</p>
+
+          <div className="bot-create-identity">
+            <span className="bot-eyebrow">New bot · {template.label}</span>
+            <div className="bot-create-name-row">
+              <input
+                className="bot-create-name-input"
+                value={name}
+                onChange={(event) => {
+                  setName(event.target.value);
+                  setNameEdited(true);
+                }}
+                placeholder={template.label}
+                aria-label="Bot name"
+                autoFocus
+              />
+              <button
+                type="button"
+                className="bot-name-shuffle"
+                onClick={shuffleName}
+                title="Suggest another unique name"
+                aria-label="Suggest another unique name"
+              >
+                <Shuffle size={14} />
+              </button>
+            </div>
+            {nameOptions.length > 0 && (
+              <div className="bot-name-picks" aria-label="Suggested unique names">
+                {nameOptions.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    className="bot-name-chip"
+                    onClick={() => {
+                      setName(option);
+                      setNameEdited(false);
+                    }}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
+
           {canCancel && (
             <button type="button" className="icon-btn" onClick={onCancel} aria-label="Close panel">
               <X size={16} />
@@ -1193,42 +1269,43 @@ function CreateBot({
           )}
         </div>
 
-        <div className="bot-template-grid" role="radiogroup" aria-label="Bot role template">
-          {TEMPLATES.map((entry) => {
-            const active = entry.role === template.role;
-            return (
-              <button
-                key={entry.role}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                className={classNames("bot-template-card", active && "active")}
-                onClick={() => pickTemplate(entry)}
-              >
-                <div className="bot-template-head">
+        <div className="bot-template-wrap">
+          <span className="bot-section-label">Role</span>
+          <div className="bot-template-grid" role="radiogroup" aria-label="Bot role template">
+            {TEMPLATES.map((entry) => {
+              const active = entry.role === template.role;
+              return (
+                <button
+                  key={entry.role}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={classNames("bot-template-card", active && "active")}
+                  onClick={() => pickTemplate(entry)}
+                >
                   <strong>{entry.label}</strong>
                   <span>{entry.tagline}</span>
-                </div>
-                <p>{entry.description}</p>
-              </button>
-            );
-          })}
+                </button>
+              );
+            })}
+          </div>
+          <p className="bot-template-summary">{template.description}</p>
         </div>
 
         <div className="bot-create-fields">
-          <div className="bot-create-row">
-            <label className="bot-field">
-              <span>Name</span>
-              <input
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder={template.label}
-                autoFocus
-              />
-            </label>
+          <label className="bot-field">
+            <span>Instructions <em className="bot-optional">Optional</em></span>
+            <textarea
+              rows={3}
+              value={notes}
+              onChange={(event) => { setNotesEdited(true); setNotes(event.target.value); }}
+              placeholder="Goals, tone, trusted sources, or folders this bot owns…"
+            />
+          </label>
 
+          <div className="bot-create-row">
             <div className="bot-field">
-              <span>Model & reasoning</span>
+              <span>Model &amp; reasoning</span>
               <BotModelPicker
                 config={config}
                 providerId={providerId}
@@ -1239,32 +1316,6 @@ function CreateBot({
                 onResetDefault={() => { setProviderId(undefined); setModel(undefined); }}
                 onOpenSettings={onOpenSettings}
               />
-            </div>
-          </div>
-
-          <div className="bot-create-row">
-            <div className="bot-field">
-              <span>Capabilities</span>
-              <div className="bot-cap-grid">
-                {CAPABILITY_META.map((cap) => {
-                  const Icon = cap.icon;
-                  const disabled = cap.id === "delegate" && isolated;
-                  const active = !disabled && capabilities.includes(cap.id);
-                  return (
-                    <button
-                      key={cap.id}
-                      type="button"
-                      disabled={disabled}
-                      className={classNames("bot-cap-chip", active && "active")}
-                      onClick={() => toggleCap(cap.id)}
-                      title={cap.description}
-                    >
-                      <Icon size={12} />
-                      <span>{cap.short}</span>
-                    </button>
-                  );
-                })}
-              </div>
             </div>
 
             <div className="bot-field">
@@ -1283,44 +1334,77 @@ function CreateBot({
             </div>
           </div>
 
-          <div className="bot-field">
-            <span>Approvals & boundaries</span>
-            <div className="bot-policy-grid">
-              {APPROVAL_META.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={classNames("bot-cap-chip", approvalPolicy === item.id && "active")}
-                  onClick={() => setApprovalPolicy(item.id)}
-                  title={item.hint}
-                >
-                  <ShieldCheck size={12} /> <span>{item.label}</span>
-                </button>
-              ))}
-            </div>
+          <div className="bot-create-advanced">
+            <button
+              type="button"
+              className="bot-advanced-toggle"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((open) => !open)}
+            >
+              <span className="bot-advanced-title">Capabilities &amp; safety</span>
+              <span className="bot-advanced-meta">
+                <span>{advancedSummary}</span>
+                {advancedOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              </span>
+            </button>
+
+            {advancedOpen && (
+              <div className="bot-advanced-body">
+                <div className="bot-field">
+                  <span>Capabilities</span>
+                  <div className="bot-cap-grid">
+                    {CAPABILITY_META.map((cap) => {
+                      const Icon = cap.icon;
+                      const disabled = cap.id === "delegate" && isolated;
+                      const active = !disabled && capabilities.includes(cap.id);
+                      return (
+                        <button
+                          key={cap.id}
+                          type="button"
+                          disabled={disabled}
+                          className={classNames("bot-cap-chip", active && "active")}
+                          onClick={() => toggleCap(cap.id)}
+                          title={cap.description}
+                        >
+                          <Icon size={12} />
+                          <span>{cap.short}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="bot-field">
+                  <span>Approvals &amp; boundaries</span>
+                  <div className="bot-policy-grid">
+                    {APPROVAL_META.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={classNames("bot-cap-chip", approvalPolicy === item.id && "active")}
+                        onClick={() => setApprovalPolicy(item.id)}
+                        title={item.hint}
+                      >
+                        <ShieldCheck size={12} /> <span>{item.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="bot-toggle-card">
+                  <span className="bot-toggle-copy">
+                    <strong><Lock size={13} /> Private (isolated) bot</strong>
+                    <small>Hidden from other bots’ @mentions and prevented from delegating tasks outward.</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={isolated}
+                    onChange={(event) => setIsolated(event.target.checked)}
+                  />
+                </label>
+              </div>
+            )}
           </div>
-
-          <label className="bot-toggle-card">
-            <span className="bot-toggle-copy">
-              <strong><Lock size={13} /> Private (isolated) bot</strong>
-              <small>Hidden from other bots’ @mentions and prevented from delegating tasks outward.</small>
-            </span>
-            <input
-              type="checkbox"
-              checked={isolated}
-              onChange={(event) => setIsolated(event.target.checked)}
-            />
-          </label>
-
-          <label className="bot-field">
-            <span>Standing instructions & memory <em className="bot-optional">Optional</em></span>
-            <textarea
-              rows={3}
-              value={notes}
-              onChange={(event) => { setNotesEdited(true); setNotes(event.target.value); }}
-              placeholder="Sources to trust, formatting conventions, folders or deliverables it owns…"
-            />
-          </label>
         </div>
 
         {error && <p className="bot-error" role="alert">{error}</p>}
@@ -1328,7 +1412,7 @@ function CreateBot({
         <div className="bot-create-actions">
           {canCancel && <button type="button" className="bot-text-action" onClick={onCancel}>Cancel</button>}
           <button type="submit" className="bot-button primary" disabled={saving}>
-            {saving ? "Creating bot…" : "Create bot"}
+            {saving ? "Creating bot…" : `Create ${displayName}`}
           </button>
         </div>
       </form>

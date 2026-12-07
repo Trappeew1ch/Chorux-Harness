@@ -5,11 +5,11 @@ import type { LlmMessage, LlmProvider } from "@chorux/llm";
 export async function completeText(
   provider: LlmProvider,
   messages: LlmMessage[],
-  opts: { effort?: Exclude<Effort, "auto">; maxTokens?: number; signal?: AbortSignal } = {},
+  opts: { effort?: Exclude<Effort, "auto">; maxTokens?: number; signal?: AbortSignal; systemStatic?: string } = {},
 ): Promise<string> {
   const thinkingBudget = opts.effort && opts.effort !== "standard" ? EFFORT_BUDGETS[opts.effort] : 0;
   const stream = provider.stream({
-    systemStatic: "You are a concise senior engineering advisor. Answer directly; no filler.",
+    systemStatic: opts.systemStatic ?? "You are a concise senior engineering advisor. Answer directly; no filler.",
     systemDynamic: "",
     messages,
     tools: [],
