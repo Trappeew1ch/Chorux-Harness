@@ -6,12 +6,12 @@ import { join } from "node:path";
 import { OperationJournal, readWork, Storage } from "@chorux/storage";
 import { runLifecycleHooks } from "../src/run-hooks";
 import { QueryEngine } from "../src/engine";
-import { autoCompactAt, Compactor, totalTokens } from "../src/compaction";
+import { autoCompactAt, BOT_WORKING_CONTEXT_CAP, Compactor, DEFAULT_WORKING_CONTEXT_CAP, extractiveFallbackSummary, ROUTINE_WORKING_CONTEXT_CAP, totalTokens } from "../src/compaction";
 import { ShadowGit } from "../src/checkpoints";
-import { buildDynamicPrompt } from "../src/prompt";
+import { BOT_STATIC_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT, COMPACT_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT, buildDynamicPrompt } from "../src/prompt";
 import { MockProvider, modelProfile, ProviderFailure, type LlmProvider, type LlmRequest, type LlmStreamEvent } from "@chorux/llm";
 import { BashTool, ToolRegistry, WriteTool, createToolRegistry } from "@chorux/tools";
-import { DEFAULT_PROJECT_POLICY, registerSecretValue, sha256, toolFailure, type ChatMessage, type ChoruxEvent } from "@chorux/core";
+import { DEFAULT_PROJECT_POLICY, registerSecretValue, sha256, STATIC_PROMPT_BOUNDARY, toolFailure, type ChatMessage, type ChoruxEvent } from "@chorux/core";
 
 let dir = "";
 let storage: Storage;
@@ -60,7 +60,7 @@ describe("QueryEngine loop", () => {
     expect(events.filter((e) => e.type === "tool.end").length).toBe(2);
     expect(events.some((e) => e.type === "turn.end" && e.reason === "done")).toBe(true);
     const suggestions = events.filter((e) => e.type === "suggestions").at(-1);
-    expect(suggestions && suggestions.type === "suggestions" && suggestions.suggestions.length).toBeGreaterThan(0);
+    expect(suggestions?.suggestions.map(s => s.kind)).toEqual(["test"]);
     const all = storage.listMessages(sessionId);
     expect(all.some((m) => m.parts.some((p) => p.type === "tool_result" && p.name === "Write"))).toBe(true);
     expect(all.filter((m) => m.role === "assistant").length).toBe(3);
@@ -900,6 +900,35 @@ end ${i}`, String(i))).flat(),
     expect(JSON.stringify(storage.getKV(`compact:${sessionId}`, null))).toContain("Restore lost constraint");
     engine.dispose();
   });
+
+  test("falls back to the extractive summary when summarization fails and micro-compaction is still over budget", async () => {
+    // Plain text only: micro-compaction cannot shrink these messages, so the
+    // deterministic tail-trim with an extractive note has to rescue the run.
+    const messages = Array.from({ length: 20 }, (_, i) =>
+      msg(i % 2 === 0 ? "user" : "assistant", `message ${i} ` + "lorem ipsum dolor sit amet ".repeat(350)));
+    expect(totalTokens(messages) + budget.overhead).toBeGreaterThan(budget.autoAt);
+
+    let summarizeCalls = 0;
+    const summarize = async () => { summarizeCalls++; throw new Error("summarizer offline"); };
+    const result = await new Compactor().prepare(messages, { cwd: dir }, summarize, budget);
+
+    expect(summarizeCalls).toBe(1);
+    expect(result.layer).toBe("auto");
+    expect(result.after).toBeLessThanOrEqual(budget.autoAt);
+    expect(result.after).toBeLessThan(result.before);
+    expect(result.messages.length).toBeLessThan(messages.length);
+
+    // The note is exactly the extractive fallback over the dropped prefix.
+    const dropped = messages.slice(0, messages.length - (result.messages.length - 1));
+    const note = result.messages[0];
+    expect(note.meta?.kind).toBe("compact-summary");
+    expect(note.parts[0]).toEqual({
+      type: "text",
+      text: `[Continuity note from earlier conversation]\n${extractiveFallbackSummary(dropped)}`,
+    });
+    // The most recent messages survive verbatim.
+    expect(result.messages.slice(1)).toEqual(messages.slice(-(result.messages.length - 1)));
+  });
 });
 
 describe("ShadowGit checkpoints", () => {
@@ -998,6 +1027,37 @@ describe("Dynamic prompt", () => {
     expect(prompt).toContain("## Agent persona (AGENT.md)");
     expect(prompt).toContain("## Memory (MEMORY.md)");
     expect(prompt.match(/truncated at 8000 chars/g)?.length).toBe(2);
+  });
+
+  test("a non-coding bot session skips AGENTS.md and Git and lists only allowed deferred tools", () => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, "AGENTS.md"), "Rule: always run the full suite before every commit.");
+    mkdirSync(join(dir, ".chorux"), { recursive: true });
+    writeFileSync(join(dir, ".chorux", "AGENTS.md"), "Workspace note: post twice a day.");
+    const botId = storage.createSession({
+      cwd: dir, title: "social bot", meta: { kind: "bot", botId: "bot_1", botRole: "social" },
+    }).id;
+    const session = storage.getSession(botId)!;
+    const registry = createToolRegistry();
+    const prompt = buildDynamicPrompt({ session, storage, registry, allowedTools: ["TaskCreate", "WebSearch"] });
+
+    // The root/cwd AGENTS.md chain is engineering ceremony a social bot never needs.
+    expect(prompt).not.toContain("always run the full suite before every commit");
+    expect(prompt).not.toContain("## Project instructions");
+    expect(prompt).toContain("Workspace note: post twice a day.");
+    // No git state at all for a slim bot.
+    expect(prompt).not.toContain("## Git");
+
+    const deferredSection = prompt.slice(prompt.indexOf("## Deferred tools")).split("\n## ")[0]!;
+    expect(deferredSection).toContain("TaskCreate");
+    expect(deferredSection).toContain("WebSearch");
+    // Every other deferred tool is filtered out when allowedTools is passed.
+    const otherDeferred = registry.deferred()
+      .map((tool) => tool.name)
+      .filter((name) => name !== "TaskCreate" && name !== "WebSearch");
+    expect(otherDeferred.length).toBeGreaterThan(0);
+    for (const name of otherDeferred) expect(deferredSection).not.toContain(`\n${name} — `);
+    expect(deferredSection.split("\n").filter((line) => line.startsWith("- ") || line.includes(" — ")).length).toBe(2);
   });
 });
 
@@ -1499,6 +1559,8 @@ describe("Engine completion status", () => {
       async *stream(): AsyncGenerator<LlmStreamEvent> {
         turn++;
         if (turn <= 505) {
+          // Simulate fresh observations. Alternating two unchanged files is a loop.
+          writeFileSync(turn % 2 === 0 ? fileA : fileB, "sample " + turn);
           yield {
             type: "tool_call",
             id: `tc_${turn}`,
@@ -1603,4 +1665,305 @@ describe("Engine completion status", () => {
     expect(rec.stdout).toContain("[REDACTED]");
     expect(rec.stdout).toContain("~/proj");
   });
+
+  test("pruneStaleToolResults respects sticky cutoffIndex so prompt prefixes stay cache-stable", async () => {
+    const { pruneStaleToolResults } = await import("../src/compaction");
+    const big = "x".repeat(4000);
+    const msgs: ChatMessage[] = Array.from({ length: 12 }, (_, idx) => ({
+      id: `m_${idx}`,
+      sessionId: "s",
+      role: idx % 2 === 0 ? "assistant" : "user",
+      createdAt: idx,
+      parts: idx % 2 === 0
+        ? [{ type: "tool_call", id: `c_${idx}`, name: "Read", input: {} }]
+        : [{ type: "tool_result", id: `c_${idx - 1}`, name: "Read", content: big }],
+    }));
+    const sticky = pruneStaleToolResults(msgs, 6, { cutoffIndex: 2 });
+    expect((sticky[1].parts[0] as { compacted?: boolean }).compacted).toBe(true);
+    expect((sticky[3].parts[0] as { compacted?: boolean }).compacted).toBeUndefined();
+    expect((sticky[5].parts[0] as { compacted?: boolean }).compacted).toBeUndefined();
+  });
+
+  test("autoCompactAt caps large 1M windows at working-context ceilings for chats, bots and routines", () => {
+    expect(BOT_WORKING_CONTEXT_CAP).toBe(90_000);
+    expect(ROUTINE_WORKING_CONTEXT_CAP).toBe(60_000);
+    expect(autoCompactAt(16_000)).toBe(14_400);
+    expect(autoCompactAt(1_000_000)).toBe(DEFAULT_WORKING_CONTEXT_CAP);
+    expect(autoCompactAt(1_000_000, undefined, BOT_WORKING_CONTEXT_CAP)).toBe(90_000);
+    expect(autoCompactAt(1_000_000, undefined, ROUTINE_WORKING_CONTEXT_CAP)).toBe(60_000);
+    // A routine keeps its 60k ceiling even when the model window's raw trigger is higher.
+    expect(autoCompactAt(80_000, undefined, ROUTINE_WORKING_CONTEXT_CAP)).toBe(60_000);
+  });
+
+  test("systemDynamic stays byte-identical across tool turns while turnContext and livePlan inject into trailing user turn", async () => {
+    const seenStatic: string[] = [];
+    const seenDynamic: string[] = [];
+    const seenTailText: string[] = [];
+    let call = 0;
+    const provider: LlmProvider = {
+      id: "cache-prefix-test",
+      model: "mock-cache",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        call++;
+        seenStatic.push(req.systemStatic);
+        seenDynamic.push(req.systemDynamic);
+        const lastMsg = req.messages.at(-1);
+        const lastText = lastMsg?.content
+          .map((b) => (b.type === "text" ? b.text : b.type === "tool_result" ? b.content : ""))
+          .join("\n") ?? "";
+        seenTailText.push(lastText);
+        if (call === 1) {
+          yield {
+            type: "tool_call",
+            id: "tc_plan",
+            name: "UpdatePlan",
+            input: { steps: [{ id: "s1", title: "Write cache test file", status: "in_progress" }] },
+          };
+          yield { type: "done", stopReason: "tool_calls" };
+          return;
+        }
+        if (call === 2) {
+          yield {
+            type: "tool_call",
+            id: "tc_write",
+            name: "Write",
+            input: { file_path: join(dir, "cache-note.txt"), content: "ok\n" },
+          };
+          yield { type: "done", stopReason: "tool_calls" };
+          return;
+        }
+        yield { type: "text_delta", text: "Finished." };
+        yield { type: "usage", inputTokens: 100, outputTokens: 15 };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      const outcome = await engine.run(sessionId, "Track a plan and write a small file in workspace", {
+        turnContext: "Auto-recalled fact: cache-hit-target",
+        verifyCompletion: false,
+      });
+      expect(outcome.reason).toBe("done");
+      expect(call).toBe(3);
+      expect(seenStatic[1]).toBe(seenStatic[0]);
+      expect(seenStatic[2]).toBe(seenStatic[0]);
+      // Critical prompt-cache invariant: systemDynamic never mutates mid-run even when UpdatePlan or Write runs.
+      expect(seenDynamic[1]).toBe(seenDynamic[0]);
+      expect(seenDynamic[2]).toBe(seenDynamic[0]);
+      expect(seenDynamic[0]).not.toContain("Auto-recalled fact");
+      expect(seenDynamic[1]).not.toContain("Live work plan");
+      expect(seenTailText[0]).toContain("Auto-recalled fact: cache-hit-target");
+      expect(seenTailText[1]).toContain("Write cache test file");
+      expect(seenTailText[1]).not.toContain("Auto-recalled fact");
+    } finally { engine.dispose(); }
+  });
+
+  test("short follow-up prompts do not delete UpdatePlan and break the tools prefix", async () => {
+    const seenToolNames: string[][] = [];
+    let call = 0;
+    const provider: LlmProvider = {
+      id: "stable-tools-test",
+      model: "mock-tools-stable",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        call++;
+        seenToolNames.push(req.tools.map((t) => t.name));
+        yield { type: "text_delta", text: `ok ${call}` };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      await engine.run(sessionId, "Implement the multi-step feature across workspace files now", { verifyCompletion: false });
+      await engine.run(sessionId, "ок", { verifyCompletion: false });
+      expect(seenToolNames[0]).toContain("UpdatePlan");
+      expect(seenToolNames[1]).toEqual(seenToolNames[0]);
+    } finally { engine.dispose(); }
+  });
+
+  test("eagerTools activates slim initial toolset on turn 1 while keeping allowedTools discoverable via ToolSearch", async () => {
+    const seenTools: string[][] = [];
+    let call = 0;
+    const provider: LlmProvider = {
+      id: "eager-tools-test",
+      model: "mock-eager",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        call++;
+        seenTools.push(req.tools.map((t) => t.name));
+        if (call === 1) {
+          yield { type: "tool_call", id: "tc_search", name: "ToolSearch", input: { query: "Grep" } };
+          yield { type: "done", stopReason: "tool_calls" };
+          return;
+        }
+        yield { type: "text_delta", text: "Done with loaded Grep." };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      const outcome = await engine.run(sessionId, "Inspect codebase efficiently", {
+        allowedTools: ["Read", "Grep", "Wait", "ToolSearch"],
+        eagerTools: ["Read", "ToolSearch"],
+        verifyCompletion: false,
+      });
+      expect(outcome.reason).toBe("done");
+      expect(seenTools[0]).toContain("Read");
+      expect(seenTools[0]).toContain("ToolSearch");
+      expect(seenTools[0]).not.toContain("Wait");
+      expect(seenTools[0]).not.toContain("Grep");
+      expect(seenTools[1]).toContain("Grep");
+    } finally { engine.dispose(); }
+  });
+
+  test("a non-coding bot session runs on the bot prompt and skips the coding verification continuation after a write", async () => {
+    function capturingProvider(seenStatic: string[], toolCall: { file_path: string; content: string }): LlmProvider {
+      let turn = 0;
+      return {
+        id: "capture-bot", model: "capture-bot", supportsVision: false,
+        async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+          seenStatic.push(req.systemStatic);
+          turn++;
+          if (turn === 1) {
+            yield { type: "tool_call", id: "tc_write", name: "Write", input: toolCall };
+            yield { type: "done", stopReason: "tool_use" };
+            return;
+          }
+          yield { type: "text_delta", text: "Saved it." };
+          yield { type: "done", stopReason: "stop" };
+        },
+      };
+    }
+    const verificationMessages = (id: string) =>
+      storage.listMessages(id).filter((message) => message.meta?.kind === "verification");
+
+    // Control: the same write in a normal session does trigger the check prompt,
+    // so the bot assertion below is a real difference rather than a trivially quiet run.
+    const codingStatic: string[] = [];
+    const codingEngine = new QueryEngine({
+      storage, provider: capturingProvider(codingStatic, { file_path: "coding-note.ts", content: "export const x = 1;\n" }),
+    });
+    try {
+      await codingEngine.run(sessionId, "Save the note");
+      expect(readFileSync(join(dir, "coding-note.ts"), "utf8")).toBe("export const x = 1;\n");
+      expect(verificationMessages(sessionId).length).toBeGreaterThan(0);
+      expect(JSON.stringify(storage.listMessages(sessionId))).toContain("without a recorded project check");
+    } finally { codingEngine.dispose(); }
+
+    const botId = storage.createSession({ cwd: dir, title: "social bot", meta: { kind: "bot", botId: "bot_1" } }).id;
+    const botStatic: string[] = [];
+    const botEngine = new QueryEngine({
+      storage, provider: capturingProvider(botStatic, { file_path: "bot-note.ts", content: "export const y = 2;\n" }),
+    });
+    try {
+      const outcome = await botEngine.run(botId, "Save the note");
+      expect(outcome.reason).toBe("done");
+      expect(readFileSync(join(dir, "bot-note.ts"), "utf8")).toBe("export const y = 2;\n");
+      expect(botStatic).toHaveLength(2);
+      expect(botStatic[0]).toBe(BOT_STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, ""));
+      expect(botStatic[1]).toBe(botStatic[0]);
+      expect(botStatic[0]).toContain("persistent digital employee");
+      expect(botStatic[0]).not.toContain("GOLDEN SEVEN");
+      expect(verificationMessages(botId)).toEqual([]);
+      expect(JSON.stringify(storage.listMessages(botId))).not.toContain("without a recorded project check");
+    } finally { botEngine.dispose(); }
+  });
+});
+
+test("bot streams through the live route on every turn, including after a model switch", async () => {
+  const calls: string[] = [];
+  class RecordingProvider extends MockProvider {
+    override async *stream(request: LlmRequest) {
+      calls.push(this.model);
+      expect(request.systemDynamic).toContain("## Final replies");
+      expect(request.systemDynamic).toContain("never add an empty section");
+      expect(request.systemDynamic).not.toContain("If none, say");
+      yield* super.stream(request);
+    }
+  }
+  const stale = new RecordingProvider("stale", [{ text: "wrong provider" }]);
+  const first = new RecordingProvider("initial", [{ toolCalls: [{ name: "Glob", input: { pattern: "*.txt" } }] }]);
+  const second = new RecordingProvider("muse-ember-1.1-free", [{ text: "Complete." }]);
+  let fastLookups = 0;
+  const engine = new QueryEngine({ storage, provider: stale, fastProviderForSession: () => { fastLookups++; return stale; } });
+  try {
+    storage.updateSession(sessionId, { meta: { botId: "test" } });
+    const result = await engine.run(sessionId, "List text files", {
+      provider: stale,
+      resolveTurnProvider: ({ iteration }) => ({ provider: iteration ? second : first }),
+    });
+    expect(result.reason).toBe("done");
+    expect(calls).toEqual(["initial", "muse-ember-1.1-free"]);
+    expect(fastLookups).toBe(0);
+  } finally { engine.dispose(); }
+});
+
+test("static prompts require natural adaptive replies without rigid templates or empty sections", () => {
+  expect(STATIC_SYSTEM_PROMPT).toContain("## Final replies");
+  expect(STATIC_SYSTEM_PROMPT).toContain("Never include empty or filler sections");
+  expect(STATIC_SYSTEM_PROMPT).not.toContain("propose 2–4 concrete next actions");
+
+  expect(CHAT_SYSTEM_PROMPT).toContain("never force boilerplate headings or empty");
+  expect(BOT_STATIC_SYSTEM_PROMPT).toContain("never stamp out a fixed template");
+  expect(COMPACT_SYSTEM_PROMPT).toContain("adapt the layout instead of using a fixed template");
+});
+
+test("records a successful foreground check in a project subdirectory", async () => {
+  mkdirSync(join(dir, "app"));
+  writeFileSync(join(dir, "app", "ok.test.ts"), 'import {test} from "bun:test"; test("ok", () => {});');
+  const provider = new MockProvider("mock-check", [
+    { toolCalls: [{ name: "Bash", input: { command: "cd app && bun test" } }] },
+    { text: "Checked." },
+  ]);
+  const engine = new QueryEngine({ storage, provider });
+  try {
+    await engine.run(sessionId, "Run the tests in app");
+    expect(readWork(storage, sessionId)?.state).toBe("verified");
+  } finally { engine.dispose(); }
+});
+
+test("static prompts require natural adaptive replies without rigid templates or empty sections", () => {
+  expect(STATIC_SYSTEM_PROMPT).toContain("## Final replies");
+  expect(STATIC_SYSTEM_PROMPT).toContain("Never include empty or filler sections");
+  expect(STATIC_SYSTEM_PROMPT).not.toContain("propose 2–4 concrete next actions");
+
+  expect(CHAT_SYSTEM_PROMPT).toContain("never force boilerplate headings or empty");
+  expect(BOT_STATIC_SYSTEM_PROMPT).toContain("never stamp out a fixed template");
+  expect(COMPACT_SYSTEM_PROMPT).toContain("adapt the layout instead of using a fixed template");
+});
+
+test("warns before pausing alternating identical observations and records a blocked run", async () => {
+  for (const file of ["a", "b"]) writeFileSync(join(dir, file), file);
+  let count = 0;
+  let warning = false;
+  const provider: LlmProvider = {
+    id: "cycle", model: "test", supportsVision: false,
+    async *stream(req) {
+      count++;
+      warning ||= JSON.stringify(req.messages).includes("same sequence of actions");
+      if (count > 9) throw new Error("missed cycle");
+      yield { type: "tool_call", id: "read_" + count, name: "Read", input: { file_path: count % 2 ? "a" : "b" } };
+      yield { type: "done", stopReason: "tool_use" };
+    },
+  };
+  const engine = new QueryEngine({ storage, provider });
+  try {
+    const result = await engine.run(sessionId, "Проверь файлы");
+    expect(result.failure?.code).toBe("repeat_blocked");
+    expect(count).toBe(8);
+    expect(warning).toBeTrue();
+    expect(readWork(storage, sessionId)?.state).toBe("blocked");
+    expect(result.error).toContain("Остановил цикл");
+  } finally { engine.dispose(); }
+});
+
+test("static prompts require natural adaptive replies without rigid templates or empty sections", () => {
+  expect(STATIC_SYSTEM_PROMPT).toContain("## Final replies");
+  expect(STATIC_SYSTEM_PROMPT).toContain("Never include empty or filler sections");
+  expect(STATIC_SYSTEM_PROMPT).not.toContain("propose 2–4 concrete next actions");
+
+  expect(CHAT_SYSTEM_PROMPT).toContain("never force boilerplate headings or empty");
+  expect(BOT_STATIC_SYSTEM_PROMPT).toContain("never stamp out a fixed template");
+  expect(COMPACT_SYSTEM_PROMPT).toContain("adapt the layout instead of using a fixed template");
 });

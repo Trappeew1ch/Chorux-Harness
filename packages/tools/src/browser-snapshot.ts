@@ -28,6 +28,7 @@ export interface SnapshotResult {
   refCount: number;
   mode: "full" | "delta" | "unchanged";
   revision: number;
+  generation: number;
   additions?: number;
   removals?: number;
   loaderId?: string;
@@ -51,6 +52,7 @@ export interface RefEntry {
   nth?: number;
   allowRoleFallback: boolean;
   loaderId?: string;
+  generation?: number;
   hint?: string;
   url?: string;
   disabled?: boolean;
@@ -139,20 +141,28 @@ export class TabRefMap {
   private snapshotsByKey = new Map<string, { url: string; tree: string; revision: number }>();
   private nextRef = 1;
   private revision = 0;
+  private docGeneration = 1;
   currentLoaderId?: string;
+
+  get generation(): number {
+    return this.docGeneration;
+  }
 
   observeDocument(loaderId?: string): boolean {
     if (!loaderId) {
       this.currentLoaderId = undefined;
       return false;
     }
-    if (this.currentLoaderId && this.currentLoaderId !== loaderId && this.map.size > 0) {
-      this.bfcache.set(this.currentLoaderId, new Map(this.map));
-      while (this.bfcache.size > MAX_BF_CACHE) {
-        const oldest = this.bfcache.keys().next().value;
-        if (oldest) this.bfcache.delete(oldest);
+    if (this.currentLoaderId && this.currentLoaderId !== loaderId) {
+      this.docGeneration += 1;
+      if (this.map.size > 0) {
+        this.bfcache.set(this.currentLoaderId, new Map(this.map));
+        while (this.bfcache.size > MAX_BF_CACHE) {
+          const oldest = this.bfcache.keys().next().value;
+          if (oldest) this.bfcache.delete(oldest);
+        }
+        this.map.clear();
       }
-      this.map.clear();
     }
     this.currentLoaderId = loaderId;
     if (!this.durableByDoc.has(loaderId)) {
@@ -164,6 +174,7 @@ export class TabRefMap {
 
   onNavigated(loaderId?: string, isBfcacheRestore = false): void {
     if (loaderId && loaderId === this.currentLoaderId) return;
+    this.docGeneration += 1;
     if (this.currentLoaderId && this.map.size > 0) {
       this.bfcache.set(this.currentLoaderId, new Map(this.map));
       while (this.bfcache.size > MAX_BF_CACHE) {
@@ -242,6 +253,7 @@ export class TabRefMap {
     this.bfcache.clear();
     this.snapshotsByKey.clear();
     this.currentLoaderId = undefined;
+    this.docGeneration += 1;
   }
 }
 
@@ -897,6 +909,7 @@ export async function takeSnapshot(
       nth: dupCount > 1 ? item.nth : undefined,
       allowRoleFallback: true,
       loaderId: documentKnown ? loaderId : undefined,
+      generation: refMap.generation,
       disabled: node.disabled,
     });
   }
@@ -1007,6 +1020,13 @@ export async function takeSnapshot(
     u: Boolean(options.urls),
   });
 
+  const maxChars = options.full ? 18_000 : 10_000;
+  const capSnapshot = (text: string): string => (
+    text.length <= maxChars
+      ? text
+      : `${text.slice(0, maxChars)}\n… [snapshot truncated; pass selector or interactive:true to narrow]`
+  );
+
   if (options.delta && !options.full) {
     const prev = refMap.getBaseline(optionKey);
     if (prev && prev.url === pageUrl) {
@@ -1018,6 +1038,7 @@ export async function takeSnapshot(
           refCount: refEntries.length,
           mode: "unchanged",
           revision: rev,
+          generation: refMap.generation,
           loaderId,
           refs: refEntries.slice(0, 60).map((e) => ({
             ref: e.refId, role: e.role, name: e.name, value: e.value, hint: e.hint, url: e.url, disabled: e.disabled,
@@ -1026,10 +1047,11 @@ export async function takeSnapshot(
       }
       if (delta.diff !== output) {
         return {
-          snapshot: delta.diff,
+          snapshot: capSnapshot(delta.diff),
           refCount: refEntries.length,
           mode: "delta",
           revision: rev,
+          generation: refMap.generation,
           additions: delta.additions,
           removals: delta.removals,
           loaderId,
@@ -1043,10 +1065,11 @@ export async function takeSnapshot(
 
   if (options.updateBaseline !== false) refMap.setBaseline(optionKey, pageUrl, output, rev);
   return {
-    snapshot: output,
+    snapshot: capSnapshot(output),
     refCount: refEntries.length,
     mode: "full",
     revision: rev,
+    generation: refMap.generation,
     loaderId,
     refs: refEntries.slice(0, 60).map((e) => ({
       ref: e.refId, role: e.role, name: e.name, value: e.value, hint: e.hint, url: e.url, disabled: e.disabled,
@@ -1080,6 +1103,9 @@ export async function resolveElementTarget(
     }
     if (entry.loaderId && refMap.currentLoaderId && entry.loaderId !== refMap.currentLoaderId) {
       throw new Error(`Ref @${refId} is from a document that is no longer loaded. Run snapshot to get fresh refs.`);
+    }
+    if (entry.generation !== undefined && entry.generation !== refMap.generation) {
+      throw new Error(`Ref @${refId} belongs to stale document generation ${entry.generation} (current ${refMap.generation}). Run snapshot again.`);
     }
     if (!entry.backendDOMNodeId) {
       throw new Error(`Ref @${refId} (${entry.role} ${JSON.stringify(entry.name)}) has no DOM node binding.`);

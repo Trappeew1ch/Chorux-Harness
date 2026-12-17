@@ -84,9 +84,9 @@ const planner = await spawnAgent({
     "Workspace directories: " + (dirs.join(", ") || "(none)"),
     "Root files: " + (files.join(", ") || "(none)"),
     "",
-    "Use Read/Glob/Grep only if you need to identify the relevant directory.",
+    "Use RepoMap/FindSymbol/Read/Glob/Grep only if you need to identify the relevant directory and exact files.",
     "Return ONLY a JSON object:",
-    '{"mode":"answer"|"build","dirs":["dir1"],"answer":"...","plan":"...","work":[{"id":"part","title":"Short task","task":"Concrete acceptance criteria","dependencies":[],"writeScope":["src/part/**"]}]}',
+    '{"mode":"answer"|"build","dirs":["dir1"],"answer":"...","plan":"...","work":[{"id":"part","title":"Short task","task":"Concrete acceptance criteria","dependencies":[],"writeScope":["src/part/**"],"focusFiles":["src/part/file.ts"]}]}',
     "",
     "Rules:",
     '- mode "answer" for questions, ideas, brainstorming, explanations, reviews of what exists, or any request that should be discussed before editing.',
@@ -94,10 +94,10 @@ const planner = await spawnAgent({
     '- dirs must be a subset of the workspace directories above (max 2, only relevant ones).',
     '- For "answer", put the complete, concrete answer in "answer" (markdown allowed).',
     '- For "build", put a short implementation plan in "plan".',
-    '- For substantial changes in a Git project, set work to up to four concrete worker steps. Include dependencies on shared contracts and use narrow repo-relative writeScope globs.',
+    '- For substantial changes in a Git project, set work to up to four concrete worker steps. Include dependencies on shared contracts, narrow repo-relative writeScope globs, and optional exact focusFiles so workers skip redundant repo scanning.',
     '- For a focused single change, omit work. A read-only step uses an empty writeScope.',
   ].join("\n"),
-  tools: ["Read", "Glob", "Grep"],
+  tools: ["Read", "Glob", "Grep", "RepoMap", "FindSymbol"],
   writeScope: [],
   maxTurns: 8,
 });
@@ -143,7 +143,7 @@ const recon = relevant.length
       role: "Explore",
       label: "survey " + dir,
       prompt: "Read-only reconnaissance for this request:\n" + task + "\n\nMap the directory '" + dir + "': key files, entry points, conventions, risks. Return a compact report with exact paths. Do not edit anything.",
-      tools: ["Read", "Glob", "Grep"],
+      tools: ["Read", "Glob", "Grep", "RepoMap", "FindSymbol"],
       writeScope: [],
       maxTurns: 6,
     })))
@@ -477,8 +477,8 @@ export class UltracodeRuntime {
             prompt: `Task: ${task}\n\nStep: ${step.task}`
               + (context ? "\n\nCompleted dependencies:\n" + context : "")
               + (step.writeScope.length ? "\n\nWrite scope: " + step.writeScope.join(", ") : "\n\nRead-only step."),
-            writeScope: step.writeScope, isolation: integration ? "worktree" : undefined,
-            tools: step.writeScope.length ? undefined : ["Read", "Glob", "Grep"], tokenBudget: step.tokenBudget,
+            writeScope: step.writeScope, focusFiles: step.focusFiles, isolation: integration ? "worktree" : undefined,
+            tools: step.writeScope.length ? undefined : ["Read", "Glob", "Grep", "RepoMap", "FindSymbol"], tokenBudget: step.tokenBudget,
           };
           return spawnWorker(spec, step, integration);
         })();

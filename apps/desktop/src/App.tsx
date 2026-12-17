@@ -18,10 +18,15 @@ import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar, type WorkspaceMode } from "./Sidebar";
 import { BotGroupRoom } from "./BotGroupRoom";
 import { BotsAutomationsView } from "./BotsAutomationsView";
-import { BotsRoster, BotsShell } from "./BotsShell";
+import { BotsRoster, BotsShell, type BotsHubView } from "./BotsShell";
+import { ChiefOfStaffBoard } from "./ChiefOfStaffBoard";
+import { TasksBoard } from "./TasksBoard";
+import { MadeBoard } from "./MadeBoard";
+import { UsageBoard } from "./UsageBoard";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { SessionImport } from "./SessionImport";
+import { storeDirector } from "./Orchestrator";
 import { QueueTray, type QueuedMessage } from "./QueueTray";
 import { ChatViews, rememberChat, rememberedChat } from "./chat-view";
 import { Settings, NAV_ITEMS, type SettingsSection } from "./Settings";
@@ -126,7 +131,7 @@ function loadUiPrefs(): UiPrefs {
       transcript = "casual";
     }
     return {
-      theme: next.theme === "midnight" ? "midnight" : "graphite",
+      theme: next.theme === "midnight" || next.theme === "obsidian" || next.theme === "light" ? next.theme : "graphite",
       density: next.density === "compact" ? "compact" : "comfortable",
       motion: next.motion === "reduced" ? "reduced" : "full",
       sidebar: next.sidebar === "open" || next.sidebar === "closed"
@@ -286,6 +291,10 @@ export default function App() {
   const [inspectContext, setInspectContext] = useState<{ selector: string; text: string; color: string } | null>(null);
   const [diffToken, setDiffToken] = useState(0);
   const [prefs, setPrefs] = useState<UiPrefs>(loadUiPrefs);
+  const lastDarkTheme = useRef<Exclude<UiPrefs["theme"], "light">>(prefs.theme === "light" ? "graphite" : prefs.theme);
+  useEffect(() => {
+    if (prefs.theme !== "light") lastDarkTheme.current = prefs.theme;
+  }, [prefs.theme]);
   const [sidebarOpen, setSidebarOpen] = useState(() => prefs.sidebar === "open");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("harness");
   const [harnessId, setHarnessId] = useState<string>();
@@ -298,7 +307,9 @@ export default function App() {
   const [selectedGroupId, setSelectedGroupId] = useState<string>();
   const [creatingBot, setCreatingBot] = useState(false);
   const [creatingGroup, setCreatingGroup] = useState(false);
-  const [botsAutomationsOpen, setBotsAutomationsOpen] = useState(false);
+  const [botsHubView, setBotsHubView] = useState<BotsHubView>("none");
+  const [chiefNeedsYouCount, setChiefNeedsYouCount] = useState(0);
+  const [chiefNonce, setChiefNonce] = useState(0);
   const [botAutomationsCount, setBotAutomationsCount] = useState(0);
   const [botRoutineCounts, setBotRoutineCounts] = useState<Record<string, number>>({});
   const selectedBot = bots?.find((bot) => bot.id === selectedBotId) ?? bots?.[0];
@@ -306,15 +317,17 @@ export default function App() {
 
   const refreshBots = useCallback(async () => {
     try {
-      const [nextBots, nextGroups, nextBrowsers, nextAuto] = await Promise.all([
+      const [nextBots, nextGroups, nextBrowsers, nextAuto, chiefSnap] = await Promise.all([
         api.bots(),
         api.botGroups().catch(() => [] as BotGroup[]),
         api.botBrowsers().catch(() => ({ browsers: {} as Record<string, BrowserLiveState> })),
         api.botAutomations().catch(() => ({ automations: [], proactive: [] })),
+        api.chiefSnapshot().catch(() => null),
       ]);
       setBots(nextBots);
       setBotGroups(nextGroups);
       setBotBrowsers(nextBrowsers.browsers ?? {});
+      if (chiefSnap) setChiefNeedsYouCount(chiefSnap.needsYouCount);
       const counts: Record<string, number> = {};
       let activeTotal = 0;
       for (const item of nextAuto.automations) {
@@ -566,14 +579,14 @@ export default function App() {
     });
   }
 
-  function queueMessage(payload: { text: string; attachments: Attachment[]; effort: Effort }) {
+  function queueMessage(payload: { orchestration?: import("@chorux/core").Orchestration; text: string; attachments: Attachment[]; effort: Effort }) {
     if (!activeId) return;
     const item: QueuedMessage = {
       id: Math.random().toString(36).slice(2),
       sessionId: activeId,
       text: payload.text,
       attachments: payload.attachments,
-      effort: payload.effort,
+      effort: payload.effort, orchestration: payload.orchestration,
     };
     updateSessionQueue(activeId, (cur) => [item, ...cur]);
     if (payload.effort === "ultracode") {
@@ -621,7 +634,7 @@ export default function App() {
       if (running) {
         await api.steer(item.sessionId, item.text, item.attachments);
       } else {
-        await send({ text: item.text, attachments: item.attachments, effort: item.effort }, item.sessionId);
+        await send(item, item.sessionId);
       }
     } catch (err) {
       updateSessionQueue(item.sessionId, (cur) => {
@@ -698,6 +711,12 @@ export default function App() {
               dedupeKey: `tool:${event.sessionId ?? "global"}:${event.title}:${event.message}`,
               allowWhenFocused: true,
             });
+            return;
+          }
+          if (event.type === "chief.updated") {
+            setChiefNeedsYouCount(event.needsYouCount);
+            setChiefNonce((n) => n + 1);
+            if (event.brief?.headline) toast(event.brief.headline, "info");
             return;
           }
           if (event.type !== "session.updated" || event.session.meta?.hidden || event.session.meta?.draft) return;
@@ -1388,7 +1407,7 @@ export default function App() {
     }
   }
 
-  async function send(payload: { text: string; attachments: Attachment[]; effort: Effort }, sessionId = activeId) {
+  async function send(payload: { orchestration?: import("@chorux/core").Orchestration; text: string; attachments: Attachment[]; effort: Effort }, sessionId = activeId) {
     if (sessionId && (sessionId !== activeIdRef.current || readySession.current !== sessionId)) throw new Error("Wait for the chat to connect.");
     const trimmed = payload.text.trim();
     if (/^\/btw\s+([\s\S]+)$/i.test(trimmed)) {
@@ -1443,10 +1462,11 @@ export default function App() {
       draft.sending = true;
       try {
         const id = await composerSessionId();
+        storeDirector(id, payload.orchestration);
         const response = await api.send(id, {
           text: payload.text,
           attachments: payload.attachments,
-          effort: wantsUltra ? "high" : payload.effort,
+          effort: wantsUltra ? "high" : payload.effort, orchestration: payload.orchestration,
           ...(wantsUltra ? { ultracode: true } : {}),
         });
         if (newChatRef.current === draft && !activeIdRef.current && workspaceModeRef.current === "harness") {
@@ -1488,7 +1508,7 @@ export default function App() {
       const response = await api.send(sessionId, {
         text: payload.text,
         attachments: payload.attachments,
-        effort: wantsUltra ? "high" : payload.effort,
+        effort: wantsUltra ? "high" : payload.effort, orchestration: payload.orchestration,
         ...(wantsUltra ? { ultracode: true } : {}),
       });
       if (activeIdRef.current === sessionId && response.started === false && !running) {
@@ -1572,20 +1592,34 @@ export default function App() {
     setShowBotChat(false);
   }
 
+  function openAnySession(sid: string) {
+    setBotsHubView("none");
+    const target = sessions.find((s) => s.id === sid);
+    if (target && isBotSession(target)) {
+      const bid = target.meta?.botId;
+      if (typeof bid === "string") setSelectedBotId(bid);
+      openBotChat(sid);
+      return;
+    }
+    setShowBotChat(false);
+    setWorkspaceMode("harness");
+    selectSession(sid);
+  }
+
   function selectBot(id: string) {
     setSelectedBotId(id);
     setSelectedGroupId(undefined);
     setShowBotChat(false);
     setCreatingBot(false);
     setCreatingGroup(false);
-    setBotsAutomationsOpen(false);
+    setBotsHubView("none");
   }
 
   function openCreateBot() {
     setShowBotChat(false);
     setCreatingGroup(false);
     setSelectedGroupId(undefined);
-    setBotsAutomationsOpen(false);
+    setBotsHubView("none");
     setCreatingBot(true);
   }
 
@@ -1594,13 +1628,13 @@ export default function App() {
     setShowBotChat(false);
     setCreatingBot(false);
     setCreatingGroup(false);
-    setBotsAutomationsOpen(false);
+    setBotsHubView("none");
   }
 
   function openCreateGroup() {
     setShowBotChat(false);
     setCreatingBot(false);
-    setBotsAutomationsOpen(false);
+    setBotsHubView("none");
     setCreatingGroup(true);
   }
 
@@ -1678,8 +1712,8 @@ export default function App() {
   const botRosterProps = {
     bots,
     groups: botGroups,
-    activeId: (creatingBot || creatingGroup || selectedGroupId || botsAutomationsOpen) ? undefined : selectedBot?.id,
-    activeGroupId: (creatingGroup || botsAutomationsOpen) ? undefined : selectedGroupId,
+    activeId: (creatingBot || creatingGroup || selectedGroupId || botsHubView !== "none") ? undefined : selectedBot?.id,
+    activeGroupId: (creatingGroup || botsHubView !== "none") ? undefined : selectedGroupId,
     sessions,
     activeBrowsers: botBrowsers,
     routineCountsByBot: botRoutineCounts,
@@ -1692,13 +1726,21 @@ export default function App() {
     onCreateGroup: openCreateGroup,
     onEnsureChief: ensureChiefBot,
     onRetry: () => void refreshBots(),
-    automationsActive: botsAutomationsOpen,
+    hubView: botsHubView,
+    chiefCount: chiefNeedsYouCount,
+    onSelectHubView: (view: Exclude<BotsHubView, "none">) => {
+      setShowBotChat(false);
+      setCreatingBot(false);
+      setCreatingGroup(false);
+      setBotsHubView(view);
+    },
+    automationsActive: botsHubView === "routines",
     automationsCount: botAutomationsCount,
     onOpenAutomations: () => {
       setShowBotChat(false);
       setCreatingBot(false);
       setCreatingGroup(false);
-      setBotsAutomationsOpen(true);
+      setBotsHubView("routines");
     },
   };
 
@@ -2530,13 +2572,16 @@ export default function App() {
 
   const isCasual = prefs.transcript === "casual";
   const isRunError = Boolean(!running && !loadingSession && !historical && summary && messages.length > 0 && summary.reason === "error");
+  const loopPaused = summary?.failure?.code === "repeat_blocked";
+  const loopRu = loopPaused && /[а-яё]/i.test(work?.objective ?? "");
   const showInlineRunResult = Boolean(
     !running && !loadingSession && !historical && summary && messages.length > 0
     && ((!isCasual && !isRunError) || (isCasual && !isRunError && summary.checks.some((c) => !c.passed))),
   );
+  const showWorkProgress = Boolean(!isCasual && !loadingSession && !historical && work && (!isRunError || work.steps.length > 0 || work.evidence.length > 0));
   const transcriptEnd = (
     <>
-      {!isCasual && !loadingSession && !historical && work && <WorkProgress work={work} running={running}
+      {showWorkProgress && work && <WorkProgress work={work} running={running}
         onResume={() => void resumeWork()} onEvidence={(entry) => void showEvidence(entry)} />}
       {!isCasual && !loadingSession && !historical && modelRoutes.length > 0 && <ModelRoutes routes={modelRoutes} />}
       {isRunError && summary && (
@@ -2544,9 +2589,10 @@ export default function App() {
           <div className="run-error-head">
             <AlertTriangle size={14} />
             <div>
-              <b>{summary.failure ? failureLabel(summary.failure) : "Provider error"}</b>
+              <b>{loopPaused ? (loopRu ? "Пауза из-за повторов" : "Repeated actions paused") : summary.failure ? failureLabel(summary.failure) : "Provider error"}</b>
               <span>
-                {summary.failure?.code === "connection_refused" ? "Check the provider endpoint or local proxy."
+                {loopPaused ? (loopRu ? "Результат не подтверждён. Можно сменить подход или модель." : "Result unverified. Try another approach or switch models.")
+                  : summary.failure?.code === "connection_refused" ? "Check the provider endpoint or local proxy."
                   : summary.retryCount > 0
                   ? `Failed after ${summary.retryCount} ${summary.retryCount === 1 ? "retry" : "retries"}`
                   : "The model request could not complete"}
@@ -2558,16 +2604,19 @@ export default function App() {
               type="button"
               className="primary-mini"
               disabled={syncingSession}
-              onClick={() => void send({ text: "continue", attachments: [], effort: composerEffort })}
+              onClick={() => void send({ text: loopPaused
+                ? (loopRu ? "Продолжи исходную задачу другим способом. Используй уже полученные результаты, не повторяй прежнюю диагностику. Проверь состояние перед любым повторным внешним действием."
+                  : "Continue the original task using a different approach. Reuse existing evidence and avoid the previous diagnostic cycle. Check the actual state before repeating an external action.")
+                : "continue", attachments: [], effort: composerEffort })}
             >
-              <RotateCw size={12} /> Continue
+              <RotateCw size={12} /> {loopPaused ? (loopRu ? "Сменить подход" : "Try another approach") : "Continue"}
             </button>
             <button
               type="button"
               className="ghost-mini"
               onClick={() => setSelectorSignal((n) => n + 1)}
             >
-              <ArrowLeftRight size={12} /> Switch provider
+              <ArrowLeftRight size={12} /> {loopRu ? "Сменить модель" : "Switch provider"}
             </button>
             {failureAction && (
               <button type="button" className="ghost-mini" onClick={failureAction.run}>
@@ -2825,18 +2874,50 @@ export default function App() {
             width={sidebarWidth}
             onChangeWidth={setSidebarWidth}
             onResetWidth={() => setSidebarWidth(252)}
+            theme={prefs.theme}
+            onToggleTheme={() => setPrefs((prev) => ({
+              ...prev,
+              theme: prev.theme === "light" ? lastDarkTheme.current : "light",
+            }))}
           />
         )}
         {workspaceMode === "bots" && (
           <div className={classNames("bot-workspace-host", showBotChat ? "is-hidden" : "morph-enter")} aria-hidden={showBotChat || undefined}>
-            {botsAutomationsOpen ? (
+            {botsHubView === "chief" ? (
+              <ChiefOfStaffBoard
+                nonce={chiefNonce}
+                bots={bots ?? []}
+                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+                onOpenSession={openAnySession}
+                onToast={toast}
+                onCountChanged={setChiefNeedsYouCount}
+              />
+            ) : botsHubView === "board" ? (
+              <TasksBoard
+                nonce={chiefNonce}
+                bots={bots ?? []}
+                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+                onOpenSession={openAnySession}
+                onToast={toast}
+              />
+            ) : botsHubView === "routines" ? (
               <BotsAutomationsView
                 bots={bots ?? []}
                 onOpenBot={(id) => {
-                  setBotsAutomationsOpen(false);
+                  setBotsHubView("none");
                   selectBot(id);
                 }}
                 onCountChange={setBotAutomationsCount}
+              />
+            ) : botsHubView === "made" ? (
+              <MadeBoard
+                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+                onOpenSession={openAnySession}
+              />
+            ) : botsHubView === "usage" ? (
+              <UsageBoard
+                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
+                onToast={toast}
               />
             ) : (creatingGroup || selectedGroup) ? (
               <BotGroupRoom
@@ -3070,10 +3151,15 @@ export default function App() {
             onPin={(messageId, pinned) => void pinMessage(messageId, pinned)}
             onReact={(messageId, reaction) => void reactToMessage(messageId, reaction)}
             onGenerativeAction={(sub) => send({ text: sub.summaryText, attachments: [], effort: composerEffort })}
+            onInspectChecks={() => inspectRun("checks")}
+            offlineDemo={workspaceMode === "harness" && (connection?.protocol === "mock" || composerModel === "mock-chorux-1")}
+            onConnectModel={() => openSettings("providers")}
+            onTryDemo={(text) => void send({ text, attachments: [], effort: "standard" }).catch((error) =>
+              toast(error instanceof Error ? error.message : String(error), "error"))}
             onOpenSessionImport={workspaceMode === "harness" ? openSessionImport : undefined}
             onOpenBot={(botId) => {
               changeWorkspaceMode("bots");
-              setBotsAutomationsOpen(false);
+              setBotsHubView("none");
               setCreatingBot(false);
               setCreatingGroup(false);
               void refreshBots();

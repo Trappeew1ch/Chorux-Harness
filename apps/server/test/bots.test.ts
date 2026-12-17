@@ -321,7 +321,7 @@ describe("bot runs", () => {
     }
   });
 
-  test("Chief automatically inherits sessions on CreateBot and ShareBrowserSession copies sessions between non-isolated bots", async () => {
+  test("Chief copies private sessions only on explicit CreateBot opt-in and ShareBrowserSession copies sessions between non-isolated bots", async () => {
     const { folder, storage } = tempStorage();
     try {
       const store = adapter(storage);
@@ -376,9 +376,13 @@ describe("bot runs", () => {
       const runtime = team.toolRuntimeForSession(chiefSess);
       expect(runtime).toBeDefined();
       const listed = await runtime!.listBotsAndGroups();
-      expect(listed).toContain("sessions: Threads");
+      expect(listed).toContain("previous imports: Threads");
 
+      const regular = await runtime!.createBot({ name: "Team only", role: "research", instructions: "Monitor news." });
+      expect(regular.isError).toBeUndefined();
+      expect(copyCalls).toHaveLength(0);
       const createdRes = await runtime!.createBot({
+        inherit_sessions: true,
         name: "Bogduw Personal",
         role: "content",
         instructions: "Manage personal Threads.",

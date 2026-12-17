@@ -114,3 +114,13 @@ test("onRetry reports each backoff before it sleeps", async () => {
     server.stop(true);
   }
 });
+
+test("does not truncate a long provider cooldown into a retryable two-minute delay", async () => {
+  let retries = 0;
+  const server = serve(() => new Response("quota", { status: 429, headers: { "retry-after": "3600" } }));
+  const res = await fetchWithRetry(`http://127.0.0.1:${server.port}/`, {}, {
+    attempts: 2, onRetry: () => { retries++; throw new Error("unexpected retry"); },
+  });
+  expect(res.status).toBe(429);
+  expect(retries).toBe(0);
+});

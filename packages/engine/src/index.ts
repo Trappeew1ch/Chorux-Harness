@@ -7,6 +7,7 @@ export * from "./suggestions";
 export { captureEvidenceBasis, currentCheckEvidence, evidenceNeedsRefresh, isNonCodeArtifact } from "./evidence";
 export { verificationTargets } from "./project-profile";
 export { findAffectedTests, type AffectedTestsReport } from "./affected-tests";
+export { buildContextBrief, type ContextBriefInput, type ContextBriefResult } from "./context-brief";
 export * from "./lsp";
 export {
   checkFileDiagnostics,
@@ -28,3 +29,5 @@ export {
   type LifecycleHookRunOptions,
   type LifecycleHookRunResult,
 } from "./run-hooks";
+export * from "./computer/index";
+export { findDirector, validOrchestration } from "./orchestration";

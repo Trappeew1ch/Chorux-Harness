@@ -1,4 +1,4 @@
-export type WorkKind = "chat" | "ultracode" | "goal" | "loop" | "review" | "ship";
+export type WorkKind = "chat" | "ultracode" | "goal" | "loop" | "review" | "ship" | "office";
 export type WorkState = "running" | "interrupted" | "needs_attention" | "blocked" | "stopped" | "done" | "verified";
 export type StepState = "pending" | "in_progress" | "completed" | "blocked";
 
@@ -29,6 +29,14 @@ export interface WorkEvidence {
   at: number;
   messageId?: string;
   toolCallId?: string;
+  objectRef?: {
+    kind: string;
+    id: string;
+    version?: string | number;
+    method: string;
+    capturedAt: number;
+    safeLink?: string;
+  };
   check?: {
     cwd: string;
     durationMs: number;
@@ -76,5 +84,5 @@ export function evidenceFreshness(evidence: WorkEvidence, work: WorkRun): "curre
     return sameEvidenceBasis(evidence.check.basis, work.evidenceBasis) ? "current" : "stale";
   }
   if (evidence.revision !== work.revision) return "stale";
-  return evidence.check || evidence.status === "captured" ? "current" : "unbound";
+  return evidence.check || evidence.status === "captured" || evidence.objectRef ? "current" : "unbound";
 }

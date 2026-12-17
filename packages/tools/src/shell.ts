@@ -479,14 +479,29 @@ const BashInput = z.object({
   run_in_background: z.boolean().optional().describe("Required for dev servers and watchers. Starts a tracked detached process; never use nohup, & or disown instead"),
 });
 
+// Collision guard for common literal shell redirects, not a filesystem sandbox.
+// Different sessions can share /tmp even when their project trees are isolated.
+function sharedScratchTarget(command: string) {
+  const redirects = /(?:^|[^>])>{1,2}\|?[ \t]*(?:"((?:\/private)?\/tmp\/[^"/\n]+)"|'((?:\/private)?\/tmp\/[^'/\n]+)'|((?:\/private)?\/tmp\/[\w.@+-]+))(?=$|[\s;&|<>)])/g;
+  for (const match of command.matchAll(redirects)) {
+    const target = match[1] ?? match[2] ?? match[3];
+    if (target && existsSync(target)) return target;
+  }
+}
+
 export const BashTool: ToolDefinition<typeof BashInput> = {
   name: "Bash",
-  description: `Execute a shell command in a persistent shell session (cwd and environment persist across calls). Foreground stdin is closed unless the command supplies input explicitly. For dev servers and watchers, always set run_in_background: true; never use nohup, &, disown or output redirection to detach them. Output is never head/tail-truncated in the middle: large output spills to a log file. Never use it to read or edit files when Read/Edit/Grep can do the job.`,
+  description: `Execute a shell command in a persistent shell session (cwd and environment persist across calls). Use a fresh mktemp -d directory for scratch scripts, never a shared fixed /tmp filename. Foreground stdin is closed unless the command supplies input explicitly. For dev servers and watchers, always set run_in_background: true; never use nohup, &, disown or output redirection to detach them. Output is never head/tail-truncated in the middle: large output spills to a log file. Never use it to read or edit files when Read/Edit/Grep can do the job.`,
   schema: BashInput,
   risk: "destructive-exec",
   concurrency: "serial",
   core: true,
   async execute(input, ctx) {
+    const collision = sharedScratchTarget(input.command);
+    if (collision) return {
+      isError: true, failure: toolFailure("policy_blocked"),
+      content: `Shared temporary file already exists: ${collision}. Nothing was run. Use a fresh directory from mktemp -d and keep all scratch files there.`,
+    };
     const sandboxed = ctx.permissions.mode !== "yolo";
     const trustedPaths = [
       ...(ctx.permissions.trustedPaths ?? []),

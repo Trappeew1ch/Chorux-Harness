@@ -7,27 +7,13 @@ import { killProcessGroup, registerProcessGroupCleanup } from "@chorux/core";
 import { resolvePath, type ToolContext, type ToolDefinition } from "./index";
 
 const WaitInput = z.object({
-  reason: z.string().max(400).optional().describe(
-    "Short human-readable status shown in the UI while paused at zero tokens (e.g. 'Waiting for deploy health check' or 'Waiting 15m before next check').",
-  ),
-  seconds: z.number().min(1).max(86_400).optional().describe(
-    "Fixed sleep duration in seconds (1..86400) when waiting on a timer, or maximum timeout in seconds when polling url/file_path/check_command. Consumes 0 LLM tokens while waiting.",
-  ),
-  poll_seconds: z.number().min(0.2).max(3_600).optional().describe(
-    "Check interval in seconds for url, file_path, or check_command (default: 15s). Consumes 0 LLM tokens per check.",
-  ),
-  file_path: z.string().max(1_000).optional().describe(
-    "Wait locally at 0 tokens until this file exists (or changes mtime/size when watch_change=true).",
-  ),
-  watch_change: z.boolean().optional().describe(
-    "When true with file_path or url, wait until the file mtime/size or page body changes from its initial snapshot instead of waking when already present/2xx.",
-  ),
-  url: z.string().max(2_000).optional().describe(
-    "HTTP/HTTPS URL to check locally at 0 tokens until reachable (status 200-399) or until its content changes when watch_change=true.",
-  ),
-  check_command: z.string().max(2_000).optional().describe(
-    "Lightweight shell condition evaluated locally at 0 LLM tokens every poll_seconds; wakes the agent as soon as exit code is 0.",
-  ),
+  reason: z.string().max(400).optional().describe("Short UI status note while waiting"),
+  seconds: z.number().min(1).max(86_400).optional().describe("Sleep seconds or poll timeout (1..86400)"),
+  poll_seconds: z.number().min(0.2).max(3_600).optional().describe("Check interval in seconds (default 15)"),
+  file_path: z.string().max(1_000).optional().describe("File to wait for"),
+  watch_change: z.boolean().optional().describe("Wait for mtime/size/body change instead of existence/2xx"),
+  url: z.string().max(2_000).optional().describe("HTTP/S URL to wait for"),
+  check_command: z.string().max(2_000).optional().describe("Shell command polled locally until exit 0"),
 });
 
 function formatWaitSpan(ms: number): string {
@@ -160,12 +146,7 @@ function emitWaiting(ctx: ToolContext, startedAt: number, detail: string): void 
  */
 export const WaitTool: ToolDefinition<typeof WaitInput> = {
   name: "Wait",
-  description: [
-    "Pause autonomously at ZERO LLM tokens until a timer expires or a local condition becomes true.",
-    "Use this whenever you need to wait for a build, deploy, URL health check, file creation/change, command exit 0, or periodic cooldown — never burn LLM steps polling repeatedly.",
-    "Supports: seconds (pure sleep or max timeout), file_path (with optional watch_change), url (2xx-3xx or watch_change), and check_command (runs locally every poll_seconds).",
-    "Wakes immediately if the operator sends a new message.",
-  ].join(" "),
+  description: "Pause at 0 LLM tokens until seconds elapse, file_path/url is ready (or changes with watch_change), or check_command exits 0. Wakes immediately on user steering.",
   schema: WaitInput,
   risk: "read-only",
   riskFor: (input) => ((input as { check_command?: string } | undefined)?.check_command?.trim() ? "destructive-exec" : "read-only"),

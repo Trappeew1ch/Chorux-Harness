@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.4.0",
+  version: "0.5.0",
   channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -260,6 +260,21 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.5.0",
+    date: "2026-12-17",
+    tag: "major release",
+    title: "Chorux Glide, Chief of Staff, Workspace Boards, Bot Missions, Multi-Model Routing & Natural Replies",
+    highlights: ["Chorux Glide (macOS AX)", "Chief of Staff", "Tasks / Made / Usage", "Bot Missions", "Multi-Model Routing", "CLI Orchestrators"],
+    items: [
+      "Chorux Glide (`SuperComputer` + `chorux-ax-helper`): native macOS Accessibility & ScreenCaptureKit desktop controller with smooth ease-in-out cursor & floating HUD overlay (`drive`, `guide`, `background`, `dry-run`), zero-LLM EN/RU instant commands, configurable Decision Model (`Settings → Chorux Glide`), Esc kill-switch, strict password-manager/terminal exclusions, `VerifiedPlanExecutor` epoch fencing (F01–F12), and `DesktopControl` (`set_ax_value`, window-relative clicks, 15-step batches, per-app FIFO locks).",
+      "Chief of Staff & Workspace Boards (`ChiefOfStaffBoard`, `TasksBoard`, `MadeBoard`, `UsageBoard`): mines EN/RU open loops from chats alongside approvals, questions, bot findings, and paused runs; adds a unified Kanban/list Tasks board, searchable Made gallery of files/briefs/reports, and 7–90d Usage & Cost analytics with CSV export.",
+      "Autonomous Bot Missions & Hardened Scheduler: adds persistent `monitor` and `goal` cycles with checkpoints, seen-item dedupe, source rotation, live-evidence gates before `DONE`/`QUIET`, reversible feedback, manual browser handoff + `Continue` resume, concurrency locks, offline retry backoff, 60m error circuit breakers, and `35k` context rotation.",
+      "Bot Multi-Model Tier Routing & Spend Guardrails: auto-routes bot turns across Mechanical, Creative, and Orchestrator tiers (`Balanced`, `Economy`, `Quality`, `Single`, `Custom`) with EN/RU fuzzy matching, daily USD/token limits, per-run caps, and auto-downgrade/warn/pause guardrails.",
+      "CLI Orchestrators & Updated Model Catalog: detects local Codex, Claude Code, and Antigravity (`agy`) CLIs with live model discovery; adds the OpenCode Go preset and expands the zero-key OpenCode Zen free-tier lineup.",
+      "Engine Intelligence, Natural Replies & Desktop Polish: adds subagent Context Briefs, oscillating Loop Guard, natural outcome-first final replies (no rigid template or empty \"nothing needed\" blocks), 90k/60k bot/routine context ceilings, 30-day browser cookie upgrades, Ego-Lite CDP detection, Obsidian (Linear) & Paper Light themes, fast-LLM session naming, and smooth auto-scroll fixes.",
+    ],
+  },
+  {
     version: "0.4.0",
     date: "2026-12-06",
     tag: "release",
@@ -444,6 +459,17 @@ export const ROADMAP = [
     ],
   },
   {
+    state: "shipped",
+    title: "Chorux Glide, Chief of Staff & 0.5.0 platform",
+    items: [
+      "Chorux Glide (Super Computer Use): native Swift macOS AX & ScreenCaptureKit helper, smooth cursor + HUD overlay, instant EN/RU commands, Esc kill-switch, and VerifiedPlanExecutor epoch fencing",
+      "Chief of Staff open-loop mining plus unified Tasks, Made, and Usage & Cost analytics boards",
+      "Autonomous Bot Missions with live-evidence verification, 3-tier Mechanical/Creative/Orchestrator routing, and Spend Guardrails",
+      "External CLI orchestrators (Codex, Claude Code, Antigravity), OpenCode Go preset, Context Briefs, Loop Guard, and natural adaptive replies",
+      "Obsidian (Linear) & Paper Light themes, fast-LLM session naming, and Ego-Lite CDP browser backend detection",
+    ],
+  },
+  {
     state: "next",
     title: "Workhorse roadmap · Speed, editing & skills",
     items: [
@@ -452,6 +478,17 @@ export const ROADMAP = [
       "Smart affected-test runner & auto-verify loop running only impacted unit specs and typechecks after each edit",
       "Interactive Skill Studio (`/create-skill` & bots skill synthesis) to record, test, and package reusable agent/bot workflows",
       "Cross-bot orchestration with trainable multi-step browser/desktop routines and expanded local connectors (Calendar, Notion, Linear, Slack)",
+    ],
+  },
+  {
+    state: "shipped",
+    title: "Chorux Glide, Chief of Staff & 0.5.0 platform",
+    items: [
+      "Chorux Glide (Super Computer Use): native Swift macOS AX & ScreenCaptureKit helper, smooth cursor + HUD overlay, instant EN/RU commands, Esc kill-switch, and VerifiedPlanExecutor epoch fencing",
+      "Chief of Staff open-loop mining plus unified Tasks, Made, and Usage & Cost analytics boards",
+      "Autonomous Bot Missions with live-evidence verification, 3-tier Mechanical/Creative/Orchestrator routing, and Spend Guardrails",
+      "External CLI orchestrators (Codex, Claude Code, Antigravity), OpenCode Go preset, Context Briefs, Loop Guard, and natural adaptive replies",
+      "Obsidian (Linear) & Paper Light themes, fast-LLM session naming, and Ego-Lite CDP browser backend detection",
     ],
   },
   {

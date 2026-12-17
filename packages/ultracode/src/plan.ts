@@ -4,6 +4,7 @@ export interface PlannedWorker {
   task: string;
   dependencies: string[];
   writeScope: string[];
+  focusFiles?: string[];
   tokenBudget?: number;
 }
 
@@ -27,12 +28,14 @@ export function understandPlan(input: unknown, maxWorkers: number): PlannedWorke
     const dependencies = strings(raw.dependencies, maxWorkers, validId);
     const writeScope = strings(raw.writeScope, 16, scope);
     if (!dependencies || !writeScope) throw new Error(`Invalid dependencies or write scope for step ${raw.id}.`);
+    const focusFiles = raw.focusFiles !== undefined ? strings(raw.focusFiles, 16, scope) : undefined;
+    if (raw.focusFiles !== undefined && !focusFiles) throw new Error(`Invalid focusFiles for step ${raw.id}.`);
     const tokenBudget = raw.tokenBudget ?? undefined;
     if (tokenBudget !== undefined && (typeof tokenBudget !== "number" || !Number.isSafeInteger(tokenBudget)
       || tokenBudget < 12_000 || tokenBudget > 120_000)) {
       throw new Error(`Step ${raw.id} needs a token budget from 12,000 to 120,000.`);
     }
-    return { id: raw.id, title: raw.title.trim(), task: raw.task.trim(), dependencies, writeScope, tokenBudget };
+    return { id: raw.id, title: raw.title.trim(), task: raw.task.trim(), dependencies, writeScope, ...(focusFiles ? { focusFiles } : {}), tokenBudget };
   });
   const byId = new Map(nodes.map((node) => [node.id, node]));
   if (byId.size !== nodes.length) throw new Error("Plan step IDs must be unique.");

@@ -1,3 +1,4 @@
+import { Participant } from "./Orchestrator";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bookmark, Check, ChevronDown, ChevronRight, Copy, FileAudio, FileText, Film, FlaskConical, FolderTree,
@@ -12,7 +13,7 @@ import type {
 } from "./types";
 import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
 import { toggleReactionMap } from "../../../packages/core/src/reactions";
-import type { WorkEvidence } from "../../../packages/core/src/work";
+import { evidenceFreshness, type WorkEvidence } from "../../../packages/core/src/work";
 import type { ToolResultLike } from "./tool-types";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { IntegrationsPanel } from "./Integrations";
@@ -93,6 +94,10 @@ interface Props {
   onPin: (messageId: string, pinned: boolean) => void;
   onReact?: (messageId: string, reaction: string) => void;
   onGenerativeAction?: (submission: FormSubmission) => void | Promise<void>;
+  offlineDemo?: boolean;
+  onConnectModel?: () => void;
+  onTryDemo?: (text: string) => void;
+  onInspectChecks?: () => void;
   onOpenSessionImport?: () => void;
   onOpenBot?: (botId: string) => void;
 }
@@ -196,6 +201,13 @@ function summarizeSteps(steps: CasualStep[], live: boolean, progress?: RunProgre
     }
   }
   const parts: string[] = [];
+  if (typeof navigator !== "undefined" && /^ru/i.test(navigator.language)) {
+    if (analyzed) parts.push(`Просмотрено · ${analyzed}`);
+    if (edited) parts.push(`Правок · ${edited}`);
+    if (ran) parts.push(`Действий · ${ran}`);
+    if (errors) parts.push(`Ошибок · ${errors}`);
+    return parts.join("   ") || "Обдумываю";
+  }
   if (analyzed > 0) parts.push(analyzed === 1 && !edited && !ran ? lastAnalyzed : `Analyzed ${analyzed}`);
   if (edited > 0) parts.push(edited === 1 ? lastEdited : `Edited ${edited} files`);
   if (ran > 0) parts.push(ran === 1 && !analyzed && !edited ? steps.find((s) => s.kind === "tool")!.label : `Ran ${ran}`);
@@ -865,6 +877,7 @@ export function Chat(props: Props) {
   const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
   const [confirmRevertTurn, setConfirmRevertTurn] = useState<number | null>(null);
   const [msgLightbox, setMsgLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
+  const ru = typeof navigator !== "undefined" && /^ru/i.test(navigator.language);
   const casual = props.transcript === "casual";
 
   const restored = useRef(false);
@@ -1294,7 +1307,7 @@ export function Chat(props: Props) {
         return;
       }
 
-      if (message.meta?.kind === "compact-summary") {
+      if (message.meta?.kind === "compact-summary" || message.meta?.kind === "orchestration") {
         flushTurn(false);
         out.push({ kind: "message", message, index });
         return;
@@ -1375,7 +1388,7 @@ export function Chat(props: Props) {
     };
     for (const message of props.messages) {
       if (message.role === "user" && message.meta?.kind !== "tool_results" && !message.meta?.hidden) settle();
-      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary"
+      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary" && message.meta?.kind !== "orchestration"
         && (Boolean(messageText(message).trim()) || message.parts.some((part) => part.type === "attachment" && part.attachment.path))) {
         lastReply = message.id;
       }
@@ -1403,7 +1416,7 @@ export function Chat(props: Props) {
     };
     for (const message of props.messages) {
       if (message.role === "user" && message.meta?.kind !== "tool_results" && !message.meta?.hidden) settle();
-      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary"
+      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary" && message.meta?.kind !== "orchestration"
         && (Boolean(messageText(message).trim()) || message.parts.some((part) => part.type === "attachment" && part.attachment.path))) {
         lastReply = message.id;
       }
@@ -1452,8 +1465,27 @@ export function Chat(props: Props) {
           <PixelMark size={42} title={props.agentName ?? "Chorux"} accent={props.agentAccent} />
         )}
         <span className="welcome-agent-name">{props.agentName ?? "Chorux"}</span>
-        <h1>What are we building?</h1>
-        <div className="welcome-activity">
+        <h1>{ru ? "Что создадим?" : "What are we building?"}</h1>
+        {props.offlineDemo ? (
+          <div className="welcome-start">
+            <p>{ru ? "Сейчас доступна локальная демонстрация. Подключи модель для работы над своими задачами."
+              : "You’re in the offline demo. Connect a model to work on your own tasks."}</p>
+            <div className="welcome-actions">
+              <button type="button" onClick={props.onConnectModel}>
+                {ru ? "Подключить модель" : "Connect a model"} <ArrowUpRight size={15} />
+              </button>
+              <button type="button" onClick={() => props.onTryDemo?.(ru
+                ? "Создай демодашборд в dashboard/ и проверь локальное превью."
+                : "Build the demo dashboard in dashboard/ and check the local preview.")}>
+                <Terminal size={15} /> {ru ? "Запустить демо" : "Run demo"}
+              </button>
+            </div>
+            <small>{ru ? "Демо создаст файлы в dashboard/ и запустит локальный сервер."
+              : "The demo writes files in dashboard/ and starts a local server."}</small>
+          </div>
+        ) : Boolean(props.stats?.messages) && (
+        <details className="welcome-activity">
+          <summary>{ru ? "Статистика" : "View activity"}</summary>
           <div className="activity-top">
             <span>Last 6 months</span>
             <span>{fmtTokens((props.stats?.tokensIn ?? 0) + (props.stats?.tokensOut ?? 0))} tokens</span>
@@ -1470,11 +1502,12 @@ export function Chat(props: Props) {
             <div><b>{props.stats?.projects ?? 0}</b><span>projects</span></div>
             <div><b>{props.stats?.cachedTokens ? fmtTokens(props.stats.cachedTokens) : "0"}</b><span>cached</span></div>
           </div>
-        </div>
+        </details>
+        )}
         {props.onOpenSessionImport && (
           <button type="button" className="welcome-import-pill" onClick={props.onOpenSessionImport}>
             <History size={13} aria-hidden="true" />
-            <span>Continue a Codex, Claude Code, or OpenCode chat</span>
+            <span>{ru ? "Продолжить чат из Codex, Claude Code или OpenCode" : "Continue a Codex, Claude Code, or OpenCode chat"}</span>
             <ChevronRight size={13} className="welcome-import-arrow" aria-hidden="true" />
           </button>
         )}
@@ -1589,7 +1622,8 @@ export function Chat(props: Props) {
       );
     }
 
-    const text = messageText(message);
+    const raw = messageText(message);
+    const text = message.meta?.verdict ? raw.replace(/^(PASS|REVISE)\s*\n/, "") : message.meta?.kind === "executor" ? raw.replace(/^ASK_DIRECTOR\b\s*/, ru ? "Вопрос оркестратору\n\n" : "Question for the orchestrator\n\n") : raw;
     const thinking = message.parts.filter((p) => p.type === "thinking").map((p) => (p as { text: string }).text).join("\n");
 
     const files = new Map((artifactsByReply.get(message.id) ?? []).map((file) => [file.path, file]));
@@ -1618,6 +1652,7 @@ export function Chat(props: Props) {
         <div className="msg-row">
           <span className={classNames("chapter-rail", pinned && "on")} title={pinned ? "Chapter — open Chapters to jump here" : undefined} />
           <div className="bubble assistant-bubble">
+          <Participant meta={message.meta} />
           {!casual && thinking && <Thinking text={thinking} />}
           {text && (
             <Markdown
@@ -1684,9 +1719,24 @@ export function Chat(props: Props) {
               </div>
             );
           })()}
+          {index === lastAssistantIndex && casual && !props.running && !props.onReturnToLatest
+            && props.work?.state === "verified" && message.createdAt >= props.work.startedAt
+            && props.onInspectChecks && (() => {
+              const work = props.work;
+              const count = work.evidence.filter(e => e.status === "passed" && evidenceFreshness(e, work) === "current").length;
+              if (!count) return null;
+              const russian = ru || /[а-яё]/i.test(work.objective);
+              return (
+                <button type="button" className="result-checks" onClick={props.onInspectChecks}>
+                  <Check size={14} /> {russian ? "Проверки пройдены" : "Checks passed"} · {count}
+                  {work.files.length > 0 && <span>{russian ? "Файлов" : "Files"} · {work.files.length}</span>}
+                  <ChevronRight size={13} />
+                </button>
+              );
+            })()}
           {index === lastAssistantIndex && props.suggestions.length > 0 && !props.running && (
             <div className="suggestions">
-              {props.suggestions.map((s) => {
+              {props.suggestions.filter(s => (s.kind !== "git" && s.kind !== "deploy") || props.work?.state === "verified").map((s) => {
                 const Icon = suggestionIcon(s.kind);
                 return (
                   <button key={s.id} className="suggestion-chip" onClick={() => props.onSuggestion(s)}>

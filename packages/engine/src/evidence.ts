@@ -130,6 +130,18 @@ export function directCheck(input: unknown): { label: string; command: string; k
   return label ? { label, command, key: sha256(command) } : undefined;
 }
 
+// Evidence only. Keep the more restrictive recipe allowlist in directCheck.
+export function directoryCheck(input: unknown) {
+  const args = input as { command?: unknown; run_in_background?: unknown } | null;
+  if (typeof args?.command !== "string" || args.run_in_background) return;
+  const match = /^cd[ \t]+(?:'([\w./@ +:-]+)'|"([\w./@ +:-]+)"|([\w./@+:-]+))[ \t]*&&[ \t]*([^\r\n]+)$/.exec(args.command.trim());
+  if (!match) return;
+  const folder = match[1] ?? match[2] ?? match[3]!;
+  if (folder.startsWith("-")) return;
+  const check = directCheck({ command: match[4] });
+  if (check) return { folder, check };
+}
+
 export function filteredCheck(input: unknown): ReturnType<typeof directCheck> {
   const args = input as { command?: unknown; run_in_background?: unknown } | null;
   if (typeof args?.command !== "string" || args.run_in_background) return undefined;

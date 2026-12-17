@@ -404,7 +404,28 @@ export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: P
                     <strong>{routine.name}</strong>
                     <small>{routine.scheduleKind === "cron" ? routine.cron : routine.scheduleKind === "hourly" ? "Hourly" : `${routine.scheduleKind} · ${routine.scheduleTime}`}</small>
                   </div>
-                  <p className="bot-routine-prompt">{routine.prompt}</p>
+                  {routine.mission ? (
+                    <>
+                      <div className="bot-routine-meta">
+                        <span className="bot-tag">{routine.mission.completed && !routine.enabled ? "Completed" :
+                          routine.lastOutcome === "running" ? "Working" : !routine.enabled ? "Paused" :
+                          routine.mission.waitingForBrowser ? "Continue in Live Browser" :
+                          routine.mission.history.at(-1)?.status === "BLOCKED" ? "Needs attention" :
+                          routine.mission.kind === "goal" ? "Goal" : "Monitoring"}</span>
+                        {routine.mission.strategy === "alternative" && <small>Checking alternatives</small>}
+                        {routine.enabled && !routine.mission.waitingForBrowser && routine.lastOutcome !== "running" &&
+                          <small>{routine.mission.next ? "Next · " + formatDateTime(routine.mission.next) : "Queued"}</small>}
+                      </div>
+                      <p className="bot-routine-prompt">{routine.mission.checkpoint || routine.prompt}</p>
+                      <details>
+                        <summary>Mission and recent checks</summary>
+                        <p>{routine.prompt}</p>
+                        {routine.mission.history.slice().reverse().map(h => (
+                          <p key={h.at}><small>{formatDateTime(h.at)} · {h.status}</small><br />{h.note}</p>
+                        ))}
+                      </details>
+                    </>
+                  ) : <p className="bot-routine-prompt">{routine.prompt}</p>}
                   <div className="bot-routine-meta">
                     {routine.precheck && <span className="bot-tag">0-token precheck</span>}
                     {routine.lastOutcome && <span className={`bot-tag outcome-${routine.lastOutcome}`}>{routine.lastOutcome}</span>}

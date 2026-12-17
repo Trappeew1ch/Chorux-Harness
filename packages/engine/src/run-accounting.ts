@@ -28,6 +28,7 @@ export class RunAccounting {
     private readonly readLimit: () => number | null | undefined,
     workId?: string,
     private readonly readCostLimit?: () => number | null | undefined,
+    private readonly readGlobalGuard?: () => { blocked: boolean; reason?: string } | undefined,
   ) {
     this.key = workId ? "run-accounting:" + workId : undefined;
     const initial: Account = {
@@ -37,6 +38,10 @@ export class RunAccounting {
   }
 
   availableOutput(input: number, max?: number): number | undefined {
+    const globalGuard = this.readGlobalGuard?.();
+    if (globalGuard?.blocked) {
+      throw new ProviderFailure("budget_exhausted", globalGuard.reason ?? "Daily spend or token budget reached.");
+    }
     const costLimit = this.readCostLimit?.();
     if (costLimit != null && (this.totals.costUsd ?? 0) >= costLimit) {
       throw new ProviderFailure("budget_exhausted",

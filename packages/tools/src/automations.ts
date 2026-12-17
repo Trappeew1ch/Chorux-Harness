@@ -21,7 +21,9 @@ const inputSchema = z.discriminatedUnion("action", [
     action: z.literal("create"),
     name: z.string().trim().min(1).max(80),
     prompt: z.string().trim().min(1).max(20_000),
-    schedule_kind: scheduleKindSchema,
+    mission: z.enum(["goal", "monitor"]).optional().describe("Bot only. Start immediately and continue until verified completion (goal) or indefinitely (monitor). Omit for fixed-time routines."),
+    telegram: z.boolean().optional().describe("Only when the user explicitly requests mission reports in their linked Telegram chat."),
+    schedule_kind: scheduleKindSchema.optional().describe("Required except for missions, which default to hourly."),
     schedule_time: z.string().trim().optional().describe("Local 24h HH:MM (required for daily, weekdays, weekly)"),
     cron: z.string().trim().optional().describe("5-field cron expression 'minute hour * * dow' (required when schedule_kind is cron)"),
     cwd: z.string().trim().optional().describe("Workspace directory (defaults to current workspace)"),
@@ -99,13 +101,28 @@ export const AutomationsTool: ToolDefinition<typeof inputSchema> = {
     if (input.action === "list") {
       const rows = ctx.storage.listAutomations().map((row) => {
         const owner = ctx.automationOwner?.(row.id);
+        const promptPreview = row.prompt.length > 160 ? row.prompt.slice(0, 160) + "…" : row.prompt;
         return {
-          ...sanitizeAutomation(row),
-          ...(owner ? { botId: owner.botId, botName: owner.botName } : {}),
+          id: row.id,
+          name: row.name,
+          cwd: row.cwd,
+          promptPreview,
+          scheduleKind: row.scheduleKind,
+          scheduleTime: row.scheduleTime,
+          cron: row.cron,
+          enabled: row.enabled,
+          precheck: row.precheck,
+          reuseSession: row.reuseSession,
+          model: row.model,
+          effort: row.effort,
+          pinnedSessionId: row.pinnedSessionId,
+          lastRunAt: row.lastRunAt,
+          lastOutcome: row.lastOutcome,
+          ...owner,
         };
       });
       if (!rows.length) return { content: "No automations configured yet." };
-      return { content: JSON.stringify(rows, null, 2), metadata: { count: rows.length } };
+      return { content: JSON.stringify(rows), metadata: { count: rows.length } };
     }
 
     if (input.action === "get") {
@@ -141,8 +158,11 @@ export const AutomationsTool: ToolDefinition<typeof inputSchema> = {
       return { content: `Automation not found: ${input.id}`, isError: true };
     }
 
+    if (input.action === "create" && !input.mission && !input.schedule_kind) {
+      return { content: "Choose a schedule or a mission type.", isError: true };
+    }
     const schedule = validateAutomationSchedule(
-      input.action === "create" ? input.schedule_kind : (input.schedule_kind ?? existing!.scheduleKind),
+      input.action === "create" ? input.schedule_kind ?? "hourly" : (input.schedule_kind ?? existing!.scheduleKind),
       input.action === "create" ? input.schedule_time : (input.schedule_time ?? existing!.scheduleTime),
       input.action === "create" ? input.cron : (input.cron !== undefined ? input.cron : existing!.cron),
     );
@@ -162,6 +182,10 @@ export const AutomationsTool: ToolDefinition<typeof inputSchema> = {
       if (!ok) return { content: "Denied automation targeting a directory outside the workspace.", isError: true };
     }
 
+    const mission = input.action === "create" ? input.mission : undefined;
+    if (mission && (!ctx.onAutomationCreated || !ctx.storage.getSession(ctx.sessionId)?.meta?.botId || input.precheck)) {
+      return { content: "Missions require a bot chat and cannot use a shell precheck.", isError: true };
+    }
     const saved = ctx.storage.saveAutomation({
       id: existing?.id,
       name: (input.name ?? existing!.name).slice(0, 80),
@@ -180,9 +204,14 @@ export const AutomationsTool: ToolDefinition<typeof inputSchema> = {
     });
 
     const linked = input.action === "create"
-      ? ctx.onAutomationCreated?.(saved, input.bot)
+      ? ctx.onAutomationCreated?.(saved, input.bot, mission, input.telegram)
       : ctx.automationOwner?.(saved.id);
+    if (mission && !linked) {
+      ctx.storage.deleteAutomation(saved.id);
+      return { content: "Mission already active or owner unavailable. List existing work before retrying.", isError: true };
+    }
     const summary = {
+      ...(mission ? { mission, firstRun: "next scheduler sweep" } : {}),
       ...sanitizeAutomation(saved),
       ...(linked ? { botId: linked.botId, botName: linked.botName } : {}),
     };

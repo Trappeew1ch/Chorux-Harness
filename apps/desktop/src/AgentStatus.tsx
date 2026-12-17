@@ -19,10 +19,11 @@ const phases: Record<RunProgress["phase"], string> = {
  * Shared clickable live token & spend telemetry pill with expandable breakdown.
  * Shows current-run tokens/cost first and reveals in/cached/out + thread totals on click.
  */
-export function LiveUsageBadge({ liveUsage, sessionUsage, compact = false }: {
+export function LiveUsageBadge({ liveUsage, sessionUsage, compact = false, variant = "pill" }: {
   liveUsage?: LiveRunUsage | null;
   sessionUsage?: SessionUsage | null;
   compact?: boolean;
+  variant?: "pill" | "ghost";
 }) {
   const [open, setOpen] = useState(false);
   const run = liveUsage?.run;
@@ -44,24 +45,25 @@ export function LiveUsageBadge({ liveUsage, sessionUsage, compact = false }: {
   const activeCost = runTokens > 0
     ? fmtCostUsd(run?.costUsd, run?.pricing)
     : fmtCostUsd(session?.costUsd, session?.costUsd ? "estimated" : "unavailable");
-  const prefix = runTokens > 0 ? (compact ? "" : "Run ") : (compact ? "" : "Total ");
+  const isGhost = variant === "ghost";
+  const prefix = isGhost ? "" : runTokens > 0 ? (compact ? "" : "Run ") : (compact ? "" : "Total ");
   const cacheRate = (run?.tokensIn ?? session?.tokensIn ?? 0) > 0
     ? Math.round(((run?.cachedTokens ?? session?.cachedTokens ?? 0) / Math.max(1, run?.tokensIn ?? session?.tokensIn ?? 1)) * 100)
     : 0;
 
   return (
-    <div className={classJoin("live-usage-wrap", open && "open")}>
+    <div className={classJoin("live-usage-wrap", isGhost && "ghost", open && "open")}>
       <button
         type="button"
-        className="live-usage-pill"
+        className={classJoin("live-usage-pill", isGhost && "ghost")}
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         title={runTokens > 0
           ? `This run: ${run!.tokensIn.toLocaleString()} in (${run!.cachedTokens.toLocaleString()} cached) · ${run!.tokensOut.toLocaleString()} out · ${activeCost} | Thread total: ${sessionTokens.toLocaleString()} tokens`
           : `Thread total: ${(session?.tokensIn ?? 0).toLocaleString()} in (${(session?.cachedTokens ?? 0).toLocaleString()} cached) · ${(session?.tokensOut ?? 0).toLocaleString()} out · ${activeCost}`}
       >
-        <span>{prefix}{fmtTokens(activeTokens)} tok · {activeCost}</span>
-        {!compact && sessionTokens > runTokens && runTokens > 0 && (
+        <span>{isGhost ? `${fmtTokens(activeTokens)} · ${activeCost}` : `${prefix}${fmtTokens(activeTokens)} tok · ${activeCost}`}</span>
+        {!isGhost && !compact && sessionTokens > runTokens && runTokens > 0 && (
           <small>· Σ {fmtTokens(sessionTokens)}</small>
         )}
         <ChevronDown size={11} className={classJoin("live-usage-chev", open && "open")} />

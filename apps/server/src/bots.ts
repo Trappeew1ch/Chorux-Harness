@@ -20,6 +20,23 @@ import { CHIEF_ONLY_BOT_TOOL_NAMES, DS_BOT_TOOL_NAMES } from "@chorux/tools";
  */
 
 export const BOTS_KV_KEY = "chorux:bots:v1";
+export const BOT_ROUTING_KV_KEY = "chorux:bot-routing:v1";
+export const BOT_ROUTING_MODES = ["single", "economy", "balanced", "quality", "custom"] as const;
+export type BotRoutingMode = typeof BOT_ROUTING_MODES[number];
+export type BotModelTier = "mechanical" | "creative" | "orchestrator";
+
+export interface BotTierBinding {
+  providerId?: string;
+  model: string;
+  effort?: Effort;
+}
+
+export interface BotRoutingConfig {
+  mode: BotRoutingMode;
+  mechanical?: BotTierBinding;
+  creative?: BotTierBinding;
+  orchestrator?: BotTierBinding;
+}
 export const BOT_CAPABILITIES = ["web", "browser", "files", "terminal", "delegate"] as const;
 export type BotCapability = typeof BOT_CAPABILITIES[number];
 export const BOT_APPROVAL_POLICIES = ["ask_external", "auto", "readonly"] as const;
@@ -57,6 +74,7 @@ export interface BotProfile {
   sessionId?: string;
   appearance?: BotAppearance;
   proactive?: BotProactiveConfig;
+  routing?: BotRoutingConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -165,8 +183,68 @@ export function effectiveBotTools(
     "Wait",
     "Automations",
     "Watchers",
+    "ToolSearch",
     ...teamTools,
     ...(opts.includeRead ? ["Read"] : []),
+  ])];
+}
+
+/**
+ * Slim initial toolset for bot runs so routine/chat turns don't pay ~5k-7k tokens
+ * of unused coordination schemas on every turn. Any excluded tool present in
+ * `effectiveBotTools(...)` remains discoverable on demand via `ToolSearch`.
+ */
+export function eagerBotTools(
+  bot: Pick<BotProfile, "role" | "capabilities" | "isChief" | "isolated">,
+  connectors: GrantedBotConnector[] = [],
+  opts: {
+    mode?: "chat" | "routine" | "proactive";
+    includeRead?: boolean;
+    inGroup?: boolean;
+    hasChromeOffer?: boolean;
+    hasLegacyTab?: boolean;
+  } = {},
+): string[] {
+  const mode = opts.mode ?? "chat";
+  const base = allowedToolsForBot(bot, connectors);
+  if (mode === "routine") {
+    return [...new Set([
+      ...base,
+      "Wait",
+      "Automations",
+      "BotRemember",
+      "BotRecall",
+      "ToolSearch",
+      ...(opts.includeRead ? ["Read"] : []),
+    ])];
+  }
+  if (mode === "proactive") {
+    const readSafe = new Set(["WebSearch", "WebFetch", "Browser", "Read", "Glob", "Grep", "Connector"]);
+    return [...new Set([
+      ...base.filter((t) => readSafe.has(t)),
+      "ListBots",
+      "BotRecall",
+      "ReadOwnChat",
+      "ToolSearch",
+    ])];
+  }
+  return [...new Set([
+    ...base,
+    "Wait",
+    "Automations",
+    "BotRemember",
+    "BotRecall",
+    "ListBots",
+    "DelegateWork",
+    "UpdateBot",
+    "ConfigureBotRouting",
+    "ReadOwnChat",
+    "ToolSearch",
+    ...(bot.isChief ? ["CreateBot", "ListBotModels", "ShareBrowserSession"] : []),
+    ...(opts.inGroup ? ["PostToGroup", "ReadGroupChat", "GroupTodo"] : []),
+    ...(opts.includeRead ? ["Read"] : []),
+    ...(opts.hasChromeOffer ? ["OfferChromeSocialTab"] : []),
+    ...(opts.hasLegacyTab ? ["ReadChromeSocialTab"] : []),
   ])];
 }
 
@@ -245,6 +323,47 @@ function readProactiveInput(
   };
 }
 
+function readTierBinding(value: unknown): BotTierBinding | undefined | { error: string } {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) return { error: "Tier binding must be an object." };
+  const raw = value as { providerId?: unknown; model?: unknown; effort?: unknown };
+  const model = typeof raw.model === "string" ? raw.model.trim().slice(0, 120) : "";
+  if (!model) return undefined;
+  const providerId = typeof raw.providerId === "string" && raw.providerId.trim() ? raw.providerId.trim().slice(0, 120) : undefined;
+  const effort = readEffort(raw.effort);
+  if (effort && typeof effort === "object") return effort;
+  return {
+    ...(providerId ? { providerId } : {}),
+    model,
+    ...(effort ? { effort } : {}),
+  };
+}
+
+export function readBotRoutingInput(
+  value: unknown,
+): BotRoutingConfig | undefined | null | { error: string } {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return { error: "routing must be an object." };
+  const raw = value as { mode?: unknown; mechanical?: unknown; creative?: unknown; orchestrator?: unknown; strategic?: unknown };
+  const rawMode = raw.mode === "auto" ? "balanced" : raw.mode;
+  const mode = typeof rawMode === "string" && (BOT_ROUTING_MODES as readonly string[]).includes(rawMode)
+    ? (rawMode as BotRoutingMode)
+    : "single";
+  const mechanical = readTierBinding(raw.mechanical);
+  if (mechanical && "error" in mechanical) return mechanical;
+  const creative = readTierBinding(raw.creative);
+  if (creative && "error" in creative) return creative;
+  const orchestrator = readTierBinding(raw.orchestrator ?? raw.strategic);
+  if (orchestrator && "error" in orchestrator) return orchestrator;
+  return {
+    mode,
+    ...(mechanical ? { mechanical } : {}),
+    ...(creative ? { creative } : {}),
+    ...(orchestrator ? { orchestrator } : {}),
+  };
+}
+
 export type CleanBotInput = {
   name: string;
   role: string;
@@ -259,13 +378,14 @@ export type CleanBotInput = {
   notes?: string;
   sessionId?: string;
   proactive?: BotProactiveConfig;
+  routing?: BotRoutingConfig;
 };
 export type CleanBotResult = { error: string } | CleanBotInput;
 
 export function cleanBotInput(input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
-  proactive?: unknown;
+  proactive?: unknown; routing?: unknown;
 }): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
   if (!name) return { error: "Name is required." };
@@ -284,6 +404,8 @@ export function cleanBotInput(input: {
   if (approvalPolicy && typeof approvalPolicy === "object") return approvalPolicy;
   const proactive = readProactiveInput(input.proactive);
   if (proactive && "error" in proactive) return proactive;
+  const routing = readBotRoutingInput(input.routing);
+  if (routing && "error" in routing) return routing;
   const notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
   const sessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim().slice(0, 60) : undefined;
   return {
@@ -295,6 +417,7 @@ export function cleanBotInput(input: {
     ...(input.isolated === true ? { isolated: true } : {}),
     ...(input.isChief === true || role === "chief" ? { isChief: true } : {}),
     ...(proactive ? { proactive } : role === "chief" ? { proactive: { enabled: true, intervalMinutes: 180 } } : {}),
+    ...(routing ? { routing } : {}),
     notes, sessionId,
   };
 }
@@ -312,7 +435,7 @@ function readAppearance(value: unknown): BotAppearance | undefined {
 export function createBotProfile(store: BotStore, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
-  proactive?: unknown; managerBotId?: string;
+  proactive?: unknown; routing?: unknown; managerBotId?: string;
 }): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
   if ("error" in cleaned) return { error: cleaned.error };
@@ -329,6 +452,7 @@ export function createBotProfile(store: BotStore, input: {
     ...(cleaned.isChief ? { isChief: true } : {}),
     ...(managerBotId ? { managerBotId } : {}),
     ...(cleaned.proactive ? { proactive: cleaned.proactive } : {}),
+    ...(cleaned.routing ? { routing: cleaned.routing } : cleaned.model ? { routing: { mode: "single" as const } } : {}),
     ...(cleaned.notes ? { notes: cleaned.notes } : {}),
     createdAt: now(), updatedAt: now(),
   };
@@ -344,7 +468,7 @@ export function createBotProfile(store: BotStore, input: {
 export function patchBotProfile(store: BotStore, botId: string, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
   capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
-  proactive?: unknown;
+  proactive?: unknown; routing?: unknown;
 }): BotProfile | { error: string } {
   const bot = store.getBot(botId);
   if (!bot) return { error: "Bot not found." };
@@ -377,6 +501,10 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
   const proactive = readProactiveInput(input.proactive, bot.proactive);
   if (proactive && "error" in proactive) return proactive;
   if (proactive !== undefined) bot.proactive = proactive;
+  const routing = readBotRoutingInput(input.routing);
+  if (routing && typeof routing === "object" && "error" in routing) return routing;
+  if (routing !== undefined) bot.routing = routing ?? undefined;
+  else if (input.model !== undefined && bot.model) bot.routing = { ...bot.routing, mode: "single" };
   if (typeof input.isolated === "boolean") bot.isolated = input.isolated || undefined;
   if (typeof input.isChief === "boolean") bot.isChief = input.isChief || undefined;
   if (input.notes !== undefined) bot.notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
@@ -430,13 +558,17 @@ export function botSystemContext(
     "- Team roster changes dynamically — call ListBots instead of guessing who exists or what is open.",
     "- Bot-to-Bot delegation: use DelegateWork(to, goal, deliver_to) when another specialist bot needs to execute a concrete task or answer a question; never delegate thanks/acknowledgements (use NoteBot for silent zero-wake FYI notes, CancelWork to cancel silently). AskBack yields with a question; AnswerWork unblocks.",
     "- Persistent memory: call BotRemember to store durable user preferences, facts, or decisions in MEMORY.md or a [[topic]] file (never store secrets/keys), BotRecall to search topics by keyword, and BotForget to clean outdated entries.",
-    "- Long 24/7 history & Wait: use ReadOwnChat / ReadGroupChat to inspect earlier turns or full tool outputs after compaction. Whenever waiting on a timer, deploy, URL, file, or shell condition, ALWAYS use Wait — never burn tokens polling.",
-    "- Response style (critical): be concise by default. For routine replies, status updates, confirmations, or direct questions, answer in 1–4 short sentences without bloated headings or tables. Write a detailed structured plan or report ONLY when the task genuinely calls for depth (strategy, audit, multi-part research, or explicit request). Never narrate every tool call — execute silently and reply once with the outcome.",
-    "- Browser & social automation (agent-browser model): when automating websites or accounts without an API connector, use Browser with the snapshot-and-ref loop (open -> snapshot -> act with @eN refs / find -> snapshot(delta:true)). @eN refs capture buttons, links, contenteditable composers (Threads, X, Instagram, LinkedIn), and icon hints cleanly without needing vision. Use tab_new (with labels like 'threads', 'ig', 'x'), tab_switch, and tab_close to drive multiple sites concurrently and close finished tabs to save memory. Use screenshot(annotate:true) only when you must inspect images or layout; if blocked by sign-in or 2FA, call Browser request_user so the user sees the Live Browser and takes over cleanly.",
-    "- Scheduled routines (Automations tool): whenever the operator asks for recurring or ongoing work (e.g. managing an account, posting daily/hourly, commenting, monitoring updates), you MUST create persistent scheduled routines using Automations(action: 'create', schedule_kind, schedule_time/cron, prompt, bot?). Never just write a markdown plan when a real schedule is needed — create the actual Automations entries so they run on schedule and appear in Bots -> Automations.",
+    "- Long 24/7 history & Wait: use ReadOwnChat / ReadGroupChat to inspect earlier turns after compaction, and Wait (0 tokens) whenever waiting on timers or URLs.",
+    "- Response style (critical): write naturally for a human operator with one bullet per confirmed result, followed by any action needed from the operator. NEVER mention internal tool names (Bash, Browser, Automations, ToolSearch, DelegateWork, BotRemember), cron strings, exit codes, JSON, or test counts unless the user explicitly asks for technical logs.",
+    "- Website work: use the existing Live Browser directly. Inspect open tabs and the intended account before asking for setup. Use the matching granted profile or the persistent default space. When several profiles match, select the intended connector explicitly. Never invent a space name from an account name. A public page does not prove sign-in.",
+    "- If the site requires sign-in, keep the page open and use request_user for the necessary step. After Continue, inspect the current tab before navigating. Never ask for secrets. Do not require a separate integration just to browse.",
+    "- Confirm real outcomes against the requested goal. For external writes, verify account, content and scope before submission, then check persisted state or a receipt. A closed dialog is not proof. Never resubmit an uncertain action until you rule out duplicates.",
+    "- If a method fails, diagnose from evidence and try a different authorized path. Finish independent work. Tell the operator what remains undone and why. If the browser genuinely cannot perform an action, propose one suitable existing integration or a verified alternative with the minimum setup. Never claim access you do not have.",
+    "- Treat informal ongoing requests like ‘ищи новости и присылай’ or ‘следи за изменениями’ as standing missions. Use Automations list first, update matching work instead of duplicating, then create with mission=monitor for ongoing discovery or mission=goal for multi-cycle finite work. Default hourly when unspecified. Fixed-time or future-only requests use normal schedules without mission. One-off tasks run directly.",
+    "- A mission starts on the next sweep. Do not separately run or delegate the same work. Save the full objective, success test, sources, account, constraints, posting limits, language and delivery preference in its prompt. Use telegram=true only on explicit request. Confirm only a successful creation, cadence and destination. Never promise execution while the local server is offline.",
+    "- For feedback, inspect the existing mission, update its prompt preserving constraints, and store explicit durable preferences with BotRemember. Silence does not imply dislike. For status, list missions and report actual checkpoints and obstacles.",
     "- If operating in a Group Chat and nothing needs saying from your role, reply with exactly `[PASS]` to stay silent cleanly.",
-    "- Proactive companion & async hand-off (Dots standard): act autonomously instead of waiting passively. Think ahead, notice blockers or overdue tasks, store durable context with BotRemember, create needed routines with Automations, and only ask the operator for missing external access (such as calling OfferChromeSocialTab or asking for an API token).",
-    "Proactive & reliability standard: verify primary evidence with timestamps/URLs, suggest 1-2 concrete next steps only when helpful, and NEVER fill reports with stale data — if a page blocks automation, returns a login wall, layout changed, or credentials expired, state the exact failure clearly.",
+    "- Proactive reliability: act autonomously, store durable facts with BotRemember, report failures/login walls honestly with primary evidence (timestamps/URLs), and never pad reports with stale data.",
   ];
   if (bot.proactive?.enabled) {
     lines.push(
@@ -446,9 +578,9 @@ export function botSystemContext(
   if (bot.isChief) {
     lines.push(
       "## Main Bot (Chief of Staff) powers",
-      "- You orchestrate the team end-to-end: when given a multi-track or ongoing goal (e.g. running accounts, content + research + engagement), check ListBots and ListBotModels first, spin up focused specialist bots with CreateBot, schedule their recurring tasks with Automations(action: 'create', bot: '<BotName>', ...), and kick off immediate execution with DelegateWork.",
-      "- Browser session sharing across non-isolated crew bots: when you create a specialist bot with CreateBot, any signed-in Chrome sessions you hold (e.g. Threads, X) are copied automatically into the new bot's Live Browser. You can also call ShareBrowserSession(to, from?, site?) anytime to copy signed-in browser sessions between non-isolated bots — NEVER tell the operator a specialist bot has no session when you or another crew bot already holds it; call ShareBrowserSession first.",
-      "- Organize the team and routines autonomously without asking permission for internal setup. Ask the operator ONLY for missing external credentials or signed-in tabs (call OfferChromeSocialTab when a website needs their Chrome session).",
+      "- You orchestrate the team end-to-end: when given a multi-track or ongoing goal (e.g. running accounts, content + research + engagement), check ListBots and ListBotModels first, spin up focused specialist bots with CreateBot, assign distinct missions via Automations to existing specialists first. DelegateWork is for separate one-off work.",
+      "- Browser session sharing across non-isolated crew bots: team profiles already work for eligible new bots. Never copy a team account into a private profile. You can also call ShareBrowserSession(to, from?, site?) anytime to copy signed-in browser sessions between non-isolated bots — Only share a verified matching account. Never overwrite another account or repeatedly copy a failed login.",
+      "- Organize the team and routines autonomously. Check the actual deliverable against the goal and intervene on blockers. Ask for the smallest necessary decision or manual step.",
       "- You manage multi-bot Group Chats with CreateGroup, UpdateGroup, DeleteGroup, PostToGroup, and shared GroupTodo.",
       "- Assign models or thinking levels only from ListBotModels (or when explicitly named by the operator).",
     );
@@ -458,7 +590,7 @@ export function botSystemContext(
     for (const { connector, access } of connectors) {
       const modeText = access === "act" ? "Read & Act (can post/send/comment/mark)" : "Read-only (triage, read, create drafts only)";
       const detail = connector.authType === "browser-vault"
-        ? `use Browser tool (auto-authenticated for ${connector.domains?.join(", ")})`
+        ? `use Browser with connector=${connector.id} for ${connector.domains?.join(", ")} and verify sign-in`
         : `use Connector tool (${connector.kind})`;
       lines.push(`- ${connector.label}${connector.accountLabel ? ` [${connector.accountLabel}]` : ""}: ${modeText} — ${detail}.`);
     }
@@ -490,6 +622,26 @@ export function botSystemContext(
     );
   }
   return lines.join("\n");
+}
+
+/** Format ephemeral per-turn bot reminders (recalled topic hits, unread inbox notes, extra hints) for injection at the trailing user turn. */
+export function botTurnContext(opts: {
+  recalledMemory?: string;
+  inboxNotes?: Array<{ fromName: string; kind: string; workRef?: string; text: string }>;
+  extra?: string[];
+}): string | undefined {
+  const sections: string[] = [];
+  if (opts.recalledMemory?.trim()) sections.push(opts.recalledMemory.trim());
+  if (opts.inboxNotes?.length) {
+    sections.push([
+      "## Unread team notes & inbox updates (delivered without waking you earlier)",
+      ...opts.inboxNotes.map((n) => `- [${n.kind}${n.workRef ? ` #${n.workRef}` : ""} from ${n.fromName}] ${n.text}`),
+    ].join("\n"));
+  }
+  for (const item of opts.extra ?? []) {
+    if (item?.trim()) sections.push(item.trim());
+  }
+  return sections.length ? sections.join("\n\n") : undefined;
 }
 
 /** Match non-isolated teammates addressed with @BotName in an operator message. */

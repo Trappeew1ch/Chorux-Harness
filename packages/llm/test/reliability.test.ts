@@ -277,3 +277,14 @@ describe("MockProvider offline demo behavior", () => {
     expect(surveyEvents.filter((e) => e.type === "text_delta").map((e) => e.text).join("")).toContain("VERDICT: PASS");
   });
 });
+
+test("the engine can own the 429 budget without nested adapter retries", async () => {
+  let hits = 0;
+  globalThis.fetch = (async () => {
+    hits++;
+    return new Response("limited", { status: 429, headers: { "retry-after": "0" } });
+  }) as unknown as typeof fetch;
+  const provider = new OpenAICompatProvider({ apiKey: "key", model: "deepseek-chat", baseUrl: "https://example.test/v1" });
+  await expect(collect(provider, { ...request, skipRetryOnRateLimit: true })).rejects.toMatchObject({ code: "rate_limit" });
+  expect(hits).toBe(1);
+});

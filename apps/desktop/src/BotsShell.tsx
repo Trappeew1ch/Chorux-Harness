@@ -7,12 +7,14 @@ import { suggestBotNameOptions, suggestUniqueBotName } from "./bot-names";
 import { CustomSelect } from "./CustomSelect";
 export { BotFace } from "./BotFace";
 import {
-  ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BookmarkCheck, BookmarkPlus,
+  AppWindow, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, BookmarkCheck, BookmarkPlus,
   CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Compass, Copy, Crown,
-  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, Link2, Loader2,
+  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, Layers, LayoutGrid, Link2, Loader2,
   Lock, Mic, MicOff, PanelLeft, Paperclip, Pin, Plus, Radar, RotateCcw, Search,
   Settings2, ShieldCheck, Shuffle, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
+
+export type BotsHubView = "none" | "chief" | "board" | "routines" | "made" | "usage";
 import { api, attachmentUrl } from "./api";
 import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
 import { useVoiceRecorder } from "./useVoiceRecorder";
@@ -43,9 +45,10 @@ import {
 } from "./scroll-stick";
 import type { AttachmentRef } from "./tool-types";
 import type {
-  ApprovalRequest, AskRequest, Attachment, Automation, BotApprovalPolicy, BotCapability, BotGroup, BotProactiveInterval, BotProfile,
-  BotSubSessionSummary, BotWatch, BotWorkItem, ChatMessage, Checkpoint, Config, Effort, LiveRunUsage,
-  ModelConnection, NewBotProfile, Part, RunProgress, Session, SessionDetail, Suggestion, SwarmWorker,
+  ApprovalRequest, AskRequest, Attachment, Automation, BotApprovalPolicy, BotCapability, BotGroup, BotModelTier,
+  BotProactiveInterval, BotProfile, BotRoutingConfig, BotRoutingMode, BotSubSessionSummary, BotTierBinding, BotWatch, BotWorkItem,
+  ChatMessage, Checkpoint, Config, Effort, LiveRunUsage, ModelConnection, NewBotProfile, Part, RunProgress,
+  Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, fitTextareaHeight, smoothScrollBehavior, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
@@ -68,6 +71,7 @@ export interface BotPatchPayload {
   notes?: string | null;
   sessionId?: string | null;
   proactive?: { enabled?: boolean; intervalMinutes?: BotProactiveInterval; focus?: string | null };
+  routing?: BotRoutingConfig | null;
 }
 
 const APPROVAL_META: Array<{ id: BotApprovalPolicy; label: string; hint: string }> = [
@@ -123,6 +127,9 @@ interface RosterProps {
   compact?: boolean;
   activeBrowsers?: Record<string, BrowserLiveState>;
   routineCountsByBot?: Record<string, number>;
+  hubView?: BotsHubView;
+  chiefCount?: number;
+  onSelectHubView?: (view: Exclude<BotsHubView, "none">) => void;
   automationsActive?: boolean;
   automationsCount?: number;
   onOpenAutomations?: () => void;
@@ -562,13 +569,24 @@ export function GroupAvatarCluster({
   );
 }
 
+const BOT_ROUTING_MODE_META: Array<{ id: BotRoutingMode; label: string; short: string }> = [
+  { id: "balanced", label: "Balanced tiers", short: "Balanced" },
+  { id: "economy", label: "Economy", short: "Eco" },
+  { id: "quality", label: "Max quality", short: "Max" },
+  { id: "single", label: "Single model", short: "1x" },
+  { id: "custom", label: "Custom tiers", short: "Tiers" },
+];
+
 function BotModelPicker({
   config,
   providerId,
   model,
   effort = "auto",
+  routing,
+  globalRouting,
   onSelectModel,
   onSelectEffort,
+  onSelectRoutingMode,
   onResetDefault,
   onOpenSettings,
   align = "bottom",
@@ -579,8 +597,11 @@ function BotModelPicker({
   providerId?: string | null;
   model?: string | null;
   effort?: Effort | null;
+  routing?: BotRoutingConfig | null;
+  globalRouting?: BotRoutingConfig | null;
   onSelectModel: (providerId: string | undefined, model: string) => void;
   onSelectEffort?: (effort: Effort) => void;
+  onSelectRoutingMode?: (mode: BotRoutingMode) => void;
   onResetDefault?: () => void;
   onOpenSettings?: () => void;
   align?: "top" | "bottom";
@@ -618,6 +639,10 @@ function BotModelPicker({
   const binding = resolveActiveBinding(config, providerId, model);
   const activeEffort = effort ?? "auto";
   const effortLabel = EFFORT_INFO[activeEffort]?.short ?? activeEffort;
+  const activeRoutingMode: BotRoutingMode = routing?.mode ?? globalRouting?.mode ?? "balanced";
+  const routingShort = activeRoutingMode !== "single"
+    ? BOT_ROUTING_MODE_META.find((m) => m.id === activeRoutingMode)?.short
+    : undefined;
 
   const filteredGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -645,6 +670,7 @@ function BotModelPicker({
       >
         <ProviderBrandIcon providerId={providerId ?? binding.providerLabel} model={binding.modelId} size={12} />
         <span className="bot-model-pill-name">{binding.modelLabel}</span>
+        <span className="bot-model-pill-effort">{routingShort ? `${effortLabel} · ${routingShort}` : effortLabel}</span>
         <ChevronDown size={11} className="bot-model-pill-caret" />
       </button>
 
@@ -674,6 +700,22 @@ function BotModelPicker({
                   title={EFFORT_INFO[item].description}
                 >
                   {EFFORT_INFO[item].short}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {onSelectRoutingMode && (
+            <div className="bot-routing-strip" role="group" aria-label="Tiered routing mode">
+              {BOT_ROUTING_MODE_META.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={classNames("bot-effort-btn", activeRoutingMode === item.id && "active")}
+                  onClick={() => onSelectRoutingMode(item.id)}
+                  title={item.label}
+                >
+                  {item.short}
                 </button>
               ))}
             </div>
@@ -767,6 +809,9 @@ export function BotsRoster({
   compact = false,
   activeBrowsers,
   routineCountsByBot,
+  hubView = "none",
+  chiefCount = 0,
+  onSelectHubView,
   automationsActive = false,
   automationsCount = 0,
   onOpenAutomations,
@@ -844,7 +889,32 @@ export function BotsRoster({
 
   return (
     <div className={classNames("bot-roster", compact && "compact")}>
-      {!compact && onOpenAutomations && (
+      {!compact && onSelectHubView && (
+        <nav className="bot-hub-nav" aria-label="Bots hub">
+          {(
+            [
+              { id: "chief" as const, label: "Chief of Staff", Icon: Sparkles, count: chiefCount },
+              { id: "board" as const, label: "Tasks Board", Icon: LayoutGrid, count: 0 },
+              { id: "routines" as const, label: "Routines", Icon: CalendarClock, count: automationsCount },
+              { id: "made" as const, label: "Made", Icon: Layers, count: 0 },
+              { id: "usage" as const, label: "Usage", Icon: BarChart3, count: 0 },
+            ]
+          ).map(({ id, label, Icon, count }) => (
+            <button
+              key={id}
+              type="button"
+              className={classNames("bot-hub-btn", hubView === id && "active")}
+              onClick={() => onSelectHubView(id)}
+              aria-current={hubView === id ? "page" : undefined}
+            >
+              <Icon size={14} />
+              <span className="bot-hub-label">{label}</span>
+              {count > 0 && <span className="bot-hub-count">{count}</span>}
+            </button>
+          ))}
+        </nav>
+      )}
+      {!compact && !onSelectHubView && onOpenAutomations && (
         <button
           type="button"
           className={classNames("bot-roster-automations-btn", automationsActive && "active")}
@@ -1890,6 +1960,18 @@ function BotConversation({
   const [savingProfile, setSavingProfile] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [globalRouting, setGlobalRouting] = useState<BotRoutingConfig | null>(null);
+  const [autoDefaults, setAutoDefaults] = useState<Partial<Record<BotModelTier, BotTierBinding>>>({});
+
+  useEffect(() => {
+    let active = true;
+    void api.fetchBotRouting().then((res) => {
+      if (!active) return;
+      setGlobalRouting(res.routing);
+      setAutoDefaults(res.autoDefaults ?? {});
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [bot.id]);
 
   const voice = useVoiceRecorder({
     onTranscript: (spoken) => {
@@ -2027,6 +2109,10 @@ function BotConversation({
 
   useEffect(() => {
     void loadMonitorMeta();
+    const timer = setInterval(() => {
+      if (!document.hidden) void loadMonitorMeta();
+    }, 20_000);
+    return () => clearInterval(timer);
   }, [loadMonitorMeta]);
 
   useEffect(() => {
@@ -2477,6 +2563,21 @@ function BotConversation({
     }
   }
 
+  async function continueBrowser() {
+    if (working || sending) return;
+    try {
+      const result = await api.continueBotBrowser(bot.id);
+      if (result.resumed) {
+        setStatusNotice("Resuming mission…");
+        void loadMonitorMeta();
+      } else {
+        await sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+      }
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : "Unable to continue.");
+    }
+  }
+
   async function sendMessage(text?: string) {
     const content = (text ?? draft).trim();
     const attached = text ? [] : attachments;
@@ -2741,20 +2842,28 @@ function BotConversation({
     || JSON.stringify([...pCaps].sort()) !== JSON.stringify([...botCapabilities].sort());
 
   const activeRoutines = routines.filter((r) => r.enabled);
-  const dutyMode: "working" | "active" | "idle" = working
+  const activeMission = activeRoutines.find(r => r.mission && r.lastOutcome === "running");
+  const dutyMode: "working" | "active" | "idle" = working || activeMission
     ? "working"
     : (activeRoutines.length > 0 || watch?.enabled || bot.proactive?.enabled)
       ? "active"
       : "idle";
-  const dutyLabel = working
-    ? "Working now"
-    : activeRoutines.length > 0
-      ? `Active · ${activeRoutines.length} ${activeRoutines.length === 1 ? "routine" : "routines"}`
-      : watch?.enabled
-        ? (watch.outcome === "error" ? "Watch blocked" : "Active · Watching")
-        : bot.proactive?.enabled
-          ? "Active · 24/7"
-          : "Idle · Manual";
+  const compactDutyLabel = activeMission ? "Working · " + activeMission.name.slice(0, 32) : working
+    ? "Working"
+    : watch?.enabled && watch.outcome === "error"
+      ? "Watch blocked"
+      : activeRoutines.length > 0
+        ? `${activeRoutines.length} ${activeRoutines.length === 1 ? "routine" : "routines"}`
+        : watch?.enabled
+          ? `Watch ${watch.intervalMinutes}m`
+          : bot.proactive?.enabled
+            ? ((bot.proactive.intervalMinutes ?? 180) < 60 ? `${bot.proactive.intervalMinutes}m` : `${(bot.proactive.intervalMinutes ?? 180) / 60}h`)
+            : undefined;
+  const stripRoutineTitle = (name: string) => {
+    const escaped = bot.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return name.replace(new RegExp(`^${escaped}\\s*[·:\\-—]+\\s*`, "i"), "").trim() || name;
+  };
+  const hasUsageTelemetry = working || Boolean(liveUsage?.run?.totalTokens) || Boolean((detail?.usage?.tokensIn ?? 0) + (detail?.usage?.tokensOut ?? 0));
 
   return (
     <div className="bot-room" style={portraitColor(appearance)}>
@@ -2776,33 +2885,50 @@ function BotConversation({
               <PanelLeft size={16} />
             </button>
           )}
-          <button
-            type="button"
-            className="bot-head-identity"
-            onClick={() => openDetails("overview")}
-            title={`${bot.name} · Open details`}
-          >
-            <BotFace appearance={appearance} working={working} size={26} />
-            <span className="bot-head-identity-text">
-              <span className="bot-head-title-row">
-                <h2 className="bot-head-title">{bot.name}</h2>
-                {bot.isolated && <Lock size={11} className="bot-head-flag private" aria-label="Private isolated bot" />}
+          <div className="bot-head-identity">
+            <button
+              type="button"
+              className="bot-head-identity-btn"
+              onClick={() => openDetails("overview")}
+              title={`${bot.name} · Open details`}
+            >
+              <span className="bot-head-avatar-wrap">
+                <BotFace appearance={appearance} working={working} size={30} />
+                <span
+                  className={classNames("bot-head-status-dot", dutyMode, watch?.outcome === "error" && "error")}
+                  aria-hidden="true"
+                />
               </span>
-              <span className={classNames("bot-head-sub", working && "working")}>{statusSubtitle}</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className={classNames("bot-duty-pill", dutyMode, watch?.outcome === "error" && "error")}
-            onClick={() => openDetails("routines")}
-            title={dutyMode === "idle"
-              ? "No scheduled routines yet — click to open Routines"
-              : "Active background schedule — click to inspect or edit"}
-          >
-            <span className="bot-duty-dot" aria-hidden="true" />
-            <span>{dutyLabel}</span>
-          </button>
-          {working && <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} />}
+              <span className="bot-head-identity-text">
+                <span className="bot-head-title-row">
+                  <h2 className="bot-head-title">{bot.name}</h2>
+                  {bot.isolated && <Lock size={11} className="bot-head-flag private" aria-label="Private isolated bot" />}
+                  {compactDutyLabel && (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      className={classNames("bot-head-state", dutyMode, watch?.outcome === "error" && "error")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openDetails("routines");
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openDetails("routines");
+                        }
+                      }}
+                      title="Active background schedule — click to open Routines"
+                    >
+                      {compactDutyLabel}
+                    </span>
+                  )}
+                </span>
+                <span className={classNames("bot-head-sub", working && "working")}>{statusSubtitle}</span>
+              </span>
+            </button>
+          </div>
           {(!connHealth.online || connHealth.reconnecting) && (
             <span className={classNames("conn-pill", !connHealth.online ? "offline" : "reconnecting")} role="status">
               <span className="conn-dot" aria-hidden="true" />
@@ -2812,6 +2938,12 @@ function BotConversation({
         </div>
 
         <div className="bot-head-actions">
+          {hasUsageTelemetry && (
+            <>
+              <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} variant="ghost" />
+              <span className="bot-head-sep" aria-hidden="true" />
+            </>
+          )}
           <button
             type="button"
             className={classNames("bot-head-icon-btn", useChromeTab && "active")}
@@ -2844,7 +2976,7 @@ function BotConversation({
             title="Live browser"
             aria-pressed={inspector === "browser"}
           >
-            <Globe2 size={15} />
+            <AppWindow size={15} />
             {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
           </button>
           <button
@@ -2880,60 +3012,9 @@ function BotConversation({
         </div>
       </header>
 
-      {(activeRoutines.length > 0 || watch?.enabled || bot.proactive?.enabled) && (
-        <div className="bot-duty-strip" aria-label="Bot active schedule">
-          {activeRoutines.slice(0, 2).map((r) => (
-            <button
-              key={r.id}
-              type="button"
-              className="bot-duty-chip"
-              onClick={() => openDetails("routines")}
-              title={r.prompt}
-            >
-              <CalendarClock size={11} />
-              <strong>{r.name}</strong>
-              <span>{formatRoutineCadence(r)}</span>
-              {r.lastRunAt && <em>· ran {timeAgo(r.lastRunAt)}</em>}
-            </button>
-          ))}
-          {activeRoutines.length > 2 && (
-            <button
-              type="button"
-              className="bot-duty-chip more"
-              onClick={() => openDetails("routines")}
-            >
-              +{activeRoutines.length - 2} more
-            </button>
-          )}
-          {watch?.enabled && (
-            <button
-              type="button"
-              className="bot-duty-chip"
-              onClick={() => openDetails("routines")}
-              title={watch.url}
-            >
-              <Radar size={11} />
-              <strong>Page watch</strong>
-              <span>Every {watch.intervalMinutes}m</span>
-            </button>
-          )}
-          {activeRoutines.length === 0 && !watch?.enabled && bot.proactive?.enabled && (
-            <button
-              type="button"
-              className="bot-duty-chip"
-              onClick={() => openDetails("overview")}
-            >
-              <Sparkles size={11} />
-              <strong>Proactive check-ins</strong>
-              <span>Every {(bot.proactive.intervalMinutes ?? 180) < 60 ? `${bot.proactive.intervalMinutes}m` : `${(bot.proactive.intervalMinutes ?? 180) / 60}h`}</span>
-              {bot.proactive.lastCheckedAt && <em>· checked {timeAgo(bot.proactive.lastCheckedAt)}</em>}
-            </button>
-          )}
-        </div>
-      )}
-
       {shareChromeTab && (
         <SocialTabShare
+          isolated={bot.isolated}
           botId={bot.id}
           botName={bot.name}
           installOnOpen={shareChromeTab === "install"}
@@ -3344,7 +3425,7 @@ function BotConversation({
                                       ? <><BookmarkCheck size={11} /> Saved</>
                                       : <><BookmarkPlus size={11} /> Save</>}
                                   </button>
-                                  {sessionId && (["👍", "❤️", "🔥"] as const).map((emoji) => (
+                                  {sessionId && (["👍", "👎", "❤️", "🔥"] as const).map((emoji) => (
                                     <button
                                       key={emoji}
                                       type="button"
@@ -3459,7 +3540,7 @@ function BotConversation({
                 onOpenLive={() => setInspector("browser")}
                 onStateChange={setLiveBrowser}
                 onContinue={() => {
-                  if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                  void continueBrowser();
                 }}
               />
             )}
@@ -3487,7 +3568,7 @@ function BotConversation({
               <div className="social-tab-imported-bar" role="status">
                 <span>
                   <Check size={13} />
-                  Connected <strong>{importedBanner.site}</strong> ({importedBanner.cookieCount} {importedBanner.cookieCount === 1 ? "cookie" : "cookies"}) in Live Browser · Ready to work
+                  Connected <strong>{importedBanner.site}</strong> ({importedBanner.cookieCount} {importedBanner.cookieCount === 1 ? "cookie" : "cookies"}) in Live Browser · Verify account before posting
                 </span>
                 <button type="button" onClick={() => setImportedBanner(null)} aria-label="Dismiss connected notice">
                   <X size={12} />
@@ -3600,11 +3681,14 @@ function BotConversation({
                     providerId={bot.providerId}
                     model={bot.model}
                     effort={bot.effort ?? "auto"}
+                    routing={bot.routing}
+                    globalRouting={globalRouting}
                     align="top"
                     compact
                     openSignal={modelSignal}
                     onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
                     onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
+                    onSelectRoutingMode={(nextMode) => void patchBot({ routing: { ...(bot.routing ?? {}), mode: nextMode } })}
                     onResetDefault={() => void patchBot({ providerId: null, model: null })}
                     onOpenSettings={onOpenSettings}
                   />
@@ -3690,7 +3774,7 @@ function BotConversation({
                   }}
                   onContinueInChat={() => {
                     setBrowserExpanded(false);
-                    if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                    void continueBrowser();
                   }}
                 />
               </div>
@@ -3754,7 +3838,7 @@ function BotConversation({
                   onStateChange={setLiveBrowser}
                   onExpand={() => setBrowserExpanded(true)}
                   onContinueInChat={() => {
-                    if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                    void continueBrowser();
                   }}
                   onSnapToChat={(screenshotPath) => {
                     setAttachments((prev) => [
@@ -3826,11 +3910,88 @@ function BotConversation({
                         providerId={bot.providerId}
                         model={bot.model}
                         effort={bot.effort ?? "auto"}
+                        routing={bot.routing}
+                        globalRouting={globalRouting}
                         onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
                         onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
+                        onSelectRoutingMode={(nextMode) => void patchBot({ routing: { ...(bot.routing ?? {}), mode: nextMode } })}
                         onResetDefault={() => void patchBot({ providerId: null, model: null })}
                         onOpenSettings={onOpenSettings}
                       />
+                    </div>
+
+                    <div className="bot-profile-field">
+                      <span className="bot-field-label">Multi-model tier routing</span>
+                      <div className="bot-routing-grid" role="group" aria-label="Bot routing mode">
+                        {BOT_ROUTING_MODE_META.map((m) => {
+                          const activeMode = bot.routing?.mode ?? globalRouting?.mode ?? "balanced";
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              className={classNames("bot-cap-chip", activeMode === m.id && "active")}
+                              onClick={() => void patchBot({ routing: { ...(bot.routing ?? {}), mode: m.id } })}
+                            >
+                              <span>{m.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {(bot.routing?.mode ?? globalRouting?.mode ?? "balanced") !== "single" && (
+                        <div className="bot-routing-tiers">
+                          {([
+                            { tier: "mechanical", label: "Browser & routines" },
+                            { tier: "creative", label: "Writing & analysis" },
+                            { tier: "orchestrator", label: "Strategy & planning" },
+                          ] as Array<{ tier: BotModelTier; label: string }>).map(({ tier, label }) => {
+                            const groups = buildConnectionGroups(config);
+                            const autoModel = globalRouting?.[tier]?.model ?? autoDefaults[tier]?.model;
+                            const opts: Array<{ value: string; label: string }> = [
+                              { value: "", label: `Auto${autoModel ? ` (${autoModel})` : ""}` },
+                            ];
+                            for (const g of groups) {
+                              for (const entry of g.models) {
+                                opts.push({ value: `${g.id}::${entry.id}`, label: `${g.label} · ${entry.label}` });
+                              }
+                            }
+                            const bound = bot.routing?.[tier];
+                            const curVal = bound?.model
+                              ? (opts.find((o) => o.value === `${bound.providerId ?? ""}::${bound.model}` || o.value.endsWith(`::${bound.model}`))?.value ?? "")
+                              : "";
+                            return (
+                              <div key={tier} className="bot-routing-tier-row">
+                                <span>{label}</span>
+                                <CustomSelect
+                                  size="sm"
+                                  ariaLabel={label}
+                                  value={curVal}
+                                  options={opts}
+                                  onChange={(val) => {
+                                    const curCfg: BotRoutingConfig = bot.routing ?? { mode: globalRouting?.mode ?? "balanced" };
+                                    if (!val) {
+                                      const next = { ...curCfg };
+                                      delete next[tier];
+                                      void patchBot({ routing: next });
+                                      return;
+                                    }
+                                    const sep = val.indexOf("::");
+                                    const pid = sep > 0 && val.slice(0, sep) !== "default" ? val.slice(0, sep) : undefined;
+                                    const mId = sep >= 0 ? val.slice(sep + 2) : val;
+                                    void patchBot({
+                                      routing: {
+                                        ...curCfg,
+                                        mode: curCfg.mode === "single" ? "custom" : curCfg.mode,
+                                        [tier]: { providerId: pid, model: mId },
+                                      },
+                                    });
+                                  }}
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <small className="bot-routing-hint">Or tell the bot in chat, e.g. “use free model for browser clicks”.</small>
                     </div>
 
                     <div className="bot-profile-field">
@@ -4064,7 +4225,7 @@ function BotConversation({
                     onBrowserStateChange={setLiveBrowser}
                     onExpandBrowser={() => setBrowserExpanded(true)}
                     onContinueBrowser={() => {
-                      if (!working) void sendMessage("I finished in the built-in browser — please inspect the page and continue.");
+                      void continueBrowser();
                     }}
                     onSnapBrowserToChat={(screenshotPath) => {
                       setAttachments((prev) => [

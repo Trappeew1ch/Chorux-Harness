@@ -125,6 +125,8 @@ interface StoredConnectorRecord {
   domains?: string[];
   defaultAccess: BotConnectorAccess;
   botGrants: Record<string, BotConnectorAccess>;
+  teamAccess?: BotConnectorAccess;
+  excludedBots?: string[];
   telegramChatId?: string;
   telegramBotUsername?: string;
   custom?: boolean;
@@ -133,6 +135,7 @@ interface StoredConnectorRecord {
 }
 
 export interface ConnectorManagerDeps {
+  listBots?: () => BotProfile[];
   storage: Storage;
   dataDir: string;
   secretStore?: SecretStore;
@@ -356,6 +359,16 @@ export class BotConnectorsManager {
     return `connector:${connectorId}:token`;
   }
 
+  private effectiveGrants(rec: StoredConnectorRecord) {
+    const grants = { ...rec.botGrants };
+    if (rec.teamAccess) {
+      for (const bot of this.deps.listBots?.() ?? []) {
+        if (!bot.isolated && !rec.excludedBots?.includes(bot.id)) grants[bot.id] ??= rec.teamAccess;
+      }
+    }
+    return grants;
+  }
+
   private recordToPublic(rec: StoredConnectorRecord, ghUser?: string): BotConnectorPublic {
     const status: BotConnectorStatus = this.loginWindows.has(rec.id) ? "connecting" : rec.status;
     let autoDetected: string | undefined;
@@ -388,7 +401,8 @@ export class BotConnectorsManager {
       loginUrl: rec.loginUrl,
       domains: rec.domains,
       defaultAccess: rec.defaultAccess,
-      botGrants: rec.botGrants ?? {},
+      botGrants: this.effectiveGrants(rec),
+      teamAccess: rec.teamAccess,
       ...(autoDetected ? { autoDetected } : {}),
       ...(rec.custom ? { custom: true } : {}),
       ...(rec.error ? { error: rec.error } : {}),
@@ -710,21 +724,41 @@ export class BotConnectorsManager {
     throw new Error(`Unsupported connect flow for ${id}.`);
   }
 
-  patchConnector(id: string, patch: { botId?: string; access?: BotConnectorAccess | null; defaultAccess?: BotConnectorAccess }): BotConnectorPublic {
+  finishTeamImport(id: string, access: BotConnectorAccess) {
+    const record = this.getRecord(id);
+    if (!record?.custom || record.status !== "available") throw new Error("Shared account changed during import.");
+    this.saveRecord({ ...record, status: "connected", sessionState: "session_saved", teamAccess: access });
+  }
+
+  patchConnector(id: string, patch: { inheritTeam?: boolean; teamAccess?: BotConnectorAccess | null; botId?: string; access?: BotConnectorAccess | null; defaultAccess?: BotConnectorAccess }): BotConnectorPublic {
     const existing = this.getRecord(id);
     if (!existing) throw new Error("Connector not found.");
     const grants = { ...(existing.botGrants ?? {}) };
+    const excluded = new Set(existing.excludedBots);
+    let teamAccess = existing.teamAccess;
+    if (patch.teamAccess !== undefined) {
+      if (existing.authType !== "browser-vault" || ![null, "read", "act"].includes(patch.teamAccess)) {
+        throw new Error("Invalid shared profile access.");
+      }
+      teamAccess = patch.teamAccess ?? undefined;
+    }
     if (patch.botId) {
+      if (patch.inheritTeam === true) {
+        delete grants[patch.botId];
+        excluded.delete(patch.botId);
+      } else if (patch.access === null && teamAccess) excluded.add(patch.botId);
+      else if (patch.access) excluded.delete(patch.botId);
       if (patch.access === null) delete grants[patch.botId];
       else if (patch.access === "read" || patch.access === "act") grants[patch.botId] = patch.access;
     }
     const next: StoredConnectorRecord = {
       ...existing,
-      botGrants: grants,
+      botGrants: grants, teamAccess, excludedBots: [...excluded],
       defaultAccess: patch.defaultAccess === "read" || patch.defaultAccess === "act" ? patch.defaultAccess : existing.defaultAccess,
       updatedAt: Date.now(),
     };
     this.saveRecord(next);
+    if (existing.authType === "browser-vault") this.deps.onCloseProfileBrowser?.(id);
     return this.recordToPublic(next, parseGhHostsUser(this.hostsYmlPath));
   }
 
@@ -823,6 +857,7 @@ export class BotConnectorsManager {
     const next: StoredConnectorRecord = {
       ...existing,
       status: "available",
+      teamAccess: undefined,
       authMethod: undefined,
       sessionState: undefined,
       verified: undefined,
@@ -859,7 +894,7 @@ export class BotConnectorsManager {
     const out: Array<{ connector: BotConnectorPublic; access: BotConnectorAccess }> = [];
     for (const rec of this.allRecords()) {
       if (rec.status !== "connected") continue;
-      const access = rec.botGrants?.[botId];
+      const access = this.effectiveGrants(rec)[botId];
       if (access) out.push({ connector: this.recordToPublic(rec, ghUser), access });
     }
     return out;

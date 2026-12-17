@@ -192,26 +192,29 @@ interface RunnerHarness {
   store: ReturnType<typeof fakeStorage>;
   calls: Array<{ automationId: string; sessionId: string }>;
   created: Array<{ cwd: string; title: string; id: string }>;
-  forked: Array<{ sessionId: string; title: string; id: string }>;
+  compacted: string[];
   runner: AutomationRunner;
 }
 
 function makeRunner(
   rows: AutomationRow[],
   opts: {
+    preflight?: () => Promise<{exit:number}>;
     now?: () => number;
     isBusy?: (sessionId: string) => boolean;
     contextTokens?: (sessionId: string) => number;
-    forkSession?: (sessionId: string, title: string) => string | null;
+    compactSession?: (sessionId: string) => Promise<boolean>;
+    canRun?: (a: AutomationRow) => { allowed: boolean; reason?: string };
     run?: (a: AutomationRow, sessionId: string) => Promise<{ ok: boolean; skipped?: boolean; error?: string }>;
   } = {},
 ): RunnerHarness {
   const store = fakeStorage(rows);
   const calls: RunnerHarness["calls"] = [];
   const created: RunnerHarness["created"] = [];
-  const forked: RunnerHarness["forked"] = [];
+  const compacted: string[] = [];
   const runner = new AutomationRunner({
     storage: store,
+    preflight: opts.preflight,
     now: opts.now ?? (() => T(15, 10, 0)),
     isBusy: opts.isBusy ?? (() => false),
     contextTokens: opts.contextTokens ?? (() => 1_000),
@@ -220,20 +223,20 @@ function makeRunner(
       created.push({ cwd, title, id });
       return id;
     },
-    ...(opts.forkSession ? {
-      forkSession: (sessionId: string, title: string) => {
-        const id = `ses_fork_${forked.length}`;
-        forked.push({ sessionId, title, id });
-        return opts.forkSession!(sessionId, title) ?? id;
+    ...(opts.compactSession ? {
+      compactSession: async (sessionId: string) => {
+        compacted.push(sessionId);
+        return opts.compactSession!(sessionId);
       },
     } : {}),
+    ...(opts.canRun ? { canRun: opts.canRun } : {}),
     run: async (a, sessionId) => {
       calls.push({ automationId: a.id, sessionId });
       if (opts.run) return opts.run(a, sessionId);
       return { ok: true };
     },
   });
-  return { store, calls, created, forked, runner };
+  return { store, calls, created, compacted, runner };
 }
 
 describe("AutomationRunner", () => {
@@ -251,13 +254,14 @@ describe("AutomationRunner", () => {
     expect(row.lastRunAt).toBe(T(15, 10, 0));
   });
 
-  test("creates and pins a fresh session when the pinned one is busy", async () => {
+  test("skips overlapping run when the pinned session is busy instead of spawning duplicates", async () => {
     const a = automation({ id: "aut_a", pinnedSessionId: "ses_pinned", scheduleKind: "hourly" });
     const h = makeRunner([a], { isBusy: (sessionId) => sessionId === "ses_pinned" });
-    await h.runner.runOnce("aut_a");
-    expect(h.calls.map((c) => c.sessionId)).toEqual(["ses_new_0"]);
-    expect(h.created[0].title).toBe("automation: nightly check");
-    expect(h.store.getAutomation("aut_a")!.pinnedSessionId).toBe("ses_new_0");
+    const result = await h.runner.runOnce("aut_a");
+    expect(result).toEqual({ started: true, ok: false, skipped: true, error: "Previous run still in progress" });
+    expect(h.calls).toEqual([]);
+    expect(h.created).toEqual([]);
+    expect(h.store.getAutomation("aut_a")!.pinnedSessionId).toBe("ses_pinned");
   });
 
   test("creates a fresh session when the pinned context is full", async () => {
@@ -268,17 +272,24 @@ describe("AutomationRunner", () => {
     expect(h.store.getAutomation("aut_a")!.pinnedSessionId).toBe("ses_new_0");
   });
 
-  test("forks a full pinned session so automation history carries forward", async () => {
+  test("compacts a full pinned session and reuses it when under limit, else creates fresh session", async () => {
     const a = automation({ id: "aut_a", pinnedSessionId: "ses_pinned", scheduleKind: "hourly" });
+    let tokens = AUTOMATION_REUSE_CONTEXT_LIMIT;
     const h = makeRunner([a], {
-      contextTokens: () => AUTOMATION_REUSE_CONTEXT_LIMIT,
-      forkSession: (sessionId, title) => sessionId === "ses_pinned" ? "ses_forked" : null,
+      contextTokens: () => tokens,
+      compactSession: async (sessionId) => {
+        if (sessionId === "ses_pinned") {
+          tokens = 20_000;
+          return true;
+        }
+        return false;
+      },
     });
     await h.runner.runOnce("aut_a");
-    expect(h.forked).toEqual([{ sessionId: "ses_pinned", title: "automation: nightly check", id: "ses_fork_0" }]);
-    expect(h.calls.map((c) => c.sessionId)).toEqual(["ses_forked"]);
+    expect(h.compacted).toEqual(["ses_pinned"]);
+    expect(h.calls.map((c) => c.sessionId)).toEqual(["ses_pinned"]);
     expect(h.created).toEqual([]);
-    expect(h.store.getAutomation("aut_a")!.pinnedSessionId).toBe("ses_forked");
+    expect(h.store.getAutomation("aut_a")!.pinnedSessionId).toBe("ses_pinned");
   });
 
   test("reuse_session=false and a missing pin both start new sessions", async () => {
@@ -372,6 +383,43 @@ describe("AutomationRunner", () => {
     expect(h.store.getAutomation("aut_broken")!.lastOutcome).toBe("failed");
   });
 
+  test("backs off for 60 minutes after 3 consecutive non-skipped failures", async () => {
+    const a = automation({ id: "aut_flaky", scheduleKind: "hourly", pinnedSessionId: null });
+    let nowMs = T(15, 10, 5);
+    let skipNext = false;
+    const h = makeRunner([a], {
+      now: () => nowMs,
+      run: async () => {
+        if (skipNext) {
+          skipNext = false;
+          return { ok: false, skipped: true, error: "precheck failed: 1" };
+        }
+        return { ok: false, error: "provider down" };
+      },
+    });
+
+    // Three real failures, with a precheck skip in between that counts for nothing.
+    await h.runner.runOnce("aut_flaky");
+    await h.runner.runOnce("aut_flaky");
+    skipNext = true;
+    expect(await h.runner.runOnce("aut_flaky")).toMatchObject({ ok: false, skipped: true });
+    await h.runner.runOnce("aut_flaky");
+    expect(h.calls).toHaveLength(4);
+    expect(h.store.getAutomation("aut_flaky")!).toMatchObject({ lastOutcome: "failed", lastRunAt: T(15, 10, 5) });
+
+    // The 11:00 slot is due 57 minutes after the last failure, but the guard holds it back.
+    nowMs = T(15, 11, 2);
+    await h.runner.tick();
+    expect(h.calls).toHaveLength(4);
+    expect(h.store.getAutomation("aut_flaky")!).toMatchObject({ lastOutcome: "failed", lastRunAt: T(15, 10, 5) });
+
+    // One minute past the 60-minute backoff the same due slot runs again.
+    nowMs = T(15, 11, 6);
+    await h.runner.tick();
+    expect(h.calls).toHaveLength(5);
+    expect(h.store.getAutomation("aut_flaky")!).toMatchObject({ lastOutcome: "failed", lastRunAt: T(15, 11, 6) });
+  });
+
   test("runOnce ignores the schedule entirely", async () => {
     // Just ran a minute ago — the scheduler would say idle, a manual rerun fires.
     const a = automation({ id: "aut_a", scheduleKind: "hourly", lastRunAt: T(15, 10, 0), lastOutcome: "succeeded" });
@@ -381,4 +429,12 @@ describe("AutomationRunner", () => {
     expect(result.started).toBe(true);
     expect(h.calls).toHaveLength(1);
   });
+});
+
+test("a skipped precheck never spends a compaction request or creates a session",async()=>{
+  const h=makeRunner([automation({precheck:"false",pinnedSessionId:"large"})],{
+    preflight:async()=>({exit:1}),contextTokens:()=>999999,compactSession:async()=>true,
+  });
+  expect(await h.runner.runOnce("aut_test")).toMatchObject({skipped:true});
+  expect([h.created,h.calls,h.compacted]).toEqual([[],[],[]]);
 });

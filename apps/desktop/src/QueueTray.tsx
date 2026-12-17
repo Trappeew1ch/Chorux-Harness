@@ -4,6 +4,7 @@ import type { Attachment, Effort } from "./types";
 import { classNames } from "./util";
 
 export interface QueuedMessage {
+  orchestration?: import("@chorux/core").Orchestration;
   id: string;
   sessionId: string;
   text: string;

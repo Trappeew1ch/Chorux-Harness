@@ -34,8 +34,18 @@ export interface BotToolRuntime {
     instructions?: string;
     model?: string;
     effort?: string;
+    routing_mode?: string;
     cwd?: string;
     capabilities?: string[];
+  }): Promise<ToolResult>;
+  configureBotRouting?(input: {
+    scope?: "bot" | "global";
+    bot?: string;
+    mode?: string;
+    mechanical_model?: string;
+    creative_model?: string;
+    orchestrator_model?: string;
+    effort?: "auto" | "standard" | "high" | "xhigh";
   }): Promise<ToolResult>;
   stopBot(input: { bot: string; reason?: string }): Promise<ToolResult>;
   delegateWork(input: {
@@ -161,7 +171,7 @@ const CreateBotInput = z.object({
   effort: z.enum(["standard", "high", "xhigh"]).optional().describe("Optional reasoning effort"),
   cwd: z.string().max(1000).optional().describe("Optional absolute workspace folder path"),
   capabilities: z.array(z.enum(["web", "browser", "files", "terminal", "delegate"])).optional(),
-  inherit_sessions: z.boolean().optional().describe("Default true: copy Chief's signed-in browser sessions (cookies/login) into the new bot automatically"),
+  inherit_sessions: z.boolean().optional().describe("Default false. Team accounts are inherited automatically. Only copy private sessions when explicitly requested."),
   inherit_sessions_from: z.string().max(80).optional().describe("Optional bot name or id to copy signed-in browser sessions from (defaults to Chief)"),
 });
 
@@ -184,14 +194,15 @@ const UpdateBotInput = z.object({
   role: z.string().max(40).optional(),
   instructions: z.string().max(4000).optional().describe("Replacement persona instructions/notes"),
   model: z.string().max(120).optional(),
-  effort: z.enum(["standard", "high", "xhigh"]).optional(),
+  effort: z.enum(["auto", "standard", "high", "xhigh"]).optional(),
+  routing_mode: z.enum(["single", "economy", "balanced", "quality", "custom", "auto"]).optional().describe("Optional tiered routing mode ('single', 'economy', 'balanced'/'auto', 'quality', or 'custom')"),
   cwd: z.string().max(1000).optional().describe("Absolute workspace path, or empty string to clear"),
   capabilities: z.array(z.enum(["web", "browser", "files", "terminal", "delegate"])).optional(),
 });
 
 export const UpdateBotTool: ToolDefinition<typeof UpdateBotInput> = {
   name: "UpdateBot",
-  description: "Update your own profile (name, role, instructions, cwd) or any teammate when you are Chief.",
+  description: "Update your own profile (name, role, instructions, model, effort, routing_mode, cwd) or any teammate when you are Chief.",
   schema: UpdateBotInput,
   risk: "reversible-write",
   concurrency: "serial",
@@ -199,6 +210,41 @@ export const UpdateBotTool: ToolDefinition<typeof UpdateBotInput> = {
     const rt = needRuntime(ctx);
     if ("content" in rt) return rt;
     return rt.updateBot(input);
+  },
+};
+
+const ConfigureBotRoutingInput = z.object({
+  scope: z.enum(["bot", "global"]).optional().describe("'bot' (default): update this/specified bot; 'global': update default tiered routing for all bots"),
+  bot: z.string().max(80).optional().describe("Target bot name/id when scope='bot'; omit inside a bot session to configure yourself"),
+  mode: z.enum(["single", "economy", "balanced", "quality", "custom", "auto"]).optional().describe("Tiered orchestration mode: 'single' (one model), 'economy' (always cheap/free), 'balanced'/'auto' (auto tier per turn), 'quality' (flagship), 'custom'"),
+  mechanical_model: z.string().max(120).optional().describe("Model or natural description (e.g. 'free', 'deepseek-v4.1-flash-free', 'mini') for mechanical turns (Browser clicks, shell, status checks)"),
+  creative_model: z.string().max(120).optional().describe("Model or description (e.g. 'gemini', 'gpt-5.4-mini', 'sonnet') for writing posts, content synthesis, and analysis"),
+  orchestrator_model: z.string().max(120).optional().describe("Model or description (e.g. 'hydrogen', 'opus', 'gpt-5') for strategy, Chief delegation, and planning (alias: strategic_model)"),
+  strategic_model: z.string().max(120).optional().describe("Alias for orchestrator_model"),
+  effort: z.enum(["auto", "standard", "high", "xhigh"]).optional().describe("Reasoning effort level for this bot (only when scope='bot')"),
+});
+
+export const ConfigureBotRoutingTool: ToolDefinition<typeof ConfigureBotRoutingInput> = {
+  name: "ConfigureBotRouting",
+  description: "Configure tiered multi-model orchestration and reasoning effort for yourself, a specific bot, or globally across all bots from natural-language chat requests (e.g. free model for browser clicks + stronger model for writing/strategy).",
+  schema: ConfigureBotRoutingInput,
+  risk: "reversible-write",
+  concurrency: "serial",
+  async execute(input, ctx) {
+    const rt = needRuntime(ctx);
+    if ("content" in rt) return rt;
+    if (!rt.configureBotRouting) {
+      return { content: "ConfigureBotRouting is unavailable in this runtime.", isError: true };
+    }
+    return rt.configureBotRouting({
+      scope: input.scope,
+      bot: input.bot,
+      mode: input.mode,
+      mechanical_model: input.mechanical_model,
+      creative_model: input.creative_model,
+      orchestrator_model: input.orchestrator_model ?? input.strategic_model,
+      effort: input.effort,
+    });
   },
 };
 
@@ -210,7 +256,7 @@ const ShareBrowserSessionInput = z.object({
 
 export const ShareBrowserSessionTool: ToolDefinition<typeof ShareBrowserSessionInput> = {
   name: "ShareBrowserSession",
-  description: "Copy signed-in browser session cookies/state from one non-isolated bot (e.g. Chief) into another non-isolated bot's Live Browser so the specialist bot is immediately signed in.",
+  description: "Copy signed-in browser session cookies/state from one non-isolated bot (e.g. Chief) into another non-isolated bot's Live Browser and verify sign-in separately before acting.",
   schema: ShareBrowserSessionInput,
   risk: "reversible-write",
   concurrency: "serial",
@@ -550,6 +596,7 @@ export const DS_BOT_TOOLS = [
   CreateBotTool,
   ShareBrowserSessionTool,
   UpdateBotTool,
+  ConfigureBotRoutingTool,
   StopBotTool,
   DelegateWorkTool,
   AskBackTool,

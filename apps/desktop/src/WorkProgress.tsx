@@ -38,7 +38,26 @@ export function WorkProgress({ work, running, onResume, onEvidence, evidenceExpa
   const issues = current.filter(({ entry }) => ["failed", "blocked", "flaky"].includes(entry.status)).length;
   const canResume = !running && ["interrupted", "needs_attention", "blocked", "stopped"].includes(work.state);
   if (!work.steps.length && !work.evidence.length && !canResume) return null;
-  if (compact && !work.steps.length && !canResume && issues === 0) return null;
+  const ru = /[а-яё]/i.test(work.objective);
+  const detail = ru && work.detail ? ({
+    "Project changes still need a passing check.": "Изменения ещё не прошли проверку.",
+    "Review the recorded check results.": "Есть замечания по результатам проверки.",
+    "The plan has unfinished steps.": "В плане остались незавершённые шаги.",
+    "The run reached its step limit.": "Достигнут лимит шагов.",
+  } as Record<string, string>)[work.detail] ?? work.detail : work.detail;
+  // Compact view never renders evidence, so with no steps there is nothing to put in a card:
+  // show either nothing or a single quiet inline "Resume work" row.
+  if (compact && !work.steps.length && !canResume) return null;
+  if (!work.steps.length && canResume && (compact || !work.evidence.length)) {
+    return (
+      <div className="work-resume-inline" role="status" aria-label="Interrupted work">
+        <span className="work-resume-state">{work.state === "blocked" && detail ? detail : stateLabel[work.state]}</span>
+        <button type="button" className="work-resume-btn" onClick={onResume}>
+          <RotateCcw size={12} /> {ru ? "Продолжить" : "Resume work"}
+        </button>
+      </div>
+    );
+  }
   return (
     <section className={compact ? "work-progress work-progress-compact" : "work-progress"} aria-label="Work plan">
       {!compact && (

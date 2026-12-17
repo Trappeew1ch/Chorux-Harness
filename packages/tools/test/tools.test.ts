@@ -241,7 +241,7 @@ describe("Plan mode & registry", () => {
 
   test("Workflow is discoverable without adding a core tool", () => {
     expect(registry.names()).toContain("Workflow");
-    expect(registry.core().map((t) => t.name).sort()).toEqual(["Bash", "Edit", "FindSymbol", "Glob", "Grep", "Read", "Task", "Write"]);
+    expect(registry.core().map((t) => t.name).sort()).toEqual(["Bash", "Edit", "FindSymbol", "Glob", "Grep", "Read", "RepoMap", "Task", "Write"]);
   });
 
   test("ToolSearch returns a lazy schema", async () => {
@@ -568,4 +568,20 @@ describe("Permission rules, ApprovalResponsePayload & trusted paths", () => {
       rmSync(outside, { recursive: true, force: true });
     }
   }, 15_000);
+});
+
+test("Bash preserves an existing top-level temporary file across sessions", async () => {
+  if (process.platform === "win32") return;
+  const target = "/tmp/chorux-test-" + crypto.randomUUID() + ".ts";
+  writeFileSync(target, "previous session", { flag: "wx" });
+  try {
+    for (const command of [`echo next > ${target}`, `cat > "${target}" <<'EOF'\nnext\nEOF`, `echo next >> '${target}'`]) {
+      const res = await registry.execute("Bash", { command }, ctx);
+      expect(res.result.isError).toBeTrue();
+      expect(res.result.content).toContain("mktemp -d");
+      expect(readFileSync(target, "utf8")).toBe("previous session");
+    }
+    const ok = await registry.execute("Bash", { command: 'echo next > .chorux/tmp/probe.ts' }, ctx);
+    expect(ok.result.isError).toBeFalsy();
+  } finally { rmSync(target); }
 });

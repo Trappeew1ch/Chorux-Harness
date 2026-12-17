@@ -67,6 +67,7 @@ export function BotsAutomationsView({
 
   const [botId, setBotId] = useState(bots[0]?.id ?? "");
   const [name, setName] = useState("");
+  const [missionKind, setMissionKind] = useState<"scheduled" | "goal" | "monitor">("scheduled");
   const [kind, setKind] = useState<AutomationScheduleKind>("daily");
   const [time, setTime] = useState("09:00");
   const [cron, setCron] = useState("0 */3 * * *");
@@ -109,6 +110,7 @@ export function BotsAutomationsView({
     try {
       await api.createBotRoutine(botId, {
         name: name.trim(),
+        missionKind: missionKind === "scheduled" ? undefined : missionKind,
         prompt: prompt.trim(),
         scheduleKind: kind,
         scheduleTime: time.trim() || "09:00",
@@ -192,7 +194,7 @@ export function BotsAutomationsView({
             <CalendarClock size={18} />
             <h1>Automations</h1>
           </div>
-          <p>Scheduled routines and proactive autopilot loops across all bots.</p>
+          <p>Track goals, ongoing monitoring and scheduled work across your team.</p>
         </div>
         <div className="bots-automations-head-actions">
           <button
@@ -230,13 +232,27 @@ export function BotsAutomationsView({
                 onChange={(val) => setBotId(val)}
               />
             </div>
+            <div className="bot-field">
+              <span>Work type</span>
+              <CustomSelect ariaLabel="Work type" value={missionKind}
+                options={[
+                  { value: "scheduled", label: "Scheduled only" },
+                  { value: "monitor", label: "Start now · Monitor" },
+                  { value: "goal", label: "Start now · Until complete" },
+                ]}
+                onChange={value => {
+                  setMissionKind(value as typeof missionKind);
+                  if (value !== "scheduled") setKind("hourly");
+                }}
+              />
+            </div>
             <label>
-              <span>Routine name</span>
+              <span>Name</span>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. Threads daily posts"
+                placeholder="e.g. Weekly project check"
                 required
               />
             </label>
@@ -278,7 +294,7 @@ export function BotsAutomationsView({
               rows={3}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Write and publish 1 engaging post to Threads via Live Browser, then leave 3 native replies…"
+              placeholder="Describe the goal, what counts as success and when you want to hear from the bot…"
               required
             />
           </label>
@@ -293,7 +309,7 @@ export function BotsAutomationsView({
 
       <section className="bots-automations-section">
         <div className="bots-automations-section-head">
-          <h2>Scheduled routines</h2>
+          <h2>Missions and routines</h2>
           <span>{automations.filter((a) => a.enabled).length} active · {automations.length} total</span>
         </div>
 
@@ -318,13 +334,21 @@ export function BotsAutomationsView({
                         <strong>{item.name}</strong>
                         <span className="bots-automation-pill">{item.botName}</span>
                         <span className="bots-automation-pill muted">{scheduleSummary(item)}</span>
-                        {!item.enabled && <span className="bots-automation-pill paused">Paused</span>}
+                        {item.mission && <span className="bots-automation-pill">
+                          {!item.enabled ? item.mission.completed ? "Completed" : "Paused" :
+                            item.lastOutcome === "running" ? "Working" :
+                            item.mission.waitingForBrowser ? "Continue in Live Browser" :
+                            item.mission.history.at(-1)?.status === "BLOCKED" ? "Needs attention" :
+                            item.mission.kind === "goal" ? "Goal" : "Monitoring"}
+                        </span>}
+                        {!item.enabled && !item.mission && <span className="bots-automation-pill paused">Paused</span>}
                       </div>
-                      <p className="bots-automation-prompt">{item.prompt}</p>
+                      <p className="bots-automation-prompt" title={item.prompt}>{item.mission?.checkpoint || item.prompt}</p>
                       <div className="bots-automation-meta">
                         <span>
                           {item.lastRunAt ? `Last run: ${formatDateTime(item.lastRunAt)}` : "Not run yet"}
                         </span>
+                        {item.mission?.next && item.lastOutcome !== "running" ? <span>Next · {formatDateTime(item.mission.next)}</span> : null}
                         {item.lastOutcome && <span>Outcome: {item.lastOutcome}</span>}
                         {item.lastError && <span className="bots-automation-err">{item.lastError}</span>}
                       </div>

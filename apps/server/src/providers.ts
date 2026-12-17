@@ -219,7 +219,14 @@ export class ProviderManager {
   }
 
   private normalize(settings: ChoruxSettings): ChoruxSettings {
-    const providers = Array.isArray(settings.providers) ? settings.providers.filter((p) => p && p.id) : [];
+    const openCodeFreeModels = findPreset("opencode")?.models.filter((m) => m.endsWith("-free") || m === "big-pickle") ?? [];
+    const rawProviders = Array.isArray(settings.providers) ? settings.providers.filter((p) => p && p.id) : [];
+    const providers = rawProviders.map((p) => {
+      if (p.presetId !== "opencode" || /\/zen\/go\b/i.test(p.baseUrl ?? "") || !openCodeFreeModels.length) return p;
+      const existing = Array.isArray(p.models) ? p.models : [];
+      const missing = openCodeFreeModels.filter((m) => !existing.includes(m));
+      return missing.length ? { ...p, models: [...existing, ...missing] } : p;
+    });
     if (!providers.length) return defaultSettings(this.env);
     const enabled = providers.filter((p) => p.enabled);
     const defaultId = providers.some((p) => p.id === settings.defaultProviderId && p.enabled)
@@ -749,7 +756,7 @@ export class ProviderManager {
       return {
         ok: true,
         latencyMs: Date.now() - started,
-        models: models.length || isGeminiNative ? models.slice(0, 100) : preset?.models,
+        models: models.length || isGeminiNative ? models.slice(0, 500) : preset?.models,
       };
     } catch (err) {
       return {

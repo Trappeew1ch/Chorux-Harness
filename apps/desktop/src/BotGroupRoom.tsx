@@ -1,7 +1,7 @@
 import { botAppearance, type BotAppearance } from "../../../packages/core/src/bot-identity";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ArrowDown, ArrowUp, Check, ChevronRight, Crown, FolderOpen, Globe2,
+  AppWindow, ArrowDown, ArrowUp, Check, ChevronRight, Crown, FolderOpen,
   Loader2, Mic, MicOff, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
@@ -902,7 +902,7 @@ function ActiveGroupRoom({
             aria-label="Live browser"
             aria-pressed={inspector === "browser"}
           >
-            <Globe2 size={15} />
+            <AppWindow size={15} />
             {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
           </button>
           <button

@@ -1,12 +1,12 @@
 import type {
   AgentRunResult, AgentSpec, ApprovalMetadata, ApprovalResponsePayload, AttachmentRef, AutomationRow, BrowserVaultProfile,
-  ChoruxEvent, ConnectorBridge, IntegrationId, LspServerStatus, ProjectPolicy, Risk, Suggestion,
-  ToolFailureCode, ToolResult, WorkStep,
+  ChoruxEvent, ComputerInputMode, ComputerUseConfig, ConnectorBridge, FeatureFlagController, IntegrationId, LspServerStatus,
+  ProjectPolicy, Risk, Suggestion, ToolFailureCode, ToolResult, WorkStep,
 } from "@chorux/core";
 import { z } from "zod";
 import { normalizeObjectToolSchema, redact, toolFailure } from "@chorux/core";
 import { riskAssessmentForTool } from "@chorux/security";
-import type { Storage } from "@chorux/storage";
+import type { ComputerJournal, Storage } from "@chorux/storage";
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -49,6 +49,24 @@ export interface AskUserPayload {
 export interface AdvisorPayload {
   question: string;
   context?: string[];
+}
+
+export interface ComputerDecisionRequest {
+  command?: string;
+  instant?: string;
+  mode: ComputerInputMode;
+  targetApp?: string;
+  elementLabel?: string;
+  goal?: string;
+}
+
+export interface ComputerDecisionResult {
+  verdict: "allow" | "confirm" | "deny";
+  riskScore: number;
+  reason: string;
+  backend: "local" | "provider" | "off" | "safety-gate";
+  model?: string;
+  resolvedCommand?: string;
 }
 
 export interface ToolContext {
@@ -112,6 +130,7 @@ export interface ToolContext {
   desktopNotify?: (payload: { title: string; message: string; subtitle?: string; sound?: string }) => boolean | Promise<boolean>;
   /** Local bot connectors bridge (GitHub, Apple Mail, Telegram) and authorized browser vault profiles. */
   connectors?: ConnectorBridge;
+  browserSessionId?: string;
   browserProfiles?: BrowserVaultProfile[];
   /** Persistent Chrome user-data base dir for this session/bot when no site vault connector overrides it. */
   defaultBrowserProfileDir?: string;
@@ -126,7 +145,7 @@ export interface ToolContext {
   /** Trigger a persistent scheduled automation immediately from chat. */
   runAutomation?: (automationId: string) => Promise<{ ok: boolean; error?: string }>;
   /** Link a newly created automation to a bot routine list when applicable. */
-  onAutomationCreated?: (row: AutomationRow, botRef?: string) => { botId: string; botName: string } | undefined;
+  onAutomationCreated?: (row: AutomationRow, botRef?: string, mission?: "goal" | "monitor", telegram?: boolean) => { botId: string; botName: string } | undefined;
   /** Resolve the owning bot for an automation ID if linked as a bot routine. */
   automationOwner?: (automationId: string) => { botId: string; botName: string } | undefined;
   /** Subscribe to operator steering messages so Wait/long tools can wake immediately. */
@@ -136,6 +155,11 @@ export interface ToolContext {
   botRuntime?: import("./bot-tools").BotToolRuntime;
   /** Zero-leak Credential Vault port for browser autofill & 2FA TOTP. */
   vault?: import("@chorux/core").CredentialVaultPort;
+  /** Computer-use feature flags and transactional journal (passed by server/harness). */
+  computerFlags?: FeatureFlagController;
+  computerJournal?: ComputerJournal;
+  getComputerConfig?: () => ComputerUseConfig;
+  evaluateComputerCommand?: (req: ComputerDecisionRequest, signal: AbortSignal) => Promise<ComputerDecisionResult>;
   /** Bridge to manage proactive Watchers & Inbox directly from chat. */
   watcherManager?: {
     list(): Promise<import("@chorux/core").WatcherRecord[]>;
@@ -901,7 +925,7 @@ export function appendBgLog(path: string, chunk: string): void {
 }
 
 export * from "./files";
-export { FindSymbolTool, RepoMapTool, searchWorkspaceSymbols, type SymbolSearchHit } from "./repo-map";
+export { FindSymbolTool, RepoMapTool, mapRepository, searchWorkspaceSymbols, type SymbolSearchHit } from "./repo-map";
 export { invalidateSearchIndex, searchFiles } from "./file-search-client";
 export * from "./shell";
 export * from "./tasks";
@@ -910,9 +934,13 @@ export * from "./collab";
 export * from "./skills";
 export {
   BrowserTool,
+  acquireBrowserSpaceHandle,
+  activeBrowserRun, releaseBrowserRun,
   browserSmoke,
+  capSnapshotText,
   closeBrowserProfile,
   closeBrowsers,
+  detectEgoLiteCdp,
   exportCookiesFromBrowserProfile,
   getBrowserRecording,
   getSessionBrowser,
@@ -920,6 +948,8 @@ export {
   getSessionBrowserThumb,
   importSessionToBrowser,
   listActiveBrowserSessions,
+  MAX_DEFAULT_SNAPSHOT_CHARS,
+  MAX_TABS_PER_SPACE,
   normalizeImportedCookie,
   openSessionBrowser,
   probeBrowser,
@@ -929,10 +959,14 @@ export {
   switchSessionBrowserSlotOrTab,
   type BrowserInputCommand,
   type BrowserLiveState,
+  type BrowserSpaceHandle,
+  type BrowserStepTimings,
   type BrowserViewerEvent,
   type BrowserViewerMode,
+  type EgoLiteStatus,
   type ImportedBrowserCookie,
 } from "./browser";
+export * from "./computer/index";
 export * from "./watchers";
 export { ConnectorTool } from "./connectors";
 export * from "./search";

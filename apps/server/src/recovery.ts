@@ -6,6 +6,7 @@ export const INFLIGHT_RUN_PREFIX = "inflight-run:";
 export const INFLIGHT_LOOP_PREFIX = "inflight-loop:";
 export const GOAL_RESUME_PREFIX = "goal-resume:";
 export const MAX_AUTO_RESUMES = 3;
+export const MAX_STALE_INFLIGHT_MS = 2 * 60 * 60_000;
 
 export type InFlightRunKind = "engine" | "bot-agent" | "swarm" | "bot-swarm";
 
@@ -21,10 +22,13 @@ export interface InFlightRunRecord {
   mode?: SessionMode;
   workId?: string;
   workKind?: WorkKind;
+  orchestration?: import("@chorux/core").Orchestration;
   allowedTools?: string[];
+  eagerTools?: string[];
   verifyCompletion?: boolean;
   maxTurns?: number;
   systemContext?: string;
+  turnContext?: string;
   hiddenPrompt?: boolean;
   botId?: string;
   sourceUrl?: string;
@@ -181,6 +185,11 @@ export function recoverInterruptedRuns(deps: RecoveryDeps): RecoveryReport {
       continue;
     }
     if (deps.isRunning(session.id)) continue;
+    if (currentTime - record.updatedAt > MAX_STALE_INFLIGHT_MS) {
+      clearInFlightRun(deps.storage, record.sessionId);
+      report.abandoned++;
+      continue;
+    }
     if (record.resumeCount >= MAX_AUTO_RESUMES) {
       clearInFlightRun(deps.storage, session.id);
       deps.emitNote?.(

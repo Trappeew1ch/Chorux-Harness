@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { MacOsPermissionItem } from "@chorux/core";
-import { screenCaptureAllowed, screenshotBrowser } from "@chorux/tools";
+import { getSharedNativeAXClient, resolveNativeAxHelperPath, screenCaptureAllowed, screenshotBrowser } from "@chorux/tools";
 
 const execFileAsync = promisify(execFile);
 
@@ -101,14 +101,27 @@ export async function inspectMacOsPermissions(): Promise<{
     return { macOS: false, screenRecording: false, browser: Boolean(await screenshotBrowser()), items: [] };
   }
 
-  const [screenRecording, browserBin, acc, auto, mic] = await Promise.all([
+  const [screenRecording, browserBin, acc, auto, mic, helperCaps] = await Promise.all([
     screenCaptureAllowed().catch(() => false),
     screenshotBrowser(),
     checkAccessibility(),
     checkAutomation(),
     checkMicrophone(),
+    resolveNativeAxHelperPath()
+      ? getSharedNativeAXClient().capabilities(AbortSignal.timeout(2_500)).catch(() => null)
+      : Promise.resolve(null),
   ]);
   const fullDisk = checkFullDiskAccess();
+
+  const effectiveAccStatus = helperCaps
+    ? (helperCaps.accessibilityTrusted ? "granted" : "denied")
+    : acc.status;
+  const effectiveAccDetail = helperCaps
+    ? (helperCaps.accessibilityTrusted
+      ? "Accessibility verified by Chorux."
+      : "Grant Accessibility to Chorux (or chorux-ax-helper) in Privacy & Security -> Accessibility.")
+    : acc.detail;
+  const effectiveScreen = helperCaps ? helperCaps.screenRecordingAllowed : screenRecording;
 
   const items: MacOsPermissionItem[] = [
     {
@@ -122,8 +135,8 @@ export async function inspectMacOsPermissions(): Promise<{
     {
       id: "screenRecording",
       label: "Screen Recording",
-      status: screenRecording ? "granted" : "denied",
-      detail: screenRecording
+      status: effectiveScreen ? "granted" : "denied",
+      detail: effectiveScreen
         ? "Screen & window capture is allowed."
         : "Needed for desktop/window screenshots and visual OS verification.",
       settingsPane: "screen",
@@ -131,8 +144,8 @@ export async function inspectMacOsPermissions(): Promise<{
     {
       id: "accessibility",
       label: "Accessibility (UI Control)",
-      status: acc.status,
-      detail: acc.detail,
+      status: effectiveAccStatus,
+      detail: effectiveAccDetail,
       settingsPane: "accessibility",
     },
     {
@@ -160,7 +173,7 @@ export async function inspectMacOsPermissions(): Promise<{
 
   return {
     macOS: true,
-    screenRecording,
+    screenRecording: effectiveScreen,
     browser: Boolean(browserBin),
     items,
   };

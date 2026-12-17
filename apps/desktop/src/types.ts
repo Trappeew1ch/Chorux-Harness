@@ -279,6 +279,22 @@ export interface BotProactiveConfig {
   lastError?: string;
 }
 
+export type BotRoutingMode = "single" | "economy" | "balanced" | "quality" | "custom";
+export type BotModelTier = "mechanical" | "creative" | "orchestrator";
+
+export interface BotTierBinding {
+  providerId?: string;
+  model: string;
+  effort?: Effort;
+}
+
+export interface BotRoutingConfig {
+  mode: BotRoutingMode;
+  mechanical?: BotTierBinding;
+  creative?: BotTierBinding;
+  orchestrator?: BotTierBinding;
+}
+
 export interface BotProfile {
   id: string;
   name: string;
@@ -295,6 +311,7 @@ export interface BotProfile {
   sessionId?: string;
   appearance?: BotAppearance;
   proactive?: BotProactiveConfig;
+  routing?: BotRoutingConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -438,7 +455,7 @@ export interface TelegramBridgeConfig {
 
 
 export interface UiPrefs {
-  theme: "graphite" | "midnight";
+  theme: "obsidian" | "graphite" | "midnight" | "light";
   density: "comfortable" | "compact";
   motion: "full" | "reduced";
   sidebar: "open" | "closed";
@@ -451,6 +468,16 @@ export interface UiPrefs {
 export type AutomationScheduleKind = "hourly" | "daily" | "weekdays" | "weekly" | "cron";
 
 export interface Automation {
+  mission?: {
+    kind: "monitor" | "goal";
+    strategy?: "normal" | "change" | "alternative";
+    waitingForBrowser?: boolean;
+    blockedRuns?: number;
+    checkpoint?: string;
+    completed?: boolean;
+    next?: number | null;
+    history: Array<{ at: number; status: string; note: string }>;
+  };
   id: string;
   name: string;
   cwd: string;
@@ -517,6 +544,7 @@ export interface ModelConnection {
   model: string;
   models: string[];
   catalog?: ChatGptModel[];
+  directorLevels?: Record<string, ChatGptReasoning[]>;
   reasoningByModel?: Record<string, ChatGptReasoning[]>;
   modelContexts?: Record<string, number>;
 }
@@ -717,6 +745,7 @@ export type ChoruxEvent =
     }
   | { type: "hook.fired"; sessionId: string; record: HookExecutionRecord }
   | { type: "desktop.notify"; sessionId?: string; title: string; message: string; subtitle?: string; sound?: string }
+  | { type: "chief.updated"; needsYouCount: number; item?: import("@chorux/core").ChiefItemRecord; brief?: import("@chorux/core").ChiefBriefRecord }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
 
 export interface LiveTool {
@@ -736,9 +765,50 @@ export interface UsageBucket {
   limit: number | null;
   resetInMs?: number | null;
 }
+export interface PlanConfig {
+  tokens5h?: number;
+  tokensWeek?: number;
+  reset5hAt?: number;
+  resetWeekAt?: number;
+  dailyUsdLimit?: number | null;
+  dailyBotTokenLimit?: number | null;
+  botRunUsdLimit?: number;
+  botRunTokenLimit?: number;
+  botMaxTurns?: number;
+  enforceLimits?: boolean;
+  pauseBotsOnLimit?: boolean;
+  botEconomyMode?: boolean;
+  limitScope?: "bots_only" | "all";
+  limitAction?: "downgrade" | "warn" | "pause";
+}
 export interface UsageWindow {
   fiveHour: UsageBucket;
   week: UsageBucket;
+  today?: {
+    tokens: number;
+    costUsd: number;
+    requests: number;
+    limitUsd: number | null;
+  };
+  guardrails?: {
+    dailyUsdLimit?: number;
+    dailyBotTokenLimit?: number;
+    botRunUsdLimit: number;
+    botRunTokenLimit: number;
+    botMaxTurns: number;
+    enforceLimits: boolean;
+    pauseBotsOnLimit: boolean;
+    botEconomyMode: boolean;
+    limitScope: "bots_only" | "all";
+    limitAction: "downgrade" | "warn" | "pause";
+  };
+  topSpenders?: Array<{
+    sessionId: string;
+    title: string;
+    tokens: number;
+    costUsd: number;
+    requests: number;
+  }>;
 }
 export interface SkillPackTarget {
   kind: "skill" | "pack";
@@ -986,4 +1056,164 @@ export interface InsightsReport {
   frictionPoints: Array<{ kind: string; detail: string; count: number }>;
   recommendations: string[];
   htmlReportPath?: string;
+}
+
+export type ComputerInputMode = "dry-run" | "background" | "drive" | "guide";
+export type DecisionModelBackend = "local" | "provider" | "off";
+
+export interface ComputerFeatureFlags {
+  workMode: boolean;
+  verifiedBatch: boolean;
+  nativeAX: boolean;
+  skillReplay: boolean;
+  localVision: boolean;
+}
+
+export interface DecisionModelConfig {
+  backend: DecisionModelBackend;
+  providerId?: string;
+  model?: string;
+  riskThreshold: number;
+  timeoutMs: number;
+}
+
+export interface ComputerUseConfig {
+  flags: ComputerFeatureFlags;
+  inputMode: ComputerInputMode;
+  allowDrive: boolean;
+  confirmations: boolean;
+  instantCommands: boolean;
+  escKillSwitch: boolean;
+  decisionModel: DecisionModelConfig;
+  excludedApps: string[];
+}
+
+export interface ComputerUseConfigPatch {
+  flags?: Partial<ComputerFeatureFlags>;
+  inputMode?: ComputerInputMode;
+  allowDrive?: boolean;
+  confirmations?: boolean;
+  instantCommands?: boolean;
+  escKillSwitch?: boolean;
+  decisionModel?: Partial<Omit<DecisionModelConfig, "providerId" | "model">> & {
+    providerId?: string | null;
+    model?: string | null;
+  };
+  excludedApps?: string[];
+}
+
+export interface ComputerNativeStatus {
+  helperAvailable: boolean;
+  helperPath?: string;
+  nativeAXEnabled: boolean;
+  capabilities: {
+    accessibilityTrusted: boolean;
+    screenRecordingAllowed: boolean;
+    displays: number;
+    frontmostApp?: string;
+    frontmostBundleId?: string;
+  } | null;
+}
+
+export interface ComputerInstantTestResult {
+  matched: boolean;
+  disabled?: boolean;
+  error?: string;
+  intent?: {
+    kind: string;
+    target?: string;
+    direction?: string;
+    text?: string;
+    keys?: string[];
+  };
+  commands?: string[];
+  verdict?: {
+    action: "allow" | "confirm" | "deny";
+    reason: string;
+  };
+}
+
+export interface BoardTaskRecord {
+  id: string;
+  sessionId: string;
+  title: string;
+  description: string;
+  status: "pending" | "in_progress" | "completed" | "blocked";
+  dependencies: string[];
+  assignedAgent?: string;
+  notes: string;
+  files: string[];
+  createdAt: number;
+  updatedAt: number;
+  sessionTitle: string;
+  cwd: string;
+}
+
+export interface BoardTasksResponse {
+  chiefItems: import("@chorux/core").ChiefItemRecord[];
+  tasks: BoardTaskRecord[];
+}
+
+export interface MadeItem {
+  id: string;
+  kind: "brief" | "file" | "report";
+  title: string;
+  subtitle: string;
+  path?: string;
+  sessionId?: string;
+  botId?: string;
+  createdAt: number;
+}
+
+export interface AnalyticsReport {
+  days: number;
+  totals: {
+    tokensIn: number;
+    tokensOut: number;
+    cachedTokens: number;
+    costUsd: number;
+    cacheHitRate: number;
+    sessions: number;
+    messages: number;
+    toolCalls: number;
+    toolErrors: number;
+  };
+  daily: Array<{
+    date: string;
+    sessions: number;
+    tokensIn: number;
+    tokensOut: number;
+    cachedTokens: number;
+    costUsd: number;
+  }>;
+  byBot: Array<{
+    botId: string;
+    botName: string;
+    sessions: number;
+    tokensIn: number;
+    tokensOut: number;
+    cachedTokens: number;
+    costUsd: number;
+  }>;
+  byModel: Array<{
+    model: string;
+    calls: number;
+    tokensIn: number;
+    tokensOut: number;
+    cachedTokens: number;
+    costUsd: number;
+  }>;
+  byAccount: Array<{
+    providerId: string;
+    tokensIn: number;
+    tokensOut: number;
+    cachedTokens: number;
+    costUsd: number;
+  }>;
+  byTool: Array<{
+    name: string;
+    calls: number;
+    errors: number;
+    avgMs: number;
+  }>;
 }

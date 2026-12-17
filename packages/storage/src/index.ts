@@ -3,8 +3,9 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   type AutomationInput, type AutomationRow, type AutomationStatePatch,
-  type ChatMessage, type CredentialEntryPublic, type GoalContract, type InboxItemRecord, type InboxItemStatus,
-  type Session, type TaskRecord, type WatcherKind, type WatcherRecord,
+  type ChatMessage, type ChiefBriefRecord, type ChiefFeedback, type ChiefItemKind, type ChiefItemPriority, type ChiefItemRecord, type ChiefItemStatus,
+  type CredentialEntryPublic, type GoalContract, type InboxItemRecord, type InboxItemStatus,
+  type Session, type SessionDialogDigest, type TaskRecord, type WatcherKind, type WatcherRecord,
   type Effort, now, id, redactValue, sliceSafeUtf16,
 } from "@chorux/core";
 
@@ -209,6 +210,90 @@ export class Storage {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_items(status, created_at DESC);
+      CREATE TABLE IF NOT EXISTS runs (
+        work_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        context_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS nodes (
+        work_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        status TEXT NOT NULL,
+        output_ref TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(work_id, step_id)
+      );
+      CREATE TABLE IF NOT EXISTS effects (
+        operation_id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        logical_key TEXT NOT NULL,
+        intent_digest TEXT NOT NULL,
+        state TEXT NOT NULL,
+        receipt_ref TEXT,
+        account_id TEXT,
+        idempotency_key TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_effects_active_logical
+        ON effects(work_id, logical_key) WHERE state IN ('prepared', 'dispatching');
+      CREATE INDEX IF NOT EXISTS idx_effects_work_logical
+        ON effects(work_id, logical_key, state);
+      CREATE TABLE IF NOT EXISTS events (
+        work_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        safe_payload TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY(work_id, seq)
+      );
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        base_version INTEGER,
+        digest TEXT NOT NULL,
+        location TEXT NOT NULL,
+        author TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(id, version)
+      );
+      CREATE TABLE IF NOT EXISTS chief_items (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'today',
+        status TEXT NOT NULL DEFAULT 'needs_you',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        proposed_action TEXT,
+        source_session_id TEXT,
+        source_session_title TEXT,
+        source_bot_id TEXT,
+        assigned_bot_id TEXT,
+        work_session_id TEXT,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        feedback TEXT,
+        snooze_until INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_chief_items_status ON chief_items(status, priority, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS chief_briefs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        headline TEXT NOT NULL,
+        body_markdown TEXT NOT NULL,
+        item_ids TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chief_briefs_created ON chief_briefs(created_at DESC);
     `);
     const columns = this.db.query(`PRAGMA table_info(usage)`).all() as Array<{ name: string }>;
     if (!columns.some((c) => c.name === "cached_tokens")) {
@@ -910,6 +995,7 @@ export class Storage {
 
   deleteAutomation(id: string): void {
     this.db.query(`DELETE FROM automations WHERE id=?`).run(id);
+    this.deleteKV("bot:mission:v1:" + id);
   }
 
   /** Runner-owned state writes (pins, outcomes); never touches config fields. */
@@ -1011,6 +1097,57 @@ export class Storage {
       `SELECT SUM(tokens_in+tokens_out+cached_tokens) t, SUM(cost_usd) c FROM usage WHERE ts >= ?`,
     ).get(since) as { t?: number | null; c?: number | null } | null;
     return { tokens: Number(row?.t ?? 0), costUsd: Number(row?.c ?? 0) };
+  }
+
+  /** Aggregate today's usage (UTC day key matching addUsage) across all accounts. */
+  todayUsage(): { tokens: number; costUsd: number; requests: number } {
+    const day = new Date().toISOString().slice(0, 10);
+    const row = this.db.query(
+      `SELECT SUM(tokens_in+tokens_out+cached_tokens) t, SUM(cost_usd) c, SUM(requests) r
+       FROM usage_accounts WHERE day = ?`,
+    ).get(day) as { t?: number | null; c?: number | null; r?: number | null } | null;
+    return {
+      tokens: Number(row?.t ?? 0),
+      costUsd: Number(row?.c ?? 0),
+      requests: Number(row?.r ?? 0),
+    };
+  }
+
+  /** Top token/spend sessions over the given lookback window. */
+  topSpenders(limit = 6, sinceMs = 7 * 24 * 3_600_000): Array<{
+    sessionId: string;
+    title: string;
+    tokens: number;
+    costUsd: number;
+    requests: number;
+  }> {
+    const since = now() - sinceMs;
+    const rows = this.db.query(
+      `SELECT u.session_id AS sessionId,
+              COALESCE(s.title, u.session_id) AS title,
+              SUM(u.tokens_in + u.tokens_out + u.cached_tokens) AS tokens,
+              SUM(u.cost_usd) AS costUsd,
+              SUM(u.requests) AS requests
+       FROM usage_accounts u
+       LEFT JOIN sessions s ON s.id = u.session_id
+       WHERE u.ts >= ?
+       GROUP BY u.session_id
+       ORDER BY costUsd DESC, tokens DESC
+       LIMIT ?`,
+    ).all(since, limit) as Array<{
+      sessionId: string;
+      title: string;
+      tokens: number | null;
+      costUsd: number | null;
+      requests: number | null;
+    }>;
+    return rows.map((r) => ({
+      sessionId: r.sessionId,
+      title: r.title,
+      tokens: Number(r.tokens ?? 0),
+      costUsd: Number(r.costUsd ?? 0),
+      requests: Number(r.requests ?? 0),
+    }));
   }
 
   sessionUsage(sessionId: string): { tokensIn: number; tokensOut: number; cachedTokens: number; costUsd: number } {
@@ -1618,6 +1755,635 @@ export class Storage {
     return Number(res.changes ?? 0) > 0;
   }
 
+  /* ---------------------------- chief of staff ---------------------------- */
+
+  private rowToChiefItem(r: Row): ChiefItemRecord {
+    return {
+      id: String(r.id),
+      kind: String(r.kind) as ChiefItemKind,
+      priority: String(r.priority) === "now" ? "now" : "today",
+      status: String(r.status) as ChiefItemStatus,
+      title: String(r.title),
+      summary: String(r.summary),
+      proposedAction: r.proposed_action ? String(r.proposed_action) : undefined,
+      sourceSessionId: r.source_session_id ? String(r.source_session_id) : undefined,
+      sourceSessionTitle: r.source_session_title ? String(r.source_session_title) : undefined,
+      sourceBotId: r.source_bot_id ? String(r.source_bot_id) : undefined,
+      assignedBotId: r.assigned_bot_id ? String(r.assigned_bot_id) : undefined,
+      workSessionId: r.work_session_id ? String(r.work_session_id) : undefined,
+      dedupeKey: String(r.dedupe_key),
+      feedback: r.feedback === "useful" || r.feedback === "not_useful" ? r.feedback : null,
+      snoozeUntil: r.snooze_until !== null && r.snooze_until !== undefined ? Number(r.snooze_until) : undefined,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+      resolvedAt: r.resolved_at !== null && r.resolved_at !== undefined ? Number(r.resolved_at) : undefined,
+    };
+  }
+
+  upsertChiefItem(input: {
+    id?: string;
+    kind: ChiefItemKind;
+    priority?: ChiefItemPriority;
+    status?: ChiefItemStatus;
+    title: string;
+    summary: string;
+    proposedAction?: string;
+    sourceSessionId?: string;
+    sourceSessionTitle?: string;
+    sourceBotId?: string;
+    assignedBotId?: string;
+    workSessionId?: string;
+    dedupeKey: string;
+  }): { item: ChiefItemRecord; created: boolean } {
+    const existing = this.db.query(`SELECT * FROM chief_items WHERE dedupe_key=?`).get(input.dedupeKey) as Row | null;
+    const t = now();
+    if (existing) {
+      const existingItem = this.rowToChiefItem(existing);
+      if (existingItem.status === "dismissed") {
+        return { item: existingItem, created: false };
+      }
+      this.db.query(`
+        UPDATE chief_items
+        SET summary=?, proposed_action=COALESCE(?, proposed_action),
+            priority=CASE WHEN status='needs_you' THEN ? ELSE priority END,
+            updated_at=?
+        WHERE id=?
+      `).run(
+        input.summary,
+        input.proposedAction ?? null,
+        input.priority ?? existingItem.priority,
+        t,
+        existingItem.id,
+      );
+      return { item: this.getChiefItem(existingItem.id)!, created: false };
+    }
+
+    const itemId = input.id ?? id("cos");
+    const status: ChiefItemStatus = input.status ?? "needs_you";
+    const resolvedAt = status === "done" || status === "dismissed" ? t : null;
+    this.db.query(`
+      INSERT INTO chief_items (
+        id, kind, priority, status, title, summary, proposed_action,
+        source_session_id, source_session_title, source_bot_id, assigned_bot_id,
+        work_session_id, dedupe_key, feedback, snooze_until, created_at, updated_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)
+    `).run(
+      itemId,
+      input.kind,
+      input.priority ?? "today",
+      status,
+      input.title,
+      input.summary,
+      input.proposedAction ?? null,
+      input.sourceSessionId ?? null,
+      input.sourceSessionTitle ?? null,
+      input.sourceBotId ?? null,
+      input.assignedBotId ?? null,
+      input.workSessionId ?? null,
+      input.dedupeKey,
+      t,
+      t,
+      resolvedAt,
+    );
+    return { item: this.getChiefItem(itemId)!, created: true };
+  }
+
+  getChiefItem(itemId: string): ChiefItemRecord | null {
+    const r = this.db.query(`SELECT * FROM chief_items WHERE id=?`).get(itemId) as Row | null;
+    return r ? this.rowToChiefItem(r) : null;
+  }
+
+  listChiefItems(opts: { status?: ChiefItemStatus; limit?: number } = {}): ChiefItemRecord[] {
+    const limit = Math.max(1, Math.min(500, opts.limit ?? 200));
+    const rows = opts.status
+      ? (this.db.query(`SELECT * FROM chief_items WHERE status=? ORDER BY updated_at DESC LIMIT ?`).all(opts.status, limit) as Row[])
+      : (this.db.query(`SELECT * FROM chief_items ORDER BY updated_at DESC LIMIT ?`).all(limit) as Row[]);
+    return rows.map((r) => this.rowToChiefItem(r));
+  }
+
+  updateChiefItem(
+    itemId: string,
+    patch: {
+      status?: ChiefItemStatus;
+      priority?: ChiefItemPriority;
+      summary?: string;
+      proposedAction?: string;
+      assignedBotId?: string;
+      workSessionId?: string;
+      feedback?: ChiefFeedback;
+      snoozeUntil?: number | null;
+      resolvedAt?: number | null;
+    },
+  ): ChiefItemRecord | null {
+    const existing = this.getChiefItem(itemId);
+    if (!existing) return null;
+    const t = now();
+    const nextStatus = patch.status ?? existing.status;
+    let nextResolved: number | null = existing.resolvedAt ?? null;
+    if (patch.resolvedAt !== undefined) {
+      nextResolved = patch.resolvedAt;
+    } else if ((nextStatus === "done" || nextStatus === "dismissed") && existing.status !== nextStatus) {
+      nextResolved = t;
+    } else if (nextStatus !== "done" && nextStatus !== "dismissed") {
+      nextResolved = null;
+    }
+    const nextSnooze = patch.snoozeUntil !== undefined
+      ? patch.snoozeUntil
+      : nextStatus === "snoozed"
+        ? (existing.snoozeUntil ?? null)
+        : null;
+
+    this.db.query(`
+      UPDATE chief_items
+      SET status=?, priority=?, summary=?, proposed_action=?, assigned_bot_id=?,
+          work_session_id=?, feedback=?, snooze_until=?, updated_at=?, resolved_at=?
+      WHERE id=?
+    `).run(
+      nextStatus,
+      patch.priority ?? existing.priority,
+      patch.summary ?? existing.summary,
+      patch.proposedAction !== undefined ? patch.proposedAction : (existing.proposedAction ?? null),
+      patch.assignedBotId !== undefined ? patch.assignedBotId : (existing.assignedBotId ?? null),
+      patch.workSessionId !== undefined ? patch.workSessionId : (existing.workSessionId ?? null),
+      patch.feedback !== undefined ? patch.feedback : (existing.feedback ?? null),
+      nextSnooze,
+      t,
+      nextResolved,
+      itemId,
+    );
+    return this.getChiefItem(itemId);
+  }
+
+  deleteChiefItem(itemId: string): boolean {
+    const res = this.db.query(`DELETE FROM chief_items WHERE id=?`).run(itemId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  needsYouCount(): number {
+    const row = this.db.query(`SELECT COUNT(*) AS n FROM chief_items WHERE status='needs_you'`).get() as { n?: number } | null;
+    return Number(row?.n ?? 0);
+  }
+
+  wakeSnoozedChiefItems(atMs = now()): number {
+    const info = this.db.query(`
+      UPDATE chief_items
+      SET status='needs_you', snooze_until=NULL, updated_at=?
+      WHERE status='snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?
+    `).run(atMs, atMs);
+    return Number(info.changes ?? 0);
+  }
+
+  saveChiefBrief(input: {
+    id?: string;
+    kind: "morning" | "evening" | "manual";
+    headline: string;
+    bodyMarkdown: string;
+    itemIds: string[];
+  }): ChiefBriefRecord {
+    const briefId = input.id ?? id("cbr");
+    const t = now();
+    this.db.query(`
+      INSERT INTO chief_briefs (id, kind, headline, body_markdown, item_ids, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(briefId, input.kind, input.headline, input.bodyMarkdown, JSON.stringify(input.itemIds), t);
+    return {
+      id: briefId,
+      kind: input.kind,
+      headline: input.headline,
+      bodyMarkdown: input.bodyMarkdown,
+      itemIds: input.itemIds,
+      createdAt: t,
+    };
+  }
+
+  listChiefBriefs(limit = 20): ChiefBriefRecord[] {
+    const rows = this.db.query(`SELECT * FROM chief_briefs ORDER BY created_at DESC LIMIT ?`)
+      .all(Math.max(1, Math.min(100, limit))) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      kind: (r.kind === "morning" || r.kind === "evening" ? r.kind : "manual") as ChiefBriefRecord["kind"],
+      headline: String(r.headline),
+      bodyMarkdown: String(r.body_markdown),
+      itemIds: parse<string[]>(r.item_ids, []),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  listRecentSessionDigests(sinceMs: number, limit = 15): SessionDialogDigest[] {
+    const sessionRows = this.db.query(`
+      SELECT id, title, cwd, meta, updated_at
+      FROM sessions
+      WHERE archived = 0
+        AND COALESCE(json_extract(meta, '$.hidden'), 0) = 0
+        AND updated_at >= ?
+      ORDER BY updated_at DESC
+      LIMIT ?
+    `).all(sinceMs, Math.max(1, Math.min(50, limit))) as Row[];
+
+    const digests: SessionDialogDigest[] = [];
+    for (const s of sessionRows) {
+      const sessionId = String(s.id);
+      const meta = parse<Record<string, unknown>>(s.meta, {});
+      if (meta.kind === "subagent" || meta.kind === "swarm-worker") continue;
+      const msgRows = this.db.query(`
+        SELECT role, parts, meta, created_at
+        FROM messages
+        WHERE session_id=? AND role IN ('user', 'assistant')
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 16
+      `).all(sessionId) as Row[];
+
+      const messages: SessionDialogDigest["messages"] = [];
+      for (const m of msgRows.reverse()) {
+        const msgMeta = parse<Record<string, unknown>>(m.meta, {});
+        if (msgMeta.hidden) continue;
+        const parts = parse<Array<{ type?: string; text?: string }>>(m.parts, []);
+        const text = parts
+          .filter((p) => p?.type === "text" && typeof p.text === "string")
+          .map((p) => p.text!)
+          .join("\n")
+          .trim();
+        if (!text) continue;
+        messages.push({
+          role: String(m.role) === "assistant" ? "assistant" : "user",
+          text,
+          createdAt: Number(m.created_at),
+        });
+      }
+      if (!messages.some((m) => m.role === "user")) continue;
+
+      digests.push({
+        sessionId,
+        title: String(s.title ?? "Untitled"),
+        cwd: String(s.cwd ?? ""),
+        ...(typeof meta.botId === "string" ? { botId: meta.botId } : {}),
+        updatedAt: Number(s.updated_at),
+        messages,
+      });
+    }
+    return digests;
+  }
+
+  /* ----------------------- boards & live analytics ------------------------ */
+
+  listAllTasks(limit = 200): Array<TaskRecord & { sessionTitle: string; cwd: string }> {
+    const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db.query(`
+      SELECT t.*, COALESCE(s.title, 'Chat') AS session_title, COALESCE(s.cwd, '') AS session_cwd
+      FROM tasks t
+      LEFT JOIN sessions s ON s.id = t.session_id
+      ORDER BY t.updated_at DESC
+      LIMIT ?
+    `).all(capped) as Row[];
+    return rows.map((r) => ({
+      ...this.rowToTask(r),
+      sessionTitle: String(r.session_title ?? "Chat"),
+      cwd: String(r.session_cwd ?? ""),
+    }));
+  }
+
+  listMadeOutputs(limit = 120): Array<{
+    id: string;
+    kind: "brief" | "file" | "report";
+    title: string;
+    subtitle: string;
+    path?: string;
+    sessionId?: string;
+    botId?: string;
+    createdAt: number;
+  }> {
+    const capped = Math.max(1, Math.min(300, Math.floor(limit)));
+    const out: Array<{
+      id: string;
+      kind: "brief" | "file" | "report";
+      title: string;
+      subtitle: string;
+      path?: string;
+      sessionId?: string;
+      botId?: string;
+      createdAt: number;
+    }> = [];
+
+    const briefRows = this.db.query(`
+      SELECT id, headline, body_markdown, created_at
+      FROM chief_briefs
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(capped) as Row[];
+    for (const r of briefRows) {
+      out.push({
+        id: `brief:${String(r.id)}`,
+        kind: "brief",
+        title: String(r.headline ?? "Chief Brief"),
+        subtitle: String(r.body_markdown ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+        createdAt: Number(r.created_at ?? 0),
+      });
+    }
+
+    const reportRows = this.db.query(`
+      SELECT id, title, summary, url, session_id, bot_id, created_at
+      FROM inbox_items
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(capped) as Row[];
+    for (const r of reportRows) {
+      out.push({
+        id: `report:${String(r.id)}`,
+        kind: "report",
+        title: String(r.title ?? "Report"),
+        subtitle: String(r.summary ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+        ...(r.url ? { path: String(r.url) } : {}),
+        ...(r.session_id ? { sessionId: String(r.session_id) } : {}),
+        ...(r.bot_id ? { botId: String(r.bot_id) } : {}),
+        createdAt: Number(r.created_at ?? 0),
+      });
+    }
+
+    const artifactRows = this.db.query(`
+      SELECT id, version, location, author, created_at
+      FROM artifacts
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(capped) as Row[];
+    const seenArtifacts = new Set<string>();
+    for (const r of artifactRows) {
+      const loc = String(r.location ?? "");
+      if (!loc || seenArtifacts.has(loc)) continue;
+      seenArtifacts.add(loc);
+      const base = loc.split(/[\\/]/).filter(Boolean).pop() ?? loc;
+      out.push({
+        id: `artifact:${String(r.id)}:${String(r.version)}`,
+        kind: "file",
+        title: base,
+        subtitle: `Artifact · ${String(r.author ?? "agent")} · ${loc}`,
+        path: loc,
+        createdAt: Number(r.created_at ?? 0),
+      });
+    }
+
+    const toolRows = this.db.query(`
+      SELECT tc.id, tc.session_id, tc.name, tc.input, tc.started_at, tc.ended_at,
+             COALESCE(s.title, 'Chat') AS session_title,
+             NULLIF(json_extract(s.meta, '$.botId'), '') AS bot_id
+      FROM tool_calls tc
+      LEFT JOIN sessions s ON s.id = tc.session_id
+      WHERE tc.name IN ('Write', 'Edit')
+        AND (tc.status IS NULL OR tc.status NOT IN ('error', 'denied', 'running'))
+      ORDER BY COALESCE(tc.ended_at, tc.started_at) DESC
+      LIMIT ?
+    `).all(capped * 2) as Row[];
+    const seenFiles = new Set<string>();
+    for (const r of toolRows) {
+      const parsed = parse<Record<string, unknown>>(String(r.input ?? "{}"), {});
+      const filePath = typeof parsed.file_path === "string"
+        ? parsed.file_path
+        : typeof parsed.path === "string"
+          ? parsed.path
+          : "";
+      if (!filePath) continue;
+      const sessionId = String(r.session_id);
+      const dedupe = `${sessionId}:${filePath}`;
+      if (seenFiles.has(dedupe)) continue;
+      seenFiles.add(dedupe);
+      const base = filePath.split(/[\\/]/).filter(Boolean).pop() ?? filePath;
+      out.push({
+        id: `file:${String(r.id)}`,
+        kind: "file",
+        title: base,
+        subtitle: `${String(r.name)} · ${String(r.session_title)} · ${filePath}`,
+        path: filePath,
+        sessionId,
+        ...(r.bot_id ? { botId: String(r.bot_id) } : {}),
+        createdAt: Number(r.ended_at ?? r.started_at ?? 0),
+      });
+    }
+
+    out.sort((a, b) => b.createdAt - a.createdAt);
+    return out.slice(0, capped);
+  }
+
+  analyticsReport(days = 30, botNames: Record<string, string> = {}): {
+    days: number;
+    totals: {
+      tokensIn: number;
+      tokensOut: number;
+      cachedTokens: number;
+      costUsd: number;
+      cacheHitRate: number;
+      sessions: number;
+      messages: number;
+      toolCalls: number;
+      toolErrors: number;
+    };
+    daily: Array<{
+      date: string;
+      sessions: number;
+      tokensIn: number;
+      tokensOut: number;
+      cachedTokens: number;
+      costUsd: number;
+    }>;
+    byBot: Array<{
+      botId: string;
+      botName: string;
+      sessions: number;
+      tokensIn: number;
+      tokensOut: number;
+      cachedTokens: number;
+      costUsd: number;
+    }>;
+    byModel: Array<{
+      model: string;
+      calls: number;
+      tokensIn: number;
+      tokensOut: number;
+      cachedTokens: number;
+      costUsd: number;
+    }>;
+    byAccount: Array<{
+      providerId: string;
+      tokensIn: number;
+      tokensOut: number;
+      cachedTokens: number;
+      costUsd: number;
+    }>;
+    byTool: Array<{
+      name: string;
+      calls: number;
+      errors: number;
+      avgMs: number;
+    }>;
+  } {
+    const clampedDays = Math.max(1, Math.min(365, Math.floor(days)));
+    const nowMs = now();
+    const sinceMs = nowMs - clampedDays * 86_400_000;
+    const sinceDay = new Date(nowMs - (clampedDays - 1) * 86_400_000).toISOString().slice(0, 10);
+
+    const dailyMap = new Map<string, {
+      date: string;
+      sessions: number;
+      tokensIn: number;
+      tokensOut: number;
+      cachedTokens: number;
+      costUsd: number;
+    }>();
+    for (let offset = clampedDays - 1; offset >= 0; offset--) {
+      const date = new Date(nowMs - offset * 86_400_000).toISOString().slice(0, 10);
+      dailyMap.set(date, { date, sessions: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0, costUsd: 0 });
+    }
+
+    const dailyRows = this.db.query(`
+      SELECT day,
+             COALESCE(SUM(tokens_in), 0) AS tin,
+             COALESCE(SUM(tokens_out), 0) AS tout,
+             COALESCE(SUM(cached_tokens), 0) AS tc,
+             COALESCE(SUM(cost_usd), 0) AS cost,
+             COUNT(DISTINCT session_id) AS sessions
+      FROM usage
+      WHERE day >= ?
+      GROUP BY day
+      ORDER BY day ASC
+    `).all(sinceDay) as Row[];
+
+    for (const r of dailyRows) {
+      const date = String(r.day ?? "");
+      if (!date) continue;
+      dailyMap.set(date, {
+        date,
+        sessions: Number(r.sessions ?? 0),
+        tokensIn: Number(r.tin ?? 0),
+        tokensOut: Number(r.tout ?? 0),
+        cachedTokens: Number(r.tc ?? 0),
+        costUsd: Number(r.cost ?? 0),
+      });
+    }
+    const daily = [...dailyMap.values()].sort((a, b) => a.date.localeCompare(b.date));
+
+    const totalsRow = (this.db.query(`
+      SELECT COALESCE(SUM(tokens_in), 0) AS tin,
+             COALESCE(SUM(tokens_out), 0) AS tout,
+             COALESCE(SUM(cached_tokens), 0) AS tc,
+             COALESCE(SUM(cost_usd), 0) AS cost,
+             COUNT(DISTINCT session_id) AS sessions
+      FROM usage
+      WHERE day >= ?
+    `).get(sinceDay) as Row) ?? {};
+
+    const msgCountRow = (this.db.query(`SELECT COUNT(*) AS n FROM messages WHERE created_at >= ?`).get(sinceMs) as Row) ?? {};
+    const toolAggRow = (this.db.query(`
+      SELECT COUNT(*) AS calls,
+             SUM(CASE WHEN status IN ('error', 'denied') THEN 1 ELSE 0 END) AS errors
+      FROM tool_calls
+      WHERE started_at >= ?
+    `).get(sinceMs) as Row) ?? {};
+
+    const tokensIn = Number(totalsRow.tin ?? 0);
+    const tokensOut = Number(totalsRow.tout ?? 0);
+    const cachedTokens = Number(totalsRow.tc ?? 0);
+    const cacheHitRate = tokensIn + cachedTokens > 0 ? cachedTokens / (tokensIn + cachedTokens) : 0;
+
+    const botRows = this.db.query(`
+      SELECT COALESCE(NULLIF(json_extract(s.meta, '$.botId'), ''), 'direct') AS bot_id,
+             COUNT(DISTINCT u.session_id) AS sessions,
+             COALESCE(SUM(u.tokens_in), 0) AS tin,
+             COALESCE(SUM(u.tokens_out), 0) AS tout,
+             COALESCE(SUM(u.cached_tokens), 0) AS tc,
+             COALESCE(SUM(u.cost_usd), 0) AS cost
+      FROM usage u
+      LEFT JOIN sessions s ON s.id = u.session_id
+      WHERE u.day >= ?
+      GROUP BY bot_id
+      ORDER BY cost DESC, tin DESC
+    `).all(sinceDay) as Row[];
+
+    const modelRows = this.db.query(`
+      SELECT COALESCE(NULLIF(s.model, ''), 'unknown') AS model,
+             COUNT(*) AS calls,
+             COALESCE(SUM(u.tokens_in), 0) AS tin,
+             COALESCE(SUM(u.tokens_out), 0) AS tout,
+             COALESCE(SUM(u.cached_tokens), 0) AS tc,
+             COALESCE(SUM(u.cost_usd), 0) AS cost
+      FROM usage u
+      LEFT JOIN sessions s ON s.id = u.session_id
+      WHERE u.day >= ?
+      GROUP BY model
+      ORDER BY cost DESC, calls DESC
+    `).all(sinceDay) as Row[];
+
+    const accountRows = this.db.query(`
+      SELECT provider_id,
+             COALESCE(SUM(tokens_in), 0) AS tin,
+             COALESCE(SUM(tokens_out), 0) AS tout,
+             COALESCE(SUM(cached_tokens), 0) AS tc,
+             COALESCE(SUM(cost_usd), 0) AS cost
+      FROM usage_accounts
+      WHERE day >= ?
+      GROUP BY provider_id
+      ORDER BY cost DESC, tin DESC
+    `).all(sinceDay) as Row[];
+
+    const toolRows = this.db.query(`
+      SELECT name,
+             COUNT(*) AS calls,
+             SUM(CASE WHEN status IN ('error', 'denied') THEN 1 ELSE 0 END) AS errors,
+             AVG(CASE WHEN ended_at IS NOT NULL AND started_at IS NOT NULL THEN MAX(0, ended_at - started_at) ELSE 0 END) AS avg_ms
+      FROM tool_calls
+      WHERE started_at >= ?
+      GROUP BY name
+      ORDER BY calls DESC
+      LIMIT 25
+    `).all(sinceMs) as Row[];
+
+    return {
+      days: clampedDays,
+      totals: {
+        tokensIn,
+        tokensOut,
+        cachedTokens,
+        costUsd: Number(totalsRow.cost ?? 0),
+        cacheHitRate,
+        sessions: Number(totalsRow.sessions ?? 0),
+        messages: Number(msgCountRow.n ?? 0),
+        toolCalls: Number(toolAggRow.calls ?? 0),
+        toolErrors: Number(toolAggRow.errors ?? 0),
+      },
+      daily,
+      byBot: botRows.map((r) => {
+        const botId = String(r.bot_id);
+        return {
+          botId,
+          botName: botNames[botId] ?? (botId === "direct" ? "Direct Chat" : botId),
+          sessions: Number(r.sessions ?? 0),
+          tokensIn: Number(r.tin ?? 0),
+          tokensOut: Number(r.tout ?? 0),
+          cachedTokens: Number(r.tc ?? 0),
+          costUsd: Number(r.cost ?? 0),
+        };
+      }),
+      byModel: modelRows.map((r) => ({
+        model: String(r.model),
+        calls: Number(r.calls ?? 0),
+        tokensIn: Number(r.tin ?? 0),
+        tokensOut: Number(r.tout ?? 0),
+        cachedTokens: Number(r.tc ?? 0),
+        costUsd: Number(r.cost ?? 0),
+      })),
+      byAccount: accountRows.map((r) => ({
+        providerId: String(r.provider_id),
+        tokensIn: Number(r.tin ?? 0),
+        tokensOut: Number(r.tout ?? 0),
+        cachedTokens: Number(r.tc ?? 0),
+        costUsd: Number(r.cost ?? 0),
+      })),
+      byTool: toolRows.map((r) => ({
+        name: String(r.name),
+        calls: Number(r.calls ?? 0),
+        errors: Number(r.errors ?? 0),
+        avgMs: Math.round(Number(r.avg_ms ?? 0)),
+      })),
+    };
+  }
+
   close(): void {
     try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* ignore on in-memory/closed */ }
     this.db.close();
@@ -1629,3 +2395,5 @@ export class Storage {
 export * from "./work";
 
 export { OperationJournal } from "./operations";
+
+export * from "./computer";

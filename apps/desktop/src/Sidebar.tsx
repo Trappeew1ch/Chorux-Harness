@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  Archive, Bot, ChevronDown, ChevronRight, Download, GitBranch, MoreHorizontal, PanelLeft, Pin, Plus, Search, Settings, SquarePen, Terminal, Users,
+  Archive, Bot, ChevronDown, ChevronRight, Download, GitBranch, Moon, MoreHorizontal, PanelLeft, Pin, Plus, Search, Settings, SquarePen, Sun, Terminal, Users,
 } from "lucide-react";
-import type { Config, Session, SessionStatus, Stats } from "./types";
+import type { Config, Session, SessionStatus, Stats, UiPrefs } from "./types";
 import { baseName, classNames, formatDateTime } from "./util";
 import { useSlidingPill } from "./MotionPrimitives";
 
@@ -32,6 +32,8 @@ interface Props {
   width?: number;
   onChangeWidth?: (width: number) => void;
   onResetWidth?: () => void;
+  theme?: UiPrefs["theme"];
+  onToggleTheme?: () => void;
 }
 
 interface TreeNode { session: Session; depth: number }
@@ -787,9 +789,22 @@ export function Sidebar(props: Props) {
             <span>Update v{props.updateAvailableVersion}</span>
           </button>
         )}
-        <button className="side-action" onClick={props.onOpenSettings} title="Settings">
-          <Settings size={14} /> <span>Settings</span>
-        </button>
+        <div className="sidebar-footer-row">
+          <button className="side-action" onClick={props.onOpenSettings} title="Settings">
+            <Settings size={14} /> <span>Settings</span>
+          </button>
+          {props.onToggleTheme && (
+            <button
+              type="button"
+              className="side-theme-btn"
+              onClick={props.onToggleTheme}
+              title={props.theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
+              aria-label="Toggle theme"
+            >
+              {props.theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
+            </button>
+          )}
+        </div>
       </div>
     </aside>
   );

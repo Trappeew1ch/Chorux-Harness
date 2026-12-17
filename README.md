@@ -20,6 +20,8 @@ Chorux runs coding agents in a local workspace backed by Bun, React, and Tauri. 
 
 - **Talk first in Chat, act in Build.** New sessions open in fast `Chat` mode (`Auto` reasoning) for grounded Q&A, research, planning, Canvas previews, and read-only MCP/automations without unnecessary wait or file edits. Switch with `⌘.` (`/chat`, `/build`) or let action requests escalate automatically.
 - **Work across code, media, strategy, and automations.** Build websites/apps, render motion-design videos, save strategy docs, automate browser/macOS workflows, and manage persistent scheduled `Automations`.
+- **Control macOS natively with Chorux Glide.** Automate desktop apps via native Accessibility & ScreenCaptureKit (`chorux-ax-helper`), a smooth ease-in-out cursor & floating HUD overlay (`drive`, `guide`, `background`), zero-LLM EN/RU instant commands, Esc kill-switch, and strict privacy exclusions.
+- **Run Chief of Staff, Boards & Autonomous Bots.** Track open loops, tasks, generated deliverables (`Made`), and 7–90d token/cost analytics; delegate 24/7 missions with multi-model tier routing (`Mechanical` / `Creative` / `Orchestrator`), spend guardrails, and external CLI orchestrators (`Codex`, `Claude Code`, `agy`).
 - **Choose a model for the work.** Use a supported cloud provider, an OpenAI-compatible endpoint, or a local model. Available reasoning levels depend on the model and connection.
 - **Follow the agent’s plan and checks.** See completed steps, inspect command output and diffs, and open the run in Canvas.
 - **Use Ultracode for complex tasks.** Configure compatible models by role and coordinate isolated work before reviewing the result.

@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { Storage } from "@chorux/storage";
+import { missionKey, type Mission } from "../apps/server/src/missions";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -264,3 +266,46 @@ describe("Automations: runs", () => {
     expect((await call(`/api/automations/${target!.id}`, "DELETE")).status).toBe(404);
   });
 });
+
+test("mission starts on its own, uses a private worker, and reports back to the bot", async () => {
+  const { bots } = await api<{ bots: { id: string; isChief?: boolean }[] }>("/api/bots");
+  const chief = bots.find(b => b.isChief)!;
+  const path = "/api/bots/" + chief.id + "/routines";
+  const { routine } = await api<{ routine: AutomationView }>(path, req("POST", {
+    name: "Mission smoke test", missionKind: "monitor", prompt: "Say hello", cwd: workspace,
+    scheduleKind: "hourly", scheduleTime: "00:00",
+  }));
+  try {
+    expect(routine.pinnedSessionId).toBeNull();
+    const row = await waitUntil(async () => {
+      const { routines } = await api<{ routines: (AutomationView & { mission?: { history: unknown[] } })[] }>(path);
+      return routines.find(r => r.id === routine.id && r.mission?.history.length);
+    }, 42000, "first automatic mission check");
+    expect(row.lastOutcome).toBe("succeeded");
+    const { bots: current } = await api<{ bots: { id: string; sessionId: string }[] }>("/api/bots");
+    const chat = current.find(b => b.id === chief.id)!.sessionId;
+    expect(row.pinnedSessionId).not.toBe(chat);
+    const detail = await api<{ messages: { id: string; meta?: { automationId?: string } }[] }>("/api/sessions/" + chat);
+    const report = detail.messages.find(m => m.meta?.automationId === routine.id)!;
+    expect(report).toBeDefined();
+    const db = new Storage(join(dataDir, "chorux.db"));
+    try {
+      const key = missionKey(routine.id);
+      const read = () => db.getKV<Mission | null>(key, null)!;
+      const feedback = "/api/sessions/" + chat + "/messages/" + report.id + "/reaction";
+      expect((await call(feedback, "POST", { reaction: "👎" })).status).toBe(200);
+      expect(read().feedback?.[0]?.preference).toBe("less");
+      await call(feedback, "POST", { reaction: "👎" });
+      expect(read().feedback).toEqual([]);
+
+      // Simulate the handoff saved after the browser requested operator input.
+      db.setKV(key, { ...read(), waitingForBrowser: true });
+      db.setKV("bot:waiting-browser:" + chief.id, routine.id);
+      const resumed = await call("/api/bots/" + chief.id + "/browser/continue", "POST");
+      expect(resumed.body.resumed).toBeTrue();
+      await waitUntil(() => read().history.length === 2 ? true : undefined, 6000, "resumed mission");
+      expect(read().waitingForBrowser).toBeFalse();
+      expect(db.getAutomation(routine.id)?.pinnedSessionId).toBe(row.pinnedSessionId);
+    } finally { db.close(); }
+  } finally { await call(path + "/" + routine.id, "DELETE"); }
+}, 50000);

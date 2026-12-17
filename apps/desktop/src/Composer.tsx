@@ -12,6 +12,7 @@ import { filesFromDataTransfer } from "./attachments";
 import { startWebAudioRecorder, type WebAudioRecorderHandle } from "./voice-vad";
 import { Markdown } from "./Markdown";
 import { ReasoningControl } from "./ReasoningControl";
+import { DirectorControl, storedDirector, storeDirector } from "./Orchestrator";
 import { PermissionControl } from "./PermissionControl";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
@@ -49,8 +50,8 @@ interface Props {
   onModel: (model: string) => void;
   onRefreshModels: () => Promise<void> | void;
   onEffort: (effort: Effort) => void;
-  onSend: (payload: { text: string; attachments: Attachment[]; effort: Effort }) => Promise<void>;
-  onQueue: (payload: { text: string; attachments: Attachment[]; effort: Effort }) => void;
+  onSend: (payload: { orchestration?: import("@chorux/core").Orchestration; text: string; attachments: Attachment[]; effort: Effort }) => Promise<void>;
+  onQueue: (payload: { orchestration?: import("@chorux/core").Orchestration; text: string; attachments: Attachment[]; effort: Effort }) => void;
   onStop: () => void;
   onToast: (text: string, kind?: "info" | "error" | "success") => void;
   pendingContext: { selector: string; text: string; color: string } | null;
@@ -115,6 +116,7 @@ interface PaletteItem {
 }
 
 export function Composer(props: Props) {
+  const [director, setDirector] = useState(() => storedDirector(props.sessionId));
   const [, refreshDraft] = useState(0);
   const draftKey = props.sessionId ?? props.draftKey;
   const readDraft = () => props.chatViews.draft(draftKey);
@@ -134,6 +136,7 @@ export function Composer(props: Props) {
   const [dragging, setDragging] = useState(false);
   const [paletteIndex, setPaletteIndex] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
+  const [caret, setCaret] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
@@ -290,52 +293,53 @@ export function Composer(props: Props) {
     } finally { setUploading(false); }
   }
 
-  const query = text.startsWith("/") ? text.slice(1) : null;
-  const browsingExtensions = focused && query !== null;
+  const slashMatch = useMemo(() => {
+    const pos = caret === null ? text.length : Math.min(caret, text.length);
+    const before = text.slice(0, pos);
+    const m = /(?:^|\s)(\/(?:skill\s+[^\s]*|[^\s]*))$/i.exec(before);
+    if (!m) return null;
+    const token = m[1];
+    const start = before.length - token.length;
+    return { raw: token.slice(1), start, end: pos };
+  }, [text, caret]);
+  const query = slashMatch?.raw ?? null;
+  const browsingExtensions = focused && slashMatch !== null;
   const { onExtensionsRequested } = props;
   useEffect(() => {
     if (browsingExtensions) onExtensionsRequested();
   }, [browsingExtensions, onExtensionsRequested]);
 
   const paletteItems = useMemo<PaletteItem[]>(() => {
-    if (query === null) return [];
-    const q = query.trim().toLowerCase();
-    const skillPrefix = /^skill\s/i.test(query);
-    if (skillPrefix) {
-      const sub = query.slice(6).trim().toLowerCase();
-      return props.skills
-        .filter((sk) => !sub || sk.name.toLowerCase().includes(sub) || sk.description.toLowerCase().includes(sub))
-        .slice(0, 8)
-        .map((sk) => ({
-          key: `skill:${sk.name}`, label: sk.name, description: sk.description || "Installed skill",
-          insert: `/skill ${sk.name} `, kind: "skill" as const, Icon: BookOpen,
-        }));
-    }
+    if (!slashMatch) return [];
+    const raw = slashMatch.raw;
+    const skillPrefix = /^skill(?:\s+|$)/i.test(raw);
+    const q = (skillPrefix ? raw.replace(/^skill\s*/i, "") : raw).trim().toLowerCase();
     const items: PaletteItem[] = [];
-    for (const c of props.commands) {
-      if (!q || c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q)) {
-        const insert = c.name.includes(" ") || c.name === "help" || c.name === "compact" ? `/${c.name}` : `/${c.name} `;
-        items.push({
-          key: `cmd:${c.name}`, label: `/${c.name}`, description: c.description,
-          insert, kind: "command" as const, Icon: COMMAND_ICONS[c.name.split(" ")[0]] ?? Command,
-        });
+    if (!skillPrefix && slashMatch.start === 0) {
+      for (const c of props.commands) {
+        if (!q || c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q)) {
+          const insert = c.name.includes(" ") || c.name === "help" || c.name === "compact" ? `/${c.name}` : `/${c.name} `;
+          items.push({
+            key: `cmd:${c.name}`, label: `/${c.name}`, description: c.description,
+            insert, kind: "command" as const, Icon: COMMAND_ICONS[c.name.split(" ")[0]] ?? Command,
+          });
+        }
       }
     }
-    if (!q) {
-      for (const sk of props.skills.slice(0, 5)) {
-        items.push({
-          key: `skill:${sk.name}`, label: `/skill ${sk.name}`, description: sk.description || "Installed skill",
-          insert: `/skill ${sk.name} `, kind: "skill" as const, Icon: BookOpen,
-        });
-      }
+    const matchingSkills = props.skills.filter(
+      (sk) => !q || sk.name.toLowerCase().includes(q) || sk.description.toLowerCase().includes(q),
+    );
+    for (const sk of matchingSkills.slice(0, q ? 15 : 8)) {
+      items.push({
+        key: `skill:${sk.name}`, label: `/${sk.name}`, description: sk.description || "Installed skill",
+        insert: `/${sk.name} `, kind: "skill" as const, Icon: BookOpen,
+      });
     }
     return items;
-  }, [query, props.commands, props.skills]);
+  }, [slashMatch, props.commands, props.skills]);
 
   const paletteOpen = Boolean(
-    focused && query !== null && !paletteDismissed
-    && (!query.includes(" ") || /^skill(\s|$)/i.test(query))
-    && paletteItems.length > 0,
+    focused && slashMatch !== null && !paletteDismissed && paletteItems.length > 0,
   );
 
   // @ mention trigger at end of input or before cursor
@@ -375,8 +379,8 @@ export function Composer(props: Props) {
       { key: "ctx:console", label: "@console", description: "Include recent Preview console/network errors", insert: "@console ", kind: "context" },
       { key: "ctx:folder", label: "@folder", description: "Pick and attach a folder map", insert: "__PICK_FOLDER__", kind: "context" },
     ];
-    for (const sk of props.skills.slice(0, 5)) {
-      out.push({ key: `skill:${sk.name}`, label: `@skill:${sk.name}`, description: sk.description || "Invoke skill", insert: `/skill ${sk.name} `, kind: "skill" });
+    for (const sk of props.skills.slice(0, 8)) {
+      out.push({ key: `skill:${sk.name}`, label: `@skill:${sk.name}`, description: sk.description || "Invoke skill", insert: `/${sk.name} `, kind: "skill" });
     }
     for (const p of mentionPaths) {
       out.push({ key: `file:${p}`, label: `@${p}`, description: "Workspace file", insert: `@${p} `, kind: "file" });
@@ -400,8 +404,9 @@ export function Composer(props: Props) {
       return;
     }
     const base = text.slice(0, text.length - mentionMatch.fullLen);
-    const next = item.insert.startsWith("/skill ") ? item.insert : `${base}${item.insert}`;
+    const next = `${base}${item.insert}`;
     setText(next);
+    setCaret(next.length);
     setMentionDismissed(true);
     requestAnimationFrame(() => {
       const ta = taRef.current;
@@ -412,11 +417,26 @@ export function Composer(props: Props) {
   useEffect(() => { setPaletteIndex(0); }, [text]);
 
   function applyPalette(item: PaletteItem) {
-    setText(item.insert);
+    if (!slashMatch) {
+      setText(item.insert);
+      setCaret(item.insert.length);
+      setPaletteDismissed(true);
+      requestAnimationFrame(() => {
+        const ta = taRef.current;
+        if (ta) { ta.focus(); ta.setSelectionRange(item.insert.length, item.insert.length); }
+      });
+      return;
+    }
+    const before = text.slice(0, slashMatch.start);
+    const after = text.slice(slashMatch.end);
+    const next = `${before}${item.insert}${after}`;
+    const nextCaret = before.length + item.insert.length;
+    setText(next);
+    setCaret(nextCaret);
     setPaletteDismissed(true);
     requestAnimationFrame(() => {
       const ta = taRef.current;
-      if (ta) { ta.focus(); ta.setSelectionRange(item.insert.length, item.insert.length); }
+      if (ta) { ta.focus(); ta.setSelectionRange(nextCaret, nextCaret); }
     });
   }
 
@@ -533,7 +553,7 @@ export function Composer(props: Props) {
       setHistoryItems(savePromptHistoryEntry(raw));
       setHistoryCursor(-1);
     }
-    const payload = { text: payloadText, attachments, effort: props.effort };
+    const payload = { orchestration: props.effort === "ultracode" ? undefined : director, text: payloadText, attachments, effort: props.effort };
     const previousText = text;
     const previousAttachments = attachments;
     setText("");
@@ -733,7 +753,15 @@ export function Composer(props: Props) {
           ref={taRef}
           aria-label={`Message ${props.agentName ?? "Chorux"}`}
           value={text}
-          onChange={(e) => { setText(e.target.value); setPaletteDismissed(false); setMentionDismissed(false); setHistoryCursor(-1); }}
+          onChange={(e) => {
+            setText(e.target.value);
+            setCaret(e.target.selectionStart ?? e.target.value.length);
+            setPaletteDismissed(false);
+            setMentionDismissed(false);
+            setHistoryCursor(-1);
+          }}
+          onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+          onClick={(e) => setCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
           onPaste={onPaste}
           onFocus={() => setFocused(true)}
           onBlur={() => setTimeout(() => setFocused(false), 120)}
@@ -765,8 +793,8 @@ export function Composer(props: Props) {
           }
           if (paletteOpen) {
             const commandText = query?.trim().toLowerCase();
-            const exactSkill = /^skill\s+(\S+)/.exec(commandText ?? "")?.[1];
-            const exactCommand = props.commands.some((command) => command.name === commandText)
+            const exactSkill = /^skill\s+(\S+)/.exec(commandText ?? "")?.[1] ?? commandText;
+            const exactCommand = (slashMatch?.start === 0 && props.commands.some((command) => command.name === commandText))
               || props.skills.some((skill) => skill.name.toLowerCase() === exactSkill);
             if (e.key === "ArrowDown") { e.preventDefault(); setPaletteIndex((i) => (i + 1) % paletteItems.length); return; }
             if (e.key === "ArrowUp") { e.preventDefault(); setPaletteIndex((i) => (i - 1 + paletteItems.length) % paletteItems.length); return; }
@@ -809,7 +837,9 @@ export function Composer(props: Props) {
         }}
         placeholder={props.running
           ? "Queue a message — Send now in the strip steers the running agent…"
-          : "Ask a question, describe a task, or type / for commands…"}
+          : typeof navigator !== "undefined" && /^ru/i.test(navigator.language)
+            ? "Задай вопрос, опиши задачу или введи / для команд…"
+            : "Ask a question, describe a task, or type / for commands…"}
         rows={1}
         spellCheck={false}
       />
@@ -882,6 +912,10 @@ export function Composer(props: Props) {
               </div>
             )}
           </div>
+          {props.effort !== "ultracode" && <DirectorControl connections={props.connections} sessionId={props.sessionId} readOnly={props.permissions === "readonly"} value={director} worker={props.model} change={value => {
+            setDirector(value);
+            if (props.sessionId) storeDirector(props.sessionId, value);
+          }} />}
           <PermissionControl mode={props.permissions} onChange={props.onPermissions} />
           <ReasoningControl
             sessionId={props.sessionId}

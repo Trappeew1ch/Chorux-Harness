@@ -57,6 +57,8 @@ export interface LlmRequest {
   promptCacheKey?: string;
   /** surfaced so the harness can show a quiet "waiting for provider" line */
   onReasoning?: (effective: string) => void;
+  /** The agent loop owns the rate-limit wait budget for this request. */
+  skipRetryOnRateLimit?: boolean;
   onRetry?: (info: ProviderRetryInfo) => void;
   /** Normalized rate-limit/quota headers from every HTTP response attempt. */
   onRateLimit?: (info: ProviderRateLimitInfo) => void;
@@ -433,7 +435,7 @@ function retryAfterValue(raw: string | undefined, now = Date.now(), capMs = 15 *
   return undefined;
 }
 
-function retryAfterMs(res: Response, capMs = 120_000): number | undefined {
+function retryAfterMs(res: Response, capMs = Number.MAX_SAFE_INTEGER): number | undefined {
   return retryAfterValue(res.headers.get("retry-after") ?? undefined, Date.now(), capMs);
 }
 
@@ -535,9 +537,13 @@ export async function fetchWithRetry(
 
     if (!RETRYABLE_STATUS.has(res.status) || attempt === attempts - 1 || (res.status === 429 && opts.skipRetryOnRateLimit)) return res;
 
+    const retryAfter = retryAfterMs(res);
+    // Surface long quota/rate-limit windows immediately instead of sleeping for hours/days.
+    if (retryAfter !== undefined && retryAfter > maxDelayMs) return res;
+
     // Release the socket before waiting and trying again.
     await res.body?.cancel().catch(() => {});
-    const waitMs = retryAfterMs(res) ?? backoff(attempt);
+    const waitMs = retryAfter ?? backoff(attempt);
     console.warn(`[llm] ${res.status} from provider, retrying in ${Math.round(waitMs)}ms (${attempt + 1}/${attempts})`);
     opts.onRetry?.({ attempt: attempt + 1, attempts, waitMs, status: res.status });
     await sleep(waitMs, signals, true);
@@ -573,13 +579,16 @@ export class AnthropicProvider implements LlmProvider {
     const system = [req.systemStatic, req.systemDynamic]
       .filter((text) => text.trim().length > 0)
       .map((text) => ({ type: "text", text, cache_control: { type: "ephemeral" } }));
+    const anthropicMessages = applyAnthropicHistoryCache(
+      toAnthropicMessages(req.messages, this.profile.scope, this.profile.images !== "unsupported"),
+    );
     const body: Record<string, unknown> = {
       model: this.cfg.model,
       max_tokens: maxTokens,
       stream: true,
       temperature: thinkingBudget > 0 ? 1 : (req.temperature ?? 1),
       ...(system.length ? { system } : {}),
-      messages: toAnthropicMessages(req.messages, this.profile.scope, this.profile.images !== "unsupported"),
+      messages: anthropicMessages,
       tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: normalizeObjectToolSchema(t.inputSchema) })),
     };
     if (thinkingBudget > 0) {
@@ -597,7 +606,7 @@ export class AnthropicProvider implements LlmProvider {
       },
       body: JSON.stringify(body),
       signal: req.signal,
-    }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
+    }, { skipRetryOnRateLimit: req.skipRetryOnRateLimit, onRetry: req.onRetry, onRateLimit: req.onRateLimit });
     if (!res.ok) throw await readHttpFailure("Anthropic", res);
 
     const toolBuffers = new Map<number, { id: string; name: string; json: string }>();
@@ -812,6 +821,31 @@ function toAnthropicMessages(messages: LlmMessage[], scope: string, supportsImag
   return out;
 }
 
+type AnthropicWireMessage = { role: string; content: Array<Record<string, unknown>> };
+
+function markLastCacheableBlock(msg: AnthropicWireMessage | undefined): boolean {
+  if (!msg || !Array.isArray(msg.content)) return false;
+  for (let i = msg.content.length - 1; i >= 0; i--) {
+    const block = msg.content[i];
+    if (block?.type === "thinking" || block?.type === "redacted_thinking") continue;
+    msg.content[i] = { ...block, cache_control: { type: "ephemeral" } };
+    return true;
+  }
+  return false;
+}
+
+/** Place rolling ephemeral breakpoints on history so Anthropic caches across multi-turn runs (<=2 history + <=2 system = <=4 total). */
+function applyAnthropicHistoryCache(messages: unknown[]): unknown[] {
+  const list = messages as AnthropicWireMessage[];
+  if (list.length < 2) return messages;
+  const copy = list.map((m) => ({ ...m, content: [...m.content] }));
+  markLastCacheableBlock(copy[copy.length - 2]);
+  if (copy.length >= 4) {
+    markLastCacheableBlock(copy[copy.length - 1]);
+  }
+  return copy;
+}
+
 /* ------------------------------------------------------------------ */
 /* OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, local)             */
 /* ------------------------------------------------------------------ */
@@ -841,12 +875,15 @@ export class OpenAICompatProvider implements LlmProvider {
 
   async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
     const baseUrl = this.cfg.baseUrl ?? "https://api.openai.com/v1";
+    const isOpenCode = /opencode\.ai/i.test(baseUrl);
     const headers: Record<string, string> = {
       "content-type": "application/json",
-      authorization: `Bearer ${this.cfg.apiKey}`,
+      ...(!isOpenCode || (this.cfg.apiKey && this.cfg.apiKey !== "local")
+        ? { authorization: `Bearer ${this.cfg.apiKey}` }
+        : {}),
     };
     // OpenCode Go/Zen requires a stable session header shaped as session-<uuid>.
-    if (/opencode\.ai/i.test(baseUrl)) {
+    if (isOpenCode) {
       const h = createHash("sha256").update(req.sessionId ?? randomUUID()).digest("hex");
       const uuid = `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
       headers["x-opencode-session"] = `session-${uuid}`;
@@ -886,15 +923,29 @@ export class OpenAICompatProvider implements LlmProvider {
         body.include = ["reasoning.encrypted_content"];
       }
     } else {
-      const scope = this.profile.wire === "deepseek" && level !== "none" && req.tools.length ? this.profile.scope : undefined;
+      const deepseekCompatThinking = this.profile.wire === "compatible"
+        && /(?:^|\/)deepseek-(?:v4|v3\.2|r1|reasoner)/i.test(this.cfg.model)
+        && /(?:opencode\.ai|deepseek\.com|openrouter\.ai|fireworks\.ai|together\.xyz|nvidia\.com)/i.test(baseUrl);
+      const deepseekReasoningActive = this.profile.wire === "deepseek"
+        ? level !== "none"
+        : deepseekCompatThinking && req.effort !== "standard";
+      const scope = deepseekReasoningActive && req.tools.length ? this.profile.scope : undefined;
+      const openRouterCachedModel = /openrouter\.ai/i.test(baseUrl) && /claude|anthropic|gemini/i.test(this.cfg.model);
       const systemMessages = [req.systemStatic, req.systemDynamic]
         .filter((s) => s.trim().length > 0)
-        .map((content) => ({ role: "system", content }));
+        .map((content) => ({
+          role: "system",
+          content: openRouterCachedModel
+            ? [{ type: "text", text: content, cache_control: { type: "ephemeral" } }]
+            : content,
+        }));
+      const chatMessages = toOpenAIMessages(req.messages, { reasoningScope: scope, supportsImages: this.profile.images !== "unsupported" });
+      if (openRouterCachedModel) applyOpenRouterUserCache(chatMessages);
       body = {
         model: this.cfg.model,
         messages: [
           ...systemMessages,
-          ...toOpenAIMessages(req.messages, { reasoningScope: scope, supportsImages: this.profile.images !== "unsupported" }),
+          ...chatMessages,
         ],
         stream: true,
         stream_options: { include_usage: true },
@@ -909,7 +960,11 @@ export class OpenAICompatProvider implements LlmProvider {
       if (Number.isFinite(maxOutput)) {
         body[this.profile.wire === "openai" ? "max_completion_tokens" : "max_tokens"] = maxOutput;
       }
-      if (this.profile.wire === "deepseek") body.thinking = { type: level === "none" ? "disabled" : "enabled" };
+      if (this.profile.wire === "deepseek") {
+        body.thinking = { type: level === "none" ? "disabled" : "enabled" };
+      } else if (deepseekCompatThinking && !req.chatGptReasoning) {
+        body.thinking = { type: req.effort === "standard" ? "disabled" : "enabled" };
+      }
       if (level && (this.profile.wire !== "deepseek" || level !== "none")) body.reasoning_effort = level;
     }
     const fixedTemperature = this.profile.wire === "openai" && /^(?:o[134]|gpt-[56])/.test(this.model);
@@ -921,7 +976,7 @@ export class OpenAICompatProvider implements LlmProvider {
       headers,
       body: JSON.stringify(body),
       signal: req.signal,
-    }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
+    }, { skipRetryOnRateLimit: req.skipRetryOnRateLimit, onRetry: req.onRetry, onRateLimit: req.onRateLimit });
     if (!res.ok) throw await readHttpFailure("Model endpoint", res);
     if (apiMode === "responses") {
       yield* streamOpenAIResponses(res, false, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal });
@@ -933,6 +988,7 @@ export class OpenAICompatProvider implements LlmProvider {
     const markupFilter = new StreamMarkupFilter();
     let finish: string | undefined;
     let doneMarker = false;
+    let lastUsage: { inputTokens: number; outputTokens: number; cachedTokens: number; contextTokens: number } | undefined;
 
     for await (const ev of sseEvents(res, { idleTimeoutMs: req.idleTimeoutMs, signal: req.signal })) {
       if (ev.data === "[DONE]") { doneMarker = true; break; }
@@ -940,8 +996,9 @@ export class OpenAICompatProvider implements LlmProvider {
       try { p = JSON.parse(ev.data); } catch { continue; }
       if (p.error) throw streamingFailure(p.error, "The provider reported a streaming error.");
       if (p.usage) {
-        yield {
-          type: "usage",
+        // Providers like DeepSeek/OpenAI-compat sometimes send cumulative usage on intermediate chunks;
+        // retain the latest snapshot and emit a single usage event once the stream finishes.
+        lastUsage = {
           inputTokens: p.usage.prompt_tokens ?? 0,
           outputTokens: p.usage.completion_tokens ?? 0,
           cachedTokens: p.usage.prompt_cache_hit_tokens ?? p.usage.prompt_tokens_details?.cached_tokens ?? 0,
@@ -998,6 +1055,9 @@ export class OpenAICompatProvider implements LlmProvider {
         yield { type: "tool_call", id: c.id, name: c.name, input: c.input };
       }
       if (dsmlCalls.length > 0) finish = "tool_calls";
+    }
+    if (lastUsage) {
+      yield { type: "usage", ...lastUsage };
     }
     yield { type: "done", stopReason: finish ?? "stop" };
   }
@@ -1392,6 +1452,27 @@ function toOpenAIMessages(
   return out;
 }
 
+function applyOpenRouterUserCache(messages: unknown[]): void {
+  const list = messages as Array<{ role?: string; content?: unknown }>;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const msg = list[i];
+    if (msg?.role !== "user") continue;
+    if (typeof msg.content === "string" && msg.content.trim().length > 0) {
+      msg.content = [{ type: "text", text: msg.content, cache_control: { type: "ephemeral" } }];
+      return;
+    }
+    if (Array.isArray(msg.content)) {
+      const parts = msg.content as Array<Record<string, unknown>>;
+      for (let j = parts.length - 1; j >= 0; j--) {
+        if (parts[j]?.type === "text") {
+          parts[j] = { ...parts[j], cache_control: { type: "ephemeral" } };
+          return;
+        }
+      }
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Mock provider (offline demo + deterministic tests)                  */
 /* ------------------------------------------------------------------ */
@@ -1434,7 +1515,7 @@ export class MockProvider implements LlmProvider {
     }
     for (const [i, tc] of (turn.toolCalls ?? []).entries()) {
       yield* progress.take();
-      yield { type: "tool_call", id: tc.id ?? `call_mock_${this.call}_${i}`, name: tc.name, input: tc.input };
+      yield { type: "tool_call", id: tc.id ?? `call_mock_${req.messages.length}_${this.call}_${i}`, name: tc.name, input: tc.input };
     }
     yield {
       type: "usage",
@@ -1452,7 +1533,7 @@ function demoTurn(req: LlmRequest, _call: number): MockTurn {
   let lastPromptIndex = -1;
   for (let i = req.messages.length - 1; i >= 0; i--) {
     const m = req.messages[i];
-    if (m.role === "user" && m.content.some((b) => b.type === "text")) {
+    if (m.role === "user" && m.content.some((b) => b.type === "text" && !b.text.startsWith("<system-reminder>"))) {
       lastPromptIndex = i;
       break;
     }
@@ -1521,11 +1602,13 @@ function demoTurn(req: LlmRequest, _call: number): MockTurn {
     return { text: "Reconnaissance report: entry points and modules mapped; conventions noted; no writes performed.", usage: { inputTokens: 700, outputTokens: 60 } };
   }
 
-  const demoPort = process.env.CHORUX_DEMO_PORT ?? "4173";
+  const configuredPort = Number(process.env.CHORUX_DEMO_PORT);
+  const demoPort = Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65535 ? configuredPort : 4173;
+  const ru = /[а-яё]/i.test(text);
   const wantsDashboardDemo = /dashboard|дашборд|лендинг|website|сайт/i.test(text);
   if (wantsDashboardDemo && !turnToolResults.length) {
     return {
-      text: "I'll build the dashboard as static files, then serve it so the Live Preview opens automatically.",
+      text: ru ? "Создам демодашборд и проверю, что превью загружается." : "I’ll build the sample dashboard and check the local preview.",
       toolCalls: [
         {
           name: "Write",
@@ -1538,7 +1621,7 @@ function demoTurn(req: LlmRequest, _call: number): MockTurn {
           name: "Write",
           input: {
             file_path: "dashboard/styles.css",
-            content: `:root{color-scheme:dark;--bg:#0b0d12;--panel:#141821;--line:#242a36;--ink:#eef2f8;--muted:#8b94a7;--accent:#7c5cff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1a1640,var(--bg));color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui}.shell{max-width:980px;margin:0 auto;padding:48px 24px}header{display:flex;align-items:center;justify-content:space-between}h1{font-size:32px;letter-spacing:-.03em;margin:0 0 24px}.live{color:#54e6a5;font-size:13px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.card{background:linear-gradient(180deg,#171c27,#12161f);border:1px solid var(--line);border-radius:18px;padding:20px}.card.wide{grid-column:span 2}.label{color:var(--muted);margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.12em}.value{font-size:34px;margin:8px 0 4px;font-variant-numeric:tabular-nums}.delta{color:#54e6a5;margin:0;font-size:13px}button{margin-top:20px;background:var(--accent);color:white;border:0;border-radius:10px;padding:10px 18px;font-weight:600;cursor:pointer}@media(max-width:720px){.grid{grid-template-columns:1fr}.card.wide{grid-column:span 1}}`,
+            content: `:root{color-scheme:dark;--bg:#0b0d12;--panel:#141821;--line:#242a36;--ink:#eef2f8;--muted:#8b94a7;--accent:#7c5cff}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(1200px 600px at 20% -10%,#1a1640,var(--bg));color:var(--ink);font:15px/1.5 ui-sans-serif,system-ui}.shell{max-width:980px;margin:0 auto;padding:clamp(20px,5vw,48px) clamp(14px,4vw,24px)}header{display:flex;align-items:center;justify-content:space-between}h1{font-size:clamp(23px,6vw,32px);letter-spacing:-.03em;margin:0 0 24px}.live{color:#54e6a5;font-size:13px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.card{min-width:0;background:linear-gradient(180deg,#171c27,#12161f);border:1px solid var(--line);border-radius:18px;padding:clamp(12px,3vw,20px)}canvas{display:block;width:100%;height:auto}.card.wide{grid-column:span 2}.label{color:var(--muted);margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.12em}.value{font-size:clamp(22px,5vw,34px);margin:8px 0 4px;font-variant-numeric:tabular-nums}.delta{color:#54e6a5;margin:0;font-size:13px}button{margin-top:20px;background:var(--accent);color:white;border:0;border-radius:10px;padding:10px 18px;font-weight:600;cursor:pointer}@media(max-width:375px){.grid{grid-template-columns:1fr}.card.wide{grid-column:span 1}}`,
           },
         },
         {
@@ -1548,6 +1631,36 @@ function demoTurn(req: LlmRequest, _call: number): MockTurn {
             content: `const canvas=document.getElementById('chart');const ctx=canvas.getContext('2d');const data=Array.from({length:24},(_,i)=>42+Math.sin(i/2.2)*16+Math.random()*10);function draw(){const w=canvas.width,h=canvas.height;ctx.clearRect(0,0,w,h);ctx.strokeStyle='#7c5cff';ctx.lineWidth=3;ctx.beginPath();data.forEach((v,i)=>{const x=(i/(data.length-1))*w;const y=h-(v/90)*h;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y)});ctx.stroke()}draw();document.getElementById('refresh').addEventListener('click',()=>{data.push(data.shift());draw()});console.log('dashboard ready');`,
           },
         },
+        {
+          name: "Write",
+          input: {
+            file_path: "dashboard/verify-preview.mjs",
+            content: `import { readFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+test("the preview serves the generated dashboard and its assets", async () => {
+  for (const file of ["index.html", "styles.css", "app.js"]) {
+    const expected = await readFile(new URL(file, import.meta.url), "utf8");
+    const url = "http://127.0.0.1:${demoPort}/" + (file === "index.html" ? "" : file);
+    let response;
+    const deadline = Date.now() + 8000;
+    for (;;) {
+      try {
+        response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(2000) });
+        break;
+      } catch (error) {
+        if (error.cause?.code !== "ECONNREFUSED" || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+    }
+    assert.equal(response.status, 200);
+    assert.ok(expected.length && await response.text() === expected, file);
+  }
+});
+`,
+          },
+        },
       ],
       usage: { inputTokens: 3200, outputTokens: 900 },
     };
@@ -1555,10 +1668,10 @@ function demoTurn(req: LlmRequest, _call: number): MockTurn {
 
   if (wantsDashboardDemo && turnToolResults.length > 0 && !turnToolResults.some((t) => t.name === "Bash")) {
     const wroteFiles = succeededTools.some((t) => t.name === "Write");
-    if (wroteFiles) {
+    if (wroteFiles && !failedTools.length && succeededTools.filter(t => t.name === "Write").length === 4) {
       return {
-        text: "Files are written. Starting a local server so you can see it live.",
-        toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
+        text: ru ? "Открываю локальное превью." : "Opening the local preview.",
+        toolCalls: [{ name: "Bash", input: { command: `python3 -u -m http.server ${demoPort} --bind 127.0.0.1 --directory dashboard`, description: "Serve dashboard", run_in_background: true } }],
       };
     }
     const reason = failedTools.map((t) => `${t.name}: ${t.content.slice(0, 120)}`).join("; ");
@@ -1569,16 +1682,19 @@ function demoTurn(req: LlmRequest, _call: number): MockTurn {
   }
 
   if (wantsDashboardDemo && turnToolResults.length > 0) {
-    const wroteOk = succeededTools.some((t) => t.name === "Write");
-    const bashOk = succeededTools.some((t) => t.name === "Bash");
-    if (wroteOk && bashOk && !failedTools.length) {
+    const commands = succeededTools.filter(t => t.name === "Bash");
+    if (!failedTools.length && commands.length === 1) {
       return {
-        text: `Done. Verified ${succeededTools.length} tool step(s).\n\nThe dashboard is generated with a responsive layout, a canvas chart and a refresh action. The Live Preview pane should be showing it now.`,
-        usage: { inputTokens: 1800, outputTokens: 260 },
+        text: ru ? "Сверяю страницу, стили и скрипт с файлами проекта." : "Checking the served page, styles and script against the project files.",
+        toolCalls: [{ name: "Bash", input: { command: "node --test dashboard/verify-preview.mjs", description: "Check local dashboard preview" } }],
       };
     }
+    const passed = !failedTools.length && commands.length === 2 && succeededTools.filter(t => t.name === "Write").length === 4;
     return {
-      text: `Completed ${succeededTools.length} step(s)${failedTools.length ? `, with ${failedTools.length} failed step(s): ${failedTools.map((t) => t.name).join(", ")}` : ""}. Preview status could not be confirmed.`,
+      text: passed
+        ? ru ? "**Дашборд готов.** Открой Canvas, чтобы посмотреть график и карточки выручки.\n\nПроверил, что локальный сервер отдаёт актуальные HTML, CSS и JavaScript. Кнопку обновления и мобильную версию не проверял."
+          : "**Dashboard ready.** Open Canvas to see the revenue chart and metrics.\n\nThe preview serves the current HTML, CSS and JavaScript. The refresh button and mobile layout haven’t been tested."
+        : ru ? "Не удалось подтвердить загрузку демодашборда. Подробности в журнале команд." : "Could not verify the dashboard preview. See the command output for details.",
       usage: { inputTokens: 1200, outputTokens: 120 },
     };
   }

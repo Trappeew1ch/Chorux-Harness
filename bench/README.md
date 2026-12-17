@@ -69,3 +69,11 @@ The published samples are physical footprint measurements from `/usr/bin/vmmap -
 ## Propose a benchmark
 
 Use a synthetic, independently verifiable fixture. Document versions, model and provider, routing, tool permissions, cache state, and budgets. Keep provider credentials and private workspace data out of artifacts. Submit the fixture, raw outcomes including failures, and methodology changes in a pull request.
+
+## Computer-use Stage 0–1 stand
+
+See [computer-use/README.md](computer-use/README.md). Reproduce Stage 0 vs Stage 1 on the local loopback CRM stand:
+
+```sh
+bun bench/computer-use/run.ts --mode compare --warm 10 --warmup 5 --cold 5 --out /tmp/chorux-cu-bench
+```

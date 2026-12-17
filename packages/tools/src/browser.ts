@@ -36,10 +36,82 @@ import {
 } from "./browser-snapshot";
 
 const targetFields = {
-  selector: z.string().min(1).max(500).optional().describe("Snapshot ref like @e3 or CSS selector"),
-  ref: z.string().min(1).max(32).optional().describe("Snapshot ref ID like @e3"),
-  browser: z.string().trim().min(1).max(60).optional().describe("Optional isolated browser slot name (default: 'default')"),
+  selector: z.string().min(1).max(500).optional().describe("@eN ref or CSS selector"),
+  ref: z.string().min(1).max(32).optional().describe("@eN ref ID"),
+  browser: z.string().trim().min(1).max(60).optional().describe("Isolated space slot (default 'default')"),
+  space: z.string().trim().min(1).max(60).optional().describe("Isolated Space alias for browser"),
 };
+
+const batchStepSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("open"),
+    url: z.url().max(4096),
+    connector: z.string().max(120).optional(),
+    tab: z.string().trim().min(1).max(64).optional(),
+    label: z.string().trim().min(1).max(40).optional(),
+  }),
+  z.object({
+    action: z.literal("snapshot"),
+    interactive: z.boolean().optional(),
+    compact: z.boolean().optional(),
+    selector: z.string().min(1).max(400).optional(),
+    depth: z.number().int().min(1).max(30).optional(),
+    urls: z.boolean().optional(),
+    delta: z.boolean().optional(),
+    full: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal("read"),
+    selector: z.string().min(1).max(400).optional(),
+    maxChars: z.number().int().min(500).max(40_000).optional(),
+  }),
+  z.object({
+    action: z.literal("find"),
+    by: z.enum(["role", "text", "label", "placeholder", "testid"]),
+    value: z.string().min(1).max(300),
+    name: z.string().trim().min(1).max(160).optional(),
+    exact: z.boolean().optional(),
+    act: z.enum(["click", "fill", "type", "hover", "get_text"]).optional(),
+    text: z.string().max(8000).optional(),
+  }),
+  z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional() }),
+  z.object({
+    action: z.literal("click"),
+    selector: z.string().min(1).max(500).optional(),
+    ref: z.string().min(1).max(32).optional(),
+    button: z.enum(["left", "right", "middle"]).optional(),
+    double: z.boolean().optional(),
+    newTab: z.boolean().optional(),
+  }),
+  z.object({ action: z.literal("fill"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional(), text: z.string().max(12_000) }),
+  z.object({ action: z.literal("type"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional(), text: z.string().max(12_000), clear: z.boolean().optional() }),
+  z.object({ action: z.literal("check"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional() }),
+  z.object({ action: z.literal("uncheck"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional() }),
+  z.object({ action: z.literal("focus"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional() }),
+  z.object({
+    action: z.literal("scroll"),
+    x: z.number().min(-50_000).max(50_000).optional(),
+    y: z.number().min(-50_000).max(50_000).optional(),
+    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    amount: z.number().int().min(50).max(10_000).optional(),
+    selector: z.string().min(1).max(500).optional(),
+    ref: z.string().min(1).max(32).optional(),
+  }),
+  z.object({ action: z.literal("press_key"), key: z.string().trim().min(1).max(40) }),
+  z.object({
+    action: z.literal("wait_for"),
+    selector: z.string().min(1).max(500).optional(),
+    ref: z.string().min(1).max(32).optional(),
+    text: z.string().min(1).max(1000).optional(),
+    url: z.string().min(1).max(500).optional(),
+    fn: z.string().min(1).max(1000).optional(),
+    state: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
+    timeoutMs: z.number().int().min(100).max(20_000).optional(),
+  }),
+  z.object({ action: z.literal("hover"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional() }),
+  z.object({ action: z.literal("select"), selector: z.string().min(1).max(500).optional(), ref: z.string().min(1).max(32).optional(), value: z.string().max(1000) }),
+  z.object({ action: z.literal("eval"), expression: z.string().min(1).max(16_000) }),
+]);
 
 const smokeSchema = z.object({ url: z.url().max(2048), selector: z.string().trim().min(1).max(400) });
 const inputSchema = z.discriminatedUnion("action", [
@@ -47,65 +119,72 @@ const inputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("open"),
     url: z.url().max(4096),
-    headed: z.boolean().optional().describe("Legacy option — Chorux always keeps the browser embedded inside the app's Live Browser panel"),
-    connector: z.string().max(120).optional().describe("Optional authorized browser vault connector ID"),
-    tab: z.string().trim().min(1).max(64).optional().describe("'new' to open a new tab, or existing tabId/label"),
-    label: z.string().trim().min(1).max(40).optional().describe("Optional memorable label for the opened tab (e.g. 'threads', 'x')"),
-    browser: z.string().trim().min(1).max(60).optional().describe("Optional isolated browser profile slot within this chat"),
+    headed: z.boolean().optional(),
+    connector: z.string().max(120).optional().describe("Vault connector ID"),
+    tab: z.string().trim().min(1).max(64).optional().describe("'new' or tabId/label"),
+    label: z.string().trim().min(1).max(40).optional().describe("Tab label"),
+    browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("snapshot"),
-    interactive: z.boolean().optional().describe("Only include interactive/ref elements (default false so feed text & headings remain visible; set true for dense pages)"),
-    compact: z.boolean().optional().describe("Prune empty structural branches (default true)"),
-    selector: z.string().min(1).max(400).optional().describe("Optional CSS container to scope snapshot (e.g. 'main', '[role=dialog]')"),
-    depth: z.number().int().min(1).max(30).optional().describe("Max tree depth"),
-    urls: z.boolean().optional().describe("Include link href URLs"),
-    delta: z.boolean().optional().describe("Return line delta relative to previous snapshot on this tab/options"),
-    full: z.boolean().optional().describe("Force full snapshot even when delta is set"),
+    interactive: z.boolean().optional().describe("Interactive elements only"),
+    compact: z.boolean().optional().describe("Prune empty branches (default true)"),
+    selector: z.string().min(1).max(400).optional().describe("Scope CSS selector"),
+    depth: z.number().int().min(1).max(30).optional().describe("Max depth"),
+    urls: z.boolean().optional().describe("Include href URLs"),
+    delta: z.boolean().optional().describe("Line delta since last snapshot"),
+    full: z.boolean().optional().describe("Force full snapshot"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
-  z.object({ action: z.literal("inspect"), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({ action: z.literal("inspect"), browser: z.string().trim().min(1).max(60).optional(), space: z.string().trim().min(1).max(60).optional() }),
   z.object({
     action: z.literal("read"),
-    selector: z.string().min(1).max(400).optional().describe("Optional CSS selector to narrow readable content"),
+    selector: z.string().min(1).max(400).optional().describe("Scope CSS selector"),
     maxChars: z.number().int().min(500).max(40_000).optional(),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("tab_new"),
-    url: z.url().max(4096).optional().describe("Optional URL to open immediately in the new tab"),
-    label: z.string().trim().min(1).max(40).optional().describe("Short memorable label like 'threads', 'instagram', 'x'"),
+    url: z.url().max(4096).optional(),
+    label: z.string().trim().min(1).max(40).optional().describe("Tab label"),
     connector: z.string().max(120).optional(),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
-  z.object({ action: z.literal("tab_list"), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({ action: z.literal("tab_list"), browser: z.string().trim().min(1).max(60).optional(), space: z.string().trim().min(1).max(60).optional() }),
   z.object({
     action: z.literal("tab_switch"),
-    tab: z.string().trim().min(1).max(64).describe("Tab ID (t1, t2, ...) or tab label"),
+    tab: z.string().trim().min(1).max(64).describe("Tab ID or label"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("tab_close"),
-    tab: z.string().trim().min(1).max(64).optional().describe("Tab ID or label to close (default: active tab)"),
+    tab: z.string().trim().min(1).max(64).optional().describe("Tab ID or label"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("find"),
     by: z.enum(["role", "text", "label", "placeholder", "testid"]),
-    value: z.string().min(1).max(300).describe("Role name (when by='role'), visible text, label, placeholder, or data-testid"),
-    name: z.string().trim().min(1).max(160).optional().describe("Accessible name filter when by='role' (e.g. by='role', value='button', name='Post')"),
+    value: z.string().min(1).max(300).describe("Role name, text, label, placeholder, or testid"),
+    name: z.string().trim().min(1).max(160).optional().describe("Accessible name when by='role'"),
     exact: z.boolean().optional(),
     act: z.enum(["click", "fill", "type", "hover", "get_text"]).optional(),
-    text: z.string().max(8000).optional().describe("Text to input when act is 'fill' or 'type'"),
+    text: z.string().max(8000).optional().describe("Text for fill/type"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
-  z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional(), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({ action: z.literal("extract"), selector: z.string().min(1).max(400), limit: z.number().int().min(1).max(100).optional(), browser: z.string().trim().min(1).max(60).optional(), space: z.string().trim().min(1).max(60).optional() }),
   z.object({
     action: z.literal("click"),
     ...targetFields,
     button: z.enum(["left", "right", "middle"]).optional(),
     double: z.boolean().optional(),
-    newTab: z.boolean().optional().describe("Open link target in a new tab when clicking a link"),
+    newTab: z.boolean().optional().describe("Open link in new tab"),
   }),
   z.object({ action: z.literal("fill"), ...targetFields, text: z.string().max(12_000) }),
   z.object({
@@ -132,15 +211,16 @@ const inputSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("press_key"),
-    key: z.string().trim().min(1).max(40).describe("Key name or combo such as Enter, Escape, Tab, ArrowDown, Control+a, Meta+Enter"),
+    key: z.string().trim().min(1).max(40).describe("Key or combo (Enter, Escape, Meta+Enter)"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("wait_for"),
     ...targetFields,
     text: z.string().min(1).max(1000).optional(),
-    url: z.string().min(1).max(500).optional().describe("Wait until location.href matches glob or substring"),
-    fn: z.string().min(1).max(1000).optional().describe("Wait until JS expression returns truthy"),
+    url: z.string().min(1).max(500).optional().describe("URL substring or glob"),
+    fn: z.string().min(1).max(1000).optional().describe("JS predicate"),
     state: z.enum(["visible", "hidden", "attached", "detached"]).optional(),
     timeoutMs: z.number().int().min(100).max(20_000).optional(),
   }),
@@ -148,37 +228,42 @@ const inputSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("select"), ...targetFields, value: z.string().max(1000) }),
   z.object({
     action: z.literal("eval"),
-    expression: z.string().min(1).max(16_000).describe("Evaluate JS expression inside the active tab"),
+    expression: z.string().min(1).max(16_000).describe("JS expression in active tab"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("request_user"),
-    reason: z.string().trim().min(3).max(280).describe("Short instruction for the operator (e.g. 'Sign in to Threads in the Live Browser, then click Continue')"),
+    reason: z.string().trim().min(3).max(280).describe("Short prompt for Live Browser sign-in/2FA"),
     url: z.url().max(4096).optional(),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("console_logs"),
     limit: z.number().int().min(1).max(200).optional(),
     clear: z.boolean().optional(),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("network_requests"),
     failedOnly: z.boolean().optional(),
     limit: z.number().int().min(1).max(50).optional(),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("screenshot"),
-    annotate: z.boolean().optional().describe("Overlay @eN bounding boxes & labels onto screenshot (useful for vision models)"),
+    annotate: z.boolean().optional().describe("Draw @eN boxes onto screenshot"),
     fullPage: z.boolean().optional(),
     ...targetFields,
   }),
   z.object({
     action: z.literal("list_credentials"),
-    all: z.boolean().optional().describe("Include entries for other domains too (without secrets)"),
+    all: z.boolean().optional().describe("Include other domains (no secrets)"),
     browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
   }),
   z.object({
     action: z.literal("fill_credential"),
@@ -186,7 +271,22 @@ const inputSchema = z.discriminatedUnion("action", [
     field: z.enum(["username", "password", "totp"]),
     ...targetFields,
   }),
-  z.object({ action: z.literal("close"), browser: z.string().trim().min(1).max(60).optional() }),
+  z.object({
+    action: z.literal("batch"),
+    steps: z.array(batchStepSchema).min(1).max(20).describe("Up to 20 sequential browser steps in one turn"),
+    stopOnError: z.boolean().optional().describe("Stop on first failed step (default true)"),
+    stepDelayMs: z.number().int().min(0).max(3000).optional().describe("Delay between steps in ms (default 120)"),
+    finalSnapshot: z.boolean().optional().describe("Include compact final snapshot after batch (default true)"),
+    browser: z.string().trim().min(1).max(60).optional(),
+    space: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({ action: z.literal("space_list") }),
+  z.object({
+    action: z.literal("space_close"),
+    space: z.string().trim().min(1).max(60).optional(),
+    browser: z.string().trim().min(1).max(60).optional(),
+  }),
+  z.object({ action: z.literal("close"), browser: z.string().trim().min(1).max(60).optional(), space: z.string().trim().min(1).max(60).optional() }),
 ]);
 
 interface ConsoleEntry {
@@ -253,6 +353,7 @@ interface BrowserTabRecord {
   networkById: Map<string, NetworkEntry>;
   createdAt: number;
   lastActiveAt: number;
+  lastDialog?: { type: string; message: string; at: number };
 }
 
 export interface BrowserLiveState {
@@ -312,7 +413,9 @@ export type BrowserInputCommand =
 
 const BROWSER_IDLE_TIMEOUT_MS = 12 * 60_000;
 const MAX_OPEN_BROWSERS = 12;
-const MAX_TABS_PER_BROWSER = 12;
+export const MAX_TABS_PER_SPACE = 8;
+const MAX_TABS_PER_BROWSER = MAX_TABS_PER_SPACE;
+export const MAX_DEFAULT_SNAPSHOT_CHARS = 6_000;
 const MAX_CONSOLE_LOGS = 200;
 const MAX_NETWORK_REQUESTS = 150;
 const MAX_RECENT_ACTIONS = 14;
@@ -321,6 +424,19 @@ type Pending = (message: ProtocolResult) => void;
 
 // Global registry: each sessionId may own multiple isolated BrowserSession slots (e.g. "default", or different Vault profiles)
 const browsers = new Map<string, BrowserSession>();
+// Keep a browser stable across model turns, including gaps between tool calls.
+const browserRuns = new Map<string, string>();
+export const activeBrowserRun = (browserId: string) => browserRuns.get(browserId);
+export function claimBrowserRun(browserId: string, runId: string) {
+  const owner = browserRuns.get(browserId);
+  if (owner && owner !== runId) throw new Error("Browser busy with another task. Retry later without reconnecting.");
+  browserRuns.set(browserId, runId);
+}
+export function releaseBrowserRun(runId: string) {
+  for (const [id, owner] of browserRuns) if (owner === runId) browserRuns.delete(id);
+}
+const openingProfiles = new Set<string>();
+const closingProfiles = new Map<string, Promise<void>>();
 const sessionSlots = new Map<string, Set<string>>();
 const activeBrowserKeys = new Map<string, string>();
 const browserSessionOwners = new Map<string, string>();
@@ -877,8 +993,10 @@ class BrowserSession {
   }
 
   async createTab(url?: string, label?: string, signal: AbortSignal = AbortSignal.timeout(15_000)): Promise<BrowserTabRecord> {
-    if (this.tabs.length >= MAX_TABS_PER_BROWSER) {
-      throw new Error(`Maximum of ${MAX_TABS_PER_BROWSER} tabs open in this browser. Close unused tabs with tab_close first.`);
+    while (this.tabs.length >= MAX_TABS_PER_BROWSER) {
+      const victim = this.tabs.find((t) => t.tabId !== this.activeTabId) ?? this.tabs[0];
+      if (!victim) break;
+      await this.closeTab(victim.tabId, signal).catch(() => this.removeTabRecord(victim));
     }
     if (label && this.tabs.some((t) => t.label?.toLowerCase() === label.toLowerCase())) {
       throw new Error(`A tab labeled '${label}' already exists. Switch to it with tab_switch or use a distinct label.`);
@@ -1507,6 +1625,7 @@ class BrowserSession {
           } else if (data.method === "Page.frameNavigated" && data.params?.frame && !data.params.frame.parentId && eventTab) {
             const isBfcache = data.params.navigationType === "BackForwardCacheRestore";
             eventTab.refMap.onNavigated(data.params.frame.loaderId, isBfcache);
+            eventTab.lastDialog = undefined;
             this.setTabLocation(eventTab, data.params.frame.url);
           } else if (data.method === "Page.navigatedWithinDocument" && data.params?.url && eventTab) {
             this.setTabLocation(eventTab, data.params.url);
@@ -1527,6 +1646,15 @@ class BrowserSession {
         }
         if (data.method === "Page.javascriptDialogOpening" && this.active) {
           const dlgSession = data.sessionId ?? this.activeTab?.cdpSessionId;
+          const dlgTab = (data.sessionId ? this.tabByCdpSession.get(data.sessionId) : undefined) ?? this.activeTab;
+          if (dlgTab) {
+            const dlgParams = data.params as { type?: string; message?: string } | undefined;
+            dlgTab.lastDialog = {
+              type: String(dlgParams?.type ?? "alert"),
+              message: String(dlgParams?.message ?? "").slice(0, 200),
+              at: Date.now(),
+            };
+          }
           if (dlgSession) {
             const accept = data.params?.type === "alert" || data.params?.type === "beforeunload";
             void this.send("Page.handleJavaScriptDialog", { accept }, this.active.signal, dlgSession).catch(() => undefined);
@@ -1559,6 +1687,21 @@ class BrowserSession {
     this.tabs = [];
     this.tabByCdpSession.clear();
     this.tabByTargetId.clear();
+    if (this.persistentProfile && this.child.exitCode === null && this.child.signalCode === null && this.input.writable) {
+      // Let Chrome flush its profile before another task opens the same directory.
+      try {
+        this.input.write(JSON.stringify({ id: ++this.counter, method: "Browser.close" }) + "\0");
+        const closing = this.waitForExit(1500).then(async () => {
+          if (this.child.exitCode === null && this.child.signalCode === null) {
+            killProcessGroup(this.child.pid);
+            await this.waitForExit(500);
+          }
+          if (closingProfiles.get(this.profileDir) === closing) closingProfiles.delete(this.profileDir);
+        });
+        closingProfiles.set(this.profileDir, closing);
+        return;
+      } catch { /* broken browser pipe */ }
+    }
     killProcessGroup(this.child.pid);
     try { this.child.kill(); } catch { /* already exited */ }
     this.child.unref();
@@ -1673,13 +1816,16 @@ async function launchBrowser(executable: string, opts: LaunchOptions): Promise<B
 
 function matchBrowserProfile(ctx: ToolContext, url: URL, explicitConnector?: string) {
   const profiles = ctx.browserProfiles ?? [];
+  if (explicitConnector) {
+    const chosen = profiles.find(p => p.id === explicitConnector);
+    if (!chosen) throw new Error("Requested account is unavailable. Check granted accounts before proceeding.");
+    return chosen;
+  }
   if (!profiles.length) return undefined;
-  if (explicitConnector) return profiles.find((p) => p.id === explicitConnector);
   const host = url.hostname.toLowerCase();
-  return profiles.find((p) => p.domains.some((d) => {
-    const clean = d.toLowerCase();
-    return host === clean || host.endsWith(`.${clean}`);
-  }));
+  const matches = profiles.filter(p => p.domains.some(d => host === d.toLowerCase() || host.endsWith("." + d.toLowerCase())));
+  if (matches.length > 1) throw new Error("Multiple accounts match. Select the intended connector explicitly: " + matches.map(p => p.id).join(", "));
+  return matches[0];
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -1693,6 +1839,7 @@ function isProcessAlive(pid: number): boolean {
 }
 
 async function cleanupStaleSingletonLocks(profileDir: string): Promise<void> {
+  await closingProfiles.get(profileDir);
   const lockPath = join(profileDir, "SingletonLock");
   let shouldUnlink = false;
   try {
@@ -1732,17 +1879,20 @@ async function closeConflictingProfileBrowsers(profileDir: string, excludeSlotKe
     await Bun.sleep(100);
   }
 
+  if (conflicts.some(b => !b.closed && (browserRuns.has(b.sessionId) || b.isActiveToolRun() || b.hasLiveViewers() || b.getState().attentionReason))) {
+    throw new Error("This browser profile is busy in another session. Retry after it finishes.");
+  }
   for (const b of conflicts) {
     b.close();
   }
-  await Promise.all(conflicts.map((b) => b.waitForExit(500)));
+  await closingProfiles.get(profileDir);
 }
 
 function evictIdleBrowserIfFull() {
   for (const [id, b] of browsers) if (b.closed) unregisterBrowserSlot(id);
   if (browsers.size < MAX_OPEN_BROWSERS) return;
   const candidates = [...browsers.values()]
-    .filter((b) => !b.closed && !b.isActiveToolRun() && !b.hasLiveViewers())
+    .filter((b) => !b.closed && !browserRuns.has(b.sessionId) && !b.isActiveToolRun() && !b.hasLiveViewers() && !b.getState().attentionReason)
     .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
   if (candidates.length > 0) {
     candidates[0].close();
@@ -1784,11 +1934,15 @@ async function browserFor(
   if (!executable) throw new Error("Install Chrome, Chromium or Edge to use the browser.");
 
   const persistentDir = profile?.dir ?? (opts.persistentDefaultDir ? join(opts.persistentDefaultDir, slotName.replace(/[^a-zA-Z0-9._-]+/g, "_")) : undefined);
-  if (persistentDir) {
-    await closeConflictingProfileBrowsers(persistentDir, slotKey);
-    await cleanupStaleSingletonLocks(persistentDir);
+  if (persistentDir && openingProfiles.has(persistentDir)) {
+    throw new Error("Browser profile is busy opening in another session. Retry after it finishes.");
   }
   try {
+    if (persistentDir) {
+      openingProfiles.add(persistentDir);
+      await closeConflictingProfileBrowsers(persistentDir, slotKey);
+      await cleanupStaleSingletonLocks(persistentDir);
+    }
     const browser = await launchBrowser(executable, {
       slotKey,
       sessionId,
@@ -1808,6 +1962,8 @@ async function browserFor(
       throw new Error(`Could not open browser profile for ${profile.label}. Close any open sign-in window first and retry. (${err instanceof Error ? err.message : String(err)})`);
     }
     throw err;
+  } finally {
+    if (persistentDir) openingProfiles.delete(persistentDir);
   }
 }
 
@@ -1952,7 +2108,7 @@ const inspectLegacyControlsJs = `(() => {
       text: (el.getAttribute("aria-label") || el.innerText || el.getAttribute("placeholder") || "").trim().slice(0, 140),
       href: el.tagName === "A" && /^https?:/.test(el.href) ? el.href : undefined,
     }));
-  return { url: location.href, title: document.title, text: (document.body?.innerText || "").trim().slice(0, 12000), controls };
+  return { url: location.href, title: document.title, text: (document.body?.innerText || "").trim().slice(0, 8000), controls };
 })()`;
 
 const SPECIAL_KEYS: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
@@ -2185,6 +2341,12 @@ export async function exportCookiesFromBrowserProfile(
   }
 }
 
+export function hasThreadsSession(cookies: readonly ImportedBrowserCookie[], now = Date.now()): boolean {
+  return cookies.some(c => c.name === "sessionid" && Boolean(c.value)
+    && /(^|\.)threads\.com$/i.test(c.domain)
+    && (c.session || c.expirationDate === undefined || c.expirationDate > now / 1000));
+}
+
 export async function importSessionToBrowser(
   sessionId: string,
   cwd: string,
@@ -2208,6 +2370,10 @@ export async function importSessionToBrowser(
     const clean = d.toLowerCase();
     return host === clean || host.endsWith(`.${clean}`);
   }));
+  const threads = /(^|\.)threads\.com$/i.test(host);
+  if (threads && !hasThreadsSession(payload.cookies)) {
+    throw new Error("Threads sign-in missing or expired. Reconnect the intended account from a signed-in Threads tab.");
+  }
   const normalized = payload.cookies
     .map((c) => normalizeImportedCookie(c))
     .filter((c): c is CdpCookieLike & { url?: string } => Boolean(c));
@@ -2259,6 +2425,9 @@ export async function importSessionToBrowser(
     }
 
     await browser.refreshThumbnail(AbortSignal.timeout(3_000), true).catch(() => undefined);
+    if (threads && !hasThreadsSession(await browser.getAllCookies())) {
+      throw new Error("Threads did not retain the sign-in. Reconnect the intended account in Live Browser.");
+    }
     const state = buildMergedSessionState(sessionId) ?? browser.getState();
     opts?.emit?.({ type: "browser.state", sessionId, ...state });
     return { state, importedCookies, url: target.href };
@@ -2315,6 +2484,12 @@ export function closeBrowserProfile(profileId: string): void {
       browser.close();
     }
   }
+}
+
+async function closeToolBrowsers(sessionId: string, slot?: string) {
+  const closing = sessionSlotsFor(sessionId).filter(b => !slot || b.browserId === slot);
+  closeBrowsers(sessionId, slot);
+  await Promise.all(closing.map(b => closingProfiles.get(b.profileDir)));
 }
 
 export function closeBrowsers(sessionId?: string, browserSlot?: string) {
@@ -2456,86 +2631,280 @@ async function clearAndTypeText(
   }
 }
 
-export const BrowserTool: ToolDefinition<typeof inputSchema> = {
-  name: "Browser",
-  description: [
-    "Control Chrome/Chromium with accessibility-tree snapshots and @eN element refs (agent-browser model), multi-tab navigation, rich contenteditable composers (Threads, X, Instagram, LinkedIn), media upload, and live visual streaming.",
-    "CORE LOOP: (1) open URL (with optional tab='new' & label), (2) inspect compact @eN snapshot (no vision needed — fast and low tokens on every model!), (3) act via click/fill/type/upload using @eN refs (or semantic 'find'), (4) run snapshot(delta:true) to observe changes.",
-    "MULTI-TAB & USER TAKEOVER: Open multiple tabs per browser with tab_new/tab_switch/tab_close (or isolated slots via 'browser'). If a page needs sign-in, 2FA, or human help, call request_user so the user can interact in the Live Browser panel and click Continue. Only pass screenshot(annotate:true) when visual layout or posted images truly matter.",
-  ].join(" "),
-  schema: inputSchema,
-  risk: "read-only",
-  riskFor(input) {
-    const raw = input as { action?: string; act?: string } | null;
-    if (raw?.action === "find" && raw.act && raw.act !== "hover" && raw.act !== "get_text") return "destructive-exec";
-    return raw?.action && INTERACTIVE_ACTIONS.has(raw.action) ? "destructive-exec" : "read-only";
-  },
-  concurrency: "serial",
-  async execute(input, ctx) {
-    if (input.action === "smoke") return browserSmoke(input, ctx.attachmentsDir ?? ctx.tmpDir, ctx.signal);
-    activeBrowserEmitHooks.set(ctx.sessionId, ctx.emit);
+export interface BrowserSpaceHandle {
+  spaceId: string;
+  sendCdp: CdpSend;
+  getTabInfo(): {
+    tabId: string;
+    targetId: string;
+    cdpSessionId: string;
+    url?: string;
+    title?: string;
+    loaderId?: string;
+    generation: number;
+    revision: number;
+    lastDialog?: { type: string; message: string; at: number };
+  };
+  getRefMap(): TabRefMap;
+  clearDialog(): void;
+  openUrl(url: string, signal: AbortSignal): Promise<{ url: string; title: string; loaderId?: string; generation: number }>;
+  evaluate<T>(expression: string, signal: AbortSignal): Promise<T>;
+  clickPoint(cx: number, cy: number, signal: AbortSignal): Promise<void>;
+  clearAndType(
+    objectId: string,
+    geom: { cx: number; cy: number; isContentEditable: boolean; tagName: string },
+    text: string,
+    clear: boolean,
+    signal: AbortSignal,
+  ): Promise<void>;
+  use<T>(signal: AbortSignal, fn: (sig: AbortSignal) => Promise<T>): Promise<T>;
+}
 
-    const requestedSlot = "browser" in input ? input.browser : undefined;
-    if (input.action === "close") {
-      closeBrowsers(ctx.sessionId, requestedSlot);
-      const nextState = buildMergedSessionState(ctx.sessionId) ?? { open: false };
-      ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...nextState });
-      return { content: requestedSlot ? `Closed browser '${requestedSlot}'.` : "Browser closed." };
-    }
-
-    const mutatesFind = input.action === "find" && Boolean(input.act && input.act !== "hover" && input.act !== "get_text");
-    if (ctx.planMode.active && (INTERACTIVE_ACTIONS.has(input.action) || mutatesFind)) {
-      throw new Error("Browser interaction is unavailable in read-only plan mode.");
-    }
-
-    const urlStr = input.action === "open" || input.action === "tab_new" || input.action === "request_user" ? input.url : undefined;
-    const url = urlStr ? httpUrl(urlStr) : undefined;
-    const explicitConn = input.action === "open" || input.action === "tab_new" ? input.connector : undefined;
-    const matchedProfile = url ? matchBrowserProfile(ctx, url, explicitConn) : undefined;
-
-    let browser: BrowserSession | undefined;
-    if (input.action === "open" || input.action === "tab_new" || (input.action === "request_user" && url)) {
-      const headed = input.action === "open" ? input.headed : undefined;
-      browser = await browserFor(ctx.sessionId, ctx.cwd, headed, matchedProfile, {
-        slot: requestedSlot,
-        persistentDefaultDir: ctx.defaultBrowserProfileDir,
-      });
-    } else if (requestedSlot) {
-      const prev = getSessionBrowser(ctx.sessionId);
-      browser = sessionSlotsFor(ctx.sessionId).find((b) => b.browserId === requestedSlot);
-      if (browser && prev !== browser) {
-        prev?.pauseScreencast();
-        activeBrowserKeys.set(ctx.sessionId, browser.slotKey);
-        browser.resumeScreencastIfWatched();
-      }
-    } else if ((input.action === "tab_switch" || input.action === "tab_close") && input.tab) {
-      const current = getSessionBrowser(ctx.sessionId);
-      if (current?.findTab(input.tab)) {
-        browser = current;
-      } else {
-        const owner = sessionSlotsFor(ctx.sessionId).find((b) => b.findTab(input.tab!));
-        if (owner) {
-          current?.pauseScreencast();
-          activeBrowserKeys.set(ctx.sessionId, owner.slotKey);
-          owner.resumeScreencastIfWatched();
-          browser = owner;
-        } else {
-          browser = current;
+/** Acquires a headless Space handle reusing BrowserSession and TabRefMap without enabling screencast or modifying snapshot baselines. */
+export async function acquireBrowserSpaceHandle(opts: {
+  sessionId: string;
+  cwd: string;
+  space?: string;
+  persistentDefaultDir?: string;
+  signal: AbortSignal;
+}): Promise<BrowserSpaceHandle> {
+  const slot = opts.space?.trim() || "default";
+  const session = await browserFor(opts.sessionId, opts.cwd, false, undefined, {
+    slot,
+    persistentDefaultDir: opts.persistentDefaultDir,
+  });
+  return {
+    spaceId: session.browserId,
+    sendCdp: session.send.bind(session),
+    getTabInfo() {
+      const tab = session.activeTab;
+      if (!tab) throw new Error("No active tab in browser Space.");
+      return {
+        tabId: tab.tabId,
+        targetId: tab.targetId,
+        cdpSessionId: tab.cdpSessionId,
+        url: tab.url,
+        title: tab.title,
+        loaderId: tab.refMap.currentLoaderId,
+        generation: tab.refMap.generation,
+        revision: 0,
+        lastDialog: tab.lastDialog,
+      };
+    },
+    getRefMap() {
+      const tab = session.activeTab;
+      if (!tab) throw new Error("No active tab in browser Space.");
+      return tab.refMap;
+    },
+    clearDialog() {
+      if (session.activeTab) session.activeTab.lastDialog = undefined;
+    },
+    async openUrl(rawUrl: string, signal: AbortSignal) {
+      const target = httpUrl(rawUrl);
+      const tab = await session.ensureTab(signal);
+      tab.lastDialog = undefined;
+      session.setTabLocation(tab, target.href);
+      const { errorText } = await session.send("Page.navigate", { url: target.href }, signal, tab.cdpSessionId);
+      if (typeof errorText === "string") throw new Error(errorText);
+      for (let attempt = 0; attempt < 40; attempt++) {
+        signal.throwIfAborted();
+        try {
+          const ready = await session.evaluateOnTab<boolean>(
+            tab,
+            'location.protocol !== "about:" && document.readyState !== "loading"',
+            signal,
+          );
+          if (ready) break;
+        } catch {
+          /* wait for navigation commit */
         }
+        await Bun.sleep(25);
       }
+      const meta = await session.evaluateOnTab<{ url?: string; title?: string }>(
+        tab,
+        '({ url: location.href, title: document.title })',
+        signal,
+      ).catch(() => ({ url: target.href, title: "" }));
+      session.setTabLocation(tab, meta.url ?? target.href, meta.title);
+      return {
+        url: tab.url ?? target.href,
+        title: tab.title ?? "",
+        loaderId: tab.refMap.currentLoaderId,
+        generation: tab.refMap.generation,
+      };
+    },
+    async evaluate<T>(expression: string, signal: AbortSignal) {
+      const tab = await session.ensureTab(signal);
+      return session.evaluateOnTab<T>(tab, expression, signal);
+    },
+    async clickPoint(cx: number, cy: number, signal: AbortSignal) {
+      const tab = await session.ensureTab(signal);
+      await clickAtPoint(session, tab, cx, cy, signal);
+    },
+    async clearAndType(objectId, geom, text, clear, signal) {
+      const tab = await session.ensureTab(signal);
+      await clearAndTypeText(session, tab, objectId, geom, text, clear, signal);
+    },
+    use<T>(signal: AbortSignal, fn: (sig: AbortSignal) => Promise<T>) {
+      return session.use(signal, fn);
+    },
+  };
+}
+
+export function capSnapshotText(text: string, full?: boolean, refCount?: number): string {
+  if (full || text.length <= MAX_DEFAULT_SNAPSHOT_CHARS) return text;
+  const suffix = `\n… [snapshot capped at ${MAX_DEFAULT_SNAPSHOT_CHARS} chars (${refCount ?? "?"} total refs); pass full:true or selector to inspect more]`;
+  return text.slice(0, MAX_DEFAULT_SNAPSHOT_CHARS) + suffix;
+}
+
+export interface EgoLiteStatus {
+  builtin: true;
+  egoLiteInstalled: boolean;
+  egoLiteRunning: boolean;
+  cdpUrl?: string;
+}
+
+/** Detect optional external Ego-Lite installation and live CDP endpoint without failing when absent. */
+export async function detectEgoLiteCdp(): Promise<EgoLiteStatus> {
+  const installed = existsSync("/Applications/Ego-Lite.app")
+    || existsSync(join(homedir(), "Applications", "Ego-Lite.app"));
+  const configured = process.env.CHORUX_EGO_LITE_CDP_URL?.trim();
+  const candidates = configured ? [configured] : ["http://127.0.0.1:9222"];
+  for (const base of candidates) {
+    try {
+      const res = await fetch(`${base.replace(/\/+$/, "")}/json/version`, {
+        signal: AbortSignal.timeout(450),
+      });
+      if (res.ok) {
+        const info = await res.json().catch(() => ({})) as { webSocketDebuggerUrl?: string; Browser?: string };
+        return {
+          builtin: true,
+          egoLiteInstalled: installed || Boolean(info.Browser && /ego/i.test(info.Browser)),
+          egoLiteRunning: true,
+          cdpUrl: info.webSocketDebuggerUrl ?? base,
+        };
+      }
+    } catch {
+      /* not listening */
+    }
+  }
+  return { builtin: true, egoLiteInstalled: installed, egoLiteRunning: false };
+}
+
+type BrowserInput = z.infer<typeof inputSchema>;
+
+function requestedBrowserSlot(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const obj = input as { space?: unknown; browser?: unknown };
+  if (typeof obj.space === "string" && obj.space.trim()) return obj.space.trim();
+  if (typeof obj.browser === "string" && obj.browser.trim()) return obj.browser.trim();
+  return undefined;
+}
+
+function listSpacesForSession(sessionId: string) {
+  const activeKey = activeBrowserKeys.get(sessionId);
+  return sessionSlotsFor(sessionId).map((s) => ({
+    space: s.browserId,
+    active: s.slotKey === activeKey,
+    tabCount: s.listTabs().length,
+    maxTabs: MAX_TABS_PER_SPACE,
+    activeUrl: s.activeTab?.url,
+    profileLabel: s.profileLabel,
+    backend: "builtin" as const,
+  }));
+}
+
+function stepSummaryLine(index: number, action: string, res: ToolResult): string {
+  const prefix = `Step ${index + 1} (${action})`;
+  try {
+    const parsed = JSON.parse(res.content) as Record<string, unknown>;
+    if (action === "extract" || action === "read" || action === "eval" || action === "find") {
+      return `${prefix}: ${res.content.slice(0, 600)}`;
+    }
+    const url = typeof parsed.url === "string" ? ` @ ${parsed.url}` : "";
+    const refs = typeof parsed.refCount === "number" ? ` (${parsed.refCount} refs)` : "";
+    return `${prefix}: ok${url}${refs}`;
+  } catch {
+    return `${prefix}: ${res.content.slice(0, 240)}`;
+  }
+}
+
+export interface BrowserStepTimings {
+  sleepMs: number;
+  snapshotMs: number;
+  transportMs: number;
+  appWaitMs: number;
+}
+
+async function executeSingleBrowserAction(
+  input: BrowserInput,
+  ctx: ToolContext,
+  opts: { suppressSnapshot?: boolean; timings?: BrowserStepTimings } = {},
+): Promise<ToolResult> {
+  if (input.action === "smoke") return browserSmoke(input, ctx.attachmentsDir ?? ctx.tmpDir, ctx.signal);
+  activeBrowserEmitHooks.set(ctx.sessionId, ctx.emit);
+
+  const requestedSlot = requestedBrowserSlot(input);
+  if (input.action === "close" || input.action === "space_close") {
+    await closeToolBrowsers(ctx.sessionId, requestedSlot);
+    const nextState = buildMergedSessionState(ctx.sessionId) ?? { open: false };
+    ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...nextState });
+    return { content: requestedSlot ? `Closed space '${requestedSlot}'.` : "Browser closed." };
+  }
+
+  const mutatesFind = input.action === "find" && Boolean(input.act && input.act !== "hover" && input.act !== "get_text");
+  if (ctx.planMode.active && (INTERACTIVE_ACTIONS.has(input.action) || mutatesFind)) {
+    throw new Error("Browser interaction is unavailable in read-only plan mode.");
+  }
+
+  const urlStr = input.action === "open" || input.action === "tab_new" || input.action === "request_user" ? input.url : undefined;
+  const url = urlStr ? httpUrl(urlStr) : undefined;
+  const explicitConn = input.action === "open" || input.action === "tab_new" ? input.connector : undefined;
+  const matchedProfile = url ? matchBrowserProfile(ctx, url, explicitConn) : undefined;
+
+  let browser: BrowserSession | undefined;
+  if (input.action === "open" || input.action === "tab_new" || (input.action === "request_user" && url)) {
+    const headed = input.action === "open" ? input.headed : undefined;
+    browser = await browserFor(ctx.sessionId, ctx.cwd, headed, matchedProfile, {
+      slot: requestedSlot,
+      persistentDefaultDir: ctx.defaultBrowserProfileDir,
+    });
+  } else if (requestedSlot) {
+    const prev = getSessionBrowser(ctx.sessionId);
+    browser = sessionSlotsFor(ctx.sessionId).find((b) => b.browserId === requestedSlot);
+    if (browser && prev !== browser) {
+      prev?.pauseScreencast();
+      activeBrowserKeys.set(ctx.sessionId, browser.slotKey);
+      browser.resumeScreencastIfWatched();
+    }
+  } else if ((input.action === "tab_switch" || input.action === "tab_close") && input.tab) {
+    const current = getSessionBrowser(ctx.sessionId);
+    if (current?.findTab(input.tab)) {
+      browser = current;
     } else {
-      browser = getSessionBrowser(ctx.sessionId);
+      const owner = sessionSlotsFor(ctx.sessionId).find((b) => b.findTab(input.tab!));
+      if (owner) {
+        current?.pauseScreencast();
+        activeBrowserKeys.set(ctx.sessionId, owner.slotKey);
+        owner.resumeScreencastIfWatched();
+        browser = owner;
+      } else {
+        browser = current;
+      }
     }
+  } else {
+    browser = getSessionBrowser(ctx.sessionId);
+  }
 
-    if (!browser || browser.closed) throw new Error("Open a page with Browser first.");
-    if (browser.profileAccess === "read" && (READONLY_PROFILE_BLOCKED.has(input.action) || mutatesFind)) {
-      throw new Error(
-        `Connector "${browser.profileLabel ?? "browser profile"}" is in Read-only mode. Switch it to "Read & Act" in Accounts to type, upload, select, or run scripts.`,
-      );
-    }
+  if (!browser || browser.closed) throw new Error("Open a page with Browser first.");
+  if (browser.profileAccess === "read" && (READONLY_PROFILE_BLOCKED.has(input.action) || mutatesFind)) {
+    throw new Error(
+      `Connector "${browser.profileLabel ?? "browser profile"}" is in Read-only mode. Switch it to "Read & Act" in Accounts to type, upload, select, or run scripts.`,
+    );
+  }
 
-    const session = browser;
-    return session.use(ctx.signal, async (signal) => {
+  const session = browser;
+  return session.use(ctx.signal, async (signal) => {
       const emitMergedState = async (captureThumb = false) => {
         if (captureThumb) await session.refreshThumbnail(signal, false).catch(() => undefined);
         const state = buildMergedSessionState(ctx.sessionId) ?? session.getState();
@@ -2604,7 +2973,9 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
           }
           const tab = await ensureActiveTab();
           const snap = await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false }, signal);
-          const legacy = await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}));
+          const legacy = (!snap.snapshot || snap.refCount === 0)
+            ? await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}))
+            : {};
           session.recordAction({
             action: "open",
             target: url.hostname,
@@ -2621,9 +2992,9 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
               title: tab.title,
               activeTab: tab.tabId,
               tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
-              snapshot: snap.snapshot,
+              snapshot: capSnapshotText(snap.snapshot, false, snap.refCount),
               refCount: snap.refCount,
-            }, null, 2),
+            }),
           };
         }
 
@@ -2647,7 +3018,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
               created: { tabId: tab.tabId, label: tab.label, url: tab.url, title: tab.title },
               tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
               ...(snap ? { snapshot: snap.snapshot, refCount: snap.refCount } : {}),
-            }, null, 2),
+            }),
           };
         }
 
@@ -2671,7 +3042,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
               title: tab.title,
               tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
               ...(snap ? { snapshot: snap.snapshot, refCount: snap.refCount } : {}),
-            }, null, 2),
+            }),
           };
         }
 
@@ -2802,17 +3173,20 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
           });
           await emitMergedState(false);
           if (input.action === "inspect") {
-            const legacy = await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}));
+            const legacy = (!snap.snapshot || snap.refCount === 0)
+              ? await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}))
+              : {};
             return {
               content: JSON.stringify({
                 ...legacy,
                 activeTab: tab.tabId,
                 tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
-                snapshot: snap.snapshot,
+                snapshot: capSnapshotText(snap.snapshot, false, snap.refCount),
                 refCount: snap.refCount,
-              }, null, 2),
+              }),
             };
           }
+          const fullSnap = input.action === "snapshot" ? Boolean(input.full) : false;
           return {
             content: JSON.stringify({
               url: tab.url,
@@ -2822,13 +3196,13 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
               revision: snap.revision,
               refCount: snap.refCount,
               ...(snap.additions !== undefined ? { additions: snap.additions, removals: snap.removals } : {}),
-              snapshot: snap.snapshot,
-            }, null, 2),
+              snapshot: capSnapshotText(snap.snapshot, fullSnap, snap.refCount),
+            }),
           };
         }
 
         if (input.action === "read") {
-          const maxChars = input.maxChars ?? 16_000;
+          const maxChars = input.maxChars ?? 8_000;
           const res = await session.evaluateOnTab<{ url: string; title: string; text: string }>(tab, `(() => { ${pageGuard}
             const root = ${input.selector ? `document.querySelector(${JSON.stringify(input.selector)})` : 'document.querySelector("main, article, [role=main]") || document.body'};
             const raw = (root?.innerText || "").replace(/\\n{3,}/g, "\\n\\n").trim();
@@ -2912,7 +3286,17 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
               });
             } else {
               const all = Array.from(document.querySelectorAll('a,button,[role=button],[role=menuitem],[role=tab],input,label,span,div,h1,h2,h3,p'));
-              found = all.find(el => visible(el) && match(el.getAttribute('aria-label') || el.innerText || el.textContent));
+              // A feed wrapper contains every button's text. Never click its center.
+              const controls = 'a,button,[role=button],[role=menuitem],[role=tab],input,label';
+              const name = el => norm(el.getAttribute('aria-label') || el.innerText || el.textContent);
+              const matches = all.filter(el => visible(el) && match(name(el)));
+              const same = el => name(el).toLowerCase() === norm(val).toLowerCase();
+              const actionable = el => el.matches(controls);
+              const leaf = el => !Array.from(el.children).some(child => visible(child) && match(name(child)));
+              found = matches.find(el => actionable(el) && same(el))
+                || matches.find(el => same(el) && leaf(el))
+                || matches.find(actionable)
+                || matches.find(leaf);
             }
             return found;
           })()`;
@@ -3296,6 +3680,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         }
 
         // Brief settle wait after state-changing action, then return crisp snapshot + compatible metadata
+        const settleStart = performance.now();
         for (let attempt = 0; attempt < 20; attempt++) {
           signal.throwIfAborted();
           try {
@@ -3303,10 +3688,35 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
           } catch {
             if (attempt === 19) break;
           }
+          const s0 = performance.now();
           await Bun.sleep(80);
+          if (opts.timings) opts.timings.sleepMs += performance.now() - s0;
         }
+        if (opts.timings) opts.timings.appWaitMs += performance.now() - settleStart;
         await ensureActiveTab();
+        if (opts.suppressSnapshot) {
+          session.recordAction({
+            action: input.action,
+            ...actionRect,
+            url: tab.url,
+            tabId: tab.tabId,
+            at: Date.now(),
+            status: "done",
+          });
+          await emitMergedState(false);
+          return {
+            content: JSON.stringify({
+              ok: true,
+              action: input.action,
+              url: tab.url,
+              title: tab.title,
+              activeTab: tab.tabId,
+            }),
+          };
+        }
+        const snapT0 = performance.now();
         const snap = await takeSnapshot(session.send, tab.cdpSessionId, tab.refMap, { compact: true, interactive: false, updateBaseline: false }, signal);
+        if (opts.timings) opts.timings.snapshotMs += performance.now() - snapT0;
         const legacy = await session.evaluateOnTab<Record<string, unknown>>(tab, inspectLegacyControlsJs, signal).catch(() => ({}));
         session.recordAction({
           action: input.action,
@@ -3324,7 +3734,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
             title: tab.title,
             activeTab: tab.tabId,
             tabs: buildMergedSessionState(ctx.sessionId)?.tabs ?? session.listTabs(),
-            snapshot: snap.snapshot,
+            snapshot: capSnapshotText(snap.snapshot, false, snap.refCount),
             refCount: snap.refCount,
           }, null, 2),
         };
@@ -3342,5 +3752,133 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         throw err;
       }
     });
+}
+
+export const BrowserTool: ToolDefinition<typeof inputSchema> = {
+  name: "Browser",
+  description: "Drive Live Browser in isolated Spaces (max 8 tabs/space) via batch or @eN snapshot refs: open/tab_new -> batch([click, fill, press_key, wait_for]) -> snapshot(delta:true). Call request_user for login/2FA.",
+  schema: inputSchema,
+  risk: "read-only",
+  riskFor(input) {
+    const raw = input as { action?: string; act?: string; steps?: Array<{ action?: string; act?: string }> } | null;
+    if (raw?.action === "batch" && Array.isArray(raw.steps)) {
+      const hasMutation = raw.steps.some((step) =>
+        (step.action === "find" && step.act && step.act !== "hover" && step.act !== "get_text")
+        || Boolean(step.action && INTERACTIVE_ACTIONS.has(step.action)));
+      return hasMutation ? "destructive-exec" : "read-only";
+    }
+    if (raw?.action === "find" && raw.act && raw.act !== "hover" && raw.act !== "get_text") return "destructive-exec";
+    return raw?.action && INTERACTIVE_ACTIONS.has(raw.action) ? "destructive-exec" : "read-only";
+  },
+  concurrency: "serial",
+  async execute(input, ctx) {
+    if (ctx.browserSessionId) {
+      if (ctx.browserSessionId !== ctx.sessionId && getSessionBrowserState(ctx.browserSessionId)?.attentionReason) {
+        throw new Error("Browser busy with another task awaiting user input. Retry later without reconnecting.");
+      }
+      claimBrowserRun(ctx.browserSessionId, ctx.sessionId);
+      ctx = { ...ctx, sessionId: ctx.browserSessionId };
+    }
+    if (input.action === "space_list") {
+      return {
+        content: JSON.stringify({
+          spaces: listSpacesForSession(ctx.sessionId),
+          maxTabsPerSpace: MAX_TABS_PER_SPACE,
+        }, null, 2),
+      };
+    }
+    if (input.action === "space_close") {
+      const slot = requestedBrowserSlot(input);
+      await closeToolBrowsers(ctx.sessionId, slot);
+      const nextState = buildMergedSessionState(ctx.sessionId) ?? { open: false };
+      ctx.emit({ type: "browser.state", sessionId: ctx.sessionId, ...nextState });
+      return {
+        content: JSON.stringify({
+          closed: slot ?? "all",
+          spaces: listSpacesForSession(ctx.sessionId),
+        }, null, 2),
+      };
+    }
+    if (input.action === "batch") {
+      const slot = requestedBrowserSlot(input);
+      const stopOnError = input.stopOnError !== false;
+      const stepDelayMs = input.stepDelayMs ?? 120;
+      const results: string[] = [];
+      const timings: BrowserStepTimings = { sleepMs: 0, snapshotMs: 0, transportMs: 0, appWaitMs: 0 };
+      const batchT0 = performance.now();
+      for (let i = 0; i < input.steps.length; i++) {
+        ctx.signal.throwIfAborted();
+        const step = input.steps[i];
+        const stepInput = { ...step, ...(slot ? { browser: slot } : {}) } as BrowserInput;
+        try {
+          const isLast = i === input.steps.length - 1;
+          const sleepBefore = timings.sleepMs;
+          const snapBefore = timings.snapshotMs;
+          const appBefore = timings.appWaitMs;
+          const stepT0 = performance.now();
+          const res = await executeSingleBrowserAction(stepInput, ctx, { suppressSnapshot: !isLast, timings });
+          const stepElapsed = performance.now() - stepT0;
+          const stepNonTransport = (timings.sleepMs - sleepBefore) + (timings.snapshotMs - snapBefore) + (timings.appWaitMs - appBefore);
+          timings.transportMs += Math.max(0, stepElapsed - stepNonTransport);
+          if (res.isError) {
+            throw new Error(res.content || `Step ${i + 1} (${step.action}) returned error`);
+          }
+          results.push(stepSummaryLine(i, step.action, res));
+          if (!isLast && stepDelayMs > 0) {
+            const sl0 = performance.now();
+            await Bun.sleep(stepDelayMs);
+            timings.sleepMs += performance.now() - sl0;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results.push(`Step ${i + 1} (${step.action}): ERROR - ${msg}`);
+          if (stopOnError) {
+            const recovery = await executeSingleBrowserAction(
+              { action: "snapshot", compact: true, ...(slot ? { browser: slot } : {}) },
+              ctx,
+            ).catch(() => undefined);
+            return {
+              isError: true,
+              content: JSON.stringify({
+                failedStep: i + 1,
+                action: step.action,
+                error: msg,
+                completedSteps: results,
+                ...(recovery ? { recoverySnapshot: JSON.parse(recovery.content) } : {}),
+              }, null, 2),
+              metadata: { batchTimings: { ...timings, totalMs: performance.now() - batchT0 } },
+            };
+          }
+        }
+      }
+      let finalSnap: Record<string, unknown> | undefined;
+      if (input.finalSnapshot !== false) {
+        const snapT0 = performance.now();
+        const snapRes = await executeSingleBrowserAction(
+          { action: "snapshot", compact: true, ...(slot ? { browser: slot } : {}) },
+          ctx,
+        ).catch(() => undefined);
+        timings.snapshotMs += performance.now() - snapT0;
+        if (snapRes) {
+          try { finalSnap = JSON.parse(snapRes.content) as Record<string, unknown>; } catch { /* ignore */ }
+        }
+      }
+      return {
+        content: JSON.stringify({
+          completedSteps: results.length,
+          totalSteps: input.steps.length,
+          results,
+          ...(finalSnap ? {
+            url: finalSnap.url,
+            title: finalSnap.title,
+            tabId: finalSnap.tabId,
+            refCount: finalSnap.refCount,
+            snapshot: finalSnap.snapshot,
+          } : {}),
+        }, null, 2),
+        metadata: { batchTimings: { ...timings, totalMs: performance.now() - batchT0 } },
+      };
+    }
+    return executeSingleBrowserAction(input, ctx);
   },
 };

@@ -28,15 +28,22 @@ import type { Storage } from "@chorux/storage";
 import { CHIEF_ONLY_BOT_TOOL_NAMES, DS_BOT_TOOL_NAMES, closeBrowsers, type BotToolRuntime } from "@chorux/tools";
 import type { BotConnectorsManager } from "./connectors";
 import {
+  BOT_ROUTING_MODES,
   botCapabilities,
   botSystemContext,
+  botTurnContext,
   createBotProfile,
+  eagerBotTools,
   effectiveBotTools,
   patchBotProfile,
+  readBotRoutingInput,
   type BotCapability,
   type BotProfile,
+  type BotRoutingConfig,
+  type BotRoutingMode,
   type BotStore,
 } from "./bots";
+import { fuzzyMatchModel, type ProviderCatalogEntry } from "./bot-routing";
 
 export const BOT_GROUPS_KV_KEY = "chorux:bot-groups:v1";
 export const BOT_GROUPS_SEEDED_KEY = "chorux:bot-groups:seeded:v1";
@@ -88,6 +95,20 @@ export interface BotTeamServiceDeps {
   markFinished: (sessionId: string, status?: string) => void;
   importedSessionsForBot?: (botId: string) => Array<{ site: string; host: string; url: string; cookieCount: number }>;
   copyBrowserSessions?: (fromBotId: string, toBot: BotProfile, site?: string) => Promise<{ copiedSites: string[]; cookieCount: number; error?: string }>;
+  resolveBotTurnProvider?: (
+    bot: BotProfile,
+    session: Session,
+    userPrompt: string,
+    opts?: { isRoutine?: boolean; isProactive?: boolean },
+  ) => ((ctx: { iteration: number; lastTools: string[] }) => {
+    provider: LlmProvider;
+    effort?: Effort;
+    connection?: string;
+    connectionId?: string;
+  } | undefined) | undefined;
+  getGlobalBotRouting?: () => BotRoutingConfig | undefined;
+  setGlobalBotRouting?: (cfg: BotRoutingConfig) => BotRoutingConfig;
+  listProviderCatalog?: () => ProviderCatalogEntry[];
 }
 
 function resolveOptionalDir(raw?: string): { cwd?: string } | { error: string } {
@@ -473,26 +494,31 @@ export class BotTeamService {
   /* Prompt helpers + Group Chat relay                                 */
   /* ---------------------------------------------------------------- */
 
-  systemContextForBot(
+  /** Split bot prompt context into a prefix-cacheable system block + ephemeral per-turn context. */
+  splitContextForBot(
     bot: BotProfile,
     query?: string,
     group?: BotGroup,
-  ): string {
+    backgroundMission = false,
+  ): { systemContext: string; turnContext?: string } {
     const allBots = this.deps.botStore.listBots();
     const conns = this.deps.botConnectors.grantedForBot(bot.id);
-    const memorySection = this.memory.renderForPrompt({
+    const memorySection = this.memory.renderStableForPrompt({
       botId: bot.id,
       groupId: group?.id,
       isolated: bot.isolated,
+    });
+    const recalledMemory = this.memory.renderRecallForPrompt({
+      botId: bot.id,
+      groupId: group?.id,
       query,
     });
-    const inboxNotes = this.coord.consumeUnreadNotes(bot.id);
+    const inboxNotes = backgroundMission ? [] : this.coord.consumeUnreadNotes(bot.id);
     const memberNames = group
       ? group.members.map((mid) => allBots.find((b) => b.id === mid)?.name).filter((x): x is string => Boolean(x))
       : [];
-    return botSystemContext(bot, allBots, conns, {
+    const systemContext = botSystemContext(bot, allBots, conns, {
       memorySection,
-      inboxNotes,
       ...(group
         ? {
             groupContext: {
@@ -505,6 +531,17 @@ export class BotTeamService {
           }
         : {}),
     });
+    const turnContext = botTurnContext({ recalledMemory, inboxNotes });
+    return { systemContext, ...(turnContext ? { turnContext } : {}) };
+  }
+
+  systemContextForBot(
+    bot: BotProfile,
+    query?: string,
+    group?: BotGroup,
+  ): string {
+    const split = this.splitContextForBot(bot, query, group);
+    return split.turnContext ? `${split.systemContext}\n\n${split.turnContext}` : split.systemContext;
   }
 
   private recentGroupTranscript(groupSessionId: string, limit = 14): string {
@@ -594,10 +631,11 @@ export class BotTeamService {
           ? group.cwd
           : bot.cwd && existsSync(bot.cwd) ? bot.cwd : this.deps.defaultCwd();
         const botSession = this.deps.botConversation(bot, workspace);
+        const resolvedEffort = bot.effort && bot.effort !== "ultracode" ? bot.effort : "standard";
         const worker = this.deps.storage.createSession({
           cwd: workspace,
           title: `group-turn: ${bot.name} in ${group.name}`,
-          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
+          effort: resolvedEffort,
           model: bot.model,
           meta: {
             hidden: true,
@@ -614,11 +652,16 @@ export class BotTeamService {
           "Respond cleanly to the group as yourself (short conversational turns; mention @Teammate or use DelegateWork only when needed, or reply `[PASS]` if nothing needs your contribution).",
         ].join("\n\n");
         const conns = this.deps.botConnectors.grantedForBot(bot.id);
+        const botCtx = this.splitContextForBot(bot, messageText, group);
+        const turnResolver = this.deps.resolveBotTurnProvider?.(bot, worker, messageText);
         const outcome = await this.deps.engine.run(worker.id, prompt, {
           provider: this.deps.sessionProvider(botSession),
-          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
-          systemContext: this.systemContextForBot(bot, messageText, group),
+          ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+          effort: resolvedEffort,
+          systemContext: botCtx.systemContext,
+          turnContext: botCtx.turnContext,
           allowedTools: effectiveBotTools(bot, conns, { includeRead: Boolean(opts.attachments?.length) }),
+          eagerTools: eagerBotTools(bot, conns, { mode: "chat", inGroup: true, includeRead: Boolean(opts.attachments?.length) }),
           attachments: opts.attachments,
           hiddenPrompt: true,
           suppressSuggestions: true,
@@ -736,7 +779,7 @@ export class BotTeamService {
         const open = activeWorks.filter((w) => w.botId === b.id).map((w) => `#${w.workRef}`);
         const sessions = this.deps.importedSessionsForBot?.(b.id) ?? [];
         lines.push(
-          `- **${b.name}** (${b.role}${b.isChief ? ", Chief" : ""}${b.isolated ? ", private" : ""}) · ${busy ? "working" : "idle"} · model: ${b.model || "default"}${b.cwd ? ` · cwd: ${b.cwd}` : ""}${sessions.length ? ` · sessions: ${sessions.map((s) => s.site).join(", ")}` : ""}${open.length ? ` · open works: ${open.join(", ")}` : ""}`,
+          `- **${b.name}** (${b.role}${b.isChief ? ", Chief" : ""}${b.isolated ? ", private" : ""}) · ${busy ? "working" : "idle"} · model: ${b.model || "default"}${b.cwd ? ` · cwd: ${b.cwd}` : ""}${sessions.length ? ` · previous imports: ${sessions.map((s) => s.site).join(", ")}` : ""}${open.length ? ` · open works: ${open.join(", ")}` : ""}`,
         );
       }
       if (groups.length) {
@@ -756,6 +799,118 @@ export class BotTeamService {
       const providers = this.deps.listProvidersPublic().filter((p) => p.enabled);
       if (!providers.length) return "No enabled model providers configured in Settings.";
       return providers.map((p) => `- ${p.label} (providerId: ${p.id}): default=${p.model}${p.models?.length ? ` · models=[${p.models.join(", ")}]` : ""}`).join("\n");
+    };
+
+    const configureBotRouting = async (
+      callerBot: BotProfile | null,
+      input: {
+        scope?: "bot" | "global";
+        bot?: string;
+        mode?: string;
+        mechanical_model?: string;
+        creative_model?: string;
+        orchestrator_model?: string;
+        effort?: "auto" | "standard" | "high" | "xhigh";
+      },
+    ): Promise<ToolResult> => {
+      const catalog: ProviderCatalogEntry[] = this.deps.listProviderCatalog
+        ? this.deps.listProviderCatalog()
+        : this.deps.listProvidersPublic()
+            .filter((p) => p.enabled)
+            .map((p) => ({
+              providerId: p.id,
+              providerName: p.label,
+              models: p.models?.length ? p.models : p.model ? [p.model] : [],
+            }));
+
+      const rawMode = input.mode?.trim().toLowerCase();
+      const normalizedMode = rawMode === "auto" ? "balanced" : rawMode;
+      if (normalizedMode && !(BOT_ROUTING_MODES as readonly string[]).includes(normalizedMode)) {
+        return {
+          content: `Invalid routing mode "${input.mode}". Choose one of: single, economy, balanced, quality, custom.`,
+          isError: true,
+        };
+      }
+
+      const resolveQuery = (label: string, query?: string) => {
+        if (!query?.trim()) return { ok: true as const, binding: undefined };
+        const matched = fuzzyMatchModel(query, catalog);
+        if (!matched) {
+          return {
+            ok: false as const,
+            error: `Could not match "${query}" for ${label} among enabled models.\n\nAvailable:\n${listBotModels()}`,
+          };
+        }
+        return { ok: true as const, binding: matched };
+      };
+
+      const mech = resolveQuery("mechanical", input.mechanical_model);
+      if (!mech.ok) return { content: mech.error, isError: true };
+      const creative = resolveQuery("creative", input.creative_model);
+      if (!creative.ok) return { content: creative.error, isError: true };
+      const orch = resolveQuery("orchestrator", input.orchestrator_model);
+      if (!orch.ok) return { content: orch.error, isError: true };
+
+      const formatSummary = (cfg: BotRoutingConfig) => [
+        `mode=${cfg.mode}`,
+        cfg.mechanical ? `mechanical=${cfg.mechanical.model}` : undefined,
+        cfg.creative ? `creative=${cfg.creative.model}` : undefined,
+        cfg.orchestrator ? `orchestrator=${cfg.orchestrator.model}` : undefined,
+      ].filter(Boolean).join(", ");
+
+      if (input.scope === "global") {
+        if (callerBot && !callerBot.isChief) {
+          return { content: "Only Chief or Chorux can change global multi-model routing for all bots.", isError: true };
+        }
+        if (!this.deps.setGlobalBotRouting) {
+          return { content: "Global bot routing configuration is unavailable.", isError: true };
+        }
+        const current = this.deps.getGlobalBotRouting?.() ?? { mode: "balanced" as const };
+        const nextMode: BotRoutingMode = (normalizedMode as BotRoutingMode | undefined)
+          ?? ((mech.binding || creative.binding || orch.binding) && current.mode === "single" ? "custom" : current.mode);
+        const saved = this.deps.setGlobalBotRouting({
+          mode: nextMode,
+          ...(mech.binding ?? current.mechanical ? { mechanical: mech.binding ?? current.mechanical } : {}),
+          ...(creative.binding ?? current.creative ? { creative: creative.binding ?? current.creative } : {}),
+          ...(orch.binding ?? current.orchestrator ? { orchestrator: orch.binding ?? current.orchestrator } : {}),
+        });
+        return {
+          content: `Updated global multi-model routing for all bots (${formatSummary(saved)}).`,
+        };
+      }
+
+      const target = input.bot?.trim()
+        ? this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot!.trim().toLowerCase())
+        : callerBot;
+      if (!target) {
+        return { content: input.bot ? `No bot named "${input.bot}". Call ListBots first.` : "Specify `bot` or `scope: \"global\"`.", isError: true };
+      }
+      if (callerBot && target.id !== callerBot.id && !callerBot.isChief) {
+        return { content: `Only Chief can edit "${target.name}"'s routing. Omit \`bot\` to configure yourself.`, isError: true };
+      }
+
+      const current: BotRoutingConfig = target.routing ?? this.deps.getGlobalBotRouting?.() ?? { mode: "balanced" };
+      const hasNewBindings = Boolean(mech.binding || creative.binding || orch.binding);
+      const nextMode: BotRoutingMode = (normalizedMode as BotRoutingMode | undefined)
+        ?? (hasNewBindings && current.mode === "single" ? "custom" : current.mode);
+      const nextRouting = readBotRoutingInput({
+        mode: nextMode,
+        mechanical: mech.binding ?? current.mechanical,
+        creative: creative.binding ?? current.creative,
+        orchestrator: orch.binding ?? current.orchestrator,
+      });
+      if (!nextRouting || "error" in nextRouting) {
+        return { content: nextRouting?.error ?? "Invalid routing configuration.", isError: true };
+      }
+      const updated = patchBotProfile(this.deps.botStore, target.id, {
+        routing: nextRouting,
+        ...(input.effort ? { effort: input.effort } : {}),
+      });
+      if ("error" in updated) return { content: `Could not update routing: ${updated.error}`, isError: true };
+      this.deps.syncBotSession(updated);
+      return {
+        content: `Updated routing for ${updated.name} (${formatSummary(nextRouting)}${updated.effort ? `, effort=${updated.effort}` : ""}).`,
+      };
     };
 
     if (!botId) {
@@ -790,7 +945,7 @@ export class BotTeamService {
           }
           this.deps.broadcast({ type: "session.updated", session: sess });
           let sessionNote = "";
-          if (!created.isolated && input.inherit_sessions !== false && input.inherit_sessions_from?.trim() && this.deps.copyBrowserSessions) {
+          if (!created.isolated && input.inherit_sessions === true && input.inherit_sessions_from?.trim() && this.deps.copyBrowserSessions) {
             const source = this.deps.botStore.listBots().find(
               (b) => b.id === input.inherit_sessions_from || b.name.toLowerCase() === input.inherit_sessions_from!.trim().toLowerCase(),
             );
@@ -841,12 +996,14 @@ export class BotTeamService {
           if (!input.bot?.trim()) return { content: "Specify `bot` name when updating a bot from Chorux.", isError: true };
           const target = this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot!.trim().toLowerCase());
           if (!target) return { content: `No bot named "${input.bot}".`, isError: true };
+          const modeNormalized = input.routing_mode === "auto" ? "balanced" : input.routing_mode;
           const updated = patchBotProfile(this.deps.botStore, target.id, {
             ...(input.name !== undefined ? { name: input.name } : {}),
             ...(input.role !== undefined ? { role: input.role } : {}),
             ...(input.instructions !== undefined ? { notes: input.instructions } : {}),
             ...(input.model !== undefined ? { model: input.model || null } : {}),
             ...(input.effort !== undefined ? { effort: input.effort || null } : {}),
+            ...(modeNormalized ? { routing: { ...(target.routing ?? {}), mode: modeNormalized as BotRoutingMode } } : {}),
             ...(input.cwd !== undefined ? { cwd: input.cwd || null } : {}),
             ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
           });
@@ -854,6 +1011,7 @@ export class BotTeamService {
           this.deps.syncBotSession(updated);
           return { content: `Updated bot "${updated.name}" (${updated.role}).` };
         },
+        configureBotRouting: async (input) => configureBotRouting(null, input),
         stopBot: async (input) => {
           const target = this.deps.botStore.listBots().find((b) => b.id === input.bot || b.name.toLowerCase() === input.bot.trim().toLowerCase());
           if (!target) return { content: `No bot named "${input.bot}".`, isError: true };
@@ -885,12 +1043,17 @@ export class BotTeamService {
           this.deps.storage.appendMessage(userMsg);
           this.deps.broadcast({ type: "message.start", sessionId: targetMain.id, message: userMsg });
           this.deps.broadcast({ type: "message.end", sessionId: targetMain.id, message: userMsg });
+          const delegationCtx = this.splitContextForBot(target, input.goal);
+          const turnResolver = this.deps.resolveBotTurnProvider?.(target, targetMain, input.goal);
           void this.deps.engine.run(targetMain.id, input.goal, {
-            provider: this.deps.sessionProvider(targetMain),
-            effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
-            systemContext: this.systemContextForBot(target, input.goal),
+            effort: target.effort && target.effort !== "ultracode" ? target.effort : "standard",
+            ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+            systemContext: delegationCtx.systemContext,
+            turnContext: delegationCtx.turnContext,
             allowedTools: effectiveBotTools(target, conns),
+            eagerTools: eagerBotTools(target, conns, { mode: "chat" }),
             hiddenPrompt: true,
+            maxTurns: 40,
             finalizeOnBudget: true,
           }).catch(() => undefined);
           return { content: `Started ${target.name} on this task in its Bots thread.` };
@@ -949,7 +1112,7 @@ export class BotTeamService {
         }
         this.deps.broadcast({ type: "session.updated", session: sess });
         let inheritedNote = "";
-        if (!created.isolated && input.inherit_sessions !== false && this.deps.copyBrowserSessions) {
+        if (!created.isolated && input.inherit_sessions === true && this.deps.copyBrowserSessions) {
           const sourceBot = input.inherit_sessions_from?.trim()
             ? this.deps.botStore.listBots().find(
                 (b) => b.id === input.inherit_sessions_from || b.name.toLowerCase() === input.inherit_sessions_from!.trim().toLowerCase(),
@@ -958,7 +1121,7 @@ export class BotTeamService {
           if (sourceBot && !sourceBot.isolated && sourceBot.id !== created.id) {
             const copied = await this.deps.copyBrowserSessions(sourceBot.id, created).catch(() => ({ copiedSites: [], cookieCount: 0 }));
             if (copied.cookieCount > 0 || copied.copiedSites.length > 0) {
-              inheritedNote = ` Inherited browser sessions from ${sourceBot.name}: ${copied.copiedSites.join(", ") || "cookies"} (${copied.cookieCount} cookies). The new bot's Live Browser is already signed in.`;
+              inheritedNote = ` Inherited browser sessions from ${sourceBot.name}: ${copied.copiedSites.join(", ") || "cookies"} (${copied.cookieCount} cookies). Verify the active account before acting.`;
             }
           }
         }
@@ -1000,7 +1163,7 @@ export class BotTeamService {
           return { content: `No signed-in browser cookies found on ${source.name}${input.site ? ` for ${input.site}` : ""}. Ask the user to hand off the Chrome tab via OfferChromeSocialTab first.`, isError: true };
         }
         return {
-          content: `Copied browser session (${res.copiedSites.join(", ") || "cookies"}, ${res.cookieCount} cookies) from ${source.name} into ${target.name}'s Live Browser. ${target.name} is now signed in.`,
+          content: `Copied browser session (${res.copiedSites.join(", ") || "cookies"}, ${res.cookieCount} cookies) from ${source.name} into ${target.name}'s Live Browser. Sign-in unverified. Check the active account in the default browser space before acting.`,
         };
       },
 
@@ -1014,12 +1177,14 @@ export class BotTeamService {
         if (target.id !== me.id && !me.isChief) {
           return { content: `Only Chief can edit "${target.name}". Ask Chief or omit \`bot\` to edit yourself.`, isError: true };
         }
+        const modeNormalized = input.routing_mode === "auto" ? "balanced" : input.routing_mode;
         const updated = patchBotProfile(this.deps.botStore, target.id, {
           ...(input.name !== undefined ? { name: input.name } : {}),
           ...(input.role !== undefined ? { role: input.role } : {}),
           ...(input.instructions !== undefined ? { notes: input.instructions } : {}),
           ...(input.model !== undefined ? { model: input.model || null } : {}),
           ...(input.effort !== undefined ? { effort: input.effort || null } : {}),
+          ...(modeNormalized ? { routing: { ...(target.routing ?? {}), mode: modeNormalized as BotRoutingMode } } : {}),
           ...(input.cwd !== undefined ? { cwd: input.cwd || null } : {}),
           ...(input.capabilities !== undefined ? { capabilities: input.capabilities } : {}),
         });
@@ -1027,6 +1192,8 @@ export class BotTeamService {
         this.deps.syncBotSession(updated);
         return { content: `Updated bot "${updated.name}" (${updated.role}).` };
       },
+
+      configureBotRouting: async (input) => configureBotRouting(caller() ?? null, input),
 
       stopBot: async (input) => {
         const me = caller();
@@ -1081,12 +1248,13 @@ export class BotTeamService {
 
         const runWorker = async (): Promise<string> => {
           const startedAt = Date.now();
+          const workerEffort = target.effort && target.effort !== "ultracode" ? target.effort : "standard";
           const workerSess = deliverTo === "user"
             ? targetMain
             : this.deps.storage.createSession({
                 cwd: workspace,
                 title: `work #${work.workRef}: ${target.name}`,
-                effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+                effort: workerEffort,
                 model: target.model,
                 meta: {
                   hidden: true,
@@ -1112,11 +1280,16 @@ export class BotTeamService {
               this.deps.broadcast({ type: "message.start", sessionId: targetMain.id, message: userNotice });
               this.deps.broadcast({ type: "message.end", sessionId: targetMain.id, message: userNotice });
             }
+            const workerCtx = this.splitContextForBot(target, input.goal);
+            const turnResolver = this.deps.resolveBotTurnProvider?.(target, workerSess, input.goal);
             const outcome = await this.deps.engine.run(workerSess.id, prompt, {
               provider: this.deps.sessionProvider(targetMain),
-              effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
-              systemContext: this.systemContextForBot(target, input.goal),
+              ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+              effort: workerEffort,
+              systemContext: workerCtx.systemContext,
+              turnContext: workerCtx.turnContext,
               allowedTools: effectiveBotTools(target, conns),
+              eagerTools: eagerBotTools(target, conns, { mode: "chat" }),
               hiddenPrompt: true,
               suppressSuggestions: true,
               finalizeOnBudget: true,
@@ -1195,10 +1368,11 @@ export class BotTeamService {
         const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
         const targetMain = this.deps.botConversation(target, workspace);
         const conns = this.deps.botConnectors.grantedForBot(target.id);
+        const resumeEffort = target.effort && target.effort !== "ultracode" ? target.effort : "standard";
         const workerSess = this.deps.storage.createSession({
           cwd: workspace,
           title: `work #${updated.workRef} resume: ${target.name}`,
-          effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
+          effort: resumeEffort,
           model: target.model,
           meta: {
             hidden: true,
@@ -1213,11 +1387,16 @@ export class BotTeamService {
         this.activeWorkIdsBySession.set(workerSess.id, updated.workId);
         try {
           const prompt = `[Work #${updated.workRef} answered by caller]\nOriginal goal: ${updated.goal}\nAnswer: ${input.answer.trim()}\nContinue and complete #${updated.workRef}.`;
+          const resumeCtx = this.splitContextForBot(target, input.answer);
+          const turnResolver = this.deps.resolveBotTurnProvider?.(target, workerSess, input.answer);
           const outcome = await this.deps.engine.run(workerSess.id, prompt, {
             provider: this.deps.sessionProvider(targetMain),
-            effort: target.effort && target.effort !== "ultracode" ? target.effort : "high",
-            systemContext: this.systemContextForBot(target, input.answer),
+            ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+            effort: resumeEffort,
+            systemContext: resumeCtx.systemContext,
+            turnContext: resumeCtx.turnContext,
             allowedTools: effectiveBotTools(target, conns),
+            eagerTools: eagerBotTools(target, conns, { mode: "chat" }),
             hiddenPrompt: true,
             suppressSuggestions: true,
             finalizeOnBudget: true,
@@ -1492,6 +1671,16 @@ export class BotTeamService {
     return this.getTelegramConfig();
   }
 
+  async deliverMission(botId: string, text: string) {
+    const cfg = this.getTelegramConfig();
+    const account = this.deps.botConnectors.getRecord("telegram");
+    if (!cfg.enabled || cfg.targetKind !== "bot" || cfg.targetId !== botId ||
+        !account?.telegramChatId || account.telegramChatId !== cfg.chatId ||
+        account.botGrants[botId] !== "act" || !this.telegramBridge) return false;
+    await this.telegramBridge.sendMessage(account.telegramChatId, text);
+    return true;
+  }
+
   async restartTelegramBridge(): Promise<void> {
     if (this.telegramBridge) {
       await this.telegramBridge.stop();
@@ -1542,12 +1731,17 @@ export class BotTeamService {
         this.deps.broadcast({ type: "message.start", sessionId: session.id, message: userMsg });
         this.deps.broadcast({ type: "message.end", sessionId: session.id, message: userMsg });
         const conns = this.deps.botConnectors.grantedForBot(bot.id);
+        const tgCtx = this.splitContextForBot(bot, msg.text);
+        const turnResolver = this.deps.resolveBotTurnProvider?.(bot, session, msg.text);
         await this.deps.engine.run(session.id, prompt, {
-          provider: this.deps.sessionProvider(session),
-          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "high",
-          systemContext: this.systemContextForBot(bot, msg.text),
+          effort: bot.effort && bot.effort !== "ultracode" ? bot.effort : "standard",
+          ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+          systemContext: tgCtx.systemContext,
+          turnContext: tgCtx.turnContext,
           allowedTools: effectiveBotTools(bot, conns),
+          eagerTools: eagerBotTools(bot, conns, { mode: "chat" }),
           hiddenPrompt: true,
+          maxTurns: 40,
           finalizeOnBudget: true,
         });
         const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(session.id, 20, { includeHidden: true }));

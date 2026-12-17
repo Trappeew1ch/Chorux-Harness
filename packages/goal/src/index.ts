@@ -220,7 +220,7 @@ Rules:
 - Work autonomously. Do not stop to ask for confirmation unless a decision is genuinely blocked or destructive.
 - Make real edits and run real verification; never claim success without evidence.
 - If a check fails, fix the cause and re-run it.
-- Keep the final report short: what changed, what was verified, what remains.`;
+- Keep the final reply concise and plain-language: lead with what changed or is live, briefly summarize checks without dumping raw command logs, and mention remaining items only if anything is actually unfinished.`;
   }
 
   private continuePrompt(goal: GoalContract): string {

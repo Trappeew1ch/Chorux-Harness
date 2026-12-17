@@ -43,7 +43,7 @@ export const harnessHome = {
     toolsIntro: "У движка семь базовых инструментов для файлов, поиска, команд и субагентов. Через ToolSearch модель получает полные схемы дополнительных инструментов и подключённых MCP-серверов по мере необходимости.",
     toolTopics: [
       ["Разобраться в незнакомом репозитории", "RepoMap находит точки входа и связи между файлами. Подключённый LSP даёт определения, ссылки и диагностику после правок."],
-      ["Пощупать результат в браузере", "Открой локальную страницу, заполни форму, проверь селектор, посмотри консоль или сохрани скриншот. Для документации есть поиск и извлечение текста страниц. На macOS доступен осмотр окон с системными разрешениями."],
+      ["Пощупать результат в браузере и на экране", "Открой локальную страницу, заполни форму, проверь селектор, посмотри консоль или сними скриншот. На macOS работает Chorux Glide — нативный AX-контроллер с плавным курсором и HUD-оверлеем."],
       ["Запустить тесты и следить за процессами", "Фоновый dev-сервер, вывод сборки и ввод в интерактивный терминал доступны агенту через инструменты процесса."],
       ["Попросить помощи по делу", "Отдельный агент может исследовать часть задачи, советник ответит на узкий вопрос, а агент предложит тебе варианты в чате, когда без решения работа остановится."],
       ["Подключить инструменты проекта", "Дай агенту ссылку на репозиторий со скиллом. Примеры и вспомогательные файлы сохраняются, скилл доступен без перезапуска. Расширяй набор плагинами и MCP или подключи fal и Supabase из чата."],
@@ -80,7 +80,7 @@ export const harnessHome = {
     toolsIntro: "The engine has seven core tools for files, search, commands, and subagents. ToolSearch gives the model full schemas for extra tools and connected MCP servers as it needs them.",
     toolTopics: [
       ["Find your way around a repo", "RepoMap surfaces entry points and file relationships. A connected language server provides definitions, references, and diagnostics after edits."],
-      ["Try the result in a browser", "Open a local page, fill a form, check a selector, read the console, or capture a screenshot. Search and extract docs from the web. On macOS the agent can also inspect app windows with system permissions."],
+      ["Try it in a browser and on desktop", "Open a local page, fill a form, check a selector, read the console, or capture a screenshot. On macOS, Chorux Glide drives native apps via Accessibility with a smooth cursor and floating HUD overlay."],
       ["Run tests and watch processes", "The agent can start a development server in the background, read build output, and send input to an interactive terminal."],
       ["Bring in help on a specific question", "Delegate research to a subagent, consult an advisor on a narrow issue, or get a structured question in chat when a decision blocks progress."],
       ["Connect tools for your project", "Give the agent a skill repository. Examples and supporting files are preserved, and the skill is callable without restarting. Extend the workspace with plugins and MCP, or connect fal and Supabase in chat."],
@@ -117,7 +117,7 @@ export const harnessHome = {
     toolsIntro: "引擎有七种用于文件、搜索、命令和子智能体的核心工具。ToolSearch 按需提供其他工具和已连接 MCP 服务的完整调用定义。",
     toolTopics: [
       ["快速理解陌生代码库", "RepoMap 查找入口和文件之间的关系。连接语言服务器后，可查看定义、引用和修改后的诊断。"],
-      ["在浏览器中验证结果", "打开本地页面、填写表单、检查选择器、读取控制台或截图。也可搜索文档并提取网页正文。在 macOS 上授予系统权限后，还能检查应用窗口。"],
+      ["在浏览器和桌面端验证结果", "打开本地页面、填写表单、检查选择器、读取控制台或截图。在 macOS 上可通过 Chorux Glide 原生辅助功能控制器驱动桌面应用，并配有平滑光标与 HUD 浮层。"],
       ["运行测试并跟踪进程", "在后台启动开发服务器、查看构建输出，并向交互式终端发送输入。"],
       ["就具体问题请其他人协助", "把研究任务交给子智能体，向顾问询问具体问题，或在需要你做决定时在对话中展示选项。"],
       ["连接项目需要的工具", "把技能仓库交给智能体。示例和辅助文件会保留，安装后可直接使用。用插件和 MCP 扩展工作台，也能在对话中连接 fal 和 Supabase。"],

@@ -7,7 +7,7 @@ import {
   Route, Search, Settings2, ShieldCheck, ShieldQuestion, SlidersHorizontal, Trash2, Zap,
 } from "lucide-react";
 import type {
-  Automation, AutomationScheduleKind, AvailableSkill, BotProfile, Effort, Extensions, InstalledPlugin, InstalledSkillPack, PermissionMode, PluginReview, ProviderPreset, PublicProvider, PublicSettings, Session, SessionDetail, SettingsResponse, SkillPackCatalogEntry, SkillPackReview, SkillPackShare, UiPrefs,
+  Automation, AutomationScheduleKind, AvailableSkill, BotModelTier, BotProfile, BotRoutingConfig, BotRoutingMode, BotTierBinding, Effort, Extensions, InstalledPlugin, InstalledSkillPack, PermissionMode, PluginReview, ProviderPreset, PublicProvider, PublicSettings, Session, SessionDetail, SettingsResponse, SkillPackCatalogEntry, SkillPackReview, SkillPackShare, UiPrefs,
 } from "./types";
 import type { RouteSlot } from "@chorux/core";
 import { api, type UpdateStatus } from "./api";
@@ -20,6 +20,7 @@ import { ChatGptConnection } from "./ChatGptConnection";
 import { McpSettingsPanel, HooksSettingsPanel } from "./McpHooksSettings";
 import { VaultSettings } from "./VaultSettings";
 import { PowerSettings } from "./PowerSettings";
+import { ComputerUseSettings } from "./ComputerUseSettings";
 import { WatchersSettings } from "./WatchersSettings";
 import { desktopNotificationStatus, sendSampleChoruxNotification, type NotificationStatus } from "./notifications";
 import { baseName, classNames, formatDateTime } from "./util";
@@ -48,7 +49,7 @@ interface Draft extends PublicProvider {
   changedFallbacks?: boolean;
 }
 
-export type SettingsSection = "general" | "providers" | "permissions" | "vault" | "routing" | "mcp" | "hooks" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "power" | "automations" | "watchers" | "archive";
+export type SettingsSection = "general" | "providers" | "permissions" | "vault" | "routing" | "computer" | "mcp" | "hooks" | "persona" | "skillpacks" | "plugins" | "integrations" | "worktrees" | "interface" | "power" | "automations" | "watchers" | "archive";
 
 export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof Settings2 }> = [
   { id: "general", label: "General", Icon: SlidersHorizontal },
@@ -56,6 +57,7 @@ export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof
   { id: "permissions", label: "Safety", Icon: ShieldCheck },
   { id: "vault", label: "Credential Vault", Icon: KeyRound },
   { id: "routing", label: "Model roles", Icon: Route },
+  { id: "computer", label: "Chorux Glide", Icon: Monitor },
   { id: "mcp", label: "MCP servers", Icon: Cpu },
   { id: "hooks", label: "Hooks", Icon: Zap },
   { id: "persona", label: "Persona", Icon: Bot },
@@ -72,13 +74,15 @@ export const NAV_ITEMS: Array<{ id: SettingsSection; label: string; Icon: typeof
 
 const NAV_GROUPS: SettingsSection[][] = [
   ["general", "interface", "power"],
-  ["providers", "routing", "permissions", "vault"],
+  ["providers", "routing", "computer", "permissions", "vault"],
   ["mcp", "hooks", "persona", "skillpacks", "plugins", "integrations", "worktrees"],
   ["automations", "watchers", "archive"],
 ];
 const THEMES: Array<{ id: UiPrefs["theme"]; label: string }> = [
+  { id: "obsidian", label: "Obsidian (Linear)" },
   { id: "graphite", label: "Graphite" },
   { id: "midnight", label: "Midnight Blue" },
+  { id: "light", label: "Paper Light" },
 ];
 const ACCENTS = [
   { color: "#b9bec8", label: "Silver" },
@@ -168,7 +172,10 @@ export function Settings(props: Props) {
   const [recentModels, setRecentModels] = useState<string[]>([]);
   const [routePicker, setRoutePicker] = useState<string | null>(null);
   const [routeQuery, setRouteQuery] = useState("");
-  const [planLimits, setPlanLimits] = useState<{ tokens5h?: number; tokensWeek?: number }>({});
+  const [planLimits, setPlanLimits] = useState<import("./types").PlanConfig>({});
+  const [usageWindow, setUsageWindow] = useState<import("./types").UsageWindow | null>(null);
+  const [botRouting, setBotRouting] = useState<BotRoutingConfig>({ mode: "balanced" });
+  const [botAutoDefaults, setBotAutoDefaults] = useState<Partial<Record<BotModelTier, BotTierBinding>>>({});
   const [archived, setArchived] = useState<Session[]>([]);
   const [archiveLoading, setArchiveLoading] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
@@ -192,6 +199,11 @@ export function Settings(props: Props) {
     }
     void api.recentModels().then(setRecentModels).catch(() => undefined);
     void api.plan().then(setPlanLimits).catch(() => undefined);
+    void api.usageWindow().then(setUsageWindow).catch(() => undefined);
+    void api.fetchBotRouting().then((res) => {
+      if (res.routing) setBotRouting(res.routing);
+      if (res.autoDefaults) setBotAutoDefaults(res.autoDefaults);
+    }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -825,8 +837,16 @@ export function Settings(props: Props) {
               )}
               {section === "routing" && (
                 <button className="primary-mini" onClick={() => {
-                  void api.saveRoutes(routes).then(setRoutes).then(() => api.savePlan(planLimits))
-                    .then(() => props.onToast("Routing saved", "success"))
+                  void api.saveRoutes(routes)
+                    .then(setRoutes)
+                    .then(() => api.savePlan(planLimits))
+                    .then(() => api.saveBotRouting(botRouting))
+                    .then((res) => {
+                      if (res.routing) setBotRouting(res.routing);
+                      if (res.autoDefaults) setBotAutoDefaults(res.autoDefaults);
+                    })
+                    .then(() => api.usageWindow().then(setUsageWindow).catch(() => undefined))
+                    .then(() => props.onToast("Routing & guardrails saved", "success"))
                     .catch((err) => props.onToast(err instanceof Error ? err.message : String(err), "error"));
                 }}>Save routing</button>
               )}
@@ -1319,10 +1339,278 @@ export function Settings(props: Props) {
                 })}
               </div>
 
-              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Usage budget</h2>
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Bot multi-model orchestration</h2>
               <div className="settings-group">
                 <div className="settings-row">
-                  <div><b>Plan limits</b><span>Token thresholds for 5-hour and weekly usage rings</span></div>
+                  <div>
+                    <b>Default tier strategy</b>
+                    <span>Route mechanical clicks to free/flash models while keeping writing &amp; planning strong. Can also be changed in bot chat.</span>
+                  </div>
+                  <div className="spend-presets">
+                    {([
+                      { id: "balanced", label: "Balanced (Auto)" },
+                      { id: "economy", label: "Economy" },
+                      { id: "quality", label: "Quality" },
+                      { id: "single", label: "Single model" },
+                      { id: "custom", label: "Custom" },
+                    ] as Array<{ id: BotRoutingMode; label: string }>).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={classNames("ghost-mini", botRouting.mode === m.id && "active")}
+                        onClick={() => setBotRouting((prev) => ({ ...prev, mode: m.id }))}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {([
+                  { tier: "mechanical", label: "Browser, clicks & routines", hint: "Browser actions, checks, status scans, background pulses" },
+                  { tier: "creative", label: "Writing, posts & analysis", hint: "Threads, news digests, drafts, research synthesis" },
+                  { tier: "orchestrator", label: "Chief strategy & delegation", hint: "Team planning, complex audits, multi-bot orchestration" },
+                ] as Array<{ tier: BotModelTier; label: string; hint: string }>).map(({ tier, label, hint }) => {
+                  const enabledProviders = data.settings.providers.filter((p) => p.enabled);
+                  const modelOptions: Array<{ value: string; label: string }> = [
+                    {
+                      value: "",
+                      label: `Auto${botAutoDefaults[tier]?.model ? ` (${botAutoDefaults[tier]!.model})` : ""}`,
+                    },
+                  ];
+                  for (const p of enabledProviders) {
+                    for (const m of (p.models?.length ? p.models : p.model ? [p.model] : [])) {
+                      modelOptions.push({ value: `${p.id}::${m}`, label: `${p.label} · ${m}` });
+                    }
+                  }
+                  const bound = botRouting[tier];
+                  const selectedVal = bound?.model
+                    ? (modelOptions.find((o) => o.value === `${bound.providerId ?? ""}::${bound.model}` || o.value.endsWith(`::${bound.model}`))?.value ?? "")
+                    : "";
+                  return (
+                    <div className="settings-row" key={tier}>
+                      <div>
+                        <b>{label}</b>
+                        <span>{hint}</span>
+                      </div>
+                      <div style={{ minWidth: 230 }}>
+                        <CustomSelect
+                          size="sm"
+                          ariaLabel={label}
+                          value={selectedVal}
+                          options={modelOptions}
+                          onChange={(val) => {
+                            if (!val) {
+                              setBotRouting((prev) => ({ ...prev, [tier]: undefined }));
+                              return;
+                            }
+                            const sepIdx = val.indexOf("::");
+                            const providerId = sepIdx > 0 ? val.slice(0, sepIdx) : undefined;
+                            const model = sepIdx >= 0 ? val.slice(sepIdx + 2) : val;
+                            setBotRouting((prev) => ({
+                              ...prev,
+                              mode: prev.mode === "single" ? "custom" : prev.mode,
+                              [tier]: { providerId, model },
+                            }));
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <h2 className="settings-group-title" style={{ marginTop: 26 }}>Background bot guardrails</h2>
+              <div className="settings-group">
+                {usageWindow?.today && (
+                  <div className="spend-summary-grid">
+                    <div className="spend-stat">
+                      <span>Today</span>
+                      <strong>{(usageWindow.today.tokens / 1_000_000).toFixed(2)}M tok</strong>
+                      <small>${usageWindow.today.costUsd.toFixed(2)} est · {usageWindow.today.requests} req</small>
+                    </div>
+                    <div className="spend-stat">
+                      <span>Last 5h</span>
+                      <strong>{(usageWindow.fiveHour.tokens / 1_000_000).toFixed(2)}M tok</strong>
+                      <small>${usageWindow.fiveHour.costUsd.toFixed(2)} est{usageWindow.fiveHour.limit ? ` · cap ${(usageWindow.fiveHour.limit / 1_000_000).toFixed(1)}M` : ""}</small>
+                    </div>
+                    <div className="spend-stat">
+                      <span>Last 7 days</span>
+                      <strong>{(usageWindow.week.tokens / 1_000_000).toFixed(2)}M tok</strong>
+                      <small>${usageWindow.week.costUsd.toFixed(2)} est{usageWindow.week.limit ? ` · cap ${(usageWindow.week.limit / 1_000_000).toFixed(1)}M` : ""}</small>
+                    </div>
+                  </div>
+                )}
+
+                <div className="settings-row">
+                  <div>
+                    <b>Scope &amp; when limit reached</b>
+                    <span>Interactive Chorux chats stay unblocked by default. Auto-downgrade keeps bots finishing on your cheapest/free model.</span>
+                  </div>
+                  <div className="spend-presets" style={{ flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
+                    <div className="spend-presets">
+                      {([
+                        { id: "bots_only", label: "Bots only (Recommended)" },
+                        { id: "all", label: "All sessions" },
+                      ] as const).map((sc) => (
+                        <button
+                          key={sc.id}
+                          type="button"
+                          className={classNames("ghost-mini", (planLimits.limitScope ?? "bots_only") === sc.id && "active")}
+                          onClick={() => setPlanLimits((prev) => ({ ...prev, limitScope: sc.id }))}
+                        >
+                          {sc.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="spend-presets">
+                      {([
+                        { id: "downgrade", label: "Auto-downgrade to economy" },
+                        { id: "warn", label: "Warn only" },
+                        { id: "pause", label: "Pause bots" },
+                      ] as const).map((act) => (
+                        <button
+                          key={act.id}
+                          type="button"
+                          className={classNames("ghost-mini", (planLimits.limitAction ?? "downgrade") === act.id && "active")}
+                          onClick={() => setPlanLimits((prev) => ({
+                            ...prev,
+                            limitAction: act.id,
+                            pauseBotsOnLimit: act.id === "pause",
+                          }))}
+                        >
+                          {act.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <b>Daily bot token budget</b>
+                    <span>Soft token threshold per day for background bots (e.g. switch to free model after 30M tokens).</span>
+                  </div>
+                  <div className="spend-presets">
+                    <button
+                      type="button"
+                      className={classNames("ghost-mini", !planLimits.dailyBotTokenLimit && "active")}
+                      onClick={() => setPlanLimits((prev) => ({ ...prev, dailyBotTokenLimit: null }))}
+                    >
+                      Off
+                    </button>
+                    {[15_000_000, 30_000_000, 60_000_000].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        className={classNames("ghost-mini", planLimits.dailyBotTokenLimit === v && "active")}
+                        onClick={() => setPlanLimits((prev) => ({ ...prev, dailyBotTokenLimit: prev.dailyBotTokenLimit === v ? null : v }))}
+                      >
+                        {v / 1_000_000}M tok
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <b>Optional USD ceiling</b>
+                    <span>Optional estimated USD limit (mostly for pay-per-token keys; leave Off on subscriptions).</span>
+                  </div>
+                  <div className="spend-presets">
+                    <button
+                      type="button"
+                      className={classNames("ghost-mini", !planLimits.dailyUsdLimit && "active")}
+                      onClick={() => setPlanLimits((prev) => ({ ...prev, dailyUsdLimit: null }))}
+                    >
+                      Off
+                    </button>
+                    {[10, 25, 50].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        className={classNames("ghost-mini", planLimits.dailyUsdLimit === v && "active")}
+                        onClick={() => setPlanLimits((prev) => ({ ...prev, dailyUsdLimit: prev.dailyUsdLimit === v ? null : v }))}
+                      >
+                        ${v}
+                      </button>
+                    ))}
+                    <div className="plan-inputs">
+                      <input
+                        value={planLimits.dailyUsdLimit ?? ""}
+                        placeholder="Off"
+                        inputMode="decimal"
+                        onChange={(e) => {
+                          const raw = e.target.value.replace(/[^0-9.]/g, "");
+                          const num = Number(raw);
+                          setPlanLimits((prev) => ({ ...prev, dailyUsdLimit: raw && Number.isFinite(num) && num > 0 ? num : null }));
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <b>Per-routine caps</b>
+                    <span>Limits for each scheduled bot routine: max USD, max tokens, and max steps.</span>
+                  </div>
+                  <div className="plan-inputs">
+                    <input
+                      value={planLimits.botRunUsdLimit ?? ""}
+                      placeholder="USD/run (2)"
+                      title="Max USD per scheduled bot run"
+                      inputMode="decimal"
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(/[^0-9.]/g, "");
+                        const num = Number(raw);
+                        setPlanLimits((prev) => ({ ...prev, botRunUsdLimit: raw && Number.isFinite(num) && num > 0 ? num : undefined }));
+                      }}
+                    />
+                    <input
+                      value={planLimits.botRunTokenLimit ?? ""}
+                      placeholder="tok/run (2M)"
+                      title="Max tokens per scheduled bot run"
+                      inputMode="numeric"
+                      onChange={(e) => setPlanLimits((prev) => ({ ...prev, botRunTokenLimit: Number(e.target.value.replace(/\D/g, "")) || undefined }))}
+                    />
+                    <input
+                      value={planLimits.botMaxTurns ?? ""}
+                      placeholder="steps (35)"
+                      title="Max steps per scheduled bot run"
+                      inputMode="numeric"
+                      onChange={(e) => setPlanLimits((prev) => ({ ...prev, botMaxTurns: Number(e.target.value.replace(/\D/g, "")) || undefined }))}
+                    />
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div>
+                    <b>Guardrail options</b>
+                    <span>Control threshold enforcement and standard-effort defaults for scheduled routines.</span>
+                  </div>
+                  <div className="spend-toggles">
+                    <label className="spend-check">
+                      <input
+                        type="checkbox"
+                        checked={planLimits.enforceLimits !== false}
+                        onChange={(e) => setPlanLimits((prev) => ({ ...prev, enforceLimits: e.target.checked }))}
+                      />
+                      <span>Enable guardrails</span>
+                    </label>
+                    <label className="spend-check" title="Default scheduled bot routines to standard effort and slim tool schemas to maximize prompt cache hits">
+                      <input
+                        type="checkbox"
+                        checked={planLimits.botEconomyMode !== false}
+                        onChange={(e) => setPlanLimits((prev) => ({ ...prev, botEconomyMode: e.target.checked }))}
+                      />
+                      <span>Routine economy defaults</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <div><b>Token windows (5h / week)</b><span>Token thresholds for 5-hour and weekly usage rings</span></div>
                   <div className="plan-inputs">
                     <input value={planLimits.tokens5h ?? ""} placeholder="5h" inputMode="numeric"
                       onChange={(e) => setPlanLimits((prev) => ({ ...prev, tokens5h: Number(e.target.value.replace(/\D/g, "")) || undefined }))} />
@@ -1330,6 +1618,20 @@ export function Settings(props: Props) {
                       onChange={(e) => setPlanLimits((prev) => ({ ...prev, tokensWeek: Number(e.target.value.replace(/\D/g, "")) || undefined }))} />
                   </div>
                 </div>
+
+                {(usageWindow?.topSpenders?.length ?? 0) > 0 && (
+                  <div className="spend-top-list">
+                    <div className="spend-top-head">Top consumers · last 7 days</div>
+                    {usageWindow!.topSpenders!.map((item) => (
+                      <div key={item.sessionId} className="spend-top-row">
+                        <span className="spend-top-title" title={item.title}>{item.title}</span>
+                        <span className="spend-top-meta">
+                          {(item.tokens / 1_000_000).toFixed(1)}M tok · {item.requests} req · <b>${item.costUsd.toFixed(2)}</b>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
 
@@ -1486,6 +1788,12 @@ export function Settings(props: Props) {
           {section === "vault" && (
             <section className="settings-panel">
               <VaultSettings onToast={props.onToast} />
+            </section>
+          )}
+
+          {section === "computer" && (
+            <section className="settings-panel">
+              <ComputerUseSettings providers={data?.settings.providers ?? []} onToast={props.onToast} />
             </section>
           )}
 

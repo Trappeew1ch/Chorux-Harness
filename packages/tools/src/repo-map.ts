@@ -144,6 +144,7 @@ export const RepoMapTool: ToolDefinition<typeof Input> = {
   name: "RepoMap",
   description: "Map project entry points, declarations and local imports in JS/TS, Python, Go or Rust. Returns real paths, line numbers and content fingerprints. Use a focused path or query to orient before edits.",
   schema: Input,
+  core: true,
   risk: "read-only",
   concurrency: "parallel",
   async execute(input, ctx) {

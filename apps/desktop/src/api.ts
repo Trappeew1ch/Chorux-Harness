@@ -106,6 +106,7 @@ export const api = {
     cwd?: string | null; capabilities?: import("./types").BotCapability[]; isolated?: boolean; isChief?: boolean;
     notes?: string | null; sessionId?: string | null;
     proactive?: { enabled?: boolean; intervalMinutes?: import("./types").BotProactiveInterval; focus?: string | null };
+    routing?: import("./types").BotRoutingConfig | null;
   }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
@@ -128,13 +129,13 @@ export const api = {
       .then((r) => json<{
         connected: boolean;
         offers: Array<{ id: string; site: string; url?: string; title?: string; cookieCount?: number; mode?: "handoff" | "snapshot" }>;
-        imported?: Array<{ site: string; host: string; url: string; title?: string; cookieCount: number; importedAt: number }>;
+        imported?: Array<{ site: string; host: string; url: string; title?: string; cookieCount: number; canShare?: boolean; importedAt: number }>;
       }>(r)),
-  acceptSocialTab: (botId: string, offerId: string) =>
+  acceptSocialTab: (botId: string, offerId: string, teamAccess?: "read" | "act", shareUrl?: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/social-tab`, {
       method: "POST",
       headers: { "x-chorux-social-tab": "1", "content-type": "application/json" },
-      body: JSON.stringify({ offerId }),
+      body: JSON.stringify({ offerId, teamAccess, shareUrl }),
     }).then((r) => json<{
       connected: boolean;
       mode?: "browser_import" | "legacy_read_only";
@@ -271,6 +272,7 @@ export const api = {
         }>;
       }>(r)),
   createBotRoutine: (botId: string, input: {
+    missionKind?: "goal" | "monitor";
     name: string; prompt: string; scheduleKind: import("./types").AutomationScheduleKind; scheduleTime: string;
     cron?: string | null; precheck?: string | null; enabled?: boolean;
   }) =>
@@ -286,6 +288,9 @@ export const api = {
   deleteBotRoutine: (botId: string, routineId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`, { method: "DELETE" })
       .then((r) => json<{ ok: boolean }>(r)),
+  continueBotBrowser: (botId: string) =>
+    fetch(`/api/bots/${encodeURIComponent(botId)}/browser/continue`, { method: "POST" })
+      .then(r => json<{ resumed: boolean }>(r)),
   runBotRoutine: (botId: string, routineId: string) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`, { method: "POST" })
       .then((r) => json<{ started: boolean }>(r)),
@@ -300,7 +305,7 @@ export const api = {
     fetch(`/api/connectors/${encodeURIComponent(id)}/connect`, {
       method: "POST", headers: integrationHeaders, body: JSON.stringify(input),
     }).then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
-  patchConnector: (id: string, patch: { botId?: string; access?: import("./types").BotConnectorAccess | null; defaultAccess?: import("./types").BotConnectorAccess }) =>
+  patchConnector: (id: string, patch: { inheritTeam?: boolean; teamAccess?: "read" | "act" | null; botId?: string; access?: import("./types").BotConnectorAccess | null; defaultAccess?: import("./types").BotConnectorAccess }) =>
     fetch(`/api/connectors/${encodeURIComponent(id)}`, {
       method: "PATCH", headers: integrationHeaders, body: JSON.stringify(patch),
     }).then((r) => json<{ connector: import("./types").BotConnectorPublic }>(r)).then(({ connector }) => connector),
@@ -500,7 +505,7 @@ export const api = {
   permissions: () => fetch("/api/permissions").then((r) => json<import("./types").PermissionsInfo>(r)),
   routes: () => fetch("/api/routes").then((r) => json<Record<string, Partial<RouteSlot>>>(r)),
   recentModels: () => fetch("/api/recent-models").then((r) => json<string[]>(r)),
-  plan: () => fetch("/api/plan").then((r) => json<{ tokens5h?: number; tokensWeek?: number; reset5hAt?: number; resetWeekAt?: number }>(r)),
+  plan: () => fetch("/api/plan").then((r) => json<import("./types").PlanConfig>(r)),
   accounts: () => fetch("/api/accounts").then((r) => json<{
     active: string;
     accounts: Array<{
@@ -521,8 +526,19 @@ export const api = {
       remainingTokens?: number;
     }>;
   }>(r)),
-  savePlan: (plan: { tokens5h?: number; tokensWeek?: number }) =>
-    fetch("/api/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(plan) }).then((r) => json<{ tokens5h?: number; tokensWeek?: number }>(r)),
+  savePlan: (plan: import("./types").PlanConfig) =>
+    fetch("/api/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(plan) }).then((r) => json<import("./types").PlanConfig>(r)),
+  fetchBotRouting: () =>
+    fetch("/api/bot-routing").then((r) => json<{
+      routing: import("./types").BotRoutingConfig;
+      autoDefaults: Partial<Record<import("./types").BotModelTier, import("./types").BotTierBinding>>;
+      catalog: Array<{ providerId: string; providerName?: string; protocol?: string; models: string[] }>;
+    }>(r)),
+  saveBotRouting: (cfg: import("./types").BotRoutingConfig) =>
+    fetch("/api/bot-routing", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(cfg) }).then((r) => json<{
+      routing: import("./types").BotRoutingConfig;
+      autoDefaults: Partial<Record<import("./types").BotModelTier, import("./types").BotTierBinding>>;
+    }>(r)),
   usageWindow: () => fetch("/api/usage-window").then((r) => json<import("./types").UsageWindow>(r)),
   workspaceFiles: (id: string, query: string, signal: AbortSignal) =>
     fetch(`/api/sessions/${id}/workspace-files?q=${encodeURIComponent(query)}`, { signal }).then((r) => json<Array<{ path: string; name: string }>>(r)),
@@ -578,7 +594,7 @@ export const api = {
   backgroundLog: (id: string, taskId: string) =>
     fetch(`/api/sessions/${id}/background/${taskId}/log?tail=120`).then((r) => json<{ log: string }>(r)),
 
-  send: (id: string, payload: { text: string; attachments?: Attachment[]; effort?: Effort; ultracode?: boolean }) =>
+  send: (id: string, payload: { text: string; attachments?: Attachment[]; effort?: Effort; orchestration?: import("@chorux/core").Orchestration; ultracode?: boolean }) =>
     fetch(`/api/sessions/${id}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }).then((r) => json<{ started?: boolean; queued?: boolean }>(r)),
   steer: (id: string, text: string, attachments?: Attachment[]) =>
     fetch(`/api/sessions/${id}/steer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, attachments }) }).then((r) => json<{ queued: boolean }>(r)),
@@ -730,6 +746,50 @@ export const api = {
   shutdownRuntime: () =>
     fetch("/api/runtime/shutdown", { method: "POST", headers: { "x-chorux-runtime": "1" } }).then((r) => json<{ shuttingDown: boolean }>(r)),
 
+  computerConfig: () =>
+    fetch("/api/computer/config").then((r) => json<{
+      config: import("./types").ComputerUseConfig;
+      nativeStatus: import("./types").ComputerNativeStatus;
+    }>(r)),
+  saveComputerConfig: (patch: import("./types").ComputerUseConfigPatch) =>
+    fetch("/api/computer/config", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    }).then((r) => json<{ config: import("./types").ComputerUseConfig }>(r)),
+  computerNativeStatus: (fresh = false) =>
+    fetch(`/api/computer/native/status${fresh ? "?fresh=1" : ""}`).then((r) => json<import("./types").ComputerNativeStatus>(r)),
+  computerRestartHelper: () =>
+    fetch("/api/computer/native/restart-helper", { method: "POST" }).then((r) => json<import("./types").ComputerNativeStatus>(r)),
+  computerNativeStop: () =>
+    fetch("/api/computer/native/stop", { method: "POST" }).then((r) => json<{
+      epoch: number;
+      released: string[];
+      error?: string;
+    }>(r)),
+  computerRequestPermissions: (payload: {
+    accessibility?: boolean;
+    screenRecording?: boolean;
+    openPane?: "accessibility" | "screen";
+  }) =>
+    fetch("/api/computer/native/request-permissions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => json<{ ok: boolean; capabilities: import("./types").ComputerNativeStatus["capabilities"] }>(r)),
+  computerOverlayDemo: (text?: string) =>
+    fetch("/api/computer/native/overlay-demo", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    }).then((r) => json<{ ok: boolean; action: string; headless: boolean; error?: string }>(r)),
+  computerInstantTest: (payload: { text: string; mode?: import("./types").ComputerInputMode; targetApp?: string }) =>
+    fetch("/api/computer/instant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then((r) => json<import("./types").ComputerInstantTestResult>(r)),
+
   watchers: () => fetch("/api/watchers").then((r) => json<{ watchers: import("./types").WatcherRecord[] }>(r)),
   createWatcher: (input: Record<string, unknown>) =>
     fetch("/api/watchers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) }).then((r) => json<import("./types").WatcherRecord>(r)),
@@ -747,6 +807,49 @@ export const api = {
     fetch(`/api/inbox/${encodeURIComponent(id)}`, { method: "DELETE" }).then((r) => json<{ ok: boolean }>(r)),
   actInbox: (id: string, botId?: string) =>
     fetch(`/api/inbox/${encodeURIComponent(id)}/act`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(botId ? { botId } : {}) }).then((r) => json<{ ok: boolean; sessionId?: string; item?: import("./types").InboxItemRecord }>(r)),
+  chiefSnapshot: () =>
+    fetch("/api/chief").then((r) => json<{
+      settings: import("@chorux/core").ChiefOfStaffSettings;
+      needsYouCount: number;
+      items: import("@chorux/core").GroupedChiefItems;
+      briefs: import("@chorux/core").ChiefBriefRecord[];
+    }>(r)),
+  chiefSaveSettings: (patch: Partial<import("@chorux/core").ChiefOfStaffSettings>) =>
+    fetch("/api/chief/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<{ settings: import("@chorux/core").ChiefOfStaffSettings }>(r)),
+  chiefLookNow: (kind: "morning" | "evening" | "manual" = "manual") =>
+    fetch("/api/chief/look", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind }) }).then((r) => json<{
+      settings: import("@chorux/core").ChiefOfStaffSettings;
+      needsYouCount: number;
+      items: import("@chorux/core").GroupedChiefItems;
+      brief: import("@chorux/core").ChiefBriefRecord | null;
+      newItemsCount: number;
+    }>(r)),
+  chiefWorkOnItem: (id: string, botId?: string) =>
+    fetch(`/api/chief/items/${encodeURIComponent(id)}/work`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(botId ? { botId } : {}) }).then((r) => json<{ started: boolean; item: import("@chorux/core").ChiefItemRecord; sessionId?: string; error?: string }>(r)),
+  chiefUpdateItem: (id: string, patch: { status?: import("@chorux/core").ChiefItemStatus; priority?: import("@chorux/core").ChiefItemPriority; snoozeUntil?: number }) =>
+    fetch(`/api/chief/items/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) }).then((r) => json<import("@chorux/core").ChiefItemRecord>(r)),
+  chiefFeedback: (id: string, feedback: "useful" | "not_useful") =>
+    fetch(`/api/chief/items/${encodeURIComponent(id)}/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ feedback }) }).then((r) => json<{ item: import("@chorux/core").ChiefItemRecord; settings: import("@chorux/core").ChiefOfStaffSettings }>(r)),
+  boardTasks: () =>
+    fetch("/api/board/tasks").then((r) => json<import("./types").BoardTasksResponse>(r)),
+  createBoardTask: (input: {
+    title: string;
+    summary?: string;
+    proposedAction?: string;
+    priority?: "now" | "today";
+    status?: "needs_you" | "being_handled" | "done" | "snoozed";
+    botId?: string;
+  }) =>
+    fetch("/api/board/tasks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }).then((r) => json<{ item: import("@chorux/core").ChiefItemRecord }>(r)),
+  madeItems: (limit = 120) =>
+    fetch(`/api/made?limit=${limit}`).then((r) => json<{ items: import("./types").MadeItem[] }>(r)),
+  analytics: (days = 30) =>
+    fetch(`/api/analytics?days=${days}`).then((r) => json<import("./types").AnalyticsReport>(r)),
+  analyticsCsvUrl: (days = 30) => `/api/analytics/export.csv?days=${days}`,
 
   suggestions: (detail: SessionDetail): Suggestion[] => detail.suggestions ?? [],
   messages: (detail: SessionDetail): ChatMessage[] => detail.messages ?? [],

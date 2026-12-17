@@ -112,7 +112,7 @@ describe("Anthropic wire protocol", () => {
 });
 
 describe("OpenAI-compatible wire protocol", () => {
-  test("uses OpenCode Go's separate context and output limits on the legacy endpoint", async () => {
+  test("uses OpenCode Go's separate context and output limits and disables DeepSeek thinking at standard effort", async () => {
     const profile = modelProfile({
       protocol: "openai", model: "deepseek-v4.1-flash", baseUrl: "https://opencode.ai/zen/go/v1",
     });
@@ -124,6 +124,36 @@ describe("OpenAI-compatible wire protocol", () => {
     expect(profile).toMatchObject({ wire: "compatible", contextWindow: 1_000_000, maxOutput: 384_000, source: "catalog" });
     expect(openaiBody.max_tokens).toBe(384_000);
     expect(openaiBody.reasoning_effort).toBeUndefined();
+    expect(openaiBody.thinking).toBeUndefined();
+
+    // When pointing at OpenCode Go gateway, standard effort explicitly disables thinking while xhigh enables it.
+    let capturedStd: any = null;
+    let capturedHigh: any = null;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : null;
+      if (capturedStd === null) capturedStd = parsed;
+      else capturedHigh = parsed;
+      return sse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}`,
+        "data: [DONE]",
+      ]);
+    }) as unknown as typeof fetch;
+    try {
+      const goProvider = createProvider({
+        provider: "openai", model: profile.model, apiKey: "test-key",
+        baseUrl: "https://opencode.ai/zen/go/v1", profile,
+      });
+      for await (const _event of goProvider.stream({ ...baseRequest, effort: "standard", thinkingBudget: 0 })) { /* drain */ }
+      for await (const _event of goProvider.stream({ ...baseRequest, effort: "high", thinkingBudget: 8000 })) { /* drain */ }
+      expect(capturedStd?.thinking).toEqual({ type: "disabled" });
+      expect(capturedStd?.reasoning_effort).toBeUndefined();
+      expect(capturedHigh?.thinking).toEqual({ type: "enabled" });
+      expect(capturedHigh?.reasoning_effort).toBeUndefined();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
     for await (const _event of provider.stream(baseRequest)) { /* drain */ }
     expect(openaiBody.max_tokens).toBe(baseRequest.maxTokens);
   });
@@ -229,4 +259,108 @@ test("rateLimitInfoFromGoogleBody parses RetryInfo delay and QuotaFailure limits
   expect(parsed?.requests?.limit).toBe(250);
   expect(parsed?.requests?.remaining).toBe(0);
   expect(parsed?.requests?.resetAfterMs).toBe(42_000);
+});
+
+test("OpenAICompatProvider emits a single final usage event when multiple SSE chunks include usage", async () => {
+  const sseServer = Bun.serve({
+    port: 0,
+    fetch() {
+      return sse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi " } }], usage: { prompt_tokens: 100, completion_tokens: 5 } })}`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "there" } }], usage: { prompt_tokens: 100, completion_tokens: 12, prompt_cache_hit_tokens: 80 } })}`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 14, prompt_cache_hit_tokens: 80 } })}`,
+        "data: [DONE]",
+      ]);
+    },
+  });
+  try {
+    const profile = modelProfile({ protocol: "openai", model: "deepseek-v4.1-flash" });
+    const provider = createProvider({
+      provider: "openai",
+      model: profile.model,
+      apiKey: "test",
+      baseUrl: `http://127.0.0.1:${sseServer.port}`,
+      profile,
+    });
+    const events: Array<{ type: string; inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number }> = [];
+    for await (const ev of provider.stream(baseRequest)) {
+      events.push(ev as { type: string; inputTokens?: number; outputTokens?: number; cachedTokens?: number; contextTokens?: number });
+    }
+    const usageEvents = events.filter((e) => e.type === "usage");
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]).toEqual({
+      type: "usage",
+      inputTokens: 100,
+      outputTokens: 14,
+      cachedTokens: 80,
+      contextTokens: 100,
+    });
+  } finally {
+    sseServer.stop(true);
+  }
+});
+
+test("AnthropicProvider places rolling cache_control breakpoints on recent history without exceeding 4 blocks or tagging thinking", async () => {
+  const provider = createProvider({
+    provider: "anthropic",
+    model: "claude-test",
+    apiKey: "test-key",
+    baseUrl: `http://127.0.0.1:${anthropicServer.port}`,
+  });
+  const profile = provider.profile!;
+  const events: any[] = [];
+  for await (const ev of provider.stream({
+    ...baseRequest,
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+      { role: "assistant", content: [{ type: "text", text: "Reply 1" }] },
+      { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Thinking wrapper" },
+          { type: "thinking", text: "private thought", signature: "sig-x", providerScope: profile.scope },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+    ],
+  })) {
+    events.push(ev);
+  }
+  expect(anthropicBody.system).toHaveLength(2);
+  expect(anthropicBody.messages).toHaveLength(5);
+  // Second-to-last message (assistant) has cache_control on text block, NOT thinking block.
+  expect(anthropicBody.messages[3].content[0].cache_control).toEqual({ type: "ephemeral" });
+  expect(anthropicBody.messages[3].content[1].cache_control).toBeUndefined();
+  // Last message also gets cache_control (total 2 system + 2 history = 4 breakpoints).
+  expect(anthropicBody.messages[4].content[0].cache_control).toEqual({ type: "ephemeral" });
+});
+
+test("OpenAICompatProvider adds cache_control breakpoints on OpenRouter Claude/Gemini requests", async () => {
+  let capturedBody: any = null;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+    return sse([
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "Cached" }, finish_reason: "stop" }], usage: { prompt_tokens: 50, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 40 } } })}`,
+      "data: [DONE]",
+    ]);
+  }) as unknown as typeof fetch;
+  try {
+    const provider = createProvider({
+      provider: "openai",
+      model: "anthropic/claude-sonnet-4",
+      apiKey: "or-key",
+      baseUrl: "https://openrouter.ai/api/v1",
+    });
+    for await (const _ev of provider.stream({ ...baseRequest, thinkingBudget: 0 })) { /* drain */ }
+    expect(Array.isArray(capturedBody.messages[0].content)).toBe(true);
+    expect(capturedBody.messages[0].content[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(capturedBody.messages[1].content[0].cache_control).toEqual({ type: "ephemeral" });
+    const lastUser = capturedBody.messages.at(-1);
+    expect(Array.isArray(lastUser.content)).toBe(true);
+    expect(lastUser.content.at(-1).cache_control).toEqual({ type: "ephemeral" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

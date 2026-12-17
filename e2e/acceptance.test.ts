@@ -539,10 +539,11 @@ describe("Acceptance: extensions", () => {
 });
 
 describe("Acceptance: ultracode + live canvas", () => {
-  test("builds a dashboard, opens live preview, captures a checkpoint and suggests next actions", async () => {
-    const sessions = await api<Array<{ id: string; cwd: string }>>("/api/sessions");
-    const session = sessions[0];
-    expect(session).toBeTruthy();
+  test("builds a dashboard, opens live preview, captures a checkpoint and verifies the served files", async () => {
+    const session = await api<{ id: string }>("/api/sessions", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cwd: workspace, mode: "build", title: "Dashboard preview" }),
+    });
     const stream = await openStream(session.id);
     try {
       await api(`/api/sessions/${session.id}/messages`, {
@@ -576,7 +577,10 @@ describe("Acceptance: ultracode + live canvas", () => {
       expect(html).toContain("Revenue pulse");
 
       const suggestionEvents = stream.events.filter((e) => e.type === "suggestions") as Array<Extract<ChoruxEvent, { type: "suggestions" }>>;
-      expect(suggestionEvents.at(-1)?.suggestions.some((s) => /deploy/i.test(s.label))).toBe(true);
+      expect(suggestionEvents.at(-1)?.suggestions).toEqual([]);
+      const view = await api<{ work: { state: string }; messages: ChatMessage[] }>(`/api/sessions/${session.id}`);
+      expect(view.work.state).toBe("verified");
+      expect(JSON.stringify(view.messages.at(-1)?.parts)).toContain("Dashboard ready");
     } finally {
       stream.close();
     }

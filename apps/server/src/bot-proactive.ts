@@ -1,10 +1,11 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import type { Effort } from "@chorux/core";
 import { id, now, sha256, stripLeakedToolMarkup, type ChoruxEvent, type Session, type Suggestion } from "@chorux/core";
 import type { QueryEngine } from "@chorux/engine";
 import type { LlmProvider } from "@chorux/llm";
 import type { Storage } from "@chorux/storage";
-import { botCapabilities, type BotProfile, type BotStore, type GrantedBotConnector } from "./bots";
+import { botCapabilities, eagerBotTools, type BotProfile, type BotStore, type GrantedBotConnector } from "./bots";
 import type { BotTeamService } from "./bot-team-service";
 import type { BotConnectorsManager } from "./connectors";
 
@@ -27,6 +28,18 @@ export interface BotProactiveDeps {
   broadcast: (event: ChoruxEvent) => void;
   now?: () => number;
   disableBackgroundLlm?: () => boolean;
+  canRun?: () => { allowed: boolean; reason?: string };
+  resolveBotTurnProvider?: (
+    bot: BotProfile,
+    session: Session,
+    userPrompt: string,
+    opts?: { isRoutine?: boolean; isProactive?: boolean },
+  ) => ((ctx: { iteration: number; lastTools: string[] }) => {
+    provider: LlmProvider;
+    effort?: Effort;
+    connection?: string;
+    connectionId?: string;
+  } | undefined) | undefined;
 }
 
 const READ_SAFE_PROACTIVE_TOOLS = new Set([
@@ -262,6 +275,7 @@ export class BotProactiveCoordinator {
   private readonly busyBots = new Set<string>();
   private readonly activeAbortByBot = new Map<string, AbortController>();
   private readonly recentConnectorTriage = new Map<string, number>();
+  private ticking = false;
 
   constructor(private readonly deps: BotProactiveDeps) {}
 
@@ -457,28 +471,33 @@ export class BotProactiveCoordinator {
 
   /** Periodic 24/7 autopilot sweep across proactive-enabled bots. */
   async tick(opts: { wokeFromSleep?: boolean } = {}): Promise<void> {
-    if (!this.backgroundAllowed()) return;
-    const nowMs = this.clock();
-    for (const bot of this.deps.botStore.listBots()) {
-      const cfg = bot.proactive;
-      if (!cfg?.enabled) continue;
-      const intervalMs = Math.max(15, cfg.intervalMinutes ?? 180) * 60_000;
-      const lastTry = cfg.lastCheckedAt ?? 0;
-      if (!opts.wokeFromSleep && nowMs - lastTry < intervalMs) continue;
-      if (opts.wokeFromSleep && nowMs - lastTry < Math.min(intervalMs, 15 * 60_000)) continue;
-      if (this.busyBots.has(bot.id)) continue;
+    if (!this.backgroundAllowed() || this.ticking) return;
+    this.ticking = true;
+    try {
+      const nowMs = this.clock();
+      for (const bot of this.deps.botStore.listBots()) {
+        const cfg = bot.proactive;
+        if (!cfg?.enabled) continue;
+        const intervalMs = Math.max(15, cfg.intervalMinutes ?? 180) * 60_000;
+        const lastTry = cfg.lastCheckedAt ?? 0;
+        if (!opts.wokeFromSleep && nowMs - lastTry < intervalMs) continue;
+        if (opts.wokeFromSleep && nowMs - lastTry < Math.min(intervalMs, 15 * 60_000)) continue;
+        if (this.busyBots.has(bot.id)) continue;
 
-      const granted = this.deps.botConnectors.grantedForBot(bot.id);
-      const signalHash = this.computeSignalDigest(bot, granted);
-      const hasConnectedData = granted.length > 0 || Boolean(cfg.focus);
-      const signalChanged = signalHash !== cfg.lastSignalHash;
-      // Avoid waking the LLM if nothing in workspace/connectors changed AND we ran within 2x interval without external connectors
-      if (!signalChanged && !hasConnectedData && nowMs - (cfg.lastProactiveAt ?? 0) < intervalMs * 2) {
-        this.saveBotProactive(bot.id, { lastCheckedAt: nowMs, lastOutcome: "skipped" });
-        continue;
+        const granted = this.deps.botConnectors.grantedForBot(bot.id);
+        const signalHash = this.computeSignalDigest(bot, granted);
+        const hasConnectedData = granted.length > 0 || Boolean(cfg.focus);
+        const signalChanged = signalHash !== cfg.lastSignalHash;
+        // Avoid waking the LLM if nothing in workspace/connectors changed AND we ran within 2x interval without external connectors
+        if (!signalChanged && !hasConnectedData && nowMs - (cfg.lastProactiveAt ?? 0) < intervalMs * 2) {
+          this.saveBotProactive(bot.id, { lastCheckedAt: nowMs, lastOutcome: "skipped" });
+          continue;
+        }
+
+        await this.runDiscoveryTurn(bot.id, "autopilot", { expectedSignalHash: signalHash });
       }
-
-      await this.runDiscoveryTurn(bot.id, "autopilot", { expectedSignalHash: signalHash });
+    } finally {
+      this.ticking = false;
     }
   }
 
@@ -498,6 +517,10 @@ export class BotProactiveCoordinator {
   ): Promise<{ outcome: "updated" | "nothing_new" | "skipped" | "error"; summary: string }> {
     if (this.busyBots.has(botId)) {
       return { outcome: "skipped", summary: "Proactive check already running." };
+    }
+    const gate = this.deps.canRun?.();
+    if (gate && !gate.allowed) {
+      return { outcome: "skipped", summary: gate.reason ?? "Budget limit reached." };
     }
     const bot = this.deps.botStore.getBot(botId);
     if (!bot) return { outcome: "error", summary: "Bot not found." };
@@ -523,26 +546,44 @@ export class BotProactiveCoordinator {
         recentContext,
       });
 
-      const worker = this.deps.storage.createSession({
-        cwd,
-        title: `proactive-${trigger}: ${bot.name}`,
-        effort: "standard",
-        model: bot.model,
-        meta: {
-          hidden: true,
-          botId: bot.id,
-          parentSessionId: botSession.id,
-          permissions: "readonly",
-          ...(bot.providerId ? { providerId: bot.providerId } : {}),
-        },
-      });
+      const providerId = bot.providerId ?? (typeof botSession.meta?.providerId === "string" ? botSession.meta.providerId : undefined);
+      const proactiveKvKey = `bot-proactive-session:${bot.id}`;
+      const existingId = this.deps.storage.getKV<string | null>(proactiveKvKey, null);
+      const existingSess = existingId ? this.deps.storage.getSession(existingId) : null;
+      const existingCtxTokens = existingSess ? (this.deps.engine.contextReport?.(existingSess.id)?.tokens ?? 0) : 0;
+      const worker = existingSess && existingCtxTokens < 20_000
+        ? existingSess
+        : this.deps.storage.createSession({
+            cwd,
+            title: `proactive: ${bot.name}`,
+            effort: "standard",
+            model: bot.model ?? botSession.model,
+            meta: {
+              hidden: true,
+              proactive: true,
+              botId: bot.id,
+              botRole: bot.role,
+              parentSessionId: botSession.id,
+              permissions: "readonly",
+              ...(providerId ? { providerId } : {}),
+            },
+          });
+      if (worker.id !== existingId) this.deps.storage.setKV(proactiveKvKey, worker.id);
 
+      const proactiveTools = allowed.length ? [...allowed, "ToolSearch"] : ["ListBots", "BotRecall", "ReadOwnChat", "ToolSearch"];
+      const eagerProactive = eagerBotTools(bot, granted, { mode: "proactive" });
+      const proactiveCtx = this.deps.botTeamService.splitContextForBot(bot, taskInstruction);
+      const turnResolver = this.deps.resolveBotTurnProvider?.(bot, worker, taskInstruction, { isProactive: true });
       const outcome = await this.deps.engine.run(worker.id, prompt, {
-        provider: this.deps.sessionProvider(botSession),
         effort: "standard",
-        systemContext: this.deps.botTeamService.systemContextForBot(bot, taskInstruction),
-        allowedTools: allowed.length ? allowed : ["ListBots", "BotRecall", "ReadOwnChat"],
-        maxTurns: 6,
+        ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+        systemContext: proactiveCtx.systemContext,
+        turnContext: proactiveCtx.turnContext,
+        allowedTools: proactiveTools,
+        eagerTools: eagerProactive,
+        maxTurns: 3,
+        costBudget: 0.05,
+        tokenBudget: 60_000,
         hiddenPrompt: true,
         suppressSuggestions: true,
         finalizeOnBudget: true,

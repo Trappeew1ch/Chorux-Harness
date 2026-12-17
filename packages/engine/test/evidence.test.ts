@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { captureEvidenceBasis, directCheck, filteredCheck } from "../src/evidence";
+import { captureEvidenceBasis, directoryCheck, directCheck, filteredCheck } from "../src/evidence";
 
 let dir = "";
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "chorux-evidence-")); });
@@ -65,4 +65,13 @@ test("recognizes a check with only a tail output filter", () => {
   expect(filteredCheck({ command: "node --test example.test.js | tail -20; echo done" })).toBeUndefined();
   expect(filteredCheck({ command: "node --test example.test.js | tail -20 > result.log" })).toBeUndefined();
   expect(filteredCheck({ command: "node --test example.test.js | tail -20", run_in_background: true })).toBeUndefined();
+});
+
+test("only a literal cd followed by one direct check may provide scoped evidence", () => {
+  expect(directoryCheck({ command: 'cd "apps/my project" && bun test' })?.folder).toBe("apps/my project");
+  for (const command of ["cd app && bun test || true", "cd app && bun test; echo ok", "cd $HOME && bun test",
+    "cd app && bun test | tail", "cd app && bun test --dry-run", "cd app && cd x && bun test"]) {
+    expect(directoryCheck({ command })).toBeUndefined();
+  }
+  expect(directoryCheck({ command: "cd app && bun test", run_in_background: true })).toBeUndefined();
 });

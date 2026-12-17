@@ -250,11 +250,10 @@ export class BotMemoryRepo {
     return rankEntries(pool, query).slice(0, limit).map((hit) => hit.entry);
   }
 
-  renderForPrompt(input: {
+  renderStableForPrompt(input: {
     botId: string;
     groupId?: string;
     isolated?: boolean;
-    query?: string;
   }): string {
     const sections: string[] = [];
     const own = this.readScope({ kind: "bot", botId: input.botId });
@@ -280,23 +279,38 @@ export class BotMemoryRepo {
         sections.push("### Group chat memory\n" + groupMain.map(promptEntry).join("\n"));
       }
     }
+    return sections.join("\n\n");
+  }
 
-    if (input.query?.trim()) {
-      const topicPool: Array<SearchableMemoryEntry & { id: string; scope: string }> = [];
-      for (const t of own.topics) for (const e of t.entries) topicPool.push({ ...e, scope: "bot" });
-      if (input.groupId) {
-        for (const t of this.readScope({ kind: "group", groupId: input.groupId }).topics) {
-          for (const e of t.entries) topicPool.push({ ...e, scope: "group" });
-        }
-      }
-      const hits = pickRecalled(rankEntries(topicPool, input.query), AUTO_RECALL_MAX, input.query);
-      if (hits.length > 0) {
-        sections.push(
-          "### Auto-recalled relevant notes\n"
-          + hits.map((h) => `- [${h.entry.id}${h.entry.topic ? ` · [[${h.entry.topic}]]` : ""}] ${h.entry.text}`).join("\n"),
-        );
+  renderRecallForPrompt(input: {
+    botId: string;
+    groupId?: string;
+    query?: string;
+  }): string {
+    if (!input.query?.trim()) return "";
+    const own = this.readScope({ kind: "bot", botId: input.botId });
+    const topicPool: Array<SearchableMemoryEntry & { id: string; scope: string }> = [];
+    for (const t of own.topics) for (const e of t.entries) topicPool.push({ ...e, scope: "bot" });
+    if (input.groupId) {
+      for (const t of this.readScope({ kind: "group", groupId: input.groupId }).topics) {
+        for (const e of t.entries) topicPool.push({ ...e, scope: "group" });
       }
     }
-    return sections.join("\n\n");
+    const hits = pickRecalled(rankEntries(topicPool, input.query), AUTO_RECALL_MAX, input.query);
+    if (hits.length === 0) return "";
+    return "### Auto-recalled relevant notes\n"
+      + hits.map((h) => `- [${h.entry.id}${h.entry.topic ? ` · [[${h.entry.topic}]]` : ""}] ${h.entry.text}`).join("\n");
+  }
+
+  renderForPrompt(input: {
+    botId: string;
+    groupId?: string;
+    isolated?: boolean;
+    query?: string;
+  }): string {
+    return [
+      this.renderStableForPrompt(input),
+      this.renderRecallForPrompt(input),
+    ].filter(Boolean).join("\n\n");
   }
 }

@@ -297,3 +297,37 @@ describe("BotConnectorsManager", () => {
     }
   });
 });
+
+test("team profiles follow membership and respect isolation, exceptions and revocation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chorux-team-profile-"));
+  const storage = new Storage(":memory:");
+  const bots = [makeBot("a", "Chief"), makeBot("b", "Private", true)];
+  const deps = { storage, dataDir: dir, listBots: () => bots, secretStore: memSecrets().store };
+  const mgr = new BotConnectorsManager(deps);
+  try {
+    const { id } = mgr.createCustomWebConnector({ label: "Threads", loginUrl: "https://www.threads.com/" }, bots);
+    mgr.finishTeamImport(id, "read");
+    expect(mgr.browserProfilesForBot("a")[0]?.access).toBe("read");
+    expect(mgr.browserProfilesForBot("b")).toEqual([]);
+    bots.push(makeBot("c", "New"));
+    const restarted = new BotConnectorsManager(deps);
+    expect(restarted.browserProfilesForBot("c")[0]?.id).toBe(id);
+    mgr.patchConnector(id, { botId: "c", access: null });
+    mgr.patchConnector(id, { teamAccess: "act" });
+    expect(mgr.browserProfilesForBot("c")).toEqual([]);
+    expect(mgr.browserProfilesForBot("a")[0]?.access).toBe("act");
+    mgr.patchConnector(id, { botId: "c", inheritTeam: true });
+    expect(mgr.browserProfilesForBot("c")[0]?.access).toBe("act");
+    bots[0].isolated = true;
+    expect(mgr.browserProfilesForBot("a")).toEqual([]);
+    bots[0].isolated = false;
+    mgr.patchConnector(id, { teamAccess: null });
+    expect(mgr.browserProfilesForBot("a")).toEqual([]);
+    expect(() => mgr.patchConnector("telegram", { teamAccess: "act" })).toThrow();
+    restarted.close();
+  } finally {
+    mgr.close();
+    storage.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

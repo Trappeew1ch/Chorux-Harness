@@ -1,0 +1,1797 @@
+{
+  "schemaVersion": 1,
+  "mode": "compare",
+  "environment": {
+    "capturedAt": "2026-12-15T12:15:17.837Z",
+    "os": "darwin",
+    "osVersion": "macOS 26.6.2 (25G83)",
+    "chip": "Apple M5",
+    "ramBytes": 17179869184,
+    "powerMode": "Battery Power",
+    "bunVersion": "1.4.4",
+    "browserExecutable": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "browserVersion": "Google Chrome 159.0.8154.59",
+    "gitHead": "25c0b6e",
+    "dirtySourceHash": "a5cf87a5397f174d6b2a70f7b900a3e640d8d25830b14d40fc771fb4a484108d",
+    "seed": 20261215,
+    "network": "loopback-only"
+  },
+  "sampleCounts": {
+    "cold": 5,
+    "warmup": 5,
+    "warmPerCell": 10,
+    "totalRecorded": 240
+  },
+  "groups": {
+    "browser_batch_default_120|cold|a=10|delay=40|deb=0": {
+      "total": 5,
+      "failures": 2,
+      "success": {
+        "successes": 3,
+        "total": 5,
+        "rate": 0.6,
+        "ci95Low": 0.2307,
+        "ci95High": 0.8824
+      },
+      "latencyMs": {
+        "n": 3,
+        "mean": 1999.15,
+        "min": 1957.07,
+        "p50": 1992.26,
+        "p95": 2048.12,
+        "p99": 2048.12,
+        "max": 2048.12,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 3,
+        "mean": 1210.05,
+        "min": 1207.4,
+        "p50": 1209.95,
+        "p95": 1212.8,
+        "p99": 1212.8,
+        "max": 1212.8,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 3,
+        "mean": 5.31,
+        "min": 5.02,
+        "p50": 5.14,
+        "p95": 5.77,
+        "p99": 5.77,
+        "max": 5.77,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 3,
+        "mean": 125.22,
+        "min": 112,
+        "p50": 128.19,
+        "p95": 135.49,
+        "p99": 135.49,
+        "max": 135.49,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 3,
+        "mean": 2.59,
+        "min": 2.43,
+        "p50": 2.44,
+        "p95": 2.91,
+        "p99": 2.91,
+        "max": 2.91,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 3,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-861032-1\", got \"init-861032-104-1\"; Field f2: expected \"val-861032-2\", got \"init-861032-104-2\"; Field f3: expected \"val-861032-3\", got \"init-861032-104-3\"; Field f4: expected \"val-861032-4\", got \"init-861032-104-4\"; Field f5: expected \"val-861032-5\", got \"init-861032-104-5\"; Field f6: expected \"val-861032-6\", got \"init-861032-104-6\"; Field f7: expected \"val-861032-7\", got \"init-861032-104-7\"; Field f8: expected \"val-861032-8\", got \"init-861032-104-8\"; Field f9: expected \"val-861032-9\", got \"init-861032-104-9\"; Field f10: expected \"val-861032-10\", got \"init-861032-104-10\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-177678-1\", got \"init-177678-104-1\"; Field f2: expected \"val-177678-2\", got \"init-177678-104-2\"; Field f3: expected \"val-177678-3\", got \"init-177678-104-3\"; Field f4: expected \"val-177678-4\", got \"init-177678-104-4\"; Field f5: expected \"val-177678-5\", got \"init-177678-104-5\"; Field f6: expected \"val-177678-6\", got \"init-177678-104-6\"; Field f7: expected \"val-177678-7\", got \"init-177678-104-7\"; Field f8: expected \"val-177678-8\", got \"init-177678-104-8\"; Field f9: expected \"val-177678-9\", got \"init-177678-104-9\"; Field f10: expected \"val-177678-10\", got \"init-177678-104-10\"; Record version 1 < expected 2"
+      ]
+    },
+    "browser_batch_zero_delay|cold|a=10|delay=40|deb=0": {
+      "total": 5,
+      "failures": 5,
+      "success": {
+        "successes": 0,
+        "total": 5,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.4345
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-765847-1\", got \"init-765847-104-1\"; Field f2: expected \"val-765847-2\", got \"init-765847-104-2\"; Field f3: expected \"val-765847-3\", got \"init-765847-104-3\"; Field f4: expected \"val-765847-4\", got \"init-765847-104-4\"; Field f5: expected \"val-765847-5\", got \"init-765847-104-5\"; Field f6: expected \"val-765847-6\", got \"init-765847-104-6\"; Field f7: expected \"val-765847-7\", got \"init-765847-104-7\"; Field f8: expected \"val-765847-8\", got \"init-765847-104-8\"; Field f9: expected \"val-765847-9\", got \"init-765847-104-9\"; Field f10: expected \"val-765847-10\", got \"init-765847-104-10\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-522955-1\", got \"init-522955-104-1\"; Field f2: expected \"val-522955-2\", got \"init-522955-104-2\"; Field f3: expected \"val-522955-3\", got \"init-522955-104-3\"; Field f4: expected \"val-522955-4\", got \"init-522955-104-4\"; Field f5: expected \"val-522955-5\", got \"init-522955-104-5\"; Field f6: expected \"val-522955-6\", got \"init-522955-104-6\"; Field f7: expected \"val-522955-7\", got \"init-522955-104-7\"; Field f8: expected \"val-522955-8\", got \"init-522955-104-8\"; Field f9: expected \"val-522955-9\", got \"init-522955-104-9\"; Field f10: expected \"val-522955-10\", got \"init-522955-104-10\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-771647-1\", got \"init-771647-104-1\"; Field f2: expected \"val-771647-2\", got \"init-771647-104-2\"; Field f3: expected \"val-771647-3\", got \"init-771647-104-3\"; Field f4: expected \"val-771647-4\", got \"init-771647-104-4\"; Field f5: expected \"val-771647-5\", got \"init-771647-104-5\"; Field f6: expected \"val-771647-6\", got \"init-771647-104-6\"; Field f7: expected \"val-771647-7\", got \"init-771647-104-7\"; Field f8: expected \"val-771647-8\", got \"init-771647-104-8\"; Field f9: expected \"val-771647-9\", got \"init-771647-104-9\"; Field f10: expected \"val-771647-10\", got \"init-771647-104-10\"; Record version 1 < expected 2"
+      ]
+    },
+    "verified_batch|cold|a=10|delay=40|deb=0": {
+      "total": 5,
+      "failures": 0,
+      "success": {
+        "successes": 5,
+        "total": 5,
+        "rate": 1,
+        "ci95Low": 0.5655,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 5,
+        "mean": 645.53,
+        "min": 611.57,
+        "p50": 625.04,
+        "p95": 705.33,
+        "p99": 705.33,
+        "max": 705.33,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 5,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 5,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 5,
+        "mean": 19.63,
+        "min": 14.7,
+        "p50": 17.19,
+        "p95": 27.59,
+        "p99": 27.59,
+        "max": 27.59,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 5,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 5,
+        "mean": 50.63,
+        "min": 47.85,
+        "p50": 51.06,
+        "p95": 52.05,
+        "p99": 52.05,
+        "max": 52.05,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_default_120|warm|a=1|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 156.25,
+        "min": 143.32,
+        "p50": 157.18,
+        "p95": 168.67,
+        "p99": 168.67,
+        "max": 168.67,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 120.89,
+        "min": 120.19,
+        "p50": 121.03,
+        "p95": 121.05,
+        "p99": 121.05,
+        "max": 121.05,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 2.17,
+        "min": 1.74,
+        "p50": 1.89,
+        "p95": 3.85,
+        "p99": 3.85,
+        "max": 3.85,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 15.51,
+        "min": 7.42,
+        "p50": 15.74,
+        "p95": 23.67,
+        "p99": 23.67,
+        "max": 23.67,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0.29,
+        "min": 0.24,
+        "p50": 0.29,
+        "p95": 0.37,
+        "p99": 0.37,
+        "max": 0.37,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "verified_batch|warm|a=5|delay=700|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 741.7,
+        "min": 731.84,
+        "p50": 740.9,
+        "p95": 753.78,
+        "p99": 753.78,
+        "max": 753.78,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 12.56,
+        "min": 7.46,
+        "p50": 12.22,
+        "p95": 20.06,
+        "p99": 20.06,
+        "max": 20.06,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 704.99,
+        "min": 704.22,
+        "p50": 704.74,
+        "p95": 706.58,
+        "p99": 706.58,
+        "max": 706.58,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "verified_batch|warm|a=5|delay=180|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 220.41,
+        "min": 212.61,
+        "p50": 218.95,
+        "p95": 235.57,
+        "p99": 235.57,
+        "max": 235.57,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 11.8,
+        "min": 5.44,
+        "p50": 9.86,
+        "p95": 22.54,
+        "p99": 22.54,
+        "max": 22.54,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 184.99,
+        "min": 184.23,
+        "p50": 184.68,
+        "p95": 186.28,
+        "p99": 186.28,
+        "max": 186.28,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_default_120|warm|a=5|delay=180|deb=0": {
+      "total": 10,
+      "failures": 10,
+      "success": {
+        "successes": 0,
+        "total": 10,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.2775
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-930513-1\", got \"init-930513-104-1\"; Field f2: expected \"val-930513-2\", got \"init-930513-104-2\"; Field f3: expected \"val-930513-3\", got \"init-930513-104-3\"; Field f4: expected \"val-930513-4\", got \"init-930513-104-4\"; Field f5: expected \"val-930513-5\", got \"init-930513-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-208833-1\", got \"init-208833-104-1\"; Field f2: expected \"val-208833-2\", got \"init-208833-104-2\"; Field f3: expected \"val-208833-3\", got \"init-208833-104-3\"; Field f4: expected \"val-208833-4\", got \"init-208833-104-4\"; Field f5: expected \"val-208833-5\", got \"init-208833-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-619445-1\", got \"init-619445-104-1\"; Field f2: expected \"val-619445-2\", got \"init-619445-104-2\"; Field f3: expected \"val-619445-3\", got \"init-619445-104-3\"; Field f4: expected \"val-619445-4\", got \"init-619445-104-4\"; Field f5: expected \"val-619445-5\", got \"init-619445-104-5\"; Record version 1 < expected 2"
+      ]
+    },
+    "verified_batch|warm|a=1|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 46.35,
+        "min": 34.79,
+        "p50": 49.19,
+        "p95": 53.9,
+        "p99": 53.9,
+        "max": 53.9,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 11.65,
+        "min": 4.33,
+        "p50": 11.18,
+        "p95": 18.31,
+        "p99": 18.31,
+        "max": 18.31,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 17.31,
+        "min": 15.84,
+        "p50": 16.86,
+        "p95": 19.31,
+        "p99": 19.31,
+        "max": 19.31,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_zero_delay|warm|a=10|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 224.59,
+        "min": 194.09,
+        "p50": 211.11,
+        "p95": 253.98,
+        "p99": 253.98,
+        "max": 253.98,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 3.04,
+        "min": 2.8,
+        "p50": 2.97,
+        "p95": 3.38,
+        "p99": 3.38,
+        "max": 3.38,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 188.57,
+        "min": 172.2,
+        "p50": 176.24,
+        "p95": 233.48,
+        "p99": 233.48,
+        "max": 233.48,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 1.36,
+        "min": 1.26,
+        "p50": 1.34,
+        "p95": 1.49,
+        "p99": 1.49,
+        "max": 1.49,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "verified_batch|warm|a=5|delay=0|deb=60": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 341.81,
+        "min": 332.09,
+        "p50": 339.82,
+        "p95": 352.47,
+        "p99": 352.47,
+        "max": 352.47,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 5.87,
+        "min": 5.06,
+        "p50": 5.72,
+        "p95": 6.78,
+        "p99": 6.78,
+        "max": 6.78,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 311.03,
+        "min": 304.02,
+        "p50": 311.07,
+        "p95": 315.68,
+        "p99": 315.68,
+        "max": 315.68,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "verified_batch|warm|a=5|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 56.66,
+        "min": 49.83,
+        "p50": 55.78,
+        "p95": 66.68,
+        "p99": 66.68,
+        "max": 66.68,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 14.57,
+        "min": 7.77,
+        "p50": 15.81,
+        "p95": 22.08,
+        "p99": 22.08,
+        "max": 22.08,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 19.45,
+        "min": 18.27,
+        "p50": 19.37,
+        "p95": 20.72,
+        "p99": 20.72,
+        "max": 20.72,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "verified_batch|warm|a=10|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 69.64,
+        "min": 63.58,
+        "p50": 66.67,
+        "p95": 90.32,
+        "p99": 90.32,
+        "max": 90.32,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 16.5,
+        "min": 7.9,
+        "p50": 16.94,
+        "p95": 23.02,
+        "p99": 23.02,
+        "max": 23.02,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 22.21,
+        "min": 21.27,
+        "p50": 22.03,
+        "p95": 23.45,
+        "p99": 23.45,
+        "max": 23.45,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_zero_delay|warm|a=1|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 51.57,
+        "min": 40.23,
+        "p50": 46.53,
+        "p95": 89.89,
+        "p99": 89.89,
+        "max": 89.89,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 1.7,
+        "min": 1.59,
+        "p50": 1.71,
+        "p95": 1.81,
+        "p99": 1.81,
+        "max": 1.81,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 26.99,
+        "min": 10.5,
+        "p50": 28.32,
+        "p95": 33.92,
+        "p99": 33.92,
+        "max": 33.92,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0.28,
+        "min": 0.24,
+        "p50": 0.26,
+        "p95": 0.33,
+        "p99": 0.33,
+        "max": 0.33,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_default_120|warm|a=5|delay=700|deb=0": {
+      "total": 10,
+      "failures": 10,
+      "success": {
+        "successes": 0,
+        "total": 10,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.2775
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-446853-1\", got \"init-446853-104-1\"; Field f2: expected \"val-446853-2\", got \"init-446853-104-2\"; Field f3: expected \"val-446853-3\", got \"init-446853-104-3\"; Field f4: expected \"val-446853-4\", got \"init-446853-104-4\"; Field f5: expected \"val-446853-5\", got \"init-446853-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-788314-1\", got \"init-788314-104-1\"; Field f2: expected \"val-788314-2\", got \"init-788314-104-2\"; Field f3: expected \"val-788314-3\", got \"init-788314-104-3\"; Field f4: expected \"val-788314-4\", got \"init-788314-104-4\"; Field f5: expected \"val-788314-5\", got \"init-788314-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-605759-1\", got \"init-605759-104-1\"; Field f2: expected \"val-605759-2\", got \"init-605759-104-2\"; Field f3: expected \"val-605759-3\", got \"init-605759-104-3\"; Field f4: expected \"val-605759-4\", got \"init-605759-104-4\"; Field f5: expected \"val-605759-5\", got \"init-605759-104-5\"; Record version 1 < expected 2"
+      ]
+    },
+    "browser_batch_zero_delay|warm|a=5|delay=40|deb=0": {
+      "total": 10,
+      "failures": 10,
+      "success": {
+        "successes": 0,
+        "total": 10,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.2775
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-235910-1\", got \"init-235910-104-1\"; Field f2: expected \"val-235910-2\", got \"init-235910-104-2\"; Field f3: expected \"val-235910-3\", got \"init-235910-104-3\"; Field f4: expected \"val-235910-4\", got \"init-235910-104-4\"; Field f5: expected \"val-235910-5\", got \"init-235910-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-635443-1\", got \"init-635443-104-1\"; Field f2: expected \"val-635443-2\", got \"init-635443-104-2\"; Field f3: expected \"val-635443-3\", got \"init-635443-104-3\"; Field f4: expected \"val-635443-4\", got \"init-635443-104-4\"; Field f5: expected \"val-635443-5\", got \"init-635443-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-404240-1\", got \"init-404240-104-1\"; Field f2: expected \"val-404240-2\", got \"init-404240-104-2\"; Field f3: expected \"val-404240-3\", got \"init-404240-104-3\"; Field f4: expected \"val-404240-4\", got \"init-404240-104-4\"; Field f5: expected \"val-404240-5\", got \"init-404240-104-5\"; Record version 1 < expected 2"
+      ]
+    },
+    "verified_batch|warm|a=5|delay=40|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 81.89,
+        "min": 73.33,
+        "p50": 82.25,
+        "p95": 91.69,
+        "p99": 91.69,
+        "max": 91.69,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 12.27,
+        "min": 5.01,
+        "p50": 12.22,
+        "p95": 16.54,
+        "p99": 16.54,
+        "max": 16.54,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 45.25,
+        "min": 44.18,
+        "p50": 45.2,
+        "p95": 46.36,
+        "p99": 46.36,
+        "max": 46.36,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_default_120|warm|a=5|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 731.3,
+        "min": 704.92,
+        "p50": 727.64,
+        "p95": 767.51,
+        "p99": 767.51,
+        "max": 767.51,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 604.48,
+        "min": 602.97,
+        "p50": 604.36,
+        "p95": 605.38,
+        "p99": 605.38,
+        "max": 605.38,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 4.14,
+        "min": 3,
+        "p50": 3.87,
+        "p95": 5.61,
+        "p99": 5.61,
+        "max": 5.61,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 94.01,
+        "min": 75.33,
+        "p50": 96,
+        "p95": 105.6,
+        "p99": 105.6,
+        "max": 105.6,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 1.09,
+        "min": 0.79,
+        "p50": 1.11,
+        "p95": 1.41,
+        "p99": 1.41,
+        "max": 1.41,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_default_120|warm|a=10|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 1375.12,
+        "min": 1342.51,
+        "p50": 1371.87,
+        "p95": 1416.95,
+        "p99": 1416.95,
+        "max": 1416.95,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 1209.29,
+        "min": 1207.22,
+        "p50": 1208.97,
+        "p95": 1211.4,
+        "p99": 1211.4,
+        "max": 1211.4,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 5.1,
+        "min": 4.51,
+        "p50": 4.87,
+        "p95": 5.97,
+        "p99": 5.97,
+        "max": 5.97,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 130.86,
+        "min": 103.39,
+        "p50": 126.59,
+        "p95": 152.83,
+        "p99": 152.83,
+        "max": 152.83,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 2.01,
+        "min": 1.87,
+        "p50": 1.95,
+        "p95": 2.45,
+        "p99": 2.45,
+        "max": 2.45,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_default_120|warm|a=5|delay=40|deb=0": {
+      "total": 10,
+      "failures": 9,
+      "success": {
+        "successes": 1,
+        "total": 10,
+        "rate": 0.1,
+        "ci95Low": 0.0179,
+        "ci95High": 0.4042
+      },
+      "latencyMs": {
+        "n": 1,
+        "mean": 722.1,
+        "min": 722.1,
+        "p50": 722.1,
+        "p95": 722.1,
+        "p99": 722.1,
+        "max": 722.1,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 1,
+        "mean": 603.8,
+        "min": 603.8,
+        "p50": 603.8,
+        "p95": 603.8,
+        "p99": 603.8,
+        "max": 603.8,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 1,
+        "mean": 5.47,
+        "min": 5.47,
+        "p50": 5.47,
+        "p95": 5.47,
+        "p99": 5.47,
+        "max": 5.47,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 1,
+        "mean": 94.41,
+        "min": 94.41,
+        "p50": 94.41,
+        "p95": 94.41,
+        "p99": 94.41,
+        "max": 94.41,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 1,
+        "mean": 1.17,
+        "min": 1.17,
+        "p50": 1.17,
+        "p95": 1.17,
+        "p99": 1.17,
+        "max": 1.17,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 1,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-539396-1\", got \"init-539396-104-1\"; Field f2: expected \"val-539396-2\", got \"init-539396-104-2\"; Field f3: expected \"val-539396-3\", got \"init-539396-104-3\"; Field f4: expected \"val-539396-4\", got \"init-539396-104-4\"; Field f5: expected \"val-539396-5\", got \"init-539396-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-926114-1\", got \"init-926114-104-1\"; Field f2: expected \"val-926114-2\", got \"init-926114-104-2\"; Field f3: expected \"val-926114-3\", got \"init-926114-104-3\"; Field f4: expected \"val-926114-4\", got \"init-926114-104-4\"; Field f5: expected \"val-926114-5\", got \"init-926114-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-519403-1\", got \"init-519403-104-1\"; Field f2: expected \"val-519403-2\", got \"init-519403-104-2\"; Field f3: expected \"val-519403-3\", got \"init-519403-104-3\"; Field f4: expected \"val-519403-4\", got \"init-519403-104-4\"; Field f5: expected \"val-519403-5\", got \"init-519403-104-5\"; Record version 1 < expected 2"
+      ]
+    },
+    "browser_batch_zero_delay|warm|a=5|delay=180|deb=0": {
+      "total": 10,
+      "failures": 10,
+      "success": {
+        "successes": 0,
+        "total": 10,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.2775
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-380528-1\", got \"init-380528-104-1\"; Field f2: expected \"val-380528-2\", got \"init-380528-104-2\"; Field f3: expected \"val-380528-3\", got \"init-380528-104-3\"; Field f4: expected \"val-380528-4\", got \"init-380528-104-4\"; Field f5: expected \"val-380528-5\", got \"init-380528-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-436172-1\", got \"init-436172-104-1\"; Field f2: expected \"val-436172-2\", got \"init-436172-104-2\"; Field f3: expected \"val-436172-3\", got \"init-436172-104-3\"; Field f4: expected \"val-436172-4\", got \"init-436172-104-4\"; Field f5: expected \"val-436172-5\", got \"init-436172-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-610220-1\", got \"init-610220-104-1\"; Field f2: expected \"val-610220-2\", got \"init-610220-104-2\"; Field f3: expected \"val-610220-3\", got \"init-610220-104-3\"; Field f4: expected \"val-610220-4\", got \"init-610220-104-4\"; Field f5: expected \"val-610220-5\", got \"init-610220-104-5\"; Record version 1 < expected 2"
+      ]
+    },
+    "browser_batch_zero_delay|warm|a=5|delay=0|deb=60": {
+      "total": 10,
+      "failures": 10,
+      "success": {
+        "successes": 0,
+        "total": 10,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.2775
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-400130-1\", got \"init-400130-104-1\"; Field f2: expected \"val-400130-2\", got \"init-400130-104-2\"; Field f3: expected \"val-400130-3\", got \"init-400130-104-3\"; Field f4: expected \"val-400130-4\", got \"init-400130-104-4\"; Field f5: expected \"val-400130-5\", got \"init-400130-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-426004-1\", got \"init-426004-104-1\"; Field f2: expected \"val-426004-2\", got \"init-426004-104-2\"; Field f3: expected \"val-426004-3\", got \"init-426004-104-3\"; Field f4: expected \"val-426004-4\", got \"init-426004-104-4\"; Field f5: expected \"val-426004-5\", got \"init-426004-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-825827-1\", got \"init-825827-104-1\"; Field f2: expected \"val-825827-2\", got \"init-825827-104-2\"; Field f3: expected \"val-825827-3\", got \"init-825827-104-3\"; Field f4: expected \"val-825827-4\", got \"init-825827-104-4\"; Field f5: expected \"val-825827-5\", got \"init-825827-104-5\"; Record version 1 < expected 2"
+      ]
+    },
+    "browser_batch_default_120|warm|a=5|delay=0|deb=60": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 727.9,
+        "min": 710.39,
+        "p50": 727.41,
+        "p95": 748.89,
+        "p99": 748.89,
+        "max": 748.89,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 604.97,
+        "min": 603.43,
+        "p50": 604.62,
+        "p95": 607.17,
+        "p99": 607.17,
+        "max": 607.17,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 3.9,
+        "min": 2.35,
+        "p50": 3.74,
+        "p95": 5.13,
+        "p99": 5.13,
+        "max": 5.13,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 99.3,
+        "min": 82.83,
+        "p50": 95.65,
+        "p95": 119,
+        "p99": 119,
+        "max": 119,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 1.02,
+        "min": 0.78,
+        "p50": 1.04,
+        "p95": 1.17,
+        "p99": 1.17,
+        "max": 1.17,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_zero_delay|warm|a=5|delay=0|deb=0": {
+      "total": 10,
+      "failures": 0,
+      "success": {
+        "successes": 10,
+        "total": 10,
+        "rate": 1,
+        "ci95Low": 0.7225,
+        "ci95High": 1
+      },
+      "latencyMs": {
+        "n": 10,
+        "mean": 114.72,
+        "min": 110.1,
+        "p50": 111.68,
+        "p95": 122.56,
+        "p99": 122.56,
+        "max": 122.56,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 10,
+        "mean": 2.35,
+        "min": 2.2,
+        "p50": 2.33,
+        "p95": 2.58,
+        "p99": 2.58,
+        "max": 2.58,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 10,
+        "mean": 92.86,
+        "min": 86.06,
+        "p50": 88.59,
+        "p95": 99.48,
+        "p99": 99.48,
+        "max": 99.48,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 10,
+        "mean": 0.74,
+        "min": 0.7,
+        "p50": 0.72,
+        "p95": 0.78,
+        "p99": 0.78,
+        "max": 0.78,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 10,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": []
+    },
+    "browser_batch_zero_delay|warm|a=5|delay=700|deb=0": {
+      "total": 10,
+      "failures": 10,
+      "success": {
+        "successes": 0,
+        "total": 10,
+        "rate": 0,
+        "ci95Low": 0,
+        "ci95High": 0.2775
+      },
+      "latencyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sleepMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "snapshotMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "transportMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "appWaitMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "verifyMs": {
+        "n": 0,
+        "mean": 0,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0,
+        "p99Sufficient": false
+      },
+      "sampleFailures": [
+        "Field f1: expected \"val-489750-1\", got \"init-489750-104-1\"; Field f2: expected \"val-489750-2\", got \"init-489750-104-2\"; Field f3: expected \"val-489750-3\", got \"init-489750-104-3\"; Field f4: expected \"val-489750-4\", got \"init-489750-104-4\"; Field f5: expected \"val-489750-5\", got \"init-489750-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-73621-1\", got \"init-73621-104-1\"; Field f2: expected \"val-73621-2\", got \"init-73621-104-2\"; Field f3: expected \"val-73621-3\", got \"init-73621-104-3\"; Field f4: expected \"val-73621-4\", got \"init-73621-104-4\"; Field f5: expected \"val-73621-5\", got \"init-73621-104-5\"; Record version 1 < expected 2",
+        "Field f1: expected \"val-605759-1\", got \"init-605759-104-1\"; Field f2: expected \"val-605759-2\", got \"init-605759-104-2\"; Field f3: expected \"val-605759-3\", got \"init-605759-104-3\"; Field f4: expected \"val-605759-4\", got \"init-605759-104-4\"; Field f5: expected \"val-605759-5\", got \"init-605759-104-5\"; Record version 1 < expected 2"
+      ]
+    }
+  },
+  "stage1Checks": {
+    "crmCanvasFlowOk": true,
+    "f01StoppedSafely": true,
+    "f01Reason": "target_missing",
+    "focusStealCount": 0,
+    "frontmostUnchanged": true
+  }
+}

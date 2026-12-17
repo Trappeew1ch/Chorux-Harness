@@ -47,7 +47,8 @@ export function SocialTabOffer({ site, onSetup, onShare }: { site: string; onSet
   );
 }
 
-export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose, onReady, onImported }: {
+export function SocialTabShare({ isolated, botId, botName = "Bot", installOnOpen, onClose, onReady, onImported }: {
+  isolated?: boolean;
   botId: string;
   botName?: string;
   installOnOpen?: boolean;
@@ -55,6 +56,7 @@ export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose,
   onReady: () => void;
   onImported?: (info: ImportedTabInfo) => void;
 }) {
+  const [scope, setScope] = useState<"" | "read" | "act">("");
   const dialog = useRef<HTMLDialogElement>(null);
   const startedInstall = useRef(false);
   const macDesktop = isTauri() && /Mac/.test(navigator.platform);
@@ -102,11 +104,11 @@ export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose,
     } finally { setInstalling(false); }
   }
 
-  async function accept(offerId: string) {
+  async function accept(offerId: string, shareUrl?: string) {
     setBusyOfferId(offerId);
     setError("");
     try {
-      const res = await api.acceptSocialTab(botId, offerId);
+      const res = await api.acceptSocialTab(botId, offerId, scope || undefined, shareUrl);
       if (res.mode === "browser_import" && res.imported) {
         onImported?.(res.imported);
         return;
@@ -147,6 +149,15 @@ export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose,
         </div>
       </header>
 
+      {!isolated && (offers.some(o => o.mode !== "snapshot") || imported.some(i => i.canShare)) && (
+            <label className="bot-conn-enable">Account access
+              <select disabled={busy} value={scope} onChange={e => setScope(e.target.value as typeof scope)}>
+                <option value="">Only {botName}</option>
+                <option value="read">All current and future team bots · Read</option>
+                <option value="act">All current and future team bots · Read &amp; Act</option>
+              </select>
+            </label>
+          )}
       {hasOffers && (
         <section className="social-tab-offers" aria-label="Chrome tabs ready to connect">
           {offers.map((offer) => {
@@ -178,7 +189,7 @@ export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose,
                   onClick={() => void accept(offer.id)}
                   disabled={busy}
                 >
-                  {isLoading ? "Importing session…" : isLegacy ? `Use ${offer.site} tab` : `Connect to ${botName}'s Browser`}
+                  {isLoading ? "Importing session…" : isLegacy ? `Use ${offer.site} tab` : scope ? "Connect to team" : `Connect to ${botName}'s Browser`}
                 </button>
               </div>
             );
@@ -193,6 +204,8 @@ export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose,
             {imported.map((item) => (
               <span key={item.host} className="social-tab-connected-pill" title={item.url}>
                 <CheckCircle2 size={11} /> {item.site} · {item.cookieCount}
+                {scope && item.canShare && <button type="button" className="ghost-mini" disabled={busy}
+                  onClick={() => void accept("", item.url)}>Share with team</button>}
               </span>
             ))}
           </div>
@@ -213,7 +226,7 @@ export function SocialTabShare({ botId, botName = "Bot", installOnOpen, onClose,
         </>
       )}
 
-      <p className="social-tab-privacy">Session cookies transfer locally on 127.0.0.1 into this bot&apos;s persistent Live Browser profile.</p>
+      <p className="social-tab-privacy">Session cookies transfer locally on 127.0.0.1 into the selected Live Browser profile. Manage team access in Accounts. Isolated bots are excluded.</p>
       {error && <p className="social-tab-error" role="alert">{error}</p>}
 
       <div className="social-tab-actions">

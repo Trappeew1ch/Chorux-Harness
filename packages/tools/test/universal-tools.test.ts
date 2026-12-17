@@ -61,7 +61,7 @@ describe("Registry & ToolSearch discovery", () => {
 
   test("registers all 8 new tools as deferred without changing CORE_TOOL_NAMES", () => {
     expect(CORE_TOOL_NAMES).toEqual(["Read", "Edit", "Write", "Glob", "Grep", "Bash", "Task"]);
-    expect(registry.core().map((t) => t.name).sort()).toEqual([...CORE_TOOL_NAMES, "FindSymbol"].sort());
+    expect(registry.core().map((t) => t.name).sort()).toEqual([...CORE_TOOL_NAMES, "FindSymbol", "RepoMap"].sort());
     const deferredNames = registry.deferred().map((t) => t.name);
     for (const name of newToolNames) {
       expect(registry.names()).toContain(name);
@@ -618,4 +618,21 @@ describe("Automations & Chat planning tools", () => {
     expect(blockedWrite.result.isError).toBe(true);
     expect(blockedWrite.result.failure?.code).toBe("policy_blocked");
   });
+});
+
+test("bot mission passes ownership and defaults to hourly without a schedule form", async () => {
+  storage.updateSession(ctx.sessionId, { meta: { botId: "chief" } });
+  const input = { action: "create", name: "News", prompt: "track releases", mission: "monitor", bot: "Scout" };
+  ctx.onAutomationCreated = () => undefined;
+  expect((await registry.execute("Automations", input, ctx)).result.isError).toBe(true);
+  expect(storage.listAutomations()).toHaveLength(0);
+  ctx.onAutomationCreated = (row, ref, kind) => {
+    expect(row.scheduleKind).toBe("hourly");
+    expect(ref).toBe("Scout");
+    expect(kind).toBe("monitor");
+    return { botId: "scout", botName: "Scout" };
+  };
+  const created = await registry.execute("Automations", input, ctx);
+  expect(created.result.isError).toBeFalsy();
+  expect(storage.listAutomations()).toHaveLength(1);
 });

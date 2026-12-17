@@ -204,7 +204,7 @@ export class GeminiProvider implements LlmProvider {
         generationConfig,
       }),
       signal: req.signal,
-    }, { onRetry: req.onRetry, onRateLimit: req.onRateLimit });
+    }, { skipRetryOnRateLimit: req.skipRetryOnRateLimit, onRetry: req.onRetry, onRateLimit: req.onRateLimit });
     if (!res.ok) throw await readHttpFailure("Gemini", res);
 
     let finish: string | undefined;

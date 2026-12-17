@@ -29,6 +29,7 @@ export interface BotConnectorPublic {
   domains?: string[];
   defaultAccess: BotConnectorAccess;
   botGrants: Record<string, BotConnectorAccess>;
+  teamAccess?: BotConnectorAccess;
   autoDetected?: string;
   custom?: boolean;
   error?: string;

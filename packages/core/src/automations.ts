@@ -264,21 +264,30 @@ export interface AutomationRunResult {
 
 export interface AutomationRunnerDeps {
   storage: AutomationStore;
+  defer?: (row: AutomationRow) => boolean;
+  startPending?: (row: AutomationRow) => boolean;
   now?: () => number;
   /** Execute one automation turn against an existing session. */
-  run: (a: AutomationRow, sessionId: string) => Promise<AutomationRunResult>;
+  run: (a: AutomationRow, sessionId: string, slot?: string) => Promise<AutomationRunResult>;
+  preflight?: (row: AutomationRow) => Promise<{ exit: number; slot?: string }>;
   /** Create a fresh session for an automation; returns its id. */
   createSession: (cwd: string, title: string, automation?: AutomationRow) => string;
   /** Carry history into a fresh session when a reused context is full. */
   forkSession?: (sessionId: string, title: string) => string | null;
+  /** Compact a reused session when its context approaches the limit. */
+  compactSession?: (sessionId: string) => Promise<boolean>;
+  /** Optional spend/rate guardrail checked before starting an automation run. */
+  canRun?: (a: AutomationRow) => { allowed: boolean; reason?: string };
   /** True when a session must not be appended to right now. */
   isBusy: (sessionId: string) => boolean;
+  /** True when a pinned session still exists. */
+  hasSession?: (sessionId: string) => boolean;
   /** Tokens currently held by a session's context. */
   contextTokens: (sessionId: string) => number;
 }
 
-/** Above this many context tokens a reused session is abandoned for a fresh one. */
-export const AUTOMATION_REUSE_CONTEXT_LIMIT = 150_000;
+/** Above this many context tokens a reused session is compacted or rotated to a fresh session. */
+export const AUTOMATION_REUSE_CONTEXT_LIMIT = 35_000;
 
 const TRANSIENT_OFFLINE_ERROR_RE =
   /\b(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|socket hang up|fetch failed|network connection lost|lost connection|offline|timed out|unavailable)\b/i;
@@ -300,6 +309,9 @@ function sameLocalDay(aMs: number, bMs: number): boolean {
  */
 export class AutomationRunner {
   private readonly deps: AutomationRunnerDeps;
+  private readonly activeIds = new Set<string>();
+  private readonly retryCounts = new Map<string, number>();
+  private readonly consecutiveErrors = new Map<string, number>();
 
   constructor(deps: AutomationRunnerDeps) {
     this.deps = deps;
@@ -312,16 +324,28 @@ export class AutomationRunner {
   /** One scheduler sweep: run every enabled automation whose moment has come. */
   async tick(opts: { wokeFromSleep?: boolean } = {}): Promise<void> {
     const nowMs = this.now();
-    for (const a of this.deps.storage.listAutomations()) {
-      if (!a.enabled) continue;
+    for (const snapshot of this.deps.storage.listAutomations()) {
+      // A prior cycle may have taken minutes. Respect intervening edits and pauses.
+      const a = this.deps.storage.getAutomation(snapshot.id);
+      if (!a?.enabled || this.activeIds.has(a.id)) continue;
       try {
-        // Recover failed runs whose error was pure offline/network loss after sleep once connectivity settles.
+        if (this.deps.defer?.(a)) continue;
+        if (this.deps.startPending?.(a)) {
+          await this.execute(a);
+          continue;
+        }
+        // Recover failed runs whose error was pure offline/network loss after sleep, capped with backoff (2m -> 4m).
+        const priorRetries = this.retryCounts.get(a.id) ?? 0;
+        const backoffMs = 2 * 60_000 * 2 ** priorRetries;
         if (
           a.lastOutcome === "failed"
           && isTransientOfflineError(a.lastError)
+          && priorRetries < 2
+          && (opts.wokeFromSleep || nowMs - a.lastRunAt >= backoffMs)
           && nowMs - a.lastRunAt >= 60_000
-          && nowMs - a.lastRunAt <= 12 * 60 * 60_000
+          && nowMs - a.lastRunAt <= 2 * 60 * 60_000
         ) {
+          this.retryCounts.set(a.id, priorRetries + 1);
           await this.execute(a);
           continue;
         }
@@ -365,6 +389,11 @@ export class AutomationRunner {
           }
         }
         if (!decision.run) continue;
+        // High-frequency crons that fail 3+ times consecutively back off for 60m to prevent runaway token burn.
+        const errStreak = this.consecutiveErrors.get(a.id) ?? 0;
+        if (errStreak >= 3 && a.lastOutcome === "failed" && nowMs - a.lastRunAt < 60 * 60_000) {
+          continue;
+        }
         await this.execute(a);
       } catch {
         /* one broken automation must not stall the whole sweep */
@@ -387,40 +416,81 @@ export class AutomationRunner {
   }
 
   private async execute(a: AutomationRow): Promise<AutomationRunResult> {
-    const pinned = a.pinnedSessionId;
-    const pinnedTokens = pinned ? this.deps.contextTokens(pinned) : 0;
-    const reusable = pinned !== null
-      && a.reuseSession
-      && !this.deps.isBusy(pinned)
-      && pinnedTokens < AUTOMATION_REUSE_CONTEXT_LIMIT;
-    let sessionId: string;
-    if (reusable) {
-      sessionId = pinned;
-    } else if (pinned && a.reuseSession && pinnedTokens >= AUTOMATION_REUSE_CONTEXT_LIMIT && this.deps.forkSession) {
-      sessionId = this.deps.forkSession(pinned, `automation: ${a.name}`)
-        ?? this.deps.createSession(a.cwd, `automation: ${a.name}`, a);
-    } else {
-      sessionId = this.deps.createSession(a.cwd, `automation: ${a.name}`, a);
+    if (this.activeIds.has(a.id) || (a.pinnedSessionId && this.deps.isBusy(a.pinnedSessionId))) {
+      return { ok: false, skipped: true, error: "Previous run still in progress" };
     }
-    if (!reusable) {
-      this.deps.storage.updateAutomationState(a.id, { pinnedSessionId: sessionId });
+    if (this.deps.canRun) {
+      const gate = this.deps.canRun(a);
+      if (!gate.allowed) {
+        this.deps.storage.updateAutomationState(a.id, {
+          lastRunAt: this.now(),
+          lastOutcome: "skipped",
+          lastError: gate.reason ?? "Budget limit reached",
+        });
+        return { ok: false, skipped: true, error: gate.reason ?? "Budget limit reached" };
+      }
     }
-    this.deps.storage.updateAutomationState(a.id, {
-      lastRunAt: this.now(),
-      lastOutcome: "running",
-      lastError: null,
-    });
-    let result: AutomationRunResult;
+    this.activeIds.add(a.id);
     try {
-      result = await this.deps.run(a, sessionId);
-    } catch (err) {
-      result = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      // A rejected precheck must cost zero model requests, even for a full session.
+      let slot: string | undefined;
+      if (a.precheck?.trim() && this.deps.preflight) {
+        const gate = await this.deps.preflight(a).catch(() => ({ exit: 1, slot: undefined }));
+        if (gate.exit !== 0) {
+          const error = "precheck failed: " + gate.exit;
+          this.deps.storage.updateAutomationState(a.id, {lastRunAt: this.now(), lastOutcome: "skipped", lastError: error});
+          return {ok:false, skipped:true, error};
+        }
+        slot = gate.slot;
+      }
+      const pinned = a.pinnedSessionId;
+      const pinnedExists = pinned !== null && (!this.deps.hasSession || this.deps.hasSession(pinned));
+      let pinnedTokens = pinnedExists ? this.deps.contextTokens(pinned) : 0;
+      let reusable = pinnedExists
+        && a.reuseSession
+        && !this.deps.isBusy(pinned)
+        && pinnedTokens < AUTOMATION_REUSE_CONTEXT_LIMIT;
+      if (!slot && !reusable && pinnedExists && a.reuseSession && !this.deps.isBusy(pinned) && pinnedTokens >= AUTOMATION_REUSE_CONTEXT_LIMIT && this.deps.compactSession) {
+        try {
+          if (await this.deps.compactSession(pinned)) {
+            pinnedTokens = this.deps.contextTokens(pinned);
+            reusable = pinnedTokens < AUTOMATION_REUSE_CONTEXT_LIMIT;
+          }
+        } catch {
+          /* fall through to fresh session */
+        }
+      }
+      const sessionId = reusable
+        ? pinned!
+        : this.deps.createSession(a.cwd, `automation: ${a.name}`, a);
+      if (!reusable) {
+        this.deps.storage.updateAutomationState(a.id, { pinnedSessionId: sessionId });
+      }
+      this.deps.storage.updateAutomationState(a.id, {
+        lastRunAt: this.now(),
+        lastOutcome: "running",
+        lastError: null,
+      });
+      let result: AutomationRunResult;
+      try {
+        result = await this.deps.run(a, sessionId, slot);
+      } catch (err) {
+        result = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      if (result.ok) {
+        this.retryCounts.delete(a.id);
+        this.consecutiveErrors.delete(a.id);
+      } else if (!result.skipped) {
+        this.consecutiveErrors.set(a.id, (this.consecutiveErrors.get(a.id) ?? 0) + 1);
+      }
+      this.deps.storage.updateAutomationState(a.id, {
+        lastRunAt: this.now(),
+        lastOutcome: result.ok ? "succeeded" : result.skipped ? "skipped" : "failed",
+        lastError: result.error ?? null,
+      });
+      return result;
+    } finally {
+      this.activeIds.delete(a.id);
     }
-    this.deps.storage.updateAutomationState(a.id, {
-      lastRunAt: this.now(),
-      lastOutcome: result.ok ? "succeeded" : result.skipped ? "skipped" : "failed",
-      lastError: result.error ?? null,
-    });
-    return result;
   }
 }

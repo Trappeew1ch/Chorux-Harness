@@ -180,13 +180,18 @@ function findTscBin(startDir: string, rootDir: string): string | null {
   return null;
 }
 
-function execBounded(cmd: string, args: string[], cwd: string, timeoutMs = DIAGNOSTICS_TIMEOUT_MS): Promise<{ code: number; stdout: string; stderr: string }> {
+const TSC_TIMEOUT_BACKOFF_MS = 5 * 60_000;
+const timedOutTscProjects = new Map<string, number>();
+
+function execBounded(cmd: string, args: string[], cwd: string, timeoutMs = DIAGNOSTICS_TIMEOUT_MS): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolvePromise) => {
+    let timedOut = false;
     const child = execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: 512 * 1024 }, (err, stdout, stderr) => {
       const code = err && typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : err ? 1 : 0;
-      resolvePromise({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      resolvePromise({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), timedOut });
     });
     const timer = setTimeout(() => {
+      timedOut = true;
       try { child.kill("SIGKILL"); } catch { /* ignore */ }
     }, timeoutMs);
     child.on("exit", () => clearTimeout(timer));
@@ -246,14 +251,20 @@ export async function checkFileDiagnostics(
     const tsconfig = findNearestUp(dirname(abs), cwd, "tsconfig.json");
     const tscBin = findTscBin(dirname(abs), cwd);
     if (!tsconfig || !tscBin) return null;
+    const lastTimeout = timedOutTscProjects.get(tsconfig);
+    if (lastTimeout && Date.now() - lastTimeout < TSC_TIMEOUT_BACKOFF_MS) return null;
     const projectDir = dirname(tsconfig);
     const relFromProject = relative(projectDir, abs).replace(/\\/g, "/");
     const relFromCwd = relative(cwd, abs).replace(/\\/g, "/");
-    const { stdout, stderr } = await execBounded(
+    const { stdout, stderr, timedOut } = await execBounded(
       tscBin,
       ["--noEmit", "--pretty", "false", "--project", tsconfig],
       projectDir,
     );
+    if (timedOut) {
+      timedOutTscProjects.set(tsconfig, Date.now());
+      return null;
+    }
     const lines = `${stdout}\n${stderr}`
       .split(/\r?\n/)
       .map((l) => l.trim())

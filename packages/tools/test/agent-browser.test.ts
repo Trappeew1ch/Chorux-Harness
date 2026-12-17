@@ -15,7 +15,7 @@ import {
   screenshotBrowser,
   type ToolContext,
 } from "../src";
-import { BROWSER_SESSION_COOKIE_TTL_SECONDS, collectPersistentCookieUpgrades, normalizeImportedCookie } from "../src/browser";
+import { claimBrowserRun, releaseBrowserRun, hasThreadsSession, BROWSER_SESSION_COOKIE_TTL_SECONDS, capSnapshotText, collectPersistentCookieUpgrades, detectEgoLiteCdp, MAX_DEFAULT_SNAPSHOT_CHARS, MAX_TABS_PER_SPACE, normalizeImportedCookie } from "../src/browser";
 
 const hasChrome = Boolean(await screenshotBrowser());
 
@@ -59,6 +59,7 @@ describe("agent-browser CDP engine", () => {
   </section>
   <a id="next-link" href="/page2">Next Page</a>
   <div id="blocker" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:99;">Consent Wall</div>
+  <div style="width:650px;height:80px"><button onclick="this.textContent='Opened'">Новая публикация</button></div>
   <button id="show-blocker" onclick="document.getElementById('blocker').style.display='block'">Open Modal</button>
 </body>
 </html>`, { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -157,6 +158,9 @@ describe("agent-browser CDP engine", () => {
 
       // Switch back to first slot "threads" tab & verify occlusion detection
       await BrowserTool.execute({ action: "tab_switch", tab: "threads" }, baseCtx);
+      await BrowserTool.execute({ action: "find", by: "text", value: "Новая публикация", act: "click" }, baseCtx);
+      const modalButton = await BrowserTool.execute({ action: "eval", expression: "document.body.innerText.includes('Opened')" }, baseCtx);
+      expect(JSON.parse(modalButton.content).result).toBe(true);
       await BrowserTool.execute({ action: "find", by: "role", value: "button", name: "Open Modal", act: "click" }, baseCtx);
       await expect(BrowserTool.execute({ action: "click", selector: "#next-link" }, baseCtx)).rejects.toThrow(/covered by <div#blocker>/);
 
@@ -185,6 +189,11 @@ describe("agent-browser CDP engine", () => {
       await BrowserTool.execute({ action: "open", url: `http://127.0.0.1:${server.port}/page2` }, baseCtx);
       await expect(BrowserTool.execute({ action: "click", ref: `@${publishMatch![1]}` }, baseCtx)).rejects.toThrow(/no longer loaded|Unknown ref/i);
 
+      await BrowserTool.execute({ action: "eval", expression: "document.cookie='fixture=retained; Max-Age=600; Path=/'" }, baseCtx);
+      await BrowserTool.execute({ action: "close" }, baseCtx);
+      await BrowserTool.execute({ action: "open", url: socialUrl }, baseCtx);
+      const retained = await BrowserTool.execute({ action: "eval", expression: "document.cookie.includes('fixture=retained')" }, baseCtx);
+      expect(JSON.parse(retained.content).result).toBe(true);
       await BrowserTool.execute({ action: "close" }, baseCtx);
       expect(getSessionBrowserState(sess.id)).toBeUndefined();
     } finally {
@@ -261,4 +270,120 @@ describe("agent-browser CDP engine", () => {
       secure: false,
     }, nowMs)).toBeUndefined();
   });
+
+  test("capSnapshotText enforces 6,000-char default cap unless full=true", () => {
+    expect(MAX_TABS_PER_SPACE).toBe(8);
+    expect(MAX_DEFAULT_SNAPSHOT_CHARS).toBe(6_000);
+    const short = "button \"OK\" [ref=e1]";
+    expect(capSnapshotText(short, false, 1)).toBe(short);
+    const long = "a".repeat(8_000);
+    const capped = capSnapshotText(long, false, 42);
+    expect(capped.length).toBeLessThan(6_200);
+    expect(capped).toContain("snapshot capped at 6000 chars (42 total refs)");
+    expect(capSnapshotText(long, true, 42)).toBe(long);
+  });
+
+  test("detectEgoLiteCdp reports builtin fallback cleanly when Ego-Lite is absent", async () => {
+    const status = await detectEgoLiteCdp();
+    expect(status.builtin).toBe(true);
+    expect(typeof status.egoLiteInstalled).toBe("boolean");
+    expect(typeof status.egoLiteRunning).toBe("boolean");
+  });
+
+  test.skipIf(!hasChrome)("supports Space batch automation, space_list/space_close, and 8-tab Space auto-eviction", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        return new Response(`<!doctype html><html><head><title>Page ${url.pathname}</title></head><body>
+          <h1>Batch Space ${url.pathname}</h1>
+          <input id="note" type="text" aria-label="Note" />
+          <button id="go" onclick="document.getElementById('out').textContent = document.getElementById('note').value">Submit</button>
+          <div id="out"></div>
+        </body></html>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+      },
+    });
+    const dataDir = mkdtempSync(join(tmpdir(), "chorux-ab-batch-"));
+    const cwd = mkdtempSync(join(tmpdir(), "chorux-ab-batch-cwd-"));
+    const db = new Storage(":memory:");
+    const sess = db.createSession({ cwd, title: "batch space test" });
+    const ctx: ToolContext = {
+      sessionId: sess.id,
+      cwd,
+      storage: db,
+      emit: () => undefined,
+      signal: AbortSignal.timeout(45_000),
+      permissions: new PermissionGate("yolo"),
+      planMode: { active: false },
+      fileState: new FileStateTracker(db, sess.id),
+      shell: new PersistentShell(cwd),
+      background: new BackgroundProcesses(tmpdir()),
+      tmpDir: tmpdir(),
+      attachmentsDir: dataDir,
+      defaultBrowserProfileDir: join(dataDir, "profile"),
+      browserVisionCapable: false,
+    };
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const batchRes = await BrowserTool.execute({
+        action: "batch",
+        space: "social-1",
+        stepDelayMs: 20,
+        steps: [
+          { action: "open", url: `${base}/one` },
+          { action: "fill", selector: "#note", text: "Hello Space Batch" },
+          { action: "click", selector: "#go" },
+          { action: "wait_for", text: "Hello Space Batch", timeoutMs: 2000 },
+          { action: "read", selector: "#out" },
+        ],
+      }, ctx);
+      expect(batchRes.isError).toBeUndefined();
+      const parsed = JSON.parse(batchRes.content) as { completedSteps: number; results: string[]; snapshot?: string };
+      expect(parsed.completedSteps).toBe(5);
+      expect(parsed.results.some((r) => r.includes("Hello Space Batch"))).toBe(true);
+      expect(parsed.snapshot).toBeTruthy();
+
+      const worker = { ...ctx, sessionId: "mission-worker", browserSessionId: sess.id };
+      try {
+        const shared = await BrowserTool.execute({ action: "read", selector: "#out" }, worker);
+        expect(shared.content).toContain("Hello Space Batch");
+        expect(() => claimBrowserRun(sess.id, "other-worker")).toThrow("busy");
+        await BrowserTool.execute({ action: "request_user", reason: "Confirm fixture" }, worker);
+        expect(getSessionBrowserState(sess.id)?.attentionReason).toBe("Confirm fixture");
+        expect(getSessionBrowserState(worker.sessionId)?.open).toBeFalsy();
+      } finally { releaseBrowserRun(worker.sessionId); }
+      const spaces = await BrowserTool.execute({ action: "space_list" }, ctx);
+      const spacesJson = JSON.parse(spaces.content) as { spaces: Array<{ space: string; tabCount: number }>; maxTabsPerSpace: number };
+      expect(spacesJson.maxTabsPerSpace).toBe(8);
+      expect(spacesJson.spaces.some((s) => s.space === "social-1")).toBe(true);
+
+      // Opening 9 tabs in the same Space auto-evicts oldest inactive tab instead of throwing.
+      for (let i = 2; i <= 10; i++) {
+        await BrowserTool.execute({ action: "tab_new", space: "social-1", url: `${base}/t${i}` }, ctx);
+      }
+      const afterTabs = JSON.parse((await BrowserTool.execute({ action: "tab_list", space: "social-1" }, ctx)).content) as { tabs: unknown[] };
+      expect(afterTabs.tabs.length).toBeLessThanOrEqual(8);
+
+      const closed = JSON.parse((await BrowserTool.execute({ action: "space_close", space: "social-1" }, ctx)).content) as { closed: string; spaces: unknown[] };
+      expect(closed.closed).toBe("social-1");
+      expect(closed.spaces).toHaveLength(0);
+    } finally {
+      closeBrowsers(sess.id);
+      server.stop(true);
+      db.close();
+      ctx.shell.dispose();
+      ctx.background.disposeAll();
+      rmSync(dataDir, { force: true, recursive: true });
+      rmSync(cwd, { force: true, recursive: true });
+    }
+  }, 60_000);
+});
+
+test("Threads imports require a non-expired session for the right domain", () => {
+  const valid = { name: "sessionid", value: "fixture", domain: ".threads.com" };
+  expect(hasThreadsSession([valid])).toBe(true);
+  expect(hasThreadsSession([{ ...valid, name: "csrftoken" }])).toBe(false);
+  expect(hasThreadsSession([{ ...valid, domain: ".instagram.com" }])).toBe(false);
+  expect(hasThreadsSession([{ ...valid, expirationDate: 1 }])).toBe(false);
 });

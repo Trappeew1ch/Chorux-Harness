@@ -1,4 +1,4 @@
-import type { Suggestion } from "@chorux/core";
+import type { Suggestion, WorkState } from "@chorux/core";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isNonCodeArtifact } from "./evidence";
@@ -10,6 +10,8 @@ export interface SuggestionInput {
   changedFiles: string[];
   previewUrl?: string;
   hasGit?: boolean;
+  state?: WorkState;
+  demo: boolean;
 }
 
 function detectTestCommand(cwd: string): string | null {
@@ -40,7 +42,15 @@ export function generateSuggestions(input: SuggestionInput): Suggestion[] {
   const api = files.some((f) => /(api|route|server|handler)/.test(f));
   const testCmd = code ? detectTestCommand(input.cwd) : null;
 
-  if (input.previewUrl || web) {
+  if (input.demo) return [];
+  if (input.state !== "verified" && input.state !== "done") {
+    return [{
+      id: `${input.sessionId}_verify_${Date.now().toString(36)}`,
+      label: "Review unfinished work", kind: "test",
+      prompt: "Check what is still incomplete against the original request. Run the relevant checks, fix issues in scope and report remaining blockers.",
+    }];
+  }
+  if (web && input.state === "verified") {
     out.push({
       label: "Deploy to production", kind: "deploy",
       prompt: "Deploy this project to production. Detect the framework, prepare the build, choose Vercel or Cloudflare Pages, and walk me through only the steps that need my credentials.",
@@ -68,7 +78,7 @@ export function generateSuggestions(input: SuggestionInput): Suggestion[] {
       prompt: `Run the project's verification (${testCmd}) and fix every failure. Do not stop at reporting: repair the cause, then re-run until green.`,
     });
   }
-  if (input.hasGit !== false && input.changedFiles.length > 0 && code) {
+  if (input.state === "verified" && input.hasGit !== false && input.changedFiles.length > 0 && code) {
     out.push({
       label: "Commit & open a PR", kind: "git",
       prompt: "Review the full diff, group it into a clean commit with a precise message, push the branch, and open a pull request with a summary and a test plan.",

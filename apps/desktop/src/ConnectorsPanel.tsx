@@ -111,12 +111,12 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
     }
   }
 
-  async function toggleBotGrant(connector: BotConnectorPublic, nextAccess: BotConnectorAccess | null) {
+  async function toggleBotGrant(connector: BotConnectorPublic, nextAccess: BotConnectorAccess | "inherit" | null) {
     if (!botId) return;
     setBusyId(connector.id);
     setError(undefined);
     try {
-      await api.patchConnector(connector.id, { botId, access: nextAccess });
+      await api.patchConnector(connector.id, nextAccess === "inherit" ? { botId, inheritTeam: true } : { botId, access: nextAccess });
       await load();
       onChanged?.();
     } catch (err) {
@@ -124,6 +124,18 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
     } finally {
       setBusyId(null);
     }
+  }
+
+  async function shareAccount(id: string, teamAccess: BotConnectorAccess | null) {
+    setBusyId(id);
+    setError(undefined);
+    try {
+      await api.patchConnector(id, { teamAccess });
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update team access.");
+    } finally { setBusyId(null); }
   }
 
   async function handleTest(id: string) {
@@ -301,6 +313,10 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
                           />
                           <span>Enable for {botName ?? "bot"}</span>
                         </label>
+                        {c.teamAccess && !botIsolated && (
+                          <button type="button" className="bot-text-action" disabled={busy}
+                            onClick={() => void toggleBotGrant(c, "inherit")}>Use team default</button>
+                        )}
                         {botAccess && (
                           <div className="bot-mode-group" role="group" aria-label={`${c.label} permission mode`}>
                             {(["read", "act"] as const).map((perm) => (
@@ -320,6 +336,23 @@ export function ConnectorsPanel({ botId, botName, botIsolated, onChanged, onOpen
                       </div>
                     )}
 
+                    {c.authType === "browser-vault" && !botIsolated && (
+                      <>
+                        <div className="bot-conn-grant-row">
+                          <span>Team default</span>
+                          <div className="bot-mode-group" role="group" aria-label={`${c.label} team access`}>
+                            {([null, "read", "act"] as const).map(access => (
+                              <button type="button" disabled={busy} key={access ?? "off"}
+                                className={classNames("bot-mode-btn", (c.teamAccess ?? null) === access && "active")}
+                                onClick={() => void shareAccount(c.id, access)}>
+                                {access === "act" ? "Read & Act" : access ? "Read" : "Off"}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <small className="bot-conn-sub">Applies to current and future bots. Isolated bots and individual overrides are excluded.</small>
+                      </>
+                    )}
                     {needsTelegramChat && (
                       <div className="bot-conn-step">
                         <span>Step 2: Send <code>/start</code> to your bot in Telegram, then link your chat:</span>

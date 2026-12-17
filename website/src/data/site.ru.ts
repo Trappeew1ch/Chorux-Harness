@@ -266,6 +266,21 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU: ChangelogEntry[] = [
   {
+    version: "0.5.0",
+    date: "2026-12-17",
+    tag: "крупный релиз",
+    title: "Chorux Glide, Chief of Staff, доски задач, миссии ботов, мультимодельный роутинг и живые ответы",
+    highlights: ["Chorux Glide (macOS AX)", "Chief of Staff", "Tasks / Made / Usage", "Миссии ботов", "Тирный роутинг", "CLI-оркестраторы"],
+    items: [
+      "Chorux Glide (`SuperComputer` + `chorux-ax-helper`): нативный контроллер macOS через Accessibility и ScreenCaptureKit с плавным курсором и плавающим HUD-оверлеем (`drive`, `guide`, `background`, `dry-run`), мгновенными EN/RU-командами без LLM, настраиваемой Decision Model (`Settings → Chorux Glide`), экстренной остановкой по `Esc`, жёсткой защитой от доступа к менеджерам паролей и терминалам, DAG-верификацией `VerifiedPlanExecutor` (F01–F12) и улучшенным `DesktopControl` (`set_ax_value`, клики от окна, батчи до 15 шагов, FIFO-блокировки).",
+      "Chief of Staff и рабочие доски (`ChiefOfStaffBoard`, `TasksBoard`, `MadeBoard`, `UsageBoard`): автоматический поиск незавершённых дел в диалогах на RU/EN вместе с аппрувами, вопросами, находками ботов и паузами; единая доска Tasks (канбан/список), галерея результатов Made (файлы, брифы, отчёты) и аналитика Usage & Cost за 7–90 дней с экспортом в CSV.",
+      "Автономные миссии ботов и защищённый планировщик: циклы `monitor` и `goal` с чекпоинтами, дедупликацией, ротацией источников, проверкой живых фактов перед `DONE`/`QUIET`, фидбеком (`more`/`less`), ручной передачей браузера по кнопке `Continue`, защитой от гонок, экспоненциальным backoff при сбоях сети, circuit breaker на 60 минут и ротацией контекста на `35k`.",
+      "Мультимодельный роутинг ботов и лимиты расходов (`Settings → Routing`): автоматическое распределение ходов по уровням **Mechanical** (браузер/клики/проверки), **Creative** (тексты/исследования) и **Orchestrator** (стратегия/аудиты) с пресетами `Balanced`, `Economy`, `Quality`, `Single`, `Custom`, RU/EN нечётким поиском моделей, дневными лимитами USD/токенов, капами на запуск и режимом экономии.",
+      "Внешние CLI-оркестраторы и обновлённый каталог моделей: поддержка локальных **Codex**, **Claude Code** и **Antigravity (`agy`)** с автоопределением моделей; добавлен пресет **OpenCode Go** (`deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.3`, `claude-haiku-5-5`, `gpt-6-luna`, `kimi-k3`, `qwen3.8-max`) и расширен каталог бесплатных моделей **OpenCode Zen**.",
+      "Умный движок, живые ответы без шаблона и UI-полировка: пре-индексированные **Context Briefs** для сабагентов, **Loop Guard** от зацикливаний, живые ответы без навязанных заголовков и пустых «Что нужно от вас: Ничего», повышенные потолки контекста для ботов/рутин (`90k` / `60k`), апгрейд cookie браузера до 30 дней, детекция **Ego-Lite CDP**, темы **Obsidian (Linear)** и **Paper Light**, быстрое автоименование чатов, обновлённый `CreateBot` и фикс автоскролла.",
+    ],
+  },
+  {
     version: "0.4.0",
     date: "2026-12-06",
     tag: "релиз",
@@ -451,6 +466,17 @@ export const ROADMAP_RU = [
     ],
   },
   {
+    state: "shipped",
+    title: "Chorux Glide, Chief of Staff и платформа 0.5.0",
+    items: [
+      "Chorux Glide (Super Computer Use): нативный Swift-помощник macOS AX и ScreenCaptureKit, плавный курсор с HUD-оверлеем, мгновенные RU/EN-команды, Esc-стоп и защита VerifiedPlanExecutor",
+      "Chief of Staff с поиском открытых дел в переписке, а также доски Tasks, Made и Usage & Cost с экспортом CSV",
+      "Автономные миссии ботов с проверкой живых доказательств, 3-уровневый роутинг Mechanical/Creative/Orchestrator и лимиты расходов",
+      "Внешние CLI-оркестраторы (Codex, Claude Code, Antigravity), пресет OpenCode Go, Context Briefs, Loop Guard и живые ответы без жёсткого шаблона",
+      "Темы Obsidian (Linear) и Paper Light, быстрое автоименование чатов и поддержка Ego-Lite CDP",
+    ],
+  },
+  {
     state: "next",
     title: "План развития · Скорость, код и скиллы",
     items: [
@@ -459,6 +485,17 @@ export const ROADMAP_RU = [
       "Умный автопрогон только затронутых тестов и typecheck сразу после серии правок агента",
       "Интерактивная Skill Studio (`/create-skill`): создание, тестирование и упаковка повторяемых сценариев в скиллы прямо из чата",
       "Межботовая оркестрация с обучаемыми браузерными рутинами и новыми коннекторами (Календарь, Notion, Linear, Slack)",
+    ],
+  },
+  {
+    state: "shipped",
+    title: "Chorux Glide, Chief of Staff и платформа 0.5.0",
+    items: [
+      "Chorux Glide (Super Computer Use): нативный Swift-помощник macOS AX и ScreenCaptureKit, плавный курсор с HUD-оверлеем, мгновенные RU/EN-команды, Esc-стоп и защита VerifiedPlanExecutor",
+      "Chief of Staff с поиском открытых дел в переписке, а также доски Tasks, Made и Usage & Cost с экспортом CSV",
+      "Автономные миссии ботов с проверкой живых доказательств, 3-уровневый роутинг Mechanical/Creative/Orchestrator и лимиты расходов",
+      "Внешние CLI-оркестраторы (Codex, Claude Code, Antigravity), пресет OpenCode Go, Context Briefs, Loop Guard и живые ответы без жёсткого шаблона",
+      "Темы Obsidian (Linear) и Paper Light, быстрое автоименование чатов и поддержка Ego-Lite CDP",
     ],
   },
   {

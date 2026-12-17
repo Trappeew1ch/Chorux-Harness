@@ -16,6 +16,7 @@ import { ScreenshotTool } from "./screenshots";
 import { ShowInCanvasTool } from "./canvas";
 import { MacAutomationTool } from "./mac-automation";
 import { DesktopControlTool } from "./desktop-control";
+import { SuperComputerTool } from "./computer/super-computer-tool";
 import { ClipboardTool } from "./clipboard";
 import { NotifyTool } from "./notify";
 import { FileOpsTool, SpotlightTool } from "./file-ops";
@@ -43,7 +44,7 @@ export function createToolRegistry(): ToolRegistry {
     WebSearchTool, WebFetchTool, RepoMapTool, FindSymbolTool, NotebookEditTool, SkillTool, InstallSkillTool, ToolSearchTool,
     AdvisorTool, WorkflowTool,
     // OS, desktop, productivity & LSP
-    MacAutomationTool, DesktopControlTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
+    MacAutomationTool, DesktopControlTool, SuperComputerTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
     // Multimodal
     InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectorTool, ConnectIntegrationTool, ShowInCanvasTool,
     // Scheduled automations, zero-token waiting, Watchers, and DS-Bot team runtime

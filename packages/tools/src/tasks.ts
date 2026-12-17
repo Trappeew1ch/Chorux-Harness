@@ -11,13 +11,16 @@ const TaskInput = z.object({
   prompt: z.string().describe("Full, self-contained task for the subagent. It has a fresh context window: include paths, constraints and acceptance criteria."),
   subagent_type: z.string().optional().default("general").describe("Explore, Plan, Verifier, general, or a custom agent from .chorux/agents/*.md"),
   model: z.string().optional().describe("Override the model for this worker"),
+  effort: z.enum(["standard", "high", "xhigh"]).optional().describe("Reasoning effort override for this worker (use standard for scoped edits/tests)."),
   write_scope: z.array(z.string()).optional().describe("Globs this worker may modify. Omit for read-only exploration."),
+  focus_files: z.array(z.string()).max(20).optional().describe("Exact repo-relative files the worker should start from so it avoids scanning unrelated folders."),
+  focus_symbols: z.array(z.string()).max(20).optional().describe("Key function/class/type names the harness should pre-locate for the worker."),
   isolation: z.enum(["shared", "worktree"]).optional().default("shared"),
 });
 
 export const TaskTool: ToolDefinition<typeof TaskInput> = {
   name: "Task",
-  description: `Launch an isolated subagent with its own clean context window and restricted toolset. Returns only a compressed report, keeping the parent context small. Use Explore for read-only repo reconnaissance, Plan for architecture, Verifier for adversarial review, general for implementation. Multiple Task calls can run in parallel when they do not write to the same files.`,
+  description: `Launch an isolated subagent with its own clean context window and restricted toolset. Returns only a compressed report, keeping the parent context small. Use Explore for read-only repo reconnaissance, Plan for architecture, Verifier for adversarial review, general for implementation. Pass focus_files/focus_symbols (and write_scope for writers) so the harness attaches a zero-token pre-indexed context brief and fast workers skip blind repo scanning. Multiple Task calls can run in parallel when they do not write to the same files.`,
   schema: TaskInput,
   risk: "destructive-exec",
   concurrency: "parallel",
@@ -32,9 +35,12 @@ export const TaskTool: ToolDefinition<typeof TaskInput> = {
       prompt: input.prompt,
       label: input.description,
       model: input.model,
+      effort: input.effort,
       writeScope: input.write_scope,
+      focusFiles: input.focus_files,
+      focusSymbols: input.focus_symbols,
       isolation: input.isolation,
-      tools: input.write_scope?.length ? undefined : ["Read", "Glob", "Grep", "WebSearch", "WebFetch", "TaskOutput"],
+      tools: input.write_scope?.length ? undefined : ["Read", "Glob", "Grep", "RepoMap", "FindSymbol", "WebSearch", "WebFetch", "TaskOutput"],
     });
     const took = ((Date.now() - started) / 1000).toFixed(1);
     return {

@@ -377,10 +377,15 @@ export interface AgentSpec {
   prompt: string;
   label?: string;
   model?: string;
+  effort?: Effort;
   /** Tools the worker may use. Defaults to read-only plus writes inside writeScope. */
   tools?: string[];
   /** Globs this worker is allowed to write. Disjoint scopes run in parallel, overlaps are serialized. */
   writeScope?: string[];
+  /** Exact repo-relative files to pre-index and pass to the worker. */
+  focusFiles?: string[];
+  /** Key symbols to pre-locate for the worker before its first turn. */
+  focusSymbols?: string[];
   /** Run in an isolated git worktree and merge back on success. */
   isolation?: "worktree" | "shared";
   maxTurns?: number;
@@ -603,6 +608,7 @@ export type ChoruxEvent =
   | { type: "power.updated"; settings: import("./power").PowerSettings; status: import("./power").PowerStatus }
   | { type: "watcher.updated"; watcher: import("./watchers").WatcherRecord }
   | { type: "inbox.updated"; item?: import("./watchers").InboxItemRecord; unreadCount?: number }
+  | { type: "chief.updated"; needsYouCount: number; item?: import("./chief-of-staff").ChiefItemRecord; brief?: import("./chief-of-staff").ChiefBriefRecord }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
 
 export * from "./harness";
@@ -810,3 +816,7 @@ export * from "./process-group";
 export { BOT_SHAPES, BOT_GAZES, availableBotAppearance, botAppearance, identityHue } from "./bot-identity";
 export type { BotAppearance } from "./bot-identity";
 export { normalizeObjectToolSchema } from "./tool-schema";
+export * from "./computer/index";
+export * from "./chief-of-staff";
+
+export * from "./orchestration";
