@@ -310,6 +310,7 @@ function sameLocalDay(aMs: number, bMs: number): boolean {
 export class AutomationRunner {
   private readonly deps: AutomationRunnerDeps;
   private readonly activeIds = new Set<string>();
+  private readonly activePins = new Set<string>();
   private readonly retryCounts = new Map<string, number>();
   private readonly consecutiveErrors = new Map<string, number>();
 
@@ -416,7 +417,7 @@ export class AutomationRunner {
   }
 
   private async execute(a: AutomationRow): Promise<AutomationRunResult> {
-    if (this.activeIds.has(a.id) || (a.pinnedSessionId && this.deps.isBusy(a.pinnedSessionId))) {
+    if (this.activeIds.has(a.id) || (a.pinnedSessionId && (this.activePins.has(a.pinnedSessionId) || this.deps.isBusy(a.pinnedSessionId)))) {
       return { ok: false, skipped: true, error: "Previous run still in progress" };
     }
     if (this.deps.canRun) {
@@ -431,6 +432,8 @@ export class AutomationRunner {
       }
     }
     this.activeIds.add(a.id);
+    // Different cron entries can share one chat. Reserve it across async preflight.
+    if (a.pinnedSessionId) this.activePins.add(a.pinnedSessionId);
     try {
       // A rejected precheck must cost zero model requests, even for a full session.
       let slot: string | undefined;
@@ -491,6 +494,7 @@ export class AutomationRunner {
       return result;
     } finally {
       this.activeIds.delete(a.id);
+      if (a.pinnedSessionId) this.activePins.delete(a.pinnedSessionId);
     }
   }
 }

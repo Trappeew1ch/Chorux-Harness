@@ -16,10 +16,10 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   type AgentRunResult, type AgentSpec, type ApprovalDecision, type ApprovalResponsePayload, type AutomationInput, type AutomationRow,
   type AutomationScheduleKind, type ChiefFeedback, type ChiefItemPriority, type ChiefItemStatus, type ChiefOfStaffSettings,
-  type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes,
+  type ChoruxEvent, type Attachment, type ChatMessage, type ChoruxRoutes, type DeliverableRecord,
   type Effort, type LifecycleHooksConfig, type McpServerConfigEntry, type PermissionAllowRule, type RewindScope, type RewindStackEntry, type RouteSlot, type RouteSlotName, type RunPhase, type RunSummary, type SwarmRunInfo, type ModelRouteUse, type WorkRun, type WorkKind, type Session, type SessionMode, type ToolResult,
   ADVISOR_POLICY, DIFF_REVIEW_POLICY, PROJECT_RECIPES, parseDiffAssessment, CLIENT_PERFORMANCE_METRICS, type ClientPerformanceMetric, sameEvidenceBasis, workCompleted, nextDue, AutomationRunner, EFFORTS, ROUTE_SLOTS, appendMemory, clearMemory,
-  consolidateMemory, detectBuildIntent, estimateTokens, id, isStandardChatSession, killProcessGroup, now, normalizeSessionMode, onSystemWake, redact, redactUrl, redactUserPaths, registerProcessGroupCleanup, sha256, sliceSafeUtf16, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
+  consolidateMemory, classifyTurnOutcome, detectBuildIntent, estimateTokens, id, isStandardChatSession, killProcessGroup, now, normalizeSessionMode, onSystemWake, redact, redactUrl, redactUserPaths, registerProcessGroupCleanup, sha256, sliceSafeUtf16, readMemoryList, readPersonaFiles, resolveEffort, validateAutomationSchedule, writePersonaFile, PERSONA_TEMPLATES,
   botAppearance, buildWatcherPrompt, compileRecordingToSkill, type InboxItemStatus, type WakeCatchUpRecord, type WatcherKind, type WatcherRecord,
   ComputerFeatureFlagPatchSchema, ComputerUseConfigPatchSchema, DEFAULT_COMPUTER_FLAGS, DEFAULT_COMPUTER_USE_CONFIG, FeatureFlagController, mergeComputerUseConfig, normalizeComputerUseConfig, type ComputerUseConfig,
 } from "@chorux/core";
@@ -58,13 +58,13 @@ import { findDirector, validOrchestration } from "@chorux/engine";
 import { UltracodeRuntime, WorktreeManager, settleUnfinishedWorkers, type UltracodeAgentOptions, type UltracodeResult, type UltracodeRunOptions } from "@chorux/ultracode";
 import { GoalController, createLlmEvaluator } from "@chorux/goal";
 import {
-  activeBrowserRun, browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, discoverSkills, exportCookiesFromBrowserProfile, findSkill, getBrowserRecording, getSessionBrowser, getSessionBrowserState,
+  activeBrowserRun, browserSmoke, closeBrowserProfile, closeBrowsers, createToolRegistry, deliverablesStorageKey, discoverSkills, exportCookiesFromBrowserProfile, findSkill, getBrowserRecording, getSessionBrowser, getSessionBrowserState,
   getSessionBrowserThumb, importSessionToBrowser, listActiveBrowserSessions, openSessionBrowser, probeBrowser, projectToolDenial,
   readBrowserSmoke, readSkill, startBrowserRecording, stopBrowserRecording, switchSessionBrowserSlotOrTab, SHIP_WORKFLOW, VERIFY_WORKFLOW,
   DIAGNOSE_WORKFLOW, screenCaptureAllowed, screenshotBrowser, searchFiles, searchWorkspaceSymbols, shellExecutable,
   type BrowserInputCommand, type BrowserViewerEvent, type BrowserViewerMode, type ComputerDecisionRequest, type ComputerDecisionResult, type ToolRegistry,
 } from "@chorux/tools";
-import { defaultCwd, ensureDirs, dataDir, attachmentsDir } from "./paths";
+import { defaultCwd, deliverablesDir, ensureDirs, dataDir, attachmentsDir } from "./paths";
 import { ProviderManager, unavailableChatGpt, unavailableProvider } from "./providers";
 import { isChatGptConnection } from "./chatgpt-auth";
 import { projectPolicyView, readProjectPolicy, validateProjectPolicy, writeProjectPolicy } from "./project-policy";
@@ -532,6 +532,7 @@ const engine: QueryEngine = new QueryEngine({
     return projectProvider(session, settings.id, providerManager.buildProvider(settings));
   },
   storage, provider: providerManager.current(), registry, attachmentsDir: attachmentsDir(),
+  deliverablesDir: deliverablesDir(),
   computerFlags, computerJournal,
   getComputerConfig: () => ({
     ...computerUseConfig,
@@ -3305,7 +3306,7 @@ app.get("/api/sessions/:sessionId/affected-tests", (c) => {
 
 function canvasFile(raw: string, sessionId?: string) {
   const workspace = sessionId ? storage.getSession(sessionId)?.cwd : undefined;
-  const roots = [defaultCwd(), join(homedir(), "Documents"), attachmentsDir(), tmpdir(), join(homedir(), "Downloads"), workspace];
+  const roots = [defaultCwd(), join(homedir(), "Documents"), attachmentsDir(), deliverablesDir(), tmpdir(), join(homedir(), "Downloads"), workspace];
   try {
     const path = realpathSync(resolve(workspace ?? defaultCwd(), raw.replace(/^~(?=\/|$)/, homedir())));
     const allowed = roots.some((root) => {
@@ -3868,6 +3869,15 @@ botTeamService = new BotTeamService({
     }
   },
 });
+if (!ephemeralRunner) {
+  botTeamService.coord.recoverInterruptedDelegations();
+  for (const row of storage.listAutomations()) {
+    if (row.lastOutcome === "running") storage.updateAutomationState(row.id, {
+      lastOutcome: "failed", lastRunAt: Date.now(),
+      lastError: "Chorux restarted. Verify partial results before retrying.",
+    });
+  }
+}
 botTeamService.ensureStarterGroup();
 
 botProactive = new BotProactiveCoordinator({
@@ -5341,6 +5351,7 @@ app.get("/api/sessions/:sessionId", async (c) => {
     },
     children,
     suggestions: storage.getKV(`suggestions:${session.id}`, []),
+    deliverables: storage.getKV<DeliverableRecord[]>(deliverablesStorageKey(session.id), []) ?? [],
     previewUrl,
     browser: getSessionBrowserState(session.id),
     running: sessionRunning(session.id),
@@ -5357,6 +5368,13 @@ app.get("/api/sessions/:sessionId", async (c) => {
     background: engine.backgroundTasks(session.id),
     plan: storage.getKV(`plan:${session.id}`, null),
   });
+});
+
+app.get("/api/sessions/:sessionId/deliverables", (c) => {
+  const session = sessionOr404(c);
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const deliverables = storage.getKV<DeliverableRecord[]>(deliverablesStorageKey(session.id), []) ?? [];
+  return c.json({ deliverables });
 });
 
 app.get("/api/sessions/:sessionId/live", (c) => {
@@ -5924,10 +5942,20 @@ app.post("/api/sessions/:sessionId/messages", async (c) => {
   let runMode = normalizeSessionMode(session.meta);
   let nextMeta = session.meta ?? {};
   let metaChanged = false;
-  if (runMode === "chat" && text && detectBuildIntent(text)) {
-    nextMeta = { ...nextMeta, mode: "build" };
-    runMode = "build";
-    metaChanged = true;
+  if (runMode === "chat") {
+    const priorDeliverables = storage.getKV<DeliverableRecord[]>(deliverablesStorageKey(session.id), []) ?? [];
+    const outcome = classifyTurnOutcome({
+      prompt: outgoing,
+      attachments: body.attachments,
+      priorDeliverables,
+    });
+    const needsBuildMode = (text && detectBuildIntent(text))
+      || ((outcome.kind === "work" || outcome.kind === "mixed") && !outcome.readOnlyReview);
+    if (needsBuildMode) {
+      nextMeta = { ...nextMeta, mode: "build" };
+      runMode = "build";
+      metaChanged = true;
+    }
   }
   if (nextMeta.ultracodeArmed) {
     const { ultracodeArmed: _cleared, ...restMeta } = nextMeta;
@@ -7574,7 +7602,7 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         const last = storage.listRecentMessages(sessionId, 1)[0];
         const text = last?.role === "assistant" && last.id !== previousId
           ? last.parts.map(p => p.type === "text" ? p.text : "").join("\n").trim() : "";
-        const failure = outcome.reason === "error" ? outcome.error || "Run failed" : !text ? "No result returned" : "";
+        const failure = outcome.reason !== "done" ? outcome.error || outcome.reason : !text ? "No result returned" : "";
         const response = failure ? "BLOCKED\n" + redact(failure).slice(0, 400) : text;
         const observed = observeCycle(storage.listRecentMessages(sessionId, 250, { includeToolResults: true }), previousId);
         const { state, report } = advanceMission(readMission(a.id) ?? mission, response, Date.now(), observed, ownerRu);
@@ -8563,9 +8591,13 @@ if (!ephemeralRunner && process.env.CHORUX_DISABLE_AUTO_RESUME !== "1") {
         },
         resumeEngineRun: (session, record, resumePrompt) => {
           const resumedBot = record.kind === "bot-agent" && record.botId ? botStore.getBot(record.botId) : null;
+          const stopped = resumedBot ? botTeamService.coord.peekUnreadNotes(resumedBot.id)
+            .filter(n => n.kind === "stopped" && n.fromName === "Chorux" && n.workRef)
+            .map(n => n.workRef).slice(-12) : [];
           launchTrackedEngineRun(
             session.id,
-            resumePrompt,
+            resumePrompt + (stopped.length ? "\nWorkers stopped by restart: " + stopped.join(", ") +
+              ". Do not wait for them. Inspect partial results before repeating actions." : ""),
             {
               effort: record.effort,
               mode: record.mode,

@@ -6204,3 +6204,115 @@ pre.has-lines { padding-left: 0; }
   background: #1e293b;
   color: #ffffff;
 }
+
+/* ==================== Deliverable Cards ==================== */
+.deliverable-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.deliverable-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.deliverable-card.failed {
+  border-color: rgba(221, 124, 124, 0.5);
+}
+.deliverable-preview-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  background: #ffffff;
+  cursor: pointer;
+}
+.deliverable-preview {
+  display: block;
+  width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+}
+.deliverable-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.deliverable-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.deliverable-badge, .deliverable-version, .deliverable-status {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+}
+.deliverable-status.ok {
+  color: var(--green);
+  border-color: rgba(111, 191, 143, 0.35);
+}
+.deliverable-status.err {
+  color: var(--red);
+  border-color: rgba(221, 124, 124, 0.45);
+}
+.deliverable-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.deliverable-summary, .deliverable-source {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.deliverable-source {
+  font-size: 11px;
+  color: var(--dim);
+}
+.deliverable-path {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--dim);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 3px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.deliverable-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+.deliverable-actions button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.deliverable-actions button:hover {
+  border-color: var(--muted);
+  background: var(--panel-2);
+}

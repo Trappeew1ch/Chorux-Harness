@@ -275,6 +275,23 @@ export class BotCoordinationDb implements OpenCallGraph {
     return rows.map((r) => this.mapWork(r)!);
   }
 
+  /** Called once on server boot. Delegations live in the previous process only.
+   * Keep AskBack questions and never replay uncertain external actions. */
+  recoverInterruptedDelegations(): number {
+    return this.db.transaction(() => {
+      const rows = this.db.query<{ work_id:string }, []>(
+        "SELECT work_id FROM bot_works WHERE kind='foreground' AND status='running'"
+      ).all();
+      for (const row of rows) {
+        const error = "Chorux restarted. Do not wait for this worker. Verify partial results before repeating any action.";
+        const work = this.settleWork(row.work_id, "stopped", {error});
+        if (work?.callerBotId) this.appendNote({botId: work.callerBotId, fromName:"Chorux",
+          kind:"stopped", workRef:work.workRef, text:error});
+      }
+      return rows.length;
+    })();
+  }
+
   attachWorkerSession(idOrRef: string, workerSessionId: string): void {
     const work = this.getWork(idOrRef);
     if (!work) return;
@@ -285,7 +302,7 @@ export class BotCoordinationDb implements OpenCallGraph {
 
   askBack(idOrRef: string, question: string): BotWorkRecord | undefined {
     const work = this.getWork(idOrRef);
-    if (!work) return undefined;
+    if (work?.status !== "running") return undefined;
     const now = Date.now();
     this.db.query(
       `UPDATE bot_works SET status = 'waiting', question = ?, updated_at = ? WHERE work_id = ?`,
@@ -295,7 +312,7 @@ export class BotCoordinationDb implements OpenCallGraph {
 
   answerWork(idOrRef: string, answer: string): BotWorkRecord | undefined {
     const work = this.getWork(idOrRef);
-    if (!work) return undefined;
+    if (work?.status !== "waiting") return undefined;
     const now = Date.now();
     this.db.query(
       `UPDATE bot_works SET status = 'running', question = NULL, updated_at = ? WHERE work_id = ?`,
@@ -316,7 +333,7 @@ export class BotCoordinationDb implements OpenCallGraph {
     opts: { summary?: string; error?: string; durationMs?: number; toolCount?: number } = {},
   ): BotWorkRecord | undefined {
     const work = this.getWork(idOrRef);
-    if (!work) return undefined;
+    if (!work || ["stopped","done","failed"].includes(work.status)) return work;
     const now = Date.now();
     this.db.transaction(() => {
       this.db.query(

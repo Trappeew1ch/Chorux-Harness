@@ -251,3 +251,21 @@ describe("DS-Bot Archive Recall & Telegram formatting", () => {
     for (const c of chunks) expect(c.length).toBeLessThanOrEqual(3500);
   });
 });
+
+test("restart ends orphan calls without resending; waiting questions survive and can resume once",()=>{
+  const db=new Database(":memory:");
+  try {
+    const ledger=new BotCoordinationDb(db);
+    const open=(targetBotId:string)=>ledger.openDelegation({callerBotId:"chief",targetBotId,goal:"check",deliverTo:"me"}).work.workRef;
+    const a=open("threads"), b=open("ops");
+    ledger.askBack(b,"Which date?");
+    expect(ledger.recoverInterruptedDelegations()).toBe(1);
+    expect(ledger.checkCycle("threads","chief")).toBeFalse();
+    expect(ledger.getWork(a)?.status).toBe("stopped");
+    expect(ledger.answerWork(a,"retry")).toBeUndefined();
+    expect(ledger.settleWork(a,"done")?.status).toBe("stopped");
+    expect(ledger.getWork(b)?.status).toBe("waiting");
+    expect(ledger.answerWork(b,"today")?.status).toBe("running");
+    expect(ledger.answerWork(b,"today")).toBeUndefined();
+  } finally {db.close();}
+});

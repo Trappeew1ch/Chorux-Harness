@@ -85,6 +85,9 @@ export interface ToolContext {
   tmpDir: string;
   trustedPaths?: string[];
   attachmentsDir?: string;
+  deliverablesDir?: string;
+  dataDir?: string;
+  turn?: number;
   skillsDir?: string;
   listSkills?: () => Promise<import("./skills").SkillInfo[]>;
   installSkill?: (input: import("./skills").InstallSkillRequest, signal: AbortSignal) => Promise<ToolResult>;
@@ -974,6 +977,7 @@ export * from "./frames";
 export * from "./automations";
 export * from "./wait";
 export * from "./bot-tools";
+export * from "./deliverables";
 export * from "./registry";
 
 export { screenshotBrowser, screenCaptureAllowed } from "./screenshots";

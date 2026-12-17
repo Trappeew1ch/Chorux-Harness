@@ -438,3 +438,14 @@ test("a skipped precheck never spends a compaction request or creates a session"
   expect(await h.runner.runOnce("aut_test")).toMatchObject({skipped:true});
   expect([h.created,h.calls,h.compacted]).toEqual([[],[],[]]);
 });
+
+test("two schedules sharing a pinned bot cannot claim work concurrently",async()=>{
+  let checks=0;
+  const h=makeRunner(["a","b"].map(id=>automation({id,precheck:"slot",pinnedSessionId:"same"})),{
+    preflight:async()=>{checks++;return {exit:0};},
+  });
+  const result=await Promise.all([h.runner.runOnce("a"),h.runner.runOnce("b")]);
+  expect(checks).toBe(1);
+  expect(result[1].skipped).toBe(true);
+  expect((await h.runner.runOnce("b")).ok).toBe(true);
+});

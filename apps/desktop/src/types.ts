@@ -1,12 +1,12 @@
 import type {
   BotAppearance, BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic,
-  BotConnectorSessionState, BotConnectorStatus, LiveRunUsage, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
+  BotConnectorSessionState, BotConnectorStatus, DeliverableRecord, LiveRunUsage, RuntimeFailure, SwarmRunInfo, SwarmWorkerInfo, ModelRouteUse, RunProgress, RunSummary, WorkRun,
 } from "@chorux/core";
 import type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type { ChatGptModel, ChatGptReasoning } from "@chorux/llm";
 export type {
   BotConnectorAccess, BotConnectorAuthType, BotConnectorCategory, BotConnectorPublic, BotConnectorSessionState, BotConnectorStatus,
-  CompiledSkill, CredentialEntryPublic, InboxItemRecord, InboxItemStatus,
+  CompiledSkill, CredentialEntryPublic, DeliverableRecord, InboxItemRecord, InboxItemStatus,
   LiveRunUsage, ModelRouteUse, PowerMode, PowerSettings, PowerStatus,
   RunProgress, RunSummary, TeachRecording, WakeCatchUpRecord, WatcherKind, WatcherRecord, WorkRun,
 } from "@chorux/core";
@@ -203,6 +203,7 @@ export interface SessionDetail {
   context?: ContextInfo;
   children: RelatedSession[];
   suggestions: Suggestion[];
+  deliverables?: DeliverableRecord[];
   previewUrl?: string;
   browser?: { open: boolean; url?: string; title?: string; profileLabel?: string };
   running: boolean;
@@ -714,6 +715,7 @@ export type ChoruxEvent =
   | { type: "provider.degraded"; sessionId: string; from: string; to: string; message: string }
   | { type: "session.stalled"; sessionId: string; idleMs: number }
   | { type: "suggestions"; sessionId: string; suggestions: Suggestion[] }
+  | { type: "deliverable.ready"; sessionId: string; deliverable: DeliverableRecord }
   | { type: "goal.updated"; goal: Goal }
   | { type: "swarm.run"; run: SwarmRun }
   | { type: "swarm.worker"; runId: string; worker: SwarmWorker }

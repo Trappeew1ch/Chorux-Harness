@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.5.0",
+  version: "0.5.1",
   channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -259,6 +259,19 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.5.1",
+    date: "2026-12-17",
+    tag: "release",
+    title: "Unified Work & Code Deliverables, Verified Cyrillic PDF/Charts & Reliability",
+    highlights: ["Unified Work + Code Routing", "Verified Cyrillic PDF & Charts", "XLSX/CSV Verification", "Deliverable Cards", "Bot Restart Recovery"],
+    items: [
+      "Unified Single-Session Routing (`classifyTurnOutcome`): handles work, code, mixed, and read-only review turns inside one conversation across Russian & English prompts, attachments, and prior deliverables without resetting context or widening `permissions`.",
+      "`Deliverable` Tool (`inspect_table`, `write_table`, `render_chart`, `render_pdf`): computes metrics programmatically (with zero-denominator, missing-value, and duplicate checks), renders PNG/SVG charts and versioned (`v1`, `v2`, ...) Cyrillic PDFs outside the git workspace, verifies XLSX/CSV totals and embedded PDF fonts/text extraction/all-page PNG bounds, quarantines CSV/PDF data as untrusted input, and kills child process groups cleanly on abort.",
+      "Desktop Deliverable Cards & Server Restart Persistence: displays inline previews, version & verification badges, summaries, source labels, paths, Open, and Reveal buttons directly on assistant replies, surviving server and desktop restarts.",
+      "Bot Coordination & Scheduler Hardening: recovers interrupted bot delegations and running automations cleanly after restarts and locks shared-session cron slots with `activePins`.",
+    ],
+  },
   {
     version: "0.5.0",
     date: "2026-12-17",

@@ -32,3 +32,18 @@ for (const mode of ["empty","extra-call","report","smaller","normal"]) test("bot
     expect(storage.listToolCalls(sid).length).toBe(count-1);
   } finally {engine.dispose();storage.close();rmSync(cwd,{recursive:true,force:true});}
 });
+
+test("bot history keeps failures, handoffs and current reads without changing the saved transcript", async()=>{
+  const {pruneStaleToolResults}=await import("../src/compaction");
+  const content="x".repeat(5000);
+  const old=["Browser","Bash","DelegateWork","Read","Browser"].map((name,i)=>({
+    id:String(i),sessionId:"s",role:"user" as const,createdAt:i,
+    parts:[{type:"tool_result" as const,id:String(i),name,content,isError:i===3}],
+  }));
+  const messages=[...old.slice(0,4),{...old[4],id:"new",parts:[]},old[4]];
+  const view=pruneStaleToolResults(messages,0,{cutoffIndex:4,previousBotRun:true});
+  expect(JSON.stringify(view[0])).toContain("middle omitted");
+  expect(JSON.stringify(view[1])).toContain("middle omitted");
+  for (const i of [2,3,5]) expect(view[i]).toBe(messages[i]);
+  expect(old[0].parts[0].content).toBe(content);
+});

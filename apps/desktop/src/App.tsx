@@ -7,7 +7,7 @@ import {
   Pause, Play, Plus, RotateCcw, RotateCw, SquareTerminal, Table2, Target, Terminal, Video, X,
 } from "lucide-react";
 import type {
-  ChoruxEvent, ApprovalRequest, AskRequest, BotGroup, BotGroupReplyMode, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, Effort, Extensions, Goal,
+  ChoruxEvent, ApprovalRequest, AskRequest, BotGroup, BotGroupReplyMode, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, DeliverableRecord, Effort, Extensions, Goal,
   Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, LiveRunUsage, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
@@ -103,6 +103,7 @@ interface CachedChat {
   before?: string;
   liveTools: Record<string, LiveTool>;
   suggestions: Suggestion[];
+  deliverables: DeliverableRecord[];
   checkpoints: Checkpoint[];
   goal: Goal | null;
   swarm: SwarmRun | null;
@@ -250,6 +251,7 @@ export default function App() {
   const refreshTranscript = useRef<() => void>(() => {});
   const [liveTools, setLiveTools] = useState<Record<string, LiveTool>>({});
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [deliverables, setDeliverables] = useState<DeliverableRecord[]>([]);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [goal, setGoal] = useState<Goal | null>(null);
   const [swarm, setSwarm] = useState<SwarmRun | null>(null);
@@ -562,6 +564,7 @@ export default function App() {
       setGoal(next.goal);
       if (next.swarm) setSwarm(next.swarm);
       setSuggestions(next.suggestions ?? []);
+      setDeliverables(next.deliverables ?? []);
       setRelated(next.children);
     } catch { /* session may have been deleted */ }
   }, []);
@@ -836,6 +839,7 @@ export default function App() {
     sessionViewGeneration.current++;
     setLiveTools(cached?.liveTools ?? {});
     setSuggestions(cached?.suggestions ?? []);
+    setDeliverables(cached?.deliverables ?? []);
     setCheckpoints(cached?.checkpoints ?? []);
     setGoal(cached?.goal ?? null);
     setSwarm(cached?.swarm ?? null);
@@ -892,11 +896,11 @@ export default function App() {
     const cache = chatCache.current;
     cache.delete(activeId);
     cache.set(activeId, {
-      detail, messages, before: olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browser: browserState,
+      detail, messages, before: olderCursor, liveTools, suggestions, deliverables, checkpoints, goal, swarm, previewUrl, browser: browserState,
       running, asks: askQueue, approval, background, related, progress, liveUsage, summary,
     });
     if (cache.size > 8) cache.delete(cache.keys().next().value!);
-  }, [activeId, detail, messages, olderCursor, liveTools, suggestions, checkpoints, goal, swarm, previewUrl, browserState, running, askQueue, approval, background, related, progress, liveUsage, summary, historical]);
+  }, [activeId, detail, messages, olderCursor, liveTools, suggestions, deliverables, checkpoints, goal, swarm, previewUrl, browserState, running, askQueue, approval, background, related, progress, liveUsage, summary, historical]);
 
   useEffect(() => {
     const measurement = navigationMeasurement.current;
@@ -1003,6 +1007,7 @@ export default function App() {
           if (!olderExhausted.current) setOlderCursor((previous) => previous ?? next.before);
         }
         setSuggestions(next.suggestions ?? []);
+        setDeliverables(next.deliverables ?? []);
         setCheckpoints(next.checkpoints);
         setGoal(next.goal);
         setPreviewUrl(next.previewUrl);
@@ -1343,6 +1348,10 @@ export default function App() {
         break;
       case "suggestions":
         setSuggestions(event.suggestions);
+        break;
+      case "deliverable.ready":
+        if (event.sessionId !== activeIdRef.current) break;
+        setDeliverables((prev) => [...prev.filter((d) => d.id !== event.deliverable.id), event.deliverable]);
         break;
       case "goal.updated":
         if (event.goal.sessionId !== activeIdRef.current) break;
@@ -3112,6 +3121,7 @@ export default function App() {
             messages={messages}
             liveTools={Object.values(liveTools)}
             suggestions={suggestions}
+            deliverables={deliverables}
             checkpoints={checkpoints}
             running={running}
             loading={Boolean(activeId && (loadingSession || detail?.session.id !== activeId))}

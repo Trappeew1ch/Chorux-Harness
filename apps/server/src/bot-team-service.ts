@@ -1222,11 +1222,14 @@ export class BotTeamService {
         const fp = `${target.id}|${deliverTo}|${input.goal.trim()}`;
         if (reqId) {
           const admitted = this.coord.admitRequest(me.id, reqId, fp);
-          if (admitted.status === "replay") return { content: admitted.receipt };
+          if (admitted.status === "replay") return { content: admitted.receipt, isError: /^\[Work #W\d+ failed /.test(admitted.receipt) };
           if (admitted.status === "conflict") {
             return { content: `Refused: request_id "${reqId}" was already used with a different goal.`, isError: true };
           }
         }
+        const duplicate = this.coord.listWorks({botId: target.id, activeOnly:true,limit:200}).find(w =>
+          w.callerBotId === me.id && w.deliverTo === deliverTo && w.goal.trim() === input.goal.trim());
+        if (duplicate) return {content: "Already assigned: #" + duplicate.workRef + " (" + duplicate.status + "). Do not delegate it again."};
         if (deliverTo === "me" && this.coord.checkCycle(me.id, target.id)) {
           return { content: `Refused: ${target.name} is already waiting on your work (cycle prevented). Return your answer directly instead.`, isError: true };
         }
@@ -1340,16 +1343,24 @@ export class BotTeamService {
           }
         };
 
+        const guardedWorker = async () => {
+          try { return await runWorker(); }
+          catch {
+            const error = "Worker interrupted. Check partial results before retrying.";
+            this.coord.settleWork(work.workId, "failed", {error});
+            return "[Work #" + work.workRef + " failed (" + target.name + ")]: " + error;
+          }
+        };
         if (deliverTo === "user") {
-          void runWorker().catch(() => undefined);
+          void guardedWorker();
           const receipt = `Sent #${work.workRef} directly to ${target.name}'s own chat with the user.`;
           if (reqId) this.coord.recordRequest(me.id, reqId, fp, receipt);
           return { content: receipt };
         }
 
-        const resultText = await runWorker();
+        const resultText = await guardedWorker();
         if (reqId) this.coord.recordRequest(me.id, reqId, fp, resultText);
-        return { content: resultText, isError: resultText.includes("] failed") };
+        return { content: resultText, isError: /^\[Work #W\d+ failed /.test(resultText) };
       },
 
       askBack: async (input) => {
@@ -1364,7 +1375,10 @@ export class BotTeamService {
         const updated = this.coord.answerWork(input.work_id, input.answer.trim());
         if (!updated) return { content: `Work "${input.work_id}" not found.`, isError: true };
         const target = this.deps.botStore.getBot(updated.botId);
-        if (!target) return { content: "Target bot no longer exists.", isError: true };
+        if (!target) {
+          this.coord.settleWork(updated.workId, "failed", {error:"Target bot no longer exists."});
+          return { content: "Target bot no longer exists.", isError: true };
+        }
         const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
         const targetMain = this.deps.botConversation(target, workspace);
         const conns = this.deps.botConnectors.grantedForBot(target.id);
@@ -1405,6 +1419,8 @@ export class BotTeamService {
           const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(workerSess.id, 20, { includeHidden: true }));
           const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
           const durationMs = Math.max(1, Date.now() - startedAt);
+          const latest = this.coord.getWork(updated.workId);
+          if (latest?.status === "waiting") return {content:"Work #" + updated.workRef + " waiting: " + latest.question};
           if (outcome.reason === "done" && reply) {
             this.coord.settleWork(updated.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
             const ru = /[а-яА-ЯёЁ]{2,}/.test(`${updated.goal}\n${reply}\n${target.notes ?? ""}`);
@@ -1433,6 +1449,9 @@ export class BotTeamService {
             isError: true,
           });
           return { content: `Work #${updated.workRef} ended with ${outcome.reason}`, isError: true };
+        } catch {
+          this.coord.settleWork(updated.workId, "failed", {error:"Worker interrupted on resume."});
+          return {content:"Worker interrupted on resume. Check partial results.",isError:true};
         } finally {
           this.activeWorkIdsBySession.delete(workerSess.id);
           closeBrowsers(workerSess.id);

@@ -9,7 +9,7 @@ import {
 import type { BotAppearance } from "../../../packages/core/src/bot-identity";
 import { BotFace } from "./BotFace";
 import type {
-  ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
+  ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, DeliverableRecord, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
 } from "./types";
 import { stripLeakedToolMarkup } from "../../../packages/core/src/dsml";
 import { toggleReactionMap } from "../../../packages/core/src/reactions";
@@ -50,6 +50,7 @@ interface Props {
   messages: ChatMessage[];
   liveTools: LiveTool[];
   suggestions: Suggestion[];
+  deliverables?: DeliverableRecord[];
   checkpoints: Checkpoint[];
   running: boolean;
   loading: boolean;
@@ -1405,6 +1406,29 @@ export function Chat(props: Props) {
     return byReply;
   }, [props.messages]);
 
+  const deliverablesByReply = useMemo(() => {
+    const byReply = new Map<string, DeliverableRecord[]>();
+    const list = props.deliverables ?? [];
+    if (!list.length) return byReply;
+    const replyByTurn = new Map<number, string>();
+    let lastReply: string | undefined;
+    for (const message of props.messages) {
+      if (message.role === "assistant" && !message.meta?.hidden && message.meta?.kind !== "compact-summary" && message.meta?.kind !== "orchestration"
+        && (Boolean(messageText(message).trim()) || message.parts.some((part) => part.type === "attachment" && part.attachment.path))) {
+        lastReply = message.id;
+        if (typeof message.turn === "number") replyByTurn.set(message.turn, message.id);
+      }
+    }
+    for (const item of list) {
+      const targetReply = replyByTurn.get(item.turn) ?? lastReply;
+      if (!targetReply) continue;
+      const bucket = byReply.get(targetReply) ?? [];
+      bucket.push(item);
+      byReply.set(targetReply, bucket);
+    }
+    return byReply;
+  }, [props.messages, props.deliverables]);
+
   const createdBotsByReply = useMemo(() => {
     const byReply = new Map<string, CreatedBotSummary[]>();
     let lastReply: string | undefined;
@@ -1640,10 +1664,12 @@ export function Chat(props: Props) {
       if (known.length === 1) props.onOpenFile(known[0].path, known[0].mediaType);
       else props.onOpenLink(path);
     };
+    const replyDeliverables = deliverablesByReply.get(message.id) ?? [];
     const pinned = Boolean(message.meta?.pinned);
     const hadOnlyStrippedMarkup = !text.trim()
       && !thinking
       && files.size === 0
+      && replyDeliverables.length === 0
       && !message.meta?.integrationPanel
       && message.parts.some((part) => part.type === "text" && Boolean(part.text?.trim()));
     if (hadOnlyStrippedMarkup) return null;
@@ -1661,6 +1687,48 @@ export function Chat(props: Props) {
               onLink={files.size ? openReplyLink : props.onOpenLink}
               onFormSubmit={props.onGenerativeAction}
             />
+          )}
+          {replyDeliverables.length > 0 && (
+            <div className="deliverable-cards" aria-label="Deliverables">
+              {replyDeliverables.map((d) => {
+                const previewSrc = d.previewPath ? fileRawUrl(d.previewPath, props.sessionId) : undefined;
+                return (
+                  <div className={classNames("deliverable-card", !d.verified && "failed")} key={d.id} data-deliverable-id={d.id}>
+                    {previewSrc && (
+                      <button
+                        type="button"
+                        className="deliverable-preview-btn"
+                        onClick={() => props.onOpenFile(d.path)}
+                        title={`Открыть ${d.title}`}
+                      >
+                        <img className="deliverable-preview" src={previewSrc} alt={d.title} loading="lazy" />
+                      </button>
+                    )}
+                    <div className="deliverable-body">
+                      <div className="deliverable-head">
+                        <span className="deliverable-badge">{d.format.toUpperCase()}</span>
+                        <span className="deliverable-version">v{d.version}</span>
+                        <span className={classNames("deliverable-status", d.verified ? "ok" : "err")}>
+                          {d.verified ? "Проверено" : d.verification.reason ?? "Ошибка"}
+                        </span>
+                        <strong className="deliverable-title">{d.title}</strong>
+                      </div>
+                      {d.summary && <p className="deliverable-summary">{d.summary}</p>}
+                      {d.source && <p className="deliverable-source">Источник: {d.source}</p>}
+                      <code className="deliverable-path">{d.path}</code>
+                      <div className="deliverable-actions">
+                        <button type="button" onClick={() => props.onOpenFile(d.path)}>
+                          Открыть
+                        </button>
+                        <button type="button" onClick={() => { void api.reveal(d.path); }}>
+                          Показать в папке
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
           {files.size > 0 && (() => {
             const all = [...files.values()];

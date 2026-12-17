@@ -258,6 +258,12 @@ export class PersistentShell {
       killShellProcess(this.proc, "SIGKILL");
       this.proc = null;
       this.buffer = "";
+      return;
+    }
+    if (this.proc) {
+      killShellProcess(this.proc, "SIGKILL");
+      this.proc = null;
+      this.buffer = "";
     }
   }
 
@@ -497,6 +503,9 @@ export const BashTool: ToolDefinition<typeof BashInput> = {
   concurrency: "serial",
   core: true,
   async execute(input, ctx) {
+    if (ctx.signal.aborted) {
+      return { content: "Cancelled.", isError: true, failure: toolFailure("cancelled"), metadata: { interrupted: true } };
+    }
     const collision = sharedScratchTarget(input.command);
     if (collision) return {
       isError: true, failure: toolFailure("policy_blocked"),
@@ -525,7 +534,14 @@ else
 fi
 ${input.command}
 )` : input.command;
-    const res = await ctx.shell.run(command, input.timeout ?? 120_000, sandboxed, trustedPaths);
+    const onAbort = () => { void ctx.shell.interrupt(); };
+    ctx.signal.addEventListener("abort", onAbort, { once: true });
+    let res;
+    try {
+      res = await ctx.shell.run(command, input.timeout ?? 120_000, sandboxed, trustedPaths);
+    } finally {
+      ctx.signal.removeEventListener("abort", onAbort);
+    }
     const detectedPort = detectPort(res.stdout) ?? detectPort(input.command);
     const port = detectedPort && await canConnect(detectedPort) ? String(detectedPort) : undefined;
     if (port) {

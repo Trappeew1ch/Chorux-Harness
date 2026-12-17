@@ -2,6 +2,14 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.5.1
+
+### Unified Work & Code Deliverables, Verified Cyrillic PDF/Charts & Reliability
+- **Unified Single-Session Work + Code + Mixed Routing (`classifyTurnOutcome`)**: classifies each request (`work`, `code`, `mixed`, `chat`, or `readOnlyReview`) across Russian and English prompts, attached data files, and prior session deliverables inside one continuous conversation without manual mode toggles or context resets; differentiates code-only requests from deliverable generation and enforces read-only containment without expanding `session.meta.permissions`.
+- **`Deliverable` Tool & Strict Verification Gate (`inspect_table`, `write_table`, `render_chart`, `render_pdf`)**: reads CSV/TSV/OOXML XLSX tables programmatically with unit/missing/duplicate/zero-denominator safeguards, renders PNG/SVG charts and versioned (`v1`, `v2`, ...) PDFs inside session-scoped deliverables directories (`~/.chorux/deliverables/<sessionId>/vN/`), re-opens written tables to verify row counts and expected totals, checks embedded Cyrillic fonts, Unicode extraction, non-blank rendering, and border/margin bounds across every PDF page, retries once on recoverable failures before blocking with a concrete reason, quarantines CSV/TSV/PDF contents as untrusted data, and terminates child process groups cleanly on cancellation.
+- **Desktop Deliverable Cards & Persistence**: streams live `deliverable.ready` cards into chat with inline PNG/PDF previews, format/version/verification badges, summaries, source attribution, file paths, **Open**, and **Reveal in folder** buttons — persisted across server and app restarts via SQLite + `/api/sessions/:sessionId/deliverables`.
+- **Bot Coordination & Automation Recovery**: recovers interrupted bot delegations and mid-run automations cleanly after server restarts (`recoverInterruptedDelegations`), prevents concurrent shared-session cron races via `activePins`, and hardens compaction and bot run limits.
+
 ## 0.5.0
 
 ### Chorux Glide, Chief of Staff, Workspace Boards, Bot Missions, Multi-Model Routing & Natural Replies

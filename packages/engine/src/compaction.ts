@@ -97,7 +97,7 @@ function microCompact(messages: ChatMessage[]): ChatMessage[] {
 export function pruneStaleToolResults(
   messages: ChatMessage[],
   keepTail = 10,
-  opts?: { cutoffIndex?: number },
+  opts?: { cutoffIndex?: number; previousBotRun?: boolean },
 ): ChatMessage[] {
   const rawCutoff = opts?.cutoffIndex !== undefined
     ? Math.max(0, Math.min(opts.cutoffIndex, messages.length))
@@ -108,9 +108,15 @@ export function pruneStaleToolResults(
     if (i >= cutoff) return message;
     let changed = false;
     const parts = message.parts.map((part) => {
-      if (part.type !== "tool_result" || part.compacted || part.content.length <= 3200) return part;
+      if (part.type !== "tool_result") return part;
+      // Stale DOM and command output from earlier bot jobs are not current state.
+      // Keep errors and other tool receipts intact, including delegation results.
+      const stale = opts?.previousBotRun && !part.isError &&
+        ["Browser","Bash","Read","Grep","WebFetch","WebSearch"].includes(part.name);
+      if (!stale && opts?.previousBotRun) return part;
+      if ((!stale && part.compacted) || part.content.length <= (stale ? 800 : 3200)) return part;
       changed = true;
-      return { ...part, content: excerpt(part.content, 1200), compacted: true };
+      return { ...part, content: excerpt(part.content, stale ? 420 : 1200), compacted: true };
     });
     return changed ? { ...message, parts } : message;
   });

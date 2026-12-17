@@ -550,6 +550,7 @@ export type ChoruxEvent =
   | { type: "preview.open"; sessionId: string; url: string; kind: "url" | "html"; live?: false }
   | { type: "preview.close"; sessionId: string; url?: string }
   | { type: "preview.file"; sessionId: string; path: string }
+  | { type: "deliverable.ready"; sessionId: string; deliverable: import("./deliverables").DeliverableRecord }
   | {
       type: "browser.state";
       sessionId: string;
@@ -818,5 +819,6 @@ export type { BotAppearance } from "./bot-identity";
 export { normalizeObjectToolSchema } from "./tool-schema";
 export * from "./computer/index";
 export * from "./chief-of-staff";
+export * from "./deliverables";
 
 export * from "./orchestration";

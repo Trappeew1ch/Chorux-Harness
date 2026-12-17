@@ -26,6 +26,7 @@ import { AutomationsTool } from "./automations";
 import { WaitTool } from "./wait";
 import { DS_BOT_TOOLS } from "./bot-tools";
 import { WatchersTool } from "./watchers";
+import { DeliverableTool } from "./deliverables";
 
 /**
  * Core tools and capabilities available through ToolSearch.
@@ -47,8 +48,8 @@ export function createToolRegistry(): ToolRegistry {
     MacAutomationTool, DesktopControlTool, SuperComputerTool, ClipboardTool, NotifyTool, FileOpsTool, SpotlightTool, LspTool,
     // Multimodal
     InspectVideoFramesTool, ScreenshotTool, BrowserTool, ConnectorTool, ConnectIntegrationTool, ShowInCanvasTool,
-    // Scheduled automations, zero-token waiting, Watchers, and DS-Bot team runtime
-    AutomationsTool, WaitTool, WatchersTool, ...DS_BOT_TOOLS,
+    // Scheduled automations, zero-token waiting, Watchers, Deliverable artifacts, and DS-Bot team runtime
+    AutomationsTool, WaitTool, WatchersTool, DeliverableTool, ...DS_BOT_TOOLS,
   ]);
 }
 
