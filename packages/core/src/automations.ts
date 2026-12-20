@@ -5,7 +5,8 @@ import type { Effort } from "./index";
 /* ------------------------------------------------------------------ */
 
 export type AutomationScheduleKind = "hourly" | "daily" | "weekdays" | "weekly" | "cron";
-export type AutomationOutcome = "succeeded" | "failed" | "skipped" | "running";
+export type RoutineHold = "needs_login" | "needs_verification" | "needs_user" | "unverified";
+export type AutomationOutcome = RoutineHold | "waiting_service" | "succeeded" | "failed" | "skipped" | "running";
 
 export const AUTOMATION_SCHEDULE_KINDS = ["hourly", "daily", "weekdays", "weekly", "cron"] as const;
 
@@ -257,7 +258,8 @@ export function shouldRun(a: AutomationRow, nowMs: number, graceMs = 30 * 60_000
 
 export interface AutomationRunResult {
   ok: boolean;
-  /** The model was never consulted (e.g. precheck failed); record as skipped. */
+  outcome?: RoutineHold | "waiting_service";
+  /** No automatic failure retries for precheck or manual intervention. */
   skipped?: boolean;
   error?: string;
 }
@@ -330,6 +332,11 @@ export class AutomationRunner {
       const a = this.deps.storage.getAutomation(snapshot.id);
       if (!a?.enabled || this.activeIds.has(a.id)) continue;
       try {
+        if (a.lastOutcome && ["needs_login", "needs_verification", "needs_user"].includes(a.lastOutcome)) continue;
+        // An opt-in scheduler owns durable per-slot claims. A missing receipt
+        // quarantines that slot, not tomorrow's independent work.
+        if (a.lastOutcome === "unverified" && !a.precheck?.endsWith("# isolated-slots-v1")) continue;
+        if (a.lastOutcome === "waiting_service" && nowMs - a.lastRunAt < 15 * 60_000) continue;
         if (this.deps.defer?.(a)) continue;
         if (this.deps.startPending?.(a)) {
           await this.execute(a);
@@ -446,6 +453,10 @@ export class AutomationRunner {
         }
         slot = gate.slot;
       }
+      if (a.precheck?.endsWith("# isolated-slots-v1") &&
+          (!slot || (a.lastOutcome === "unverified" && a.lastError?.includes(slot)))) {
+        return {ok:false, skipped:true, error:"Missing or unresolved isolated slot"};
+      }
       const pinned = a.pinnedSessionId;
       const pinnedExists = pinned !== null && (!this.deps.hasSession || this.deps.hasSession(pinned));
       let pinnedTokens = pinnedExists ? this.deps.contextTokens(pinned) : 0;
@@ -488,7 +499,7 @@ export class AutomationRunner {
       }
       this.deps.storage.updateAutomationState(a.id, {
         lastRunAt: this.now(),
-        lastOutcome: result.ok ? "succeeded" : result.skipped ? "skipped" : "failed",
+        lastOutcome: result.ok ? "succeeded" : result.outcome ?? (result.skipped ? "skipped" : "failed"),
         lastError: result.error ?? null,
       });
       return result;

@@ -449,3 +449,34 @@ test("two schedules sharing a pinned bot cannot claim work concurrently",async()
   expect(result[1].skipped).toBe(true);
   expect((await h.runner.runOnce("b")).ok).toBe(true);
 });
+
+test("a manual hold survives scheduler ticks and clears after explicit resume", async () => {
+  let runs = 0;
+  const row = automation({scheduleKind:"hourly",createdAt:T(12)});
+  const h = makeRunner([row],{run:async () => ++runs === 1
+    ? {ok:false, skipped:true, outcome:"needs_login" as const} : {ok:true}});
+  await h.runner.runOnce(row.id);
+  expect(h.store.getAutomation(row.id)?.lastOutcome).toBe("needs_login");
+  h.store.updateAutomationState(row.id,{lastRunAt:T(15,9)});
+  await h.runner.tick({wokeFromSleep:true});
+  expect(runs).toBe(1);
+  await h.runner.runOnce(row.id);
+  expect(h.store.getAutomation(row.id)?.lastOutcome).toBe("succeeded");
+});
+
+test("isolated slot holds allow a distinct claimed slot only, never login or generic holds",async()=>{
+  for (const [hold,slot,optIn,count] of [
+    ["unverified","2026-01-05-10",true,1],
+    ["unverified","2026-01-04-10",true,0],
+    ["unverified",undefined,true,0],
+    ["unverified","2026-01-05-10",false,0],
+    ["needs_login","2026-01-05-10",true,0],
+    ["needs_verification","2026-01-05-10",true,0],
+  ] as const) {
+    const row=automation({lastOutcome:hold,lastError:"Нет подтверждения слота 2026-01-04-10.",lastRunAt:T(4,10),
+      precheck:optIn?"check # isolated-slots-v1":"check"});
+    const h=makeRunner([row],{now:()=>T(5,9),preflight:async()=>({exit:0,slot})});
+    await h.runner.tick();
+    expect(h.calls.length).toBe(count);
+  }
+});

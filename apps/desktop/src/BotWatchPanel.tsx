@@ -1,3 +1,4 @@
+import { routineStatus } from "./routine-status";
 import { useEffect, useRef, useState } from "react";
 import {
   BellRing, ChevronDown, Clock, Link2, Pause, Play, Plus, RefreshCw, Sparkles, Terminal, Trash2,
@@ -428,7 +429,7 @@ export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: P
                   ) : <p className="bot-routine-prompt">{routine.prompt}</p>}
                   <div className="bot-routine-meta">
                     {routine.precheck && <span className="bot-tag">0-token precheck</span>}
-                    {routine.lastOutcome && <span className={`bot-tag outcome-${routine.lastOutcome}`}>{routine.lastOutcome}</span>}
+                    {routine.lastOutcome && <span className={`bot-tag outcome-${routine.lastOutcome}`}>{routineStatus(routine.lastOutcome)}</span>}
                     {routine.lastRunAt > 0 && <time>{formatDateTime(routine.lastRunAt)}</time>}
                   </div>
                   {routine.lastError && <p className="bot-error">{routine.lastError}</p>}
@@ -438,7 +439,7 @@ export function BotWatchPanel({ botId, initialPrompt, onRunSkill, onChanged }: P
                       {routine.enabled ? "Pause" : "Resume"}
                     </button>
                     <button type="button" className="bot-text-action" disabled={Boolean(routineBusy)} onClick={() => void runRoutineNow(routine.id)}>
-                      <RefreshCw size={12} /> Run now
+                      <RefreshCw size={12} /> {routine.lastOutcome?.startsWith("needs_") ? "Resume after sign-in or verification" : "Run now"}
                     </button>
                     <button type="button" className="bot-danger" disabled={Boolean(routineBusy)} onClick={() => void removeRoutine(routine.id)}>
                       <Trash2 size={12} />

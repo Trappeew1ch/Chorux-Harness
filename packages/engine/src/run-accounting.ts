@@ -29,6 +29,7 @@ export class RunAccounting {
     workId?: string,
     private readonly readCostLimit?: () => number | null | undefined,
     private readonly readGlobalGuard?: () => { blocked: boolean; reason?: string } | undefined,
+    private readonly trackBotUsage = false,
   ) {
     this.key = workId ? "run-accounting:" + workId : undefined;
     const initial: Account = {
@@ -87,6 +88,15 @@ export class RunAccounting {
     }
     this.storage.db.transaction(() => {
       this.storage.addUsage(this.sessionId, input, output, cost ?? 0, cached, connectionId);
+      // Session summaries are overwritten and show only the last model after failover.
+      // Keep aggregate receipts without prompts, account names or conversation IDs.
+      if (this.trackBotUsage && ["deepseek-v4.1-flash", "subq-savant-1.4-free"].includes(provider.model)) {
+        const day = new Date().toISOString().slice(0, 10);
+        const key = `bot-model-usage:${day}:${connectionId}:${provider.model}`;
+        const row = this.storage.getKV(key, { requests: 0, input: 0, cached: 0, output: 0 });
+        this.storage.setKV(key, { requests: row.requests + 1, input: row.input + context,
+          cached: row.cached + Math.min(cached, context), output: row.output + output });
+      }
       this.persist();
     })();
   }

@@ -234,6 +234,7 @@ const inputSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("request_user"),
+    kind: z.enum(["login", "verification", "manual"]).optional(),
     reason: z.string().trim().min(3).max(280).describe("Short prompt for Live Browser sign-in/2FA"),
     url: z.url().max(4096).optional(),
     browser: z.string().trim().min(1).max(60).optional(),
@@ -1935,6 +1936,10 @@ async function browserFor(
 
   const persistentDir = profile?.dir ?? (opts.persistentDefaultDir ? join(opts.persistentDefaultDir, slotName.replace(/[^a-zA-Z0-9._-]+/g, "_")) : undefined);
   if (persistentDir && openingProfiles.has(persistentDir)) {
+    const until = Date.now() + 1500;
+    while (openingProfiles.has(persistentDir) && Date.now() < until) await Bun.sleep(75);
+  }
+  if (persistentDir && openingProfiles.has(persistentDir)) {
     throw new Error("Browser profile is busy opening in another session. Retry after it finishes.");
   }
   try {
@@ -3072,6 +3077,7 @@ async function executeSingleBrowserAction(
           return {
             content: JSON.stringify({
               status: "waiting_for_user",
+              kind: input.kind,
               reason: input.reason,
               url: tab.url,
               tabId: tab.tabId,
@@ -3756,7 +3762,7 @@ async function executeSingleBrowserAction(
 
 export const BrowserTool: ToolDefinition<typeof inputSchema> = {
   name: "Browser",
-  description: "Drive Live Browser in isolated Spaces (max 8 tabs/space) via batch or @eN snapshot refs: open/tab_new -> batch([click, fill, press_key, wait_for]) -> snapshot(delta:true). Call request_user for login/2FA.",
+  description: "Drive Live Browser in isolated Spaces (max 8 tabs/space) via batch or @eN snapshot refs: open/tab_new -> batch([click, fill, press_key, wait_for]) -> snapshot(delta:true). wait_for requires ref, selector, text, URL or fn. Call request_user with kind login or verification for sign-in/2FA.",
   schema: inputSchema,
   risk: "read-only",
   riskFor(input) {
@@ -3772,6 +3778,14 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
   },
   concurrency: "serial",
   async execute(input, ctx) {
+    // Validate the entire sequence before a click or submission can happen.
+    const steps = input.action === "batch" ? input.steps : [input];
+    const invalid = steps.findIndex(step => step.action === "wait_for" &&
+      ![step.ref, step.selector, step.text, step.url, step.fn].some(value => value?.trim()));
+    if (invalid >= 0) return {
+      isError: true, content: JSON.stringify({ failedStep: invalid + 1, action: "wait_for", completedSteps: [],
+        error: "Provide ref, selector, text, url, or fn to wait_for. timeoutMs alone is not a condition. Nothing ran." }),
+    };
     if (ctx.browserSessionId) {
       if (ctx.browserSessionId !== ctx.sessionId && getSessionBrowserState(ctx.browserSessionId)?.attentionReason) {
         throw new Error("Browser busy with another task awaiting user input. Retry later without reconnecting.");
@@ -3801,7 +3815,13 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
     }
     if (input.action === "batch") {
       const slot = requestedBrowserSlot(input);
+      const existing = slot ? sessionSlotsFor(ctx.sessionId).find(b => b.browserId === slot) : getSessionBrowser(ctx.sessionId);
+      if (input.steps[0]?.action !== "open" && (!existing || existing.closed || !existing.activeTab)) {
+        return { isError: true, content: JSON.stringify({ failedStep: 1, action: input.steps[0]?.action,
+          completedSteps: [], error: "Open a page with Browser first. Start this batch with open in the intended space. Nothing ran." }) };
+      }
       const stopOnError = input.stopOnError !== false;
+      let failures = 0;
       const stepDelayMs = input.stepDelayMs ?? 120;
       const results: string[] = [];
       const timings: BrowserStepTimings = { sleepMs: 0, snapshotMs: 0, transportMs: 0, appWaitMs: 0 };
@@ -3831,6 +3851,7 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          failures++;
           results.push(`Step ${i + 1} (${step.action}): ERROR - ${msg}`);
           if (stopOnError) {
             const recovery = await executeSingleBrowserAction(
@@ -3843,7 +3864,8 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
                 failedStep: i + 1,
                 action: step.action,
                 error: msg,
-                completedSteps: results,
+                completedSteps: results.slice(0, -1),
+                recovery: "Inspect the current page before continuing. Never repeat an unconfirmed submission.",
                 ...(recovery ? { recoverySnapshot: JSON.parse(recovery.content) } : {}),
               }, null, 2),
               metadata: { batchTimings: { ...timings, totalMs: performance.now() - batchT0 } },
@@ -3864,8 +3886,9 @@ export const BrowserTool: ToolDefinition<typeof inputSchema> = {
         }
       }
       return {
+        ...(failures ? { isError: true } : {}),
         content: JSON.stringify({
-          completedSteps: results.length,
+          completedSteps: results.length - failures,
           totalSteps: input.steps.length,
           results,
           ...(finalSnap ? {

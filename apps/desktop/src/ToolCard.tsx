@@ -109,6 +109,7 @@ export function ToolCard(props: {
   const images = attachments.filter((item) => item.kind === "image" && !/^https?:/i.test(item.path));
   const imageList = images.map((image) => ({
     src: attachmentUrl(image.path),
+    fallbackSrc: fileRawUrl(image.path, props.sessionId),
     label: image.label ?? image.path.split("/").at(-1),
     path: image.path,
     mediaType: image.mediaType,
@@ -159,7 +160,7 @@ export function ToolCard(props: {
         </div>
       )}
       {lightbox !== null && imageList.length > 0 && (
-        <ImageLightbox images={imageList} index={lightbox} onClose={() => setLightbox(null)} onOpenFile={props.onOpenFile} />
+        <ImageLightbox images={imageList} index={lightbox} sessionId={props.sessionId} onClose={() => setLightbox(null)} onOpenFile={props.onOpenFile} />
       )}
 
       {attachments.length > images.length && <div className="toolcard-attachments" aria-label="Tool files">

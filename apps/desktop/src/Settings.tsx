@@ -1598,7 +1598,7 @@ export function Settings(props: Props) {
                       />
                       <span>Enable guardrails</span>
                     </label>
-                    <label className="spend-check" title="Default scheduled bot routines to standard effort and slim tool schemas to maximize prompt cache hits">
+                    <label className="spend-check" title="Use standard effort and verified SubQ Savant Free for routine OpenCode DeepSeek Flash work when available">
                       <input
                         type="checkbox"
                         checked={planLimits.botEconomyMode !== false}

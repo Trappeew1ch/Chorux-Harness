@@ -77,6 +77,7 @@ import {
   resolveRunWorkspace, seedBots,
   type BotProfile, type BotRoutingConfig,
 } from "./bots";
+import { accessGate, accessInstructions, providerHold, routineBlock } from "./routine-access";
 import { autoPickTierBindings, resolveBotTurnRoute, type ProviderCatalogEntry } from "./bot-routing";
 import { BotTeamService } from "./bot-team-service";
 import { BotProactiveCoordinator } from "./bot-proactive";
@@ -638,7 +639,7 @@ const engine: QueryEngine = new QueryEngine({
     if (!bot) return undefined;
     const chat = ownedBotSession(bot);
     if (chat && session.meta?.hidden && session.meta.parentSessionId === chat.id &&
-        typeof session.meta.automationId === "string" && readMission(session.meta.automationId)?.owner === bot.id) {
+        typeof session.meta.automationId === "string" && listBotRoutineIds(bot.id).includes(session.meta.automationId)) {
       return chat.id;
     }
     return session.id;
@@ -3694,6 +3695,7 @@ function buildBotTurnProviderResolver(
   opts: { isRoutine?: boolean; isProactive?: boolean } = {},
 ) {
   const botId = bot.id;
+  const failedModels = new Set<string>();
   return (ctx: { iteration: number; lastTools: string[] }) => {
     const bot = botStore.getBot(botId);
     if (!bot) throw new Error("Bot no longer exists. Stopping this run.");
@@ -3718,9 +3720,10 @@ function buildBotTurnProviderResolver(
     if (!settings?.enabled) throw new Error("Bot connection unavailable. Select an enabled connection.");
     authorizeProjectConnection(session, settings.id);
     // ProviderManager caches by configuration. Never fall back to the session's old model.
-    const provider = projectProvider(session, settings.id, providerManager.buildProvider({
-      ...settings, model: route.model || settings.model,
-    }));
+    const economy = Boolean(opts.isRoutine || opts.isProactive) && route.tier === "mechanical"
+      && readGuardrails().botEconomyMode !== false;
+    const provider = projectProvider(session, settings.id,
+      providerManager.botProvider(settings, route.model || settings.model, economy, failedModels));
     return {
       provider,
       ...(route.effort ? { effort: route.effort } : {}),
@@ -3924,7 +3927,17 @@ app.get("/api/bot-routing", (c) => {
   const catalog = listProviderCatalog();
   const routing = getGlobalBotRouting();
   const autoDefaults = autoPickTierBindings(catalog);
-  return c.json({ routing, autoDefaults, catalog });
+  if (c.req.query("preview") !== "1") return c.json({ routing, autoDefaults, catalog });
+  // Model-only preview. Never start a run or send a prompt to a provider.
+  const routineDefaults = botStore.listBots().map(bot => {
+    const session = ownedBotSession(bot);
+    if (!session) return { botId: bot.id };
+    try {
+      const { provider } = buildBotTurnProviderResolver(bot, session, "", { isRoutine: true })({ iteration: 0, lastTools: [] });
+      return { botId: bot.id, model: provider.model, maxOutput: provider.profile?.maxOutput };
+    } catch { return { botId: bot.id, unavailable: true }; }
+  });
+  return c.json({ routing, autoDefaults, catalog, routineDefaults });
 });
 app.post("/api/bot-routing", async (c) => {
   const body = await c.req.json().catch(() => ({}));
@@ -4522,7 +4535,7 @@ app.post("/api/bots/:botId/browser/continue", (c) => {
   if (!bot) return c.json({ error: "Bot not found." }, 404);
   const runningId = bot.sessionId && activeBrowserRun(bot.sessionId);
   const active = runningId && storage.getSession(runningId)?.meta?.automationId;
-  if (typeof active === "string" && readMission(active)?.owner === botId) {
+  if (typeof active === "string" && listBotRoutineIds(botId).includes(active)) {
     earlyBrowserContinues.add(active);
     if (bot.sessionId) getSessionBrowser(bot.sessionId)?.setAttention(undefined);
     return c.json({ resumed: true }, 202);
@@ -4530,6 +4543,15 @@ app.post("/api/bots/:botId/browser/continue", (c) => {
   const key = "bot:waiting-browser:" + botId;
   const id = storage.getKV<string>(key, "");
   const m = id && readMission(id);
+  if (id && !m && listBotRoutineIds(botId).includes(id)) {
+    const row = storage.getAutomation(id);
+    if (row?.enabled && row.lastOutcome?.startsWith("needs_")) {
+      storage.deleteKV(key);
+      if (bot.sessionId) getSessionBrowser(bot.sessionId)?.setAttention(undefined);
+      void automationRunner.runOnce(id).catch(err => console.error("Routine resume failed", err));
+      return c.json({ resumed: true }, 202);
+    }
+  }
   if (!m || m.owner !== botId || !m.waitingForBrowser || !listBotRoutineIds(botId).includes(id)) {
     return c.json({ resumed: false });
   }
@@ -4548,6 +4570,14 @@ app.post("/api/bots/:botId/routines/:routineId/run", (c) => {
   if (!botStore.getBot(botId)) return c.json({ error: "Bot not found." }, 404);
   if (!listBotRoutineIds(botId).includes(routineId) || !storage.getAutomation(routineId)) {
     return c.json({ error: "Routine not found." }, 404);
+  }
+  const key = "bot:waiting-browser:" + botId;
+  if (storage.getKV(key, "") === routineId && storage.getAutomation(routineId)?.lastOutcome?.startsWith("needs_")) {
+    const sessionId = botStore.getBot(botId)?.sessionId;
+    if (sessionId) getSessionBrowser(sessionId)?.setAttention(undefined);
+    const mission = readMission(routineId);
+    if (mission) storage.setKV(missionKey(routineId), { ...mission, waitingForBrowser: false, resumeRequested: true });
+    storage.deleteKV(key);
   }
   void automationRunner.runOnce(routineId).catch(() => undefined);
   return c.json({ started: true }, 202);
@@ -7504,7 +7534,7 @@ const automationRunner: AutomationRunner = new AutomationRunner({
   startPending: a => missionDue(a, readMission(a.id), a.lastRunAt < schedulerStartedAt),
   createSession: (cwd, title, automation) => {
     const mission = automation && readMission(automation.id);
-    const owner = mission && botStore.getBot(mission.owner);
+    const owner = mission ? botStore.getBot(mission.owner) : automation && findBotByAutomationId(automation.id);
     const parent = owner && botConversation(owner, cwd);
     const provider = automation?.providerId
       ? providerManager.get().providers.find((p) => p.id === automation.providerId && p.enabled)
@@ -7556,10 +7586,10 @@ const automationRunner: AutomationRunner = new AutomationRunner({
       const ownerBot = findBotByAutomationId(a.id);
       const mission = readMission(a.id);
       if (mission && (!ownerBot || mission.owner !== ownerBot.id)) return { ok: false, error: "Mission owner unavailable" };
-      const previousId = mission ? storage.listRecentMessages(sessionId, 1).at(-1)?.id : undefined;
+      const previousId = ownerBot ? storage.listRecentMessages(sessionId, 1).at(-1)?.id : undefined;
       const ownerConns = ownerBot ? botConnectors.grantedForBot(ownerBot.id) : [];
       const session = storage.getSession(sessionId);
-      if (mission && session && ownerBot) {
+      if (session && ownerBot && (mission || session.meta?.hidden)) {
         engine.setSessionPermissions(session.id, botPermissions(ownerBot));
         storage.updateSession(session.id, { meta: { ...session.meta, parentSessionId: botConversation(ownerBot, a.cwd).id, permissions: botPermissions(ownerBot) } });
       }
@@ -7585,7 +7615,7 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         costBudget: guardrails.botRunUsdLimit,
         tokenBudget: guardrails.botRunTokenLimit,
         ...(ownerBot && ownerSplit ? {
-          systemContext: ownerSplit.systemContext
+          systemContext: ownerSplit.systemContext + "\n" + accessInstructions
             + (mission ? "\n" + missionInstructions(mission) : "\nYou are executing a scheduled proactive routine. Act silently and finish with one concise work report. List each confirmed result with its link where available, then any required user action.")
             + (ownerRu ? "\nОтвечай строго на русском языке, кратко и по-человечески." : ""),
           ...(ownerSplit.turnContext ? { turnContext: ownerSplit.turnContext } : {}),
@@ -7595,8 +7625,12 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         finalizeOnBudget: true,
         suppressSuggestions: Boolean(mission) || !ownerBot,
       }).catch((err: unknown) => ({ reason: "error" as const, error: err instanceof Error ? err.message : String(err) }));
+      const recent = ownerBot ? storage.listRecentMessages(sessionId, 250, { includeToolResults: true }) : [];
+      const gate = accessGate(recent, previousId);
+      const continued = earlyBrowserContinues.delete(a.id);
+      const serviceHold = ownerBot && "failure" in outcome && outcome.failure?.origin === "provider"
+        ? providerHold(outcome.failure.code) : undefined;
       if (mission && ownerBot) {
-        const continued = earlyBrowserContinues.delete(a.id);
         const latest = storage.getAutomation(a.id);
         if (!latest || outcome.reason === "aborted") return { ok: false, skipped: true, error: "Cancelled" };
         const last = storage.listRecentMessages(sessionId, 1)[0];
@@ -7604,7 +7638,7 @@ const automationRunner: AutomationRunner = new AutomationRunner({
           ? last.parts.map(p => p.type === "text" ? p.text : "").join("\n").trim() : "";
         const failure = outcome.reason !== "done" ? outcome.error || outcome.reason : !text ? "No result returned" : "";
         const response = failure ? "BLOCKED\n" + redact(failure).slice(0, 400) : text;
-        const observed = observeCycle(storage.listRecentMessages(sessionId, 250, { includeToolResults: true }), previousId);
+        const observed = observeCycle(recent, previousId);
         const { state, report } = advanceMission(readMission(a.id) ?? mission, response, Date.now(), observed, ownerRu);
         if (state.waitingForBrowser && continued) {
           state.waitingForBrowser = false;
@@ -7631,7 +7665,8 @@ const automationRunner: AutomationRunner = new AutomationRunner({
             markFinished(dest.id, "watch_update");
           }
         }
-        if (failure) return { ok: false, error: failure };
+        if (state.waitingForBrowser && gate) return routineBlock("", gate)!;
+        if (failure) return serviceHold ?? { ok: false, error: failure };
         if (state.blockedRuns) return { ok: false, skipped: true, error: state.lastFailure ?? "Blocked" };
         return { ok: true };
       }
@@ -7672,16 +7707,30 @@ const automationRunner: AutomationRunner = new AutomationRunner({
         });
         markFinished(managerSess.id, "watch_update");
       };
-      if (outcome.reason === "error") {
+      if (outcome.reason === "error" && !(ownerBot && gate && !continued)) {
         const errMsg = outcome.error ?? "run failed";
         notifyManagerOfRoutine("error", errMsg);
-        return { ok: false, error: errMsg };
+        return serviceHold ?? { ok: false, error: errMsg };
       }
       if (outcome.reason === "aborted") return { ok: false, error: "aborted" };
+      if (ownerBot && (outcome.reason === "done" || (gate && !continued)) && !(slot && verifiedSlot(a.cwd, slot))) {
+        const last = recent.at(-1);
+        const text = last?.role === "assistant" && last.id !== previousId
+          ? last.parts.map(p => p.type === "text" ? p.text : "").join("\n") : "";
+        const hold = routineBlock(text, continued ? undefined : gate);
+        if (hold) {
+          if (gate) storage.setKV("bot:waiting-browser:" + ownerBot.id, a.id);
+          const dest = botConversation(ownerBot, a.cwd);
+          emitAssistant(dest.id, "**" + a.name + "**\n\n" + hold.error, { kind: "routine_attention", automationId: a.id });
+          markFinished(dest.id, hold.outcome!);
+          return hold;
+        }
+      }
       if (outcome.reason !== "done" || (slot && !verifiedSlot(a.cwd, slot))) {
         const error = outcome.reason !== "done" ? "Step limit reached" :
           "Нет подтверждения слота " + slot + ". Сначала сверить профиль. Не повторять отправку.";
         notifyManagerOfRoutine("error", error);
+        if (slot && outcome.reason === "done") return { ok: false, skipped: true, outcome: "unverified", error };
         return {ok: false, error};
       }
       if (ownerBot) {

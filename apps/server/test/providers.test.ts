@@ -380,3 +380,31 @@ describe("provider settings", () => {
     expect(manager.get().providers.find((p) => p.id === "prov_refresh")?.models).toEqual(["model-alpha", "model-beta"]);
   });
 });
+
+test("bot economy and fallback require a verified free model on this exact OpenCode connection", async () => {
+  const db = new Storage(":memory:");
+  cleanups.push(() => db.close());
+  const manager = new ProviderManager(db, {}, {secretStore:keychain()});
+  const free = "subq-savant-1.4-free", model = "deepseek-v4.1-flash";
+  await manager.save({ providers: [{id:"go", presetId:"opencode-go", label:"Go", protocol:"openai",
+    baseUrl:"https://opencode.ai/zen/go/v1", model, models:[model,free], enabled:true, apiKey:"fixture"}] });
+  const settings = manager.get().providers.find(p => p.id === "go")!;
+  const failed = new Set<string>();
+  expect(manager.botProvider(settings, model, true, failed).model).toBe(model);
+  const scope = manager.profile({...settings, model: free}).scope;
+  db.setKV("model-probe:" + scope, {toolRoundTripAt:Date.now()});
+  expect(manager.botProvider(settings, model, true, failed).model).toBe(free);
+  expect(manager.botProvider({...settings,baseUrl:"https://opencode.ai.example.com/v1"},model,true,failed).model).toBe(model);
+  expect(manager.botProvider(settings, "muse-ember-1.1-free", false, failed).model).toBe(free);
+  const request: LlmRequest = { systemStatic:"", systemDynamic:"", messages:[], tools:[{name:"Read",description:"r",inputSchema:{type:"object"}}], effort:"standard", thinkingBudget:0 };
+  const attempts:string[] = [];
+  manager.buildProvider = p => ({ id:p.id,model:p.model,profile:manager.profile(p),supportsVision:true,
+    async *stream() {
+      attempts.push(p.model);
+      if (p.model !== free) throw new ProviderFailure("rate_limit","limited",429);
+      yield {type:"done",stopReason:"stop"};
+    } });
+  for (let i=0;i<2;i++) for await (const _ of manager.botProvider(settings,model,false,failed).stream(request)) {}
+  expect(attempts).toEqual([model,free,free]);
+  expect(manager.botProvider(settings,model,false,new Set()).model).toBe(model);
+});

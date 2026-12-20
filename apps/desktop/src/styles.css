@@ -612,6 +612,11 @@ code, pre { font-family: var(--mono); }
   flex: 1; min-height: 0; align-self: center; max-width: min(96vw, 1700px); max-height: calc(100vh - 96px);
   object-fit: contain; border-radius: 8px; cursor: default; animation: fade-in .18s ease;
 }
+.lightbox-missing {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; color: var(--muted); font-size: 13px; cursor: default;
+}
+.lightbox-missing small { color: var(--dim); font-family: var(--mono); font-size: 11px; max-width: 80vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lightbox-nav {
   position: absolute; top: 50%; transform: translateY(-50%); display: grid; place-items: center;
   width: 34px; height: 34px; border: 1px solid var(--line-soft); border-radius: 50%;

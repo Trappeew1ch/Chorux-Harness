@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, ArrowRight, Expand, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Expand, ImageOff, X } from "lucide-react";
+import { fileRawUrl } from "./api";
 
 /** One image to inspect in the lightbox. */
 export interface LightboxImage {
@@ -7,6 +8,21 @@ export interface LightboxImage {
   label?: string;
   /** Absolute file path when the src is served by Chorux (used by "Open in Canvas"). */
   path?: string;
+  /** Fallback URL (e.g. `/api/file/raw?path=...&session=...`) when the primary attachment URL returns 404. */
+  fallbackSrc?: string;
+  mediaType?: string;
+}
+
+/** Resolves a safe local fallback URL for a lightbox image without rewriting remote/data URLs. */
+export function resolveLightboxFallback(
+  image: Pick<LightboxImage, "src" | "fallbackSrc" | "path"> | undefined,
+  sessionId?: string,
+): string | undefined {
+  if (!image) return undefined;
+  if (image.fallbackSrc) return image.fallbackSrc;
+  const candidate = image.path;
+  if (!candidate || /^https?:\/\//i.test(candidate) || candidate.startsWith("data:")) return undefined;
+  return fileRawUrl(candidate, sessionId);
 }
 
 /**
@@ -16,12 +32,25 @@ export interface LightboxImage {
 export function ImageLightbox(props: {
   images: LightboxImage[];
   index: number;
+  sessionId?: string;
   onClose: () => void;
   onOpenFile?: (path: string) => void;
 }) {
-  const [index, setIndex] = useState(Math.min(Math.max(props.index, 0), props.images.length - 1));
+  const [index, setIndex] = useState(Math.min(Math.max(props.index, 0), Math.max(0, props.images.length - 1)));
+  const [triedFallback, setTriedFallback] = useState(false);
+  const [failed, setFailed] = useState(false);
   const total = props.images.length;
   const image = props.images[index];
+  const fallbackSrc = resolveLightboxFallback(image, props.sessionId);
+
+  useEffect(() => {
+    setIndex(Math.min(Math.max(props.index, 0), Math.max(0, total - 1)));
+  }, [props.index, total]);
+
+  useEffect(() => {
+    setTriedFallback(false);
+    setFailed(false);
+  }, [index, image?.src, fallbackSrc]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -35,6 +64,7 @@ export function ImageLightbox(props: {
   }, [props.onClose, total]);
 
   if (!image) return null;
+  const activeSrc = triedFallback && fallbackSrc ? fallbackSrc : image.src;
 
   return (
     <div className="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="Image preview"
@@ -54,7 +84,28 @@ export function ImageLightbox(props: {
           </button>
         </span>
       </div>
-      <img className="lightbox-image" src={image.src} alt={image.label ?? "Screenshot"} onClick={(e) => e.stopPropagation()} />
+      {failed ? (
+        <div className="lightbox-missing" onClick={(e) => e.stopPropagation()}>
+          <ImageOff size={28} />
+          <span>Image unavailable</span>
+          {image.label && <small>{image.label}</small>}
+        </div>
+      ) : (
+        <img
+          key={`${index}:${activeSrc}`}
+          className="lightbox-image"
+          src={activeSrc}
+          alt={image.label ?? "Screenshot"}
+          onClick={(e) => e.stopPropagation()}
+          onError={() => {
+            if (!triedFallback && fallbackSrc && fallbackSrc !== activeSrc) {
+              setTriedFallback(true);
+            } else {
+              setFailed(true);
+            }
+          }}
+        />
+      )}
       {total > 1 && (
         <>
           <button className="lightbox-nav prev" aria-label="Previous image" onClick={(e) => { e.stopPropagation(); setIndex((i) => (i - 1 + total) % total); }}>

@@ -14,6 +14,7 @@ export interface MarkdownProps {
   onOpenLink?: (href: string) => void;
   onFormSubmit?: (submission: FormSubmission) => void | Promise<void>;
   linkFiles?: boolean;
+  sessionId?: string;
 }
 
 function linkProps(href: string, onLink?: (href: string) => void) {
@@ -43,17 +44,25 @@ function InlineMarkdownImage({
   rawPath,
   localPath,
   src,
+  sessionId,
   onOpen,
 }: {
   alt: string;
   rawPath: string;
   localPath: string;
   src: string;
+  sessionId?: string;
   onOpen?: (path: string) => void;
 }) {
   const [imgSrc, setImgSrc] = useState(src);
   const [fallbackTried, setFallbackTried] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setImgSrc(src);
+    setFallbackTried(false);
+    setFailed(false);
+  }, [src, sessionId]);
 
   if (failed) {
     return (
@@ -83,7 +92,7 @@ function InlineMarkdownImage({
         onError={() => {
           if (!fallbackTried && !/^https?:\/\//i.test(localPath)) {
             setFallbackTried(true);
-            setImgSrc(fileRawUrl(localPath));
+            setImgSrc(fileRawUrl(localPath, sessionId));
           } else {
             setFailed(true);
           }
@@ -99,6 +108,7 @@ function inline(
   onLink?: (href: string) => void,
   linkFiles = false,
   onOpenFile?: (path: string, mediaType?: string) => void,
+  sessionId?: string,
 ): ReactNode[] {
   const openFile = onOpenFile ?? onLink;
   const fileLink = (path: string, key: string, label?: string) => (
@@ -151,6 +161,7 @@ function inline(
             rawPath={rawPath}
             localPath={localPath}
             src={src}
+            sessionId={sessionId}
             onOpen={openFile}
           />,
         );
@@ -162,7 +173,7 @@ function inline(
       out.push(
         /^https?:\/\/[^\s<>]+$/i.test(inner)
           ? renderLink(inner, key, <strong>{inner}</strong>)
-          : <strong key={key}>{inline(token.slice(2, -2), key, onLink, linkFiles, onOpenFile)}</strong>,
+          : <strong key={key}>{inline(token.slice(2, -2), key, onLink, linkFiles, onOpenFile, sessionId)}</strong>,
       );
     } else if (/^<?https?:\/\//i.test(token)) {
       const wrapped = token.startsWith("<");
@@ -269,6 +280,7 @@ export const Markdown = memo(function Markdown({
   onOpenLink,
   onFormSubmit,
   linkFiles = false,
+  sessionId,
 }: MarkdownProps) {
   const linkHandler = onLink ?? onOpenLink;
   const enableFileLinks = linkFiles || Boolean(onOpenFile);
@@ -307,7 +319,7 @@ export const Markdown = memo(function Markdown({
     if (heading) {
       const level = Math.min(6, heading[1].length + 2);
       const Tag = (`h${level}`) as "h3" | "h4" | "h5" | "h6";
-      blocks.push(<Tag key={`h${key++}`}>{inline(heading[2], `h${key}`, linkHandler, enableFileLinks, onOpenFile)}</Tag>);
+      blocks.push(<Tag key={`h${key++}`}>{inline(heading[2], `h${key}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</Tag>);
       i++;
       continue;
     }
@@ -317,7 +329,7 @@ export const Markdown = memo(function Markdown({
       while (i < lines.length && /^[-*]\s+/.test(lines[i])) items.push(lines[i++].replace(/^[-*]\s+/, ""));
       blocks.push(
         <ul key={`u${key++}`}>
-          {items.map((it, n) => <li key={n}>{inline(it, `u${key}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</li>)}
+          {items.map((it, n) => <li key={n}>{inline(it, `u${key}-${n}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</li>)}
         </ul>,
       );
       continue;
@@ -328,7 +340,7 @@ export const Markdown = memo(function Markdown({
       while (i < lines.length && /^\d+\.\s+/.test(lines[i])) items.push(lines[i++].replace(/^\d+\.\s+/, ""));
       blocks.push(
         <ol key={`o${key++}`}>
-          {items.map((it, n) => <li key={n}>{inline(it, `o${key}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</li>)}
+          {items.map((it, n) => <li key={n}>{inline(it, `o${key}-${n}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</li>)}
         </ol>,
       );
       continue;
@@ -337,7 +349,7 @@ export const Markdown = memo(function Markdown({
     if (/^>\s?/.test(line)) {
       const quote: string[] = [];
       while (i < lines.length && /^>\s?/.test(lines[i])) quote.push(lines[i++].replace(/^>\s?/, ""));
-      blocks.push(<blockquote key={`q${key++}`}>{inline(quote.join(" "), `q${key}`, linkHandler, enableFileLinks, onOpenFile)}</blockquote>);
+      blocks.push(<blockquote key={`q${key++}`}>{inline(quote.join(" "), `q${key}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</blockquote>);
       continue;
     }
 
@@ -358,10 +370,10 @@ export const Markdown = memo(function Markdown({
       blocks.push(
         <div className="md-table" key={`t${key++}`}>
           <table>
-            <thead><tr>{header.map((h, n) => <th key={n}>{inline(h, `th${key}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</th>)}</tr></thead>
+            <thead><tr>{header.map((h, n) => <th key={n}>{inline(h, `th${key}-${n}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</th>)}</tr></thead>
             <tbody>
               {rows.map((row, r) => (
-                <tr key={r}>{row.map((c, n) => <td key={n}>{inline(c, `td${key}-${r}-${n}`, linkHandler, enableFileLinks, onOpenFile)}</td>)}</tr>
+                <tr key={r}>{row.map((c, n) => <td key={n}>{inline(c, `td${key}-${r}-${n}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</td>)}</tr>
               ))}
             </tbody>
           </table>
@@ -374,7 +386,7 @@ export const Markdown = memo(function Markdown({
     while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|[-*]\s|\d+\.\s|>\s?|```|---+$)/.test(lines[i])) {
       para.push(lines[i++]);
     }
-    if (para.length) blocks.push(<p key={`p${key++}`}>{inline(para.join("\n"), `p${key}`, linkHandler, enableFileLinks, onOpenFile)}</p>);
+    if (para.length) blocks.push(<p key={`p${key++}`}>{inline(para.join("\n"), `p${key}`, linkHandler, enableFileLinks, onOpenFile, sessionId)}</p>);
   }
 
   return <div className="md">{blocks}</div>;

@@ -1,3 +1,4 @@
+import { routineStatus } from "./routine-status";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowUpRight, CalendarClock, Clock, Pause, Play, Plus, RefreshCw, Sparkles, Trash2 } from "lucide-react";
 import { api } from "./api";
@@ -349,7 +350,7 @@ export function BotsAutomationsView({
                           {item.lastRunAt ? `Last run: ${formatDateTime(item.lastRunAt)}` : "Not run yet"}
                         </span>
                         {item.mission?.next && item.lastOutcome !== "running" ? <span>Next · {formatDateTime(item.mission.next)}</span> : null}
-                        {item.lastOutcome && <span>Outcome: {item.lastOutcome}</span>}
+                        {item.lastOutcome && <span>Outcome: {routineStatus(item.lastOutcome)}</span>}
                         {item.lastError && <span className="bots-automation-err">{item.lastError}</span>}
                       </div>
                     </div>

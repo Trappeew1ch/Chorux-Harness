@@ -182,6 +182,16 @@ fn spawn_server(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
         cmd
     };
 
+    // A verified local server lives outside the app. Keep using the bundled
+    // accessibility helper, which stays inside the signed macOS application.
+    if local_ui.is_some() {
+        if let Ok(exe) = std::env::current_exe() {
+            let helper = exe.with_file_name("chorux-ax-helper");
+            if helper.is_file() {
+                command.env("CHORUX_AX_HELPER_BIN", helper);
+            }
+        }
+    }
     let workspace = app.path().document_dir()
         .unwrap_or_else(|_| data_dir.clone())
         .join("Chorux");

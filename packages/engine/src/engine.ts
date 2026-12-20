@@ -685,7 +685,7 @@ export class QueryEngine {
     const accounting = new RunAccounting(this.storage, sessionId, () => {
       const projectLimit = this.deps.projectPolicy?.(session)?.runTokenLimit ?? undefined;
       return cap(tokenLimit, projectLimit);
-    }, work?.id, () => cap(opts.costBudget, limits?.botRunUsdLimit), () => this.deps.globalSpendGuard?.(session));
+    }, work?.id, () => cap(opts.costBudget, limits?.botRunUsdLimit), () => this.deps.globalSpendGuard?.(session), isBotSession);
     const profile = !chatMode && !session.meta?.hidden && !slimBotSession ? projectProfile(this.storage, session.cwd) : null;
     const profileContext = profile && (profile.commands.length || profile.files.length)
       ? "\n\n## Project profile\n"
@@ -721,6 +721,7 @@ export class QueryEngine {
     rt.checks = checks;
     rt.reviewedRevisions = new Set();
     rt.shellBaseline = undefined;
+    let subqReportRetried = false;
     let continuationCount = 0;
     let deliverableRepairCount = 0;
     let lastContinuationState: string | undefined;
@@ -1093,6 +1094,7 @@ export class QueryEngine {
           : Number.isFinite(envOfflineMaxWait) && envOfflineMaxWait >= 0 ? envOfflineMaxWait : 5 * 60_000;
         const maxOfflineRetries = retryBaseMs === 0 ? 5 : 10;
         let turnRetries = 0;
+        let reportOnly = false;
         let emptyRetries = 0;
         let offlineRetries = 0;
         let offlineWaitMs = 0;
@@ -1106,6 +1108,7 @@ export class QueryEngine {
         while (true) {
           const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(Number(process.env.CHORUX_PROVIDER_TIMEOUT_MS ?? 1_800_000))]);
           const providerStarted = performance.now();
+          let attemptLimit = modelOutputLimit;
           let hasUsage = false;
           let usageChecked = false;
           let streamUsage: Extract<LlmStreamEvent, { type: "usage" }> | undefined;
@@ -1142,17 +1145,23 @@ export class QueryEngine {
                 ? "Remaining turns including final report: " + (maxTurns - iteration) + ". Finish the primary task and verify it before optional work. Reuse prior results." : ""].filter(Boolean).join("\n"),
             });
             const attemptMessages = appendTrailingReminder(preparedMessages, attemptReminder);
-            accounting.guardAttempt(compacted.after + contextTextTokens(attemptReminder), modelOutputLimit);
-            const stream = activeProvider.stream({
+            const requestTokens = Math.max(0, compacted.after - (reportOnly ? contextTextTokens(JSON.stringify(toolDefs)) : 0))
+              + contextTextTokens(attemptReminder);
+            if (reportOnly) {
+              // Recalculate after the failed request has been charged. Reserve no tool budget.
+              attemptLimit = accounting.availableOutput(requestTokens, Math.min(2048, modelOutputLimit ?? 2048));
+            }
+            accounting.guardAttempt(requestTokens, attemptLimit);
+            const stream = (reportOnly ? usedProvider : activeProvider).stream({
               systemStatic,
               systemDynamic,
               messages: attemptMessages,
-              tools: toolDefs,
-              effort: turnEffort,
-              chatGptReasoning: !recoveryProvider && !fallback && isReasoningLevel(session.meta?.chatGptReasoning)
+              tools: reportOnly ? [] : toolDefs,
+              effort: reportOnly ? "standard" : turnEffort,
+              chatGptReasoning: !reportOnly && !recoveryProvider && !fallback && isReasoningLevel(session.meta?.chatGptReasoning)
                 ? session.meta.chatGptReasoning : undefined,
-              thinkingBudget: limitedThinking >= 1024 ? limitedThinking : 0,
-              maxTokens: modelOutputLimit,
+              thinkingBudget: !reportOnly && limitedThinking >= 1024 ? limitedThinking : 0,
+              maxTokens: attemptLimit,
               signal,
               sessionId,
               skipRetryOnRateLimit: true,
@@ -1175,7 +1184,7 @@ export class QueryEngine {
                 this.emit({ type: "provider.rateLimit", sessionId, providerId, info });
               },
               onProviderAttempt: (provider, label, connectionId) => {
-                accounting.guardAttempt(compacted.after, modelOutputLimit);
+                accounting.guardAttempt(compacted.after, attemptLimit);
                 traceModel(provider, label);
                 usedProvider = provider;
                 usedConnection = label;
@@ -1235,8 +1244,34 @@ export class QueryEngine {
             }
             recordStreamUsage();
             abort.signal.throwIfAborted();
-            if (!hasUsage) accounting.missing(compacted.after, modelOutputLimit);
+            if (!hasUsage) accounting.missing(compacted.after, attemptLimit);
             usageChecked = true;
+            const truncated = terminal === "length" || terminal === "max_tokens";
+            const blank = (terminal === "stop" || terminal === "end_turn") && !toolCalls.length
+              && !stripLeakedToolMarkup(textBuffer).trim()
+              && !nativeParts?.some(p => p.type === "tool_call" || (p.type === "text" && p.text.trim()));
+            // The last model can differ from the selected one after failover. Stay
+            // on SubQ and reuse the exact history, never re-run a bot or a tool.
+            if (isBotSession && usedProvider.model === "subq-savant-1.4-free" && !subqReportRetried
+                && (truncated || blank) && !signal.aborted) {
+              subqReportRetried = reportOnly = true;
+              metrics.retryCount++;
+              repairHint = "Your previous response was empty or cut off. Its tool calls were discarded. "
+                + "Give a short final report now in the required format and language, using only existing results. "
+                + "No tools. Never claim an unconfirmed action. If incomplete, state the blocker and remaining work. "
+                + "For uncertain writes start with UNVERIFIED, or BLOCKED if the task requires mission markers.";
+              this.emit({ type: "provider.retry", sessionId, attempt: 1, attempts: 1, waitMs: 0,
+                reason: truncated ? "SubQ reached its output limit. Requesting a concise report." : "SubQ returned no visible report. Requesting a concise report." });
+              assistantMessage.parts = [];
+              this.emit({ type: "message.start", sessionId, message: assistantMessage });
+              continue;
+            }
+            if (reportOnly && blank) {
+              throw new ProviderFailure("invalid_response", "SubQ returned no report after one recovery attempt. Check prior actions before retrying.");
+            }
+            if (reportOnly && (toolCalls.length || nativeParts?.some(p => p.type === "tool_call"))) {
+              throw new ProviderFailure("invalid_response", "SubQ attempted a tool call during report recovery. No action was executed.");
+            }
             if (toolCalls.length) accounting.availableOutput(0);
             if (!terminal || ["length", "max_tokens", "incomplete", "content_filter"].includes(terminal)) {
               throw new ProviderFailure(terminal === "content_filter" ? "rejected" : "partial_response", terminal
@@ -1250,7 +1285,7 @@ export class QueryEngine {
               fallback = { provider: usedProvider, connection: usedConnection, connectionId: usedConnectionId };
             }
             if (strippedImagesForProvider) this.markVisionUnsupported(strippedImagesForProvider);
-            if (!abort.signal.aborted && !sawAnything && emptyRetries < 2) {
+            if (!reportOnly && !abort.signal.aborted && !sawAnything && emptyRetries < 2) {
               emptyRetries++;
               metrics.retryCount++;
               const emptyWaitMs = retryBaseMs === 0 ? 0 : Math.round((300 + emptyRetries * 250) * (0.8 + Math.random() * 0.4));
@@ -1276,9 +1311,9 @@ export class QueryEngine {
             break;
           } catch (err) {
             recordStreamUsage();
-            if (sawAnything && !hasUsage && !usageChecked) accounting.missing(compacted.after, modelOutputLimit);
+            if (sawAnything && !hasUsage && !usageChecked) accounting.missing(compacted.after, attemptLimit);
             toolCalls.length = 0;
-            if (err instanceof MalformedToolArguments && usedProvider.profile?.toolProfile === "compact"
+            if (!reportOnly && err instanceof MalformedToolArguments && usedProvider.profile?.toolProfile === "compact"
                 && !metrics.toolRepairCount && !abort.signal.aborted) {
               metrics.toolRepairCount = 1;
               repairHint = "\n\nThe previous tool batch was discarded without running any tools. Retry only the next necessary tool with one complete JSON arguments object.";
@@ -1287,7 +1322,7 @@ export class QueryEngine {
               continue;
             }
             const failure = normalizeProviderFailure(err, signal);
-            if (!abort.signal.aborted && !sawAnything && !retriedWithoutImages && hasLlmImages(preparedMessages)
+            if (!reportOnly && !abort.signal.aborted && !sawAnything && !retriedWithoutImages && hasLlmImages(preparedMessages)
                 && failure.status === 400 && !isContextLengthFailure(failure)) {
               retriedWithoutImages = true;
               strippedImagesForProvider = usedProvider;
@@ -1313,7 +1348,7 @@ export class QueryEngine {
               this.emit({ type: "message.start", sessionId, message: assistantMessage });
               continue;
             }
-            if (!abort.signal.aborted && !sawAnything && !retriedWithCompaction && isContextLengthFailure(failure)) {
+            if (!reportOnly && !abort.signal.aborted && !sawAnything && !retriedWithCompaction && isContextLengthFailure(failure)) {
               retriedWithCompaction = true;
               try {
                 const compact = await rt.compactor.full(
@@ -1357,7 +1392,9 @@ export class QueryEngine {
             const isOffline = isNetworkConnectivityFailure(err)
               || isNetworkConnectivityFailure(failure)
               || (failure.code === "connection_refused" && postWake);
-            const nonRetryableStatus = failure.code === "authorization"
+            const hardQuota = isBotSession && failure.code === "rate_limit"
+              && /usage limit reached|quota exhausted|daily (?:request )?limit reached/i.test(failure.message);
+            const nonRetryableStatus = hardQuota || failure.code === "authorization"
               || failure.code === "authorization_expired"
               || failure.status === 401
               || failure.status === 402
@@ -1393,7 +1430,7 @@ export class QueryEngine {
                 ? Math.min(15 * 60_000, remainingResetMs)
                 : expWait;
             const rateLimitTooLong = retryBaseMs > 0 && failure.code === "rate_limit" && remainingResetMs > maxTotalRetryWaitMs;
-            const canRetryStream = !abort.signal.aborted
+            const canRetryStream = !reportOnly && !abort.signal.aborted
               && isRetryableFailure
               && !rateLimitTooLong
               && (isOffline

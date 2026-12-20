@@ -1400,6 +1400,23 @@ describe("Engine completion status", () => {
     expect(storage.listMessages(sessionId).some((m) => m.role === "assistant")).toBe(false);
   });
 
+  test("bots stop immediately on explicit quota exhaustion", async () => {
+    storage.updateSession(sessionId, {meta:{kind:"bot"}});
+    let calls = 0;
+    const provider: LlmProvider = {
+      id:"quota", model:"fixture", supportsVision:false,
+      async *stream(): AsyncGenerator<LlmStreamEvent> {
+        calls++;
+        throw new ProviderFailure("rate_limit", "OpenCode Go usage limit reached", 429);
+      },
+    };
+    const engine = new QueryEngine({storage,provider,retryBaseMs:1});
+    try {
+      expect((await engine.run(sessionId,"Check quota")).reason).toBe("error");
+      expect(calls).toBe(1);
+    } finally { engine.dispose(); }
+  });
+
   test("retries TimeoutError and survives more than 5 rate-limit retries when backoff is enabled", async () => {
     let calls = 0;
     const provider: LlmProvider = {
@@ -1966,4 +1983,66 @@ test("static prompts require natural adaptive replies without rigid templates or
   expect(CHAT_SYSTEM_PROMPT).toContain("never force boilerplate headings or empty");
   expect(BOT_STATIC_SYSTEM_PROMPT).toContain("never stamp out a fixed template");
   expect(COMPACT_SYSTEM_PROMPT).toContain("adapt the layout instead of using a fixed template");
+});
+
+describe("SubQ bot report recovery", () => {
+  for (const stop of ["length", "max_tokens", "stop"]) {
+    test("recovers " + stop + " after reading, without replaying tools", async () => {
+      storage.updateSession(sessionId, { meta: { kind: "bot" } });
+      const attempts: LlmRequest[] = [];
+      const provider: LlmProvider = {
+        id: "go", model: "subq-savant-1.4-free", supportsVision: false,
+        async *stream(req): AsyncGenerator<LlmStreamEvent> {
+          attempts.push(req);
+          yield { type: "usage", inputTokens: 110, cachedTokens: 40, outputTokens: 10 };
+          if (attempts.length === 1) {
+            yield {type:"tool_call", id:"read-once", name:"Glob", input:{pattern:"*"}};
+            yield {type:"done", stopReason:"tool_calls"};
+          } else if (attempts.length === 2) {
+            yield {type:"text_delta",text:stop === "stop" ? " \n" : "cut off"};
+            yield {type:"done", stopReason:stop};
+          } else {
+            yield {type:"text_delta",text:"Checked the directory."};
+            yield {type:"done",stopReason:"stop"};
+          }
+        },
+      };
+      const engine = new QueryEngine({storage,provider,retryBaseMs:0});
+      try {
+        const result = await engine.run(sessionId,"Check files", {maxTurns:2,finalizeOnBudget:true,allowedTools:["Glob"],verifyCompletion:false});
+        expect(result.reason).toBe("done");
+        expect(attempts.length).toBe(3);
+        expect(attempts[2].tools).toEqual([]);
+        expect(attempts[2].maxTokens).toBe(2048);
+        expect(JSON.stringify(attempts[2].messages)).toContain("read-once");
+        expect(storage.listToolCalls(sessionId).length).toBe(1);
+        expect(storage.listMessages(sessionId).at(-1)?.parts).toEqual([{type:"text",text:"Checked the directory."}]);
+        const key = "bot-model-usage:" + new Date().toISOString().slice(0,10) + ":go:" + provider.model;
+        expect(storage.getKV<unknown>(key,null)).toEqual({requests:3,input:330,cached:120,output:30});
+      } finally { engine.dispose(); }
+    });
+  }
+  for (const mode of ["empty", "call", "filter", "budget"]) {
+    test("fails safely on " + mode, async () => {
+      storage.updateSession(sessionId,{meta:{kind:"bot"}});
+      let calls = 0;
+      const provider:LlmProvider = {
+        id:"go",model:"subq-savant-1.4-free",supportsVision:false,
+        async *stream():AsyncGenerator<LlmStreamEvent> {
+          calls++;
+          if (mode === "call" && calls === 2) yield {type:"tool_call",id:"never",name:"Glob",input:{pattern:"*"}};
+          else yield {type:"text_delta",text:"  "};
+          yield {type:"usage",inputTokens:mode==="budget"?60000:50,outputTokens:20};
+          yield {type:"done",stopReason:mode==="filter"?"content_filter":"stop"};
+        },
+      };
+      const engine=new QueryEngine({storage,provider,retryBaseMs:0});
+      try {
+        const result=await engine.run(sessionId,"Check files",{allowedTools:["Glob"],tokenBudget:60000,verifyCompletion:false});
+        expect(result.reason).toBe("error");
+        expect(calls).toBe(mode==="filter" || mode==="budget" ? 1 : 2);
+        expect(storage.listToolCalls(sessionId)).toHaveLength(0);
+      } finally {engine.dispose();}
+    });
+  }
 });

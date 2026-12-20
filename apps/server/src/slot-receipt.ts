@@ -3,11 +3,15 @@ import { join } from "node:path";
 
 // Opt-in prechecks only. Never copy arbitrary shell output into a model prompt.
 export function readSlot(stdout: string): string | undefined {
-  return /^CHORUX_SLOT=(\d{4}-\d{2}-\d{2}-(?:[01]\d|2[0-3]))$/m.exec(stdout)?.[1];
+  return /^CHORUX_SLOT=(\d{4}-\d{2}-\d{2}-(?:[01]\d|2[0-3]|morning|midday|evening|night|extra[123]))$/m.exec(stdout)?.[1];
 }
 
 export function slotPrompt(prompt: string, slot: string): string {
-  const hour = slot.slice(-2);
+  if (prompt.startsWith("[Threads v1]") && readSlot("CHORUX_SLOT=" + slot) === slot) {
+    return prompt + "\nСервер уже закрепил слот " + slot + ". Сначала выполни python3 growth.py brief " + slot +
+      ". После сверки в профиле вызови python3 growth.py done " + slot + " URL 'текст поста'. Не запускай precheck и не освобождай заявку.";
+  }
+  const hour = slot.slice(11);
   return [
     prompt.replaceAll("./slot.sh done $(date +%H)", "./slot.sh done " + hour + " '<URL>'")
       .replaceAll("./slot.sh fail $(date +%H)", "./slot.sh fail " + hour),

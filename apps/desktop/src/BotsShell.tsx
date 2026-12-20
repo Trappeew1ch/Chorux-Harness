@@ -9,13 +9,13 @@ export { BotFace } from "./BotFace";
 import {
   AppWindow, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, BookmarkCheck, BookmarkPlus,
   CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Compass, Copy, Crown,
-  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, Layers, LayoutGrid, Link2, Loader2,
+  FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, ImageOff, Layers, LayoutGrid, Link2, Loader2,
   Lock, Mic, MicOff, PanelLeft, Paperclip, Pin, Plus, Radar, RotateCcw, Search,
   Settings2, ShieldCheck, Shuffle, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
 
 export type BotsHubView = "none" | "chief" | "board" | "routines" | "made" | "usage";
-import { api, attachmentUrl } from "./api";
+import { api, attachmentUrl, fileRawUrl } from "./api";
 import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
 import { useVoiceRecorder } from "./useVoiceRecorder";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
@@ -339,21 +339,50 @@ function formatAttachmentBytes(size?: number): string | undefined {
 
 function BotMessageAttachments({
   attachments,
+  sessionId,
   onOpenUrl,
   onInspectImage,
 }: {
   attachments: Attachment[];
+  sessionId?: string;
   onOpenUrl: (url: string) => void;
   onInspectImage: (att: Attachment) => void;
 }) {
+  const [failedIds, setFailedIds] = useState<Set<string>>(() => new Set());
   if (!attachments.length) return null;
+  const markFailed = (id: string) => {
+    setFailedIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
   return (
     <div className="bot-msg-attachments">
       {attachments.map((att) => {
         const Icon = ATTACHMENT_ICONS[att.kind] ?? FileText;
         const sizeLabel = formatAttachmentBytes(att.size);
-        const mediaUrl = att.path ? attachmentUrl(att.path) : null;
+        const mediaUrl = att.path
+          ? (/^https?:\/\//i.test(att.path) || att.path.startsWith("data:") ? att.path : attachmentUrl(att.path))
+          : null;
+        const canFallback = Boolean(att.path && !/^https?:\/\//i.test(att.path) && !att.path.startsWith("data:"));
         if (att.kind === "image" && mediaUrl) {
+          if (failedIds.has(att.id)) {
+            return (
+              <div
+                key={att.id}
+                className="bot-msg-doc-card kind-image"
+                title={att.path ?? att.name}
+              >
+                <span className="bot-msg-doc-icon"><ImageOff size={15} /></span>
+                <span className="bot-msg-doc-info">
+                  <strong>{att.name}</strong>
+                  <small>Image unavailable</small>
+                </span>
+              </div>
+            );
+          }
           return (
             <button
               key={att.id}
@@ -362,7 +391,20 @@ function BotMessageAttachments({
               onClick={() => onInspectImage(att)}
               title={`${att.name}${sizeLabel ? ` (${sizeLabel})` : ""} — Click to preview`}
             >
-              <img src={mediaUrl} alt={att.name} loading="lazy" />
+              <img
+                src={mediaUrl}
+                alt={att.name}
+                loading="lazy"
+                onError={(event) => {
+                  const node = event.currentTarget;
+                  if (!node.dataset.fallback && canFallback && att.path) {
+                    node.dataset.fallback = "1";
+                    node.src = fileRawUrl(att.path, sessionId);
+                  } else {
+                    markFailed(att.id);
+                  }
+                }}
+              />
               <span className="bot-msg-media-meta">
                 <Image size={11} />
                 <span>{att.name}</span>
@@ -374,7 +416,19 @@ function BotMessageAttachments({
         if (att.kind === "video" && mediaUrl) {
           return (
             <div key={att.id} className="bot-msg-video-card">
-              <video src={mediaUrl} controls preload="metadata" playsInline />
+              <video
+                src={mediaUrl}
+                controls
+                preload="metadata"
+                playsInline
+                onError={(event) => {
+                  const node = event.currentTarget;
+                  if (!node.dataset.fallback && canFallback && att.path) {
+                    node.dataset.fallback = "1";
+                    node.src = fileRawUrl(att.path, sessionId);
+                  }
+                }}
+              />
               <div className="bot-msg-doc-meta">
                 <Film size={12} />
                 <span>{att.name}</span>
@@ -391,7 +445,18 @@ function BotMessageAttachments({
                 <span>{att.name}</span>
                 {sizeLabel && <em>{sizeLabel}</em>}
               </div>
-              <audio src={mediaUrl} controls preload="metadata" />
+              <audio
+                src={mediaUrl}
+                controls
+                preload="metadata"
+                onError={(event) => {
+                  const node = event.currentTarget;
+                  if (!node.dataset.fallback && canFallback && att.path) {
+                    node.dataset.fallback = "1";
+                    node.src = fileRawUrl(att.path, sessionId);
+                  }
+                }}
+              />
             </div>
           );
         }
@@ -1908,6 +1973,8 @@ function BotConversation({
   const [attachOpen, setAttachOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
+  const [lightboxFallback, setLightboxFallback] = useState(false);
+  const [lightboxFailed, setLightboxFailed] = useState(false);
   const [browserExpanded, setBrowserExpanded] = useState(false);
   const [liveBrowser, setLiveBrowser] = useState<BrowserLiveState | undefined>(undefined);
   const [sending, setSending] = useState(false);
@@ -2040,6 +2107,11 @@ function BotConversation({
     bot.id, bot.name, bot.role, bot.notes, bot.capabilities, bot.approvalPolicy, bot.cwd,
     bot.isolated, bot.isChief, bot.proactive?.enabled, bot.proactive?.intervalMinutes, bot.proactive?.focus,
   ]);
+
+  useEffect(() => {
+    setLightboxFallback(false);
+    setLightboxFailed(false);
+  }, [lightbox?.path, sessionId]);
 
   useEffect(() => {
     setImportedBanner(null);
@@ -3244,6 +3316,7 @@ function BotConversation({
                         {msgAttachments.length > 0 && (
                           <BotMessageAttachments
                             attachments={msgAttachments}
+                            sessionId={sessionId}
                             onOpenUrl={openExternalLink}
                             onInspectImage={setLightbox}
                           />
@@ -3351,6 +3424,7 @@ function BotConversation({
                             {combinedAttachments.length > 0 && (
                               <BotMessageAttachments
                                 attachments={combinedAttachments}
+                                sessionId={sessionId}
                                 onOpenUrl={openExternalLink}
                                 onInspectImage={setLightbox}
                               />
@@ -3370,6 +3444,7 @@ function BotConversation({
                                 <div className="bot-assistant-body">
                                   <Markdown
                                     text={text}
+                                    sessionId={sessionId}
                                     onLink={openExternalLink}
                                     onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
                                     onFormSubmit={(sub) => sendMessage(sub.summaryText)}
@@ -3591,8 +3666,30 @@ function BotConversation({
                       <span key={att.id} className="bot-attach-chip" title={att.path ?? att.name}>
                         {att.kind === "image" && att.path ? (
                           <>
-                            <img className="bot-attach-thumb" src={attachmentUrl(att.path)} alt="" />
-                            <img className="bot-attach-full" src={attachmentUrl(att.path)} alt="" />
+                            <img
+                              className="bot-attach-thumb"
+                              src={attachmentUrl(att.path)}
+                              alt=""
+                              onError={(event) => {
+                                const node = event.currentTarget;
+                                if (!node.dataset.fallback && att.path && !/^https?:\/\//i.test(att.path) && !att.path.startsWith("data:")) {
+                                  node.dataset.fallback = "1";
+                                  node.src = fileRawUrl(att.path, sessionId);
+                                }
+                              }}
+                            />
+                            <img
+                              className="bot-attach-full"
+                              src={attachmentUrl(att.path)}
+                              alt=""
+                              onError={(event) => {
+                                const node = event.currentTarget;
+                                if (!node.dataset.fallback && att.path && !/^https?:\/\//i.test(att.path) && !att.path.startsWith("data:")) {
+                                  node.dataset.fallback = "1";
+                                  node.src = fileRawUrl(att.path, sessionId);
+                                }
+                              }}
+                            />
                           </>
                         ) : (
                           <Icon size={12} />
@@ -3780,33 +3877,59 @@ function BotConversation({
               </div>
             </div>
           )}
-          {lightbox?.path && (
-            <div
-              className="bot-lightbox"
-              role="dialog"
-              aria-modal="true"
-              aria-label={lightbox.name}
-              onClick={() => setLightbox(null)}
-            >
-              <div className="bot-lightbox-inner" onClick={(event) => event.stopPropagation()}>
-                <div className="bot-lightbox-head">
-                  <span>{lightbox.name}</span>
-                  <div className="bot-lightbox-actions">
-                    <button
-                      type="button"
-                      onClick={() => openExternalLink(new URL(attachmentUrl(lightbox.path!), window.location.origin).toString())}
-                    >
-                      Open
-                    </button>
-                    <button type="button" onClick={() => setLightbox(null)} aria-label="Close preview">
-                      <X size={15} />
-                    </button>
+          {lightbox?.path && (() => {
+            const rawPath = lightbox.path;
+            const isRemote = /^https?:\/\//i.test(rawPath) || rawPath.startsWith("data:");
+            const lightboxFallbackUrl = isRemote ? undefined : fileRawUrl(rawPath, sessionId);
+            const lightboxSrc = isRemote
+              ? rawPath
+              : (lightboxFallback && lightboxFallbackUrl ? lightboxFallbackUrl : attachmentUrl(rawPath));
+            return (
+              <div
+                className="bot-lightbox"
+                role="dialog"
+                aria-modal="true"
+                aria-label={lightbox.name}
+                onClick={() => setLightbox(null)}
+              >
+                <div className="bot-lightbox-inner" onClick={(event) => event.stopPropagation()}>
+                  <div className="bot-lightbox-head">
+                    <span>{lightbox.name}</span>
+                    <div className="bot-lightbox-actions">
+                      <button
+                        type="button"
+                        onClick={() => openExternalLink(new URL(lightboxSrc, window.location.origin).toString())}
+                      >
+                        Open
+                      </button>
+                      <button type="button" onClick={() => setLightbox(null)} aria-label="Close preview">
+                        <X size={15} />
+                      </button>
+                    </div>
                   </div>
+                  {lightboxFailed ? (
+                    <div className="lightbox-missing" style={{ padding: "48px 32px" }}>
+                      <ImageOff size={28} />
+                      <span>Image unavailable</span>
+                      <small>{lightbox.name}</small>
+                    </div>
+                  ) : (
+                    <img
+                      src={lightboxSrc}
+                      alt={lightbox.name}
+                      onError={() => {
+                        if (!lightboxFallback && lightboxFallbackUrl && lightboxFallbackUrl !== lightboxSrc) {
+                          setLightboxFallback(true);
+                        } else {
+                          setLightboxFailed(true);
+                        }
+                      }}
+                    />
+                  )}
                 </div>
-                <img src={attachmentUrl(lightbox.path)} alt={lightbox.name} />
               </div>
-            </div>
-          )}
+            );
+          })()}
         </section>
 
         {inspector && (

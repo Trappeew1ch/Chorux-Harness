@@ -22,3 +22,9 @@ test("slots: stable hour, no shell stdout in prompt, URL required",()=>{
     expect(verifiedSlot(dir,slot)).toBeTrue();
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
+test("named slots are allowlisted and bound to the exact brief",()=>{
+ const id="2026-12-20-extra2";
+ expect(readSlot("CHORUX_SLOT="+id)).toBe(id);
+ expect(readSlot("CHORUX_SLOT="+id+";ls")).toBeUndefined();
+ expect(slotPrompt("[Threads v1]",id)).toContain("growth.py done "+id);
+});

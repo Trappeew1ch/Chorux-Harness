@@ -96,7 +96,7 @@ export function unavailableChatGpt(model: string, reason: string): LlmProvider {
   };
 }
 
-type Candidate = { provider: LlmProvider; label: string; connectionId?: string };
+type Candidate = { freeBackup?: boolean; provider: LlmProvider; label: string; connectionId?: string };
 
 export interface VisionCandidate {
   provider: LlmProvider;
@@ -158,7 +158,8 @@ export class FallbackProvider implements LlmProvider {
         return;
       } catch (error) {
         const next = candidates[index + 1]?.entry;
-        if (emitted || !next || !mayRetryOnAnotherConnection(error, req.signal)) throw error;
+        const retired = next?.freeBackup && error instanceof ProviderFailure && error.status === 410;
+        if (emitted || !next || req.signal?.aborted || (!retired && !mayRetryOnAnotherConnection(error, req.signal))) throw error;
         const failure = error as ProviderFailure;
         req.onDegraded?.({ from: entry.label, to: next.label, message: failure.message });
       }
@@ -435,6 +436,51 @@ export class ProviderManager {
       }
     }
     return out;
+  }
+
+  // Keep the transcript on the exact same configured connection. Never add a
+  // paid target or a contributor model. Require a successful tool round trip.
+  botProvider(settings: ProviderSettings, model: string, economy: boolean, failed: Set<string>): LlmProvider {
+    const build = (model: string) => this.buildProvider({ ...settings, model });
+    const free = "subq-savant-1.4-free";
+    const endpoint = settings.baseUrl ?? findPreset(settings.presetId)?.baseUrl ?? "";
+    if (settings.protocol !== "openai" || !/^https:\/\/opencode\.ai\/(?:zen\/(?:go\/)?v1|inference\/(?:go\/)?openai\/v1)\/?$/.test(endpoint)
+      || !settings.models.includes(free) || process.env.OPENCODE_DISABLE_FREE_MODELS === "1") return build(model);
+    const candidate = build(free);
+    if (!candidate.profile?.verifiedAt || candidate.profile.tools !== "supported") return build(model);
+    // The catalog advertises the full 4M context as output. Keep bot responses bounded.
+    const maxOutput = Math.min(8192, candidate.profile.maxOutput ?? 8192);
+    const reserve: LlmProvider = {
+      id: candidate.id, model: free, supportsVision: candidate.supportsVision,
+      profile: { ...candidate.profile, maxOutput },
+      stream: request => candidate.stream({ ...request, maxTokens: Math.min(maxOutput, request.maxTokens ?? maxOutput) }),
+    };
+    const key = settings.id + "\0" + model;
+    if (model === free || failed.has(key) || model === "muse-ember-1.1-free" || (economy && model === "deepseek-v4.1-flash")) return reserve;
+    const primary = build(model);
+    const route = new FallbackProvider([
+      { provider: primary, label: settings.label + " / " + model, connectionId: settings.id },
+      { provider: reserve, label: settings.label + " / " + free, connectionId: settings.id, freeBackup: true },
+    ]);
+    return {
+      id: route.id, model: route.model, profile: route.profile, supportsVision: route.supportsVision,
+      async *stream(request) {
+        // Engine retries within the same turn reuse this instance.
+        if (failed.has(key)) {
+          const retry = fallbackRequest(reserve, request);
+          if (!retry) throw new ProviderFailure("invalid_request", "The fallback model cannot accept this request.");
+          request.onProviderAttempt?.(reserve, settings.label + " / " + free, settings.id);
+          yield* reserve.stream({ ...retry, chatGptReasoning: undefined, messages: retry.messages.map(m => ({
+            ...m, content: m.content.filter(p => p.type !== "thinking" || p.providerScope === reserve.profile?.scope),
+          })).filter(m => m.content.length) });
+          return;
+        }
+        yield* route.stream({ ...request, onDegraded(info) {
+          failed.add(key);
+          request.onDegraded?.(info);
+        } });
+      },
+    };
   }
 
   fallbackProvider(settings: ProviderSettings, model: string, allowed?: readonly string[]): LlmProvider {

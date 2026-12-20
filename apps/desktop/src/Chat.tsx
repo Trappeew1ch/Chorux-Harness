@@ -280,7 +280,7 @@ function CasualActivityGroup(props: {
           <ChatScreenshotStrip
             images={stepScreenshots}
             sessionId={props.sessionId}
-            onView={(idx) => viewShots(toLightboxImages(stepScreenshots), idx)}
+            onView={(idx) => viewShots(toLightboxImages(stepScreenshots, props.sessionId), idx)}
           />
         </div>
       )}
@@ -346,7 +346,7 @@ function CasualActivityGroup(props: {
         </div>
       )}
       {shots && (
-        <ImageLightbox images={shots.images} index={shots.index} onClose={() => setShots(null)} onOpenFile={props.onOpenFile} />
+        <ImageLightbox images={shots.images} index={shots.index} sessionId={props.sessionId} onClose={() => setShots(null)} onOpenFile={props.onOpenFile} />
       )}
     </div>
   );
@@ -384,9 +384,15 @@ function resolveChatImageUrl(path: string): string {
   return attachmentUrl(path);
 }
 
-function toLightboxImages(files: Array<{ path: string; label?: string; mediaType?: string }>): LightboxImage[] {
+function toLightboxImages(
+  files: Array<{ path: string; label?: string; mediaType?: string }>,
+  sessionId?: string,
+): LightboxImage[] {
   return files.filter((f) => isImageArtifact(f)).map((file) => ({
     src: resolveChatImageUrl(file.path),
+    fallbackSrc: !/^https?:\/\//i.test(file.path) && !file.path.startsWith("data:")
+      ? fileRawUrl(file.path, sessionId)
+      : undefined,
     label: file.label ?? file.path.split("/").at(-1) ?? "Screenshot",
     path: file.path,
     mediaType: file.mediaType,
@@ -1617,7 +1623,7 @@ export function Chat(props: Props) {
                       <ChatScreenshotStrip
                         images={userImages}
                         sessionId={props.sessionId}
-                        onView={(idx) => setMsgLightbox({ images: toLightboxImages(userImages), index: idx })}
+                        onView={(idx) => setMsgLightbox({ images: toLightboxImages(userImages, props.sessionId), index: idx })}
                       />
                       {userFiles.length > 0 && (
                         <div className="msg-attachments">
@@ -1684,6 +1690,7 @@ export function Chat(props: Props) {
             <Markdown
               text={text}
               linkFiles
+              sessionId={props.sessionId}
               onLink={files.size ? openReplyLink : props.onOpenLink}
               onFormSubmit={props.onGenerativeAction}
             />
@@ -1739,7 +1746,7 @@ export function Chat(props: Props) {
                 <ChatScreenshotStrip
                   images={mediaFiles}
                   sessionId={props.sessionId}
-                  onView={(idx) => setMsgLightbox({ images: toLightboxImages(mediaFiles), index: idx })}
+                  onView={(idx) => setMsgLightbox({ images: toLightboxImages(mediaFiles, props.sessionId), index: idx })}
                   onOpenFile={props.onOpenFile}
                 />
                 {otherFiles.length > 0 && (
@@ -2023,6 +2030,7 @@ export function Chat(props: Props) {
         <ImageLightbox
           images={msgLightbox.images}
           index={msgLightbox.index}
+          sessionId={props.sessionId}
           onClose={() => setMsgLightbox(null)}
           onOpenFile={props.onOpenFile}
         />

@@ -5,7 +5,7 @@ import {
   Loader2, Mic, MicOff, PanelLeft, Paperclip, Plus, SlidersHorizontal, Sparkles, Square, Trash2, Users, X,
 } from "lucide-react";
 import { LiveUsageBadge } from "./AgentStatus";
-import { api, attachmentUrl } from "./api";
+import { api, attachmentUrl, fileRawUrl } from "./api";
 import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
 import { useVoiceRecorder } from "./useVoiceRecorder";
 import { filesFromDataTransfer, type UploadCandidate } from "./attachments";
@@ -1209,6 +1209,7 @@ function ActiveGroupRoom({
                               <div className="bot-assistant-body">
                                 <Markdown
                                   text={messageText(msg)}
+                                  sessionId={workerSessionId ?? sessionId}
                                   onFormSubmit={(sub) => sendMessage(sub.summaryText)}
                                 />
                               </div>
@@ -1334,7 +1335,19 @@ function ActiveGroupRoom({
                 <div className="bot-composer-attachments">
                   {attachments.map((att) => (
                     <span key={att.id} className="bot-att-pill">
-                      {att.kind === "image" ? <img src={attachmentUrl(att.path ?? att.id)} alt="" /> : <Paperclip size={11} />}
+                      {att.kind === "image" ? (
+                        <img
+                          src={attachmentUrl(att.path ?? att.id)}
+                          alt=""
+                          onError={(event) => {
+                            const node = event.currentTarget;
+                            if (!node.dataset.fallback && att.path && !/^https?:\/\//i.test(att.path) && !att.path.startsWith("data:")) {
+                              node.dataset.fallback = "1";
+                              node.src = fileRawUrl(att.path, sessionId);
+                            }
+                          }}
+                        />
+                      ) : <Paperclip size={11} />}
                       <span>{att.name}</span>
                       <button type="button" onClick={() => setAttachments((p) => p.filter((x) => x.id !== att.id))} aria-label="Remove attachment">
                         <X size={10} />
