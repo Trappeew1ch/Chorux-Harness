@@ -606,10 +606,40 @@ export type ChoruxEvent =
     }
   | { type: "hook.fired"; sessionId: string; record: import("./harness").HookExecutionRecord }
   | { type: "desktop.notify"; sessionId?: string; title: string; message: string; subtitle?: string; sound?: string }
+  | {
+      type: "ui.navigate";
+      workspaceMode?: "harness" | "bots" | "dot";
+      sessionId?: string;
+      botId?: string;
+      panel?: "chat" | "browser" | "files" | "terminal" | "diff" | "tasks" | "usage" | "activity" | "settings" | "none";
+      focusApp?: boolean;
+    }
   | { type: "power.updated"; settings: import("./power").PowerSettings; status: import("./power").PowerStatus }
   | { type: "watcher.updated"; watcher: import("./watchers").WatcherRecord }
   | { type: "inbox.updated"; item?: import("./watchers").InboxItemRecord; unreadCount?: number }
   | { type: "chief.updated"; needsYouCount: number; item?: import("./chief-of-staff").ChiefItemRecord; brief?: import("./chief-of-staff").ChiefBriefRecord }
+  | {
+      type: "bot.work.updated";
+      botId: string;
+      work: {
+        workId: string;
+        workRef: string;
+        botId: string;
+        callerBotId?: string;
+        kind: string;
+        status: string;
+        goal: string;
+        question?: string;
+        resultSummary?: string;
+        error?: string;
+        workerSessionId?: string;
+        durationMs?: number;
+        toolCount?: number;
+        createdAt: number;
+        updatedAt: number;
+        finishedAt?: number;
+      };
+    }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
 
 export * from "./harness";

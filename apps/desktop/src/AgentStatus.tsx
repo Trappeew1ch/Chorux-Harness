@@ -48,7 +48,7 @@ export function LiveUsageBadge({ liveUsage, sessionUsage, compact = false, varia
   const isGhost = variant === "ghost";
   const prefix = isGhost ? "" : runTokens > 0 ? (compact ? "" : "Run ") : (compact ? "" : "Total ");
   const cacheRate = (run?.tokensIn ?? session?.tokensIn ?? 0) > 0
-    ? Math.round(((run?.cachedTokens ?? session?.cachedTokens ?? 0) / Math.max(1, run?.tokensIn ?? session?.tokensIn ?? 1)) * 100)
+    ? Math.min(100, Math.round(((run?.cachedTokens ?? session?.cachedTokens ?? 0) / Math.max(1, run?.tokensIn ?? session?.tokensIn ?? 1)) * 100))
     : 0;
 
   return (
@@ -125,13 +125,14 @@ function classJoin(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
 }
 
-export function AgentStatus({ progress, tools, waiting, swarm, liveUsage, sessionUsage }: {
+export function AgentStatus({ progress, tools, waiting, swarm, liveUsage, sessionUsage, inline = false }: {
   progress: RunProgress | null;
   tools: LiveTool[];
   waiting: boolean;
   swarm: boolean;
   liveUsage?: LiveRunUsage | null;
   sessionUsage?: SessionUsage | null;
+  inline?: boolean;
 }) {
   const [clock, setClock] = useState(Date.now());
   useEffect(() => {
@@ -146,6 +147,18 @@ export function AgentStatus({ progress, tools, waiting, swarm, liveUsage, sessio
     : idleWait ? (progress?.detail || phases.waiting)
     : progress && progress.phase !== "tools" ? phases[progress.phase]
     : tool ? toolVerb(tool.name, true) : "Working";
+  if (inline) {
+    return (
+      <span
+        className={`chat-head-run-pill${waiting ? " attention" : ""}${idleWait ? " idle-wait" : ""}`}
+        title={baseLabel}
+      >
+        <span className="agent-status-dot" aria-hidden="true" />
+        <span role="status" className="agent-status-label">{baseLabel}</span>
+        {progress && <time>{fmtDuration(Math.max(0, clock - progress.since))}</time>}
+      </span>
+    );
+  }
   return (
     <div className={`agent-status${waiting ? " attention" : ""}${idleWait ? " idle-wait" : ""}`}>
       <span className="agent-status-dot" />

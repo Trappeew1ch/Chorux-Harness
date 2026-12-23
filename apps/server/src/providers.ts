@@ -248,6 +248,25 @@ export class ProviderManager {
 
   get(): ChoruxSettings { return this.settings; }
 
+  hasOpenCodeAuth(): boolean {
+    return existsSync(this.authPath);
+  }
+
+  hasRealProvider(): boolean {
+    for (const p of this.settings.providers) {
+      if (!p.enabled || p.protocol === "mock") continue;
+      if (p.protocol === "chatgpt") {
+        if ((p.catalog?.length ?? 0) > 0) return true;
+        continue;
+      }
+      const preset = findPreset(p.presetId);
+      if (p.presetId === "ollama" || p.presetId === "lmstudio") return true;
+      if (this.keyForProvider(p)?.trim()) return true;
+      if (preset && !preset.requiresKey && p.presetId !== "mock") return true;
+    }
+    return false;
+  }
+
   public(): PublicSettings {
     const pub = publicSettings(this.settings);
     return {
@@ -924,5 +943,67 @@ export class ProviderManager {
       this.persist();
     }
     return { imported, skipped, path: this.authPath };
+  }
+
+  /**
+   * Resolve a real-time voice API credential server-side so user keys never leave Bun.
+   * Prefers enabled connections, falling back to any configured connection with a non-local key.
+   */
+  resolveVoiceCredential(kind: "gemini" | "openai"): {
+    apiKey: string;
+    providerId: string;
+    label: string;
+    baseUrl?: string;
+  } | null {
+    const ordered = [
+      ...this.settings.providers.filter((p) => p.enabled),
+      ...this.settings.providers.filter((p) => !p.enabled),
+    ];
+    for (const p of ordered) {
+      const matches = kind === "gemini"
+        ? p.protocol === "gemini" || p.presetId === "gemini"
+        : p.protocol === "openai" && (!p.baseUrl || /api\.openai\.com/i.test(p.baseUrl));
+      if (!matches) continue;
+      const key = this.keyForProvider(p)?.trim();
+      if (!key || key === "local") continue;
+      return { apiKey: key, providerId: p.id, label: p.label, ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}) };
+    }
+    return null;
+  }
+
+  /**
+   * Pick the fastest configured streaming LLM for live voice turns (prefers OpenCode Flash models
+   * when enabled, falling back cleanly to the caller's session provider).
+   */
+  resolveFastVoiceProvider(fallback: LlmProvider): LlmProvider {
+    if (fallback.id === "mock") return fallback;
+    const preferredModels = [
+      "deepseek-v4.1-flash",
+      "glm-5.3-flash",
+      "deepseek-v4.1-flash-free",
+      "mimo-v2.6-flash-free",
+      "nemotron-3.5-lightning-free",
+      "gemini-4-argon",
+    ];
+    const openCodeConnections = this.settings.providers.filter(
+      (p) => p.enabled && (p.presetId === "opencode-go" || p.presetId === "opencode"),
+    );
+    // Prefer opencode-go (paid/supported) before free-tier preset.
+    openCodeConnections.sort((a, b) => (a.presetId === "opencode-go" ? 0 : 1) - (b.presetId === "opencode-go" ? 0 : 1));
+    for (const conn of openCodeConnections) {
+      const key = this.keyForProvider(conn)?.trim();
+      if (!key && conn.presetId === "opencode-go") continue;
+      for (const model of preferredModels) {
+        if (!conn.models.includes(model)) continue;
+        // Skip free-tier OpenCode chat models if disabled by env.
+        if (model.endsWith("-free") && process.env.OPENCODE_DISABLE_FREE_MODELS === "1") continue;
+        try {
+          return this.buildProvider({ ...conn, model });
+        } catch {
+          /* try next candidate */
+        }
+      }
+    }
+    return fallback;
   }
 }

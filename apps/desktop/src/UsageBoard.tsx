@@ -52,19 +52,19 @@ export function UsageBoard({ onShowSidebar, onToast }: Props) {
     if (metric === "cost") {
       return Math.max(0.001, ...daily.map((d) => d.costUsd));
     }
-    return Math.max(100, ...daily.map((d) => d.tokensIn + d.tokensOut + d.cachedTokens));
+    return Math.max(100, ...daily.map((d) => Math.max(d.tokensIn, d.cachedTokens) + d.tokensOut));
   }, [daily, metric]);
 
   const hoveredDay = hoveredIdx !== null && daily[hoveredIdx]
     ? daily[hoveredIdx]
     : daily.at(-1) ?? null;
 
-  const totalTokens = (report?.totals.tokensIn ?? 0) + (report?.totals.tokensOut ?? 0) + (report?.totals.cachedTokens ?? 0);
+  const totalTokens = Math.max(report?.totals.tokensIn ?? 0, report?.totals.cachedTokens ?? 0) + (report?.totals.tokensOut ?? 0);
   const toolErrorRate = report && report.totals.toolCalls > 0
     ? Math.round((report.totals.toolErrors / report.totals.toolCalls) * 100)
     : 0;
 
-  const maxBotTokens = Math.max(1, ...(report?.byBot.map((b) => b.tokensIn + b.tokensOut + b.cachedTokens) ?? [1]));
+  const maxBotTokens = Math.max(1, ...(report?.byBot.map((b) => Math.max(b.tokensIn, b.cachedTokens) + b.tokensOut) ?? [1]));
 
   return (
     <div className="bots-automations-view">
@@ -216,7 +216,8 @@ export function UsageBoard({ onShowSidebar, onToast }: Props) {
                       );
                     }
 
-                    const hIn = (d.tokensIn / maxVal) * 170;
+                    const uncachedIn = Math.max(0, d.tokensIn - d.cachedTokens);
+                    const hIn = (uncachedIn / maxVal) * 170;
                     const hOut = (d.tokensOut / maxVal) * 170;
                     const hCache = (d.cachedTokens / maxVal) * 170;
                     let yCursor = 190;
@@ -251,10 +252,11 @@ export function UsageBoard({ onShowSidebar, onToast }: Props) {
               ) : (
                 <div className="usage-rows">
                   {report.byBot.map((b) => {
-                    const total = b.tokensIn + b.tokensOut + b.cachedTokens;
+                    const totalIn = Math.max(b.tokensIn, b.cachedTokens);
+                    const total = totalIn + b.tokensOut;
                     const pct = Math.max(4, Math.round((total / maxBotTokens) * 100));
-                    const cachePct = b.tokensIn + b.cachedTokens > 0
-                      ? Math.round((b.cachedTokens / (b.tokensIn + b.cachedTokens)) * 100)
+                    const cachePct = totalIn > 0
+                      ? Math.min(100, Math.round((b.cachedTokens / totalIn) * 100))
                       : 0;
                     return (
                       <div className="usage-row" key={b.botId}>

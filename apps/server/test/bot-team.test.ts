@@ -10,7 +10,12 @@ import { BOTS_KV_KEY, createBotProfile, listFromKv, seedBots, type BotProfile } 
 import { BotTeamService } from "../src/bot-team-service";
 import type { BotConnectorsManager } from "../src/connectors";
 
-function setupTeamEnv(onEngineRun?: (sessionId: string, prompt: string, storage: Storage) => Promise<void> | void) {
+import type { BotTeamServiceDeps } from "../src/bot-team-service";
+
+function setupTeamEnv(
+  onEngineRun?: (sessionId: string, prompt: string, storage: Storage) => Promise<void> | void,
+  extraDeps?: Partial<Pick<BotTeamServiceDeps, "getBudgetStatus" | "onWorkChanged" | "onAsyncWorkSettled" | "defaultModelBinding">>,
+) {
   const dir = mkdtempSync(join(tmpdir(), "chorux-team-"));
   const storage = new Storage(join(dir, "team.db"));
   const botStore = {
@@ -51,6 +56,7 @@ function setupTeamEnv(onEngineRun?: (sessionId: string, prompt: string, storage:
       if (onEngineRun) await onEngineRun(sessionId, prompt, storage);
       return { reason: "done" };
     },
+    abort: () => {},
   } as unknown as QueryEngine;
 
   const mockConnectors = {
@@ -79,6 +85,7 @@ function setupTeamEnv(onEngineRun?: (sessionId: string, prompt: string, storage:
     listProvidersPublic: () => [{ id: "mock", label: "Mock", enabled: true, model: "mock-model", models: ["mock-model"] }],
     broadcast: (ev) => events.push(ev),
     markFinished: () => {},
+    ...extraDeps,
   });
 
   const cleanup = () => {
@@ -258,6 +265,128 @@ describe("BotTeamService (DS-Bot integration)", () => {
       expect(ensured.name).toBe("Chief");
       expect(botStore.listBots().some((b) => b.name === "Лор")).toBe(true);
     } finally {
+      cleanup();
+    }
+  });
+
+  test("Dot async delegation, spawnBackgroundWork, stopWorkTree, budget and integration tools", async () => {
+    const settledEvents: Array<{ workRef: string; status: string; reply?: string }> = [];
+    const workUpdates: Array<{ botId: string; status: string }> = [];
+    const env = setupTeamEnv(
+      (sessionId, _prompt, st) => {
+        st.appendMessage({
+          id: `msg_${Math.random().toString(36).slice(2, 10)}`,
+          sessionId,
+          role: "assistant",
+          createdAt: Date.now(),
+          parts: [{ type: "text", text: "Verified result from worker." }],
+        });
+      },
+      {
+        getBudgetStatus: () => "Today: $0.12 · 45k tok",
+        onWorkChanged: ({ botId, work }) => {
+          workUpdates.push({ botId, status: work.status });
+        },
+        onAsyncWorkSettled: async ({ work, reply }) => {
+          settledEvents.push({ workRef: work.workRef, status: work.status, reply });
+        },
+      },
+    );
+    const { botStore, service, storage, cleanup } = env;
+    try {
+      const chief = botStore.listBots().find((b) => b.isChief)!;
+      const research = botStore.listBots().find((b) => b.name === "Research")!;
+      expect(chief && research).toBeTruthy();
+      const chiefSess = storage.createSession({
+        cwd: env.dir,
+        title: "bot: Chief",
+        meta: { kind: "bot", botId: chief.id },
+      });
+      const rt = service.toolRuntimeForSession(chiefSess)!;
+
+      // getBudgetStatus & requestIntegration
+      expect(await rt.getBudgetStatus!()).toContain("$0.12");
+      const reqRes = await rt.requestIntegration!({
+        kind: "connector",
+        target: "Gmail",
+        reason: "Check urgent emails",
+        access: "read",
+      });
+      expect(reqRes.isError).toBeUndefined();
+      expect((reqRes.metadata as any)?.integrationRequest?.target).toBe("Gmail");
+
+      // delegateWork({ async: true }) returns immediately without blocking
+      const asyncRes = await rt.delegateWork({
+        to: "Research",
+        goal: "Check top 3 release notes",
+        async: true,
+      });
+      expect(asyncRes.isError).toBeUndefined();
+      expect(asyncRes.content).toContain("in background");
+
+      // spawnBackgroundWork launches an ephemeral #W task
+      const bgRes = await rt.spawnBackgroundWork!({
+        title: "Quick audit",
+        goal: "Summarize workspace status",
+        routing_mode: "economy",
+      });
+      expect(bgRes.isError).toBeUndefined();
+      expect(bgRes.content).toContain("Launched background task #W");
+
+      // Wait briefly for detached mock runs to settle
+      await new Promise((r) => setTimeout(r, 80));
+      expect(settledEvents.length).toBeGreaterThanOrEqual(2);
+      expect(workUpdates.length).toBeGreaterThanOrEqual(2);
+
+      // stopWorkTree cancels an open work cleanly
+      const manual = service.coord.openSelfTask({ botId: chief.id, goal: "Long running task" });
+      const stopped = service.stopWorkTree(manual.workRef, "Cancelled in test", "Operator");
+      expect(stopped.map((w) => w.workRef)).toContain(manual.workRef);
+      expect(service.coord.getWork(manual.workId)?.status).toBe("stopped");
+    } finally {
+      await service.close();
+      cleanup();
+    }
+  });
+
+  test("ensureDot creates a dedicated personal Dot separate from existing isChief project bots and auto-binds default model", async () => {
+    const env = setupTeamEnv(undefined, {
+      defaultModelBinding: () => ({ providerId: "prov_go", model: "deepseek-v4.1-flash" }),
+    } as Partial<BotTeamServiceDeps>);
+    const { botStore, service, cleanup } = env;
+    try {
+      const existingChief = botStore.listBots().find((b) => b.isChief)!;
+      expect(existingChief.isDot).toBeUndefined();
+
+      const dot = service.ensureDot();
+      expect(dot.name).toBe("Dot");
+      expect(dot.role).toBe("dot");
+      expect(dot.isDot).toBe(true);
+      expect(dot.isChief).toBe(true);
+      expect(dot.id).not.toBe(existingChief.id);
+      expect(dot.providerId).toBe("prov_go");
+      expect(dot.model).toBe("deepseek-v4.1-flash");
+      expect(dot.routing?.mode).toBe("single");
+
+      // Simulate an older unconfigured Dot with a stale 403 error and verify auto-migration.
+      botStore.saveBot({
+        ...dot,
+        providerId: undefined,
+        model: undefined,
+        routing: undefined,
+        proactive: { enabled: true, intervalMinutes: 180, lastOutcome: "error", lastError: "HTTP 403" },
+      });
+      const migrated = service.ensureDot();
+      expect(migrated.id).toBe(dot.id);
+      expect(migrated.providerId).toBe("prov_go");
+      expect(migrated.model).toBe("deepseek-v4.1-flash");
+      expect(migrated.routing?.mode).toBe("single");
+      expect(migrated.proactive?.lastError).toBeUndefined();
+
+      expect(botStore.getBot(existingChief.id)?.isDot).toBeUndefined();
+      expect(botStore.getBot(existingChief.id)?.name).toBe(existingChief.name);
+    } finally {
+      await service.close();
       cleanup();
     }
   });

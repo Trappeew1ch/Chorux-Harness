@@ -13,10 +13,10 @@ public enum Theme {
     }
 
     public enum Palette {
-        public static let canopy = dynamic(0xFF6233, 0xFF7246)
-        public static let canopyHi = dynamic(0xFF8F61, 0xFF9C73)
-        public static let canopyDeep = dynamic(0xE34A1C, 0xF0582B)
-        public static let canopySoft = dynamic(0xFF6233, 0xFF7246, la: 0.12, da: 0.16)
+        public static let canopy = dynamic(0x474E5C, 0xA8B0BE)
+        public static let canopyHi = dynamic(0x636C7D, 0xD4DAE4)
+        public static let canopyDeep = dynamic(0x2B303A, 0x6E7685)
+        public static let canopySoft = dynamic(0x474E5C, 0xA8B0BE, la: 0.14, da: 0.18)
         public static let sky = dynamic(0x5E9BFF, 0x7EAFFF)
         public static let hold = dynamic(0xF2A600, 0xFFBB2E)
         public static let holdDeep = dynamic(0xD48A00, 0xE8A010)

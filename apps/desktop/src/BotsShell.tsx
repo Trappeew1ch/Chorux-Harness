@@ -7,14 +7,19 @@ import { suggestBotNameOptions, suggestUniqueBotName } from "./bot-names";
 import { CustomSelect } from "./CustomSelect";
 export { BotFace } from "./BotFace";
 import {
-  AppWindow, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, BookmarkCheck, BookmarkPlus,
+  Activity, AppWindow, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, BarChart3, BookmarkCheck, BookmarkPlus,
   CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Compass, Copy, Crown,
   FileAudio, FileText, Film, FolderOpen, FolderTree, Globe, Globe2, Image, ImageOff, Layers, LayoutGrid, Link2, Loader2,
-  Lock, Mic, MicOff, PanelLeft, Paperclip, Pin, Plus, Radar, RotateCcw, Search,
+  Lock, Mic, MicOff, PanelLeft, Paperclip, Phone, Pin, Plus, Radar, RotateCcw, Search,
   Settings2, ShieldCheck, Shuffle, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Wrench, X,
 } from "lucide-react";
+import {
+  IconActivityPulse, IconArrowSend, IconBrowserGlobe, IconDotMark, IconMadeLayers,
+  IconMicClean, IconMicMuted, IconPlusClean, IconRoutinesClock, IconSlidersMinimal,
+  IconTasksBoard, IconUsageBars, IconVoiceBars,
+} from "./ChoruxIcons";
 
-export type BotsHubView = "none" | "chief" | "board" | "routines" | "made" | "usage";
+export type BotsHubView = "none" | "board" | "routines" | "made" | "usage";
 import { api, attachmentUrl, fileRawUrl } from "./api";
 import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
 import { useVoiceRecorder } from "./useVoiceRecorder";
@@ -26,6 +31,10 @@ import {
 import { BotMemoryPanel } from "./BotMemoryPanel";
 import { BotWatchPanel } from "./BotWatchPanel";
 import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
+import { DotActivityDrawer } from "./DotActivityDrawer";
+import { CallSummaryCard } from "./CallSummaryCard";
+import { DotCallBar } from "./DotCallBar";
+import { useDotCall } from "./useDotCall";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
 import { ApprovalCard as ThreadApprovalCard, AskCard, applyOptimisticReaction, ReactionChips } from "./Chat";
 import { ConnectorsPanel } from "./ConnectorsPanel";
@@ -47,14 +56,14 @@ import type { AttachmentRef } from "./tool-types";
 import type {
   ApprovalRequest, AskRequest, Attachment, Automation, BotApprovalPolicy, BotCapability, BotGroup, BotModelTier,
   BotProactiveInterval, BotProfile, BotRoutingConfig, BotRoutingMode, BotSubSessionSummary, BotTierBinding, BotWatch, BotWorkItem,
-  ChatMessage, Checkpoint, Config, Effort, LiveRunUsage, ModelConnection, NewBotProfile, Part, RunProgress,
+  ChatMessage, Checkpoint, Config, Effort, IntegrationRequestMeta, LiveRunUsage, ModelConnection, NewBotProfile, Part, RunProgress,
   Session, SessionDetail, Suggestion, SwarmWorker,
 } from "./types";
 import { baseName, classNames, copyText, EFFORT_INFO, fitTextareaHeight, smoothScrollBehavior, timeAgo, toolSubject, toolVerb } from "./util";
 import { chooseWorkspaceFolder } from "./workspace-folder";
 
 export type BotRunMode = "auto" | "research" | "agent";
-type InspectorTab = "browser" | "details";
+type InspectorTab = "browser" | "details" | "activity";
 type DetailsTab = "overview" | "memory" | "routines" | "accounts" | "workspace";
 
 export interface BotPatchPayload {
@@ -72,6 +81,7 @@ export interface BotPatchPayload {
   sessionId?: string | null;
   proactive?: { enabled?: boolean; intervalMinutes?: BotProactiveInterval; focus?: string | null };
   routing?: BotRoutingConfig | null;
+  appearance?: BotAppearance;
 }
 
 const APPROVAL_META: Array<{ id: BotApprovalPolicy; label: string; hint: string }> = [
@@ -154,8 +164,14 @@ interface Props {
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenSettings?: () => void;
+  onOpenSettingsSection?: (section?: string) => void;
+  onOpenUsage?: () => void;
+  onSwitchToCrew?: (botId?: string) => void;
   onRefreshBots?: () => void;
   onRunResult: (botId: string, sessionId: string) => void;
+  surface?: "bots" | "dot";
+  modeSwitcher?: React.ReactNode;
+  externalCall?: ReturnType<typeof useDotCall>;
 }
 
 interface RoleTemplate {
@@ -337,6 +353,183 @@ function formatAttachmentBytes(size?: number): string | undefined {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function BotSegmentedSlider<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+  accentColor,
+  ultracodeEffect = false,
+}: {
+  label: string;
+  options: Array<{ value: T; label: string; color?: string; title?: string }>;
+  value: T;
+  onChange: (next: T) => void;
+  accentColor?: string;
+  ultracodeEffect?: boolean;
+}) {
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const pointsRef = useRef<HTMLDivElement>(null);
+  const pointerId = useRef<number | null>(null);
+  const idx = Math.max(0, options.findIndex((o) => o.value === value));
+  const shownIdx = Math.min(dragIndex ?? idx, options.length - 1);
+  const current = options[shownIdx] ?? options[0];
+  const progress = `${(shownIdx / Math.max(1, options.length - 1)) * 100}%`;
+  const fillWidth = shownIdx === options.length - 1 ? "calc(100% + var(--reasoning-rail-inset))" : progress;
+  const fillColor = current?.color ?? accentColor ?? "linear-gradient(90deg, #63a4ff, #9cc4ff)";
+  const isUltra = Boolean(ultracodeEffect && current?.value === "ultracode");
+
+  const indexFromClientX = (clientX: number) => {
+    const rect = pointsRef.current?.getBoundingClientRect();
+    if (!rect?.width) return idx;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * (options.length - 1));
+  };
+
+  return (
+    <div className={classNames("bot-slider-group", isUltra && "ultracode")}>
+      <div className="bot-slider-head">
+        <span>{label}</span>
+        <strong>{current?.label}</strong>
+      </div>
+      <div
+        className={classNames("reasoning-slider", dragIndex !== null && "dragging")}
+        role="slider"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={options.length - 1}
+        aria-valuenow={shownIdx}
+        aria-valuetext={current?.label}
+        tabIndex={0}
+        style={{ "--reasoning-fill-color": fillColor } as CSSProperties}
+        onKeyDown={(ev) => {
+          const last = options.length - 1;
+          const next = {
+            ArrowLeft: Math.max(0, idx - 1), ArrowDown: Math.max(0, idx - 1),
+            ArrowRight: Math.min(last, idx + 1), ArrowUp: Math.min(last, idx + 1),
+            Home: 0, End: last,
+          }[ev.key];
+          if (next === undefined) return;
+          ev.preventDefault();
+          if (options[next]) onChange(options[next].value);
+        }}
+        onPointerDown={(ev) => {
+          if (ev.button !== 0 || pointerId.current !== null) return;
+          pointerId.current = ev.pointerId;
+          ev.currentTarget.setPointerCapture(ev.pointerId);
+          setDragIndex(indexFromClientX(ev.clientX));
+        }}
+        onPointerMove={(ev) => {
+          if (ev.pointerId === pointerId.current) setDragIndex(indexFromClientX(ev.clientX));
+        }}
+        onPointerUp={(ev) => {
+          if (ev.pointerId !== pointerId.current) return;
+          const next = indexFromClientX(ev.clientX);
+          pointerId.current = null;
+          setDragIndex(null);
+          if (options[next] && next !== idx) onChange(options[next].value);
+        }}
+        onLostPointerCapture={() => { pointerId.current = null; setDragIndex(null); }}
+      >
+        <div className="reasoning-track" aria-hidden="true">
+          <div className="reasoning-rail">
+            <div className="reasoning-points">
+              <span className="reasoning-fill" style={{ width: fillWidth }} />
+            </div>
+          </div>
+          <div className="reasoning-points" ref={pointsRef}>
+            {options.map((opt, pos) => (
+              <span
+                key={opt.value}
+                className={classNames("reasoning-notch", pos < shownIdx && "filled", pos === shownIdx && "selected")}
+                style={{ left: `${(pos / Math.max(1, options.length - 1)) * 100}%` }}
+              />
+            ))}
+            <span className="reasoning-thumb" style={{ left: progress }} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FolderPackCard({
+  files,
+  title,
+  sessionId,
+  onOpenUrl,
+}: {
+  files: Attachment[];
+  title: string;
+  sessionId?: string;
+  onOpenUrl: (url: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const totalBytes = files.reduce((sum, f) => sum + (f.size ?? 0), 0);
+  const totalLabel = formatAttachmentBytes(totalBytes);
+  const exts = [...new Set(
+    files
+      .map((f) => {
+        const dot = f.name.lastIndexOf(".");
+        return dot >= 0 ? f.name.slice(dot + 1).toUpperCase().slice(0, 5) : f.kind.toUpperCase().slice(0, 5);
+      })
+      .filter(Boolean),
+  )].slice(0, 4);
+
+  return (
+    <div className={classNames("dot-folder-pack", open && "is-open")}>
+      <span className="dot-folder-tab" aria-hidden="true" />
+      <button type="button" className="dot-folder-head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <span className="dot-folder-icon" aria-hidden="true">
+          <FolderOpen size={18} />
+        </span>
+        <span className="dot-folder-info">
+          <strong>{title}</strong>
+          <small>
+            {files.length === 1 && files[0].kind === "folder"
+              ? [typeof files[0].meta?.note === "string" ? files[0].meta.note : "Папка материалов", totalLabel].filter(Boolean).join(" · ")
+              : [`${files.length} файлов`, ...exts, totalLabel].filter(Boolean).join(" · ")}
+          </small>
+        </span>
+        <ChevronRight size={14} className={classNames("dot-folder-chev", open && "rotated")} />
+      </button>
+      {open && (
+        <div className="dot-folder-items">
+          {files.map((att) => {
+            const Icon = ATTACHMENT_ICONS[att.kind] ?? FileText;
+            const mediaUrl = att.path
+              ? (/^https?:\/\//i.test(att.path) || att.path.startsWith("data:") ? att.path : attachmentUrl(att.path))
+              : null;
+            const sizeLabel = formatAttachmentBytes(att.size);
+            const fallbackUrl = att.path && !/^https?:\/\//i.test(att.path) && !att.path.startsWith("data:")
+              ? fileRawUrl(att.path, sessionId)
+              : null;
+            const openTarget = mediaUrl
+              ? new URL(mediaUrl, window.location.origin).toString()
+              : fallbackUrl
+                ? new URL(fallbackUrl, window.location.origin).toString()
+                : null;
+            return (
+              <button
+                key={att.id}
+                type="button"
+                className="dot-folder-item"
+                disabled={!openTarget || att.kind === "folder"}
+                onClick={() => openTarget && onOpenUrl(openTarget)}
+                title={att.path ?? att.name}
+              >
+                <Icon size={13} />
+                <span className="dot-folder-item-name">{att.name}</span>
+                {sizeLabel && <em>{sizeLabel}</em>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BotMessageAttachments({
   attachments,
   sessionId,
@@ -358,9 +551,13 @@ function BotMessageAttachments({
       return next;
     });
   };
+  const inlineMedia = attachments.filter((att) => att.kind === "image" || att.kind === "video" || att.kind === "audio");
+  const docFiles = attachments.filter((att) => att.kind !== "image" && att.kind !== "video" && att.kind !== "audio");
+  const showFolderPack = docFiles.length >= 2 || docFiles.some((att) => att.kind === "folder");
+
   return (
     <div className="bot-msg-attachments">
-      {attachments.map((att) => {
+      {inlineMedia.map((att) => {
         const Icon = ATTACHMENT_ICONS[att.kind] ?? FileText;
         const sizeLabel = formatAttachmentBytes(att.size);
         const mediaUrl = att.path
@@ -460,10 +657,25 @@ function BotMessageAttachments({
             </div>
           );
         }
+        return null;
+      })}
+      {showFolderPack ? (
+        <FolderPackCard
+          files={docFiles}
+          title={docFiles.length === 1 && docFiles[0].kind === "folder" ? docFiles[0].name : "Папка материалов"}
+          sessionId={sessionId}
+          onOpenUrl={onOpenUrl}
+        />
+      ) : docFiles.map((att) => {
+        const Icon = ATTACHMENT_ICONS[att.kind] ?? FileText;
+        const sizeLabel = formatAttachmentBytes(att.size);
+        const mediaUrl = att.path
+          ? (/^https?:\/\//i.test(att.path) || att.path.startsWith("data:") ? att.path : attachmentUrl(att.path))
+          : null;
         const metaNote = typeof att.meta?.note === "string" ? att.meta.note : undefined;
         const lineCount = typeof att.meta?.lines === "number" ? `${att.meta.lines} lines` : undefined;
         const subtitle = [att.kind.toUpperCase(), lineCount, sizeLabel, metaNote].filter(Boolean).join(" · ");
-        return mediaUrl && att.kind !== "folder" ? (
+        return mediaUrl ? (
           <button
             key={att.id}
             type="button"
@@ -656,6 +868,7 @@ function BotModelPicker({
   onOpenSettings,
   align = "bottom",
   compact = false,
+  iconOnly = false,
   openSignal = 0,
 }: {
   config?: Config | null;
@@ -671,6 +884,7 @@ function BotModelPicker({
   onOpenSettings?: () => void;
   align?: "top" | "bottom";
   compact?: boolean;
+  iconOnly?: boolean;
   openSignal?: number;
 }) {
   const [open, setOpen] = useState(false);
@@ -726,64 +940,75 @@ function BotModelPicker({
 
   return (
     <div className="bot-model-picker" ref={rootRef}>
-      <button
-        type="button"
-        className={classNames("bot-model-pill", compact && "compact", open && "open", binding.isOverride && "custom")}
-        onClick={() => setOpen((was) => !was)}
-        aria-expanded={open}
-        title={`${binding.modelId} · ${EFFORT_INFO[activeEffort]?.label ?? activeEffort}`}
-      >
-        <ProviderBrandIcon providerId={providerId ?? binding.providerLabel} model={binding.modelId} size={12} />
-        <span className="bot-model-pill-name">{binding.modelLabel}</span>
-        <span className="bot-model-pill-effort">{routingShort ? `${effortLabel} · ${routingShort}` : effortLabel}</span>
-        <ChevronDown size={11} className="bot-model-pill-caret" />
-      </button>
+      {iconOnly ? (
+        <button
+          type="button"
+          className={classNames("bot-model-gear-btn", open && "open")}
+          onClick={() => setOpen((was) => !was)}
+          aria-expanded={open}
+          aria-label="Model and reasoning settings"
+          title={`${binding.modelLabel} · ${effortLabel}${routingShort ? ` · ${routingShort}` : ""}`}
+        >
+          <IconSlidersMinimal size={16} />
+        </button>
+      ) : (
+        <button
+          type="button"
+          className={classNames("bot-model-pill", compact && "compact", open && "open", binding.isOverride && "custom")}
+          onClick={() => setOpen((was) => !was)}
+          aria-expanded={open}
+          title={`${binding.modelId} · ${EFFORT_INFO[activeEffort]?.label ?? activeEffort}`}
+        >
+          <ProviderBrandIcon providerId={providerId ?? binding.providerLabel} model={binding.modelId} size={12} />
+          <span className="bot-model-pill-name">{binding.modelLabel}</span>
+          <span className="bot-model-pill-effort">{routingShort ? `${effortLabel} · ${routingShort}` : effortLabel}</span>
+          <ChevronDown size={11} className="bot-model-pill-caret" />
+        </button>
+      )}
 
       {open && (
         <div className={classNames("bot-model-popover", align === "top" ? "up" : "down")} role="dialog" aria-label="Choose model and effort">
           <div className="bot-model-pop-head">
-            <span>Model & Reasoning</span>
+            <span>Модель и баланс</span>
             {binding.isOverride && onResetDefault && (
               <button
                 type="button"
                 className="bot-text-action"
                 onClick={() => { onResetDefault(); setOpen(false); }}
               >
-                Use workspace default
+                Сбросить
               </button>
             )}
           </div>
 
           {onSelectEffort && (
-            <div className="bot-effort-strip" role="group" aria-label="Reasoning effort">
-              {EFFORT_ORDER.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  className={classNames("bot-effort-btn", activeEffort === item && "active")}
-                  onClick={() => onSelectEffort(item)}
-                  title={EFFORT_INFO[item].description}
-                >
-                  {EFFORT_INFO[item].short}
-                </button>
-              ))}
-            </div>
+            <BotSegmentedSlider<Effort>
+              label="Рассуждения"
+              value={activeEffort}
+              onChange={onSelectEffort}
+              ultracodeEffect
+              options={[
+                { value: "auto", label: "Auto", color: "#9ba3b0" },
+                { value: "standard", label: "Standard", color: "#60a5fa" },
+                { value: "high", label: "High", color: "#5b8cff" },
+                { value: "xhigh", label: "Ultra", color: "#8b78ff" },
+                { value: "ultracode", label: "Max", color: "linear-gradient(90deg, #3b82f6, #7cc4ff)" },
+              ]}
+            />
           )}
 
           {onSelectRoutingMode && (
-            <div className="bot-routing-strip" role="group" aria-label="Tiered routing mode">
-              {BOT_ROUTING_MODE_META.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={classNames("bot-effort-btn", activeRoutingMode === item.id && "active")}
-                  onClick={() => onSelectRoutingMode(item.id)}
-                  title={item.label}
-                >
-                  {item.short}
-                </button>
-              ))}
-            </div>
+            <BotSegmentedSlider<BotRoutingMode>
+              label="Режим расхода"
+              value={activeRoutingMode}
+              onChange={onSelectRoutingMode}
+              options={[
+                { value: "single", label: "1x", color: "#9aa2ae" },
+                { value: "economy", label: "Eco", color: "#4cc38a" },
+                { value: "balanced", label: "Bal", color: "#5ea5ff" },
+                { value: "quality", label: "Max", color: "#a78bfa" },
+              ]}
+            />
           )}
 
           {totalModels > 6 && (
@@ -910,7 +1135,7 @@ export function BotsRoster({
       sessionByBot.set(session.meta.botId, session);
     }
   }
-  const hasChief = Boolean(bots?.some((b) => b.isChief));
+  const hasChief = Boolean(bots?.some((b) => b.isChief && !b.isDot));
 
   type RosterItem =
     | { kind: "bot"; bot: BotProfile; updatedAt: number; priority: number }
@@ -918,7 +1143,7 @@ export function BotsRoster({
 
   const unifiedItems = useMemo<RosterItem[] | null>(() => {
     if (!bots) return null;
-    const list: RosterItem[] = bots.map((bot, idx) => {
+    const list: RosterItem[] = bots.filter((bot) => !bot.isDot).map((bot, idx) => {
       const sess = (bot.sessionId ? sessionById.get(bot.sessionId) : undefined) ?? sessionByBot.get(bot.id);
       return {
         kind: "bot",
@@ -958,11 +1183,10 @@ export function BotsRoster({
         <nav className="bot-hub-nav" aria-label="Bots hub">
           {(
             [
-              { id: "chief" as const, label: "Chief of Staff", Icon: Sparkles, count: chiefCount },
-              { id: "board" as const, label: "Tasks Board", Icon: LayoutGrid, count: 0 },
-              { id: "routines" as const, label: "Routines", Icon: CalendarClock, count: automationsCount },
-              { id: "made" as const, label: "Made", Icon: Layers, count: 0 },
-              { id: "usage" as const, label: "Usage", Icon: BarChart3, count: 0 },
+              { id: "board" as const, label: "Tasks Board", Icon: IconTasksBoard, count: chiefCount },
+              { id: "routines" as const, label: "Routines", Icon: IconRoutinesClock, count: automationsCount },
+              { id: "made" as const, label: "Made", Icon: IconMadeLayers, count: 0 },
+              { id: "usage" as const, label: "Usage", Icon: IconUsageBars, count: 0 },
             ]
           ).map(({ id, label, Icon, count }) => (
             <button
@@ -1928,8 +2152,14 @@ function BotConversation({
   onShowSidebar,
   onOpenChat,
   onOpenSettings,
+  onOpenSettingsSection,
+  onOpenUsage,
+  onSwitchToCrew,
   onRefreshBots,
   onRunResult,
+  surface = "bots",
+  modeSwitcher,
+  externalCall,
 }: {
   bot: BotProfile;
   bots: BotProfile[];
@@ -1946,9 +2176,16 @@ function BotConversation({
   onShowSidebar?: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenSettings?: () => void;
+  onOpenSettingsSection?: (section?: string) => void;
+  onOpenUsage?: () => void;
+  onSwitchToCrew?: (botId?: string) => void;
   onRefreshBots?: () => void;
   onRunResult: (botId: string, sessionId: string) => void;
+  surface?: "bots" | "dot";
+  modeSwitcher?: React.ReactNode;
+  externalCall?: ReturnType<typeof useDotCall>;
 }) {
+  const isDot = surface === "dot";
   const connHealth = useConnectionHealth();
   const onRefreshBotsRef = useRef(onRefreshBots);
   onRefreshBotsRef.current = onRefreshBots;
@@ -1990,7 +2227,20 @@ function BotConversation({
   const [approval, setApproval] = useState<ApprovalRequest | null>(null);
   const [diffToken, setDiffToken] = useState(0);
   const [inspector, setInspector] = useState<InspectorTab | null>(null);
+  const [dotActivityNonce, setDotActivityNonce] = useState(0);
+  const [dotActiveWorks, setDotActiveWorks] = useState(0);
+  const [dotWaitingWorks, setDotWaitingWorks] = useState(0);
+  const [dotInspectTrace, setDotInspectTrace] = useState<{ sessionId: string; label?: string } | null>(null);
   const [detailsTab, setDetailsTab] = useState<DetailsTab>("overview");
+  const internalDotCall = useDotCall({
+    botId: bot.id,
+    enabled: isDot && !externalCall,
+    onCallEnded: () => {
+      void loadSessionDetail();
+      setDotActivityNonce((n) => n + 1);
+    },
+  });
+  const dotCall = externalCall ?? internalDotCall;
   const detailsPill = useSlidingPill<HTMLDivElement>(inspector === "details" ? detailsTab : undefined);
   const [workspaceTab, setWorkspaceTab] = useState<BotWorkspaceTab>("files");
   const [inspectorWidth, setInspectorWidth] = useState(420);
@@ -2660,6 +2910,15 @@ function BotConversation({
     botUserBrowsedUpRef.current = false;
     setBotFollow(true);
     if (threadRef.current) pinBotToBottom(threadRef.current);
+    if (isDot && dotCall.isActive && content && attached.length === 0) {
+      if (!text) {
+        setDraft("");
+        setMentionQuery(null);
+      }
+      dotCall.injectText(content, true);
+      setSending(false);
+      return;
+    }
     const optimisticId = `local_bot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const optimisticMsg: ChatMessage = {
       id: optimisticId,
@@ -2937,9 +3196,39 @@ function BotConversation({
   };
   const hasUsageTelemetry = working || Boolean(liveUsage?.run?.totalTokens) || Boolean((detail?.usage?.tokensIn ?? 0) + (detail?.usage?.tokensOut ?? 0));
 
+  useEffect(() => {
+    if (!isDot) return;
+    let active = true;
+    void api.dotActivity().then((snap) => {
+      if (!active) return;
+      const runCnt = snap.works.filter((w) => w.status === "running" || w.status === "queued").length;
+      const waitCnt = snap.works.filter((w) => w.status === "waiting").length;
+      setDotActiveWorks(runCnt + waitCnt);
+      setDotWaitingWorks(waitCnt);
+    }).catch(() => undefined);
+    const feed = openResilientEventSource("/api/session-events", {
+      staleTimeoutMs: 90_000,
+      events: {
+        chorux: (raw) => {
+          try {
+            const ev = JSON.parse(raw.data) as { type?: string };
+            if (ev.type === "bot.work.updated" || ev.type === "chief.updated") {
+              setDotActivityNonce((n) => n + 1);
+            }
+          } catch { /* ignore */ }
+        },
+      },
+    });
+    return () => {
+      active = false;
+      feed.close();
+    };
+  }, [isDot]);
+
   return (
-    <div className="bot-room" style={portraitColor(appearance)}>
-      {onShowSidebar && (
+    <div className={classNames("bot-room", isDot && "surface-dot")} style={portraitColor(appearance)}>
+      {isDot && <div className="dot-ambient-glow" aria-hidden="true" />}
+      {!isDot && onShowSidebar && (
         <BotTopAvatarStrip
           bots={bots}
           groups={groups}
@@ -2950,6 +3239,114 @@ function BotConversation({
         />
       )}
 
+      {isDot ? (
+        <header className="bot-head dot-head">
+          <div className="bot-head-left dot-head-left">
+            <button
+              type="button"
+              className="dot-identity-pill"
+              onClick={() => openDetails("overview")}
+              title={`${bot.name} · Персонализация и настройки`}
+            >
+              <span className="bot-head-avatar-wrap">
+                <BotFace appearance={appearance} working={working || dotActiveWorks > 0} size={24} />
+                <span
+                  className={classNames("bot-head-status-dot", (working || dotActiveWorks > 0) ? "working" : dutyMode)}
+                  aria-hidden="true"
+                />
+              </span>
+              <strong>{bot.name}</strong>
+              {(dotWaitingWorks > 0 || dotActiveWorks > 0 || working) && (
+                <span className={classNames("dot-identity-status", (working || dotActiveWorks > 0) && "working")}>
+                  {dotWaitingWorks > 0
+                    ? `Ждёт ответа · ${dotWaitingWorks}`
+                    : dotActiveWorks > 0
+                      ? `В фоне · ${dotActiveWorks}`
+                      : "Думает…"}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="bot-head-actions">
+            <button
+              type="button"
+              className={classNames("bot-head-icon-btn dot-call-btn", dotCall.isActive && "active calling")}
+              onClick={() => {
+                if (dotCall.isActive) dotCall.endCall();
+                else void dotCall.startCall();
+              }}
+              aria-label={dotCall.isActive ? "End voice call" : `Call ${bot.name}`}
+              title={dotCall.isActive ? "Завершить звонок" : `Позвонить ${bot.name}`}
+              aria-pressed={dotCall.isActive}
+            >
+              <IconVoiceBars size={16} />
+              {dotCall.isActive && <span className="dot-call-live-dot" aria-hidden="true" />}
+            </button>
+            <button
+              type="button"
+              className={classNames(
+                "bot-head-icon-btn dot-activity-btn",
+                inspector === "activity" && "active",
+                dotActiveWorks > 0 && "has-active",
+                dotWaitingWorks > 0 && "has-waiting",
+              )}
+              onClick={() => {
+                setDotInspectTrace(null);
+                setInspector((cur) => (cur === "activity" ? null : "activity"));
+              }}
+              aria-label={
+                dotWaitingWorks > 0
+                  ? `Активность: ждёт ответа (${dotWaitingWorks})`
+                  : dotActiveWorks > 0
+                    ? `Активность: в работе (${dotActiveWorks})`
+                    : "Активность и фоновые задачи"
+              }
+              aria-pressed={inspector === "activity"}
+              title={
+                dotWaitingWorks > 0
+                  ? `Ждёт ответа (${dotWaitingWorks}) · Фоновые задачи и бюджет`
+                  : dotActiveWorks > 0
+                    ? `В работе (${dotActiveWorks}) · Фоновые задачи и бюджет`
+                    : "Фоновые задачи, расписание и бюджет"
+              }
+            >
+              <IconActivityPulse size={16} />
+              {(dotWaitingWorks > 0 || dotActiveWorks > 0) && (
+                <span
+                  className={classNames("dot-activity-live-dot", dotWaitingWorks > 0 && "waiting")}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+            <button
+              type="button"
+              className={classNames(
+                "bot-head-icon-btn",
+                inspector === "browser" && "active",
+                (liveBrowser?.open || detail?.browser?.open) && "live",
+              )}
+              onClick={() => toggleInspector("browser")}
+              aria-label="Live browser"
+              title="Живой браузер"
+              aria-pressed={inspector === "browser"}
+            >
+              <IconBrowserGlobe size={16} />
+              {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
+            </button>
+            <button
+              type="button"
+              className={classNames("bot-head-icon-btn", inspector === "details" && "active")}
+              onClick={() => toggleInspector("details")}
+              aria-label="Dot settings & appearance"
+              title="Внешность, память, расписание и аккаунты"
+              aria-pressed={inspector === "details"}
+            >
+              <IconSlidersMinimal size={16} />
+            </button>
+          </div>
+        </header>
+      ) : (
       <header className="bot-head">
         <div className="bot-head-left">
           {onShowSidebar && (
@@ -2977,21 +3374,8 @@ function BotConversation({
                   {bot.isolated && <Lock size={11} className="bot-head-flag private" aria-label="Private isolated bot" />}
                   {compactDutyLabel && (
                     <span
-                      role="button"
-                      tabIndex={0}
                       className={classNames("bot-head-state", dutyMode, watch?.outcome === "error" && "error")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openDetails("routines");
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          openDetails("routines");
-                        }
-                      }}
-                      title="Active background schedule — click to open Routines"
+                      title="Active background schedule"
                     >
                       {compactDutyLabel}
                     </span>
@@ -3018,6 +3402,20 @@ function BotConversation({
           )}
           <button
             type="button"
+            className={classNames("bot-head-icon-btn dot-call-btn", dotCall.isActive && "active calling")}
+            onClick={() => {
+              if (dotCall.isActive) dotCall.endCall();
+              else void dotCall.startCall();
+            }}
+            aria-label={dotCall.isActive ? "End voice call" : `Call ${bot.name}`}
+            title={dotCall.isActive ? "Завершить звонок" : `Позвонить ${bot.name} (голос + Glide)`}
+            aria-pressed={dotCall.isActive}
+          >
+            <IconVoiceBars size={16} />
+            {dotCall.isActive && <span className="dot-call-live-dot" aria-hidden="true" />}
+          </button>
+          <button
+            type="button"
             className={classNames("bot-head-icon-btn", useChromeTab && "active")}
             aria-label={useChromeTab ? "Stop sharing Chrome tab" : pendingOfferCount > 0 ? "Chrome tab ready to connect" : "Connect signed-in Chrome tab"}
             title={useChromeTab ? "Shared for next message · Click to stop" : pendingOfferCount > 0 ? "Chrome tab ready to connect" : "Connect signed-in Chrome tab"}
@@ -3031,7 +3429,7 @@ function BotConversation({
               }
             }}
           >
-            <Link2 size={15} />
+            <Link2 size={16} />
             {pendingOfferCount > 0 && !useChromeTab && (
               <span className="browser-live-dot" aria-label="Chrome tab ready" />
             )}
@@ -3048,7 +3446,7 @@ function BotConversation({
             title="Live browser"
             aria-pressed={inspector === "browser"}
           >
-            <AppWindow size={15} />
+            <IconBrowserGlobe size={16} />
             {(liveBrowser?.open || detail?.browser?.open) && <span className="browser-live-dot" aria-label="Browser active" />}
           </button>
           <button
@@ -3059,7 +3457,7 @@ function BotConversation({
             title="Details, memory & routines"
             aria-pressed={inspector === "details"}
           >
-            <SlidersHorizontal size={15} />
+            <IconSlidersMinimal size={16} />
           </button>
           {!confirmRemove ? (
             <button
@@ -3069,7 +3467,7 @@ function BotConversation({
               aria-label={`Delete ${bot.name}`}
               title="Delete bot"
             >
-              <Trash2 size={15} />
+              <Trash2 size={16} />
             </button>
           ) : (
             <span className="bot-head-delete-confirm">
@@ -3083,6 +3481,7 @@ function BotConversation({
           )}
         </div>
       </header>
+      )}
 
       {shareChromeTab && (
         <SocialTabShare
@@ -3135,6 +3534,35 @@ function BotConversation({
           }}
         >
           <div className="bot-stage-backdrop" aria-hidden="true" />
+          {dotCall.callState !== "idle" && (
+            <DotCallBar
+              botName={bot.name}
+              appearance={appearance}
+              callState={dotCall.callState}
+              activeProvider={dotCall.activeProvider}
+              selectedVoices={dotCall.selectedVoices}
+              status={dotCall.status}
+              muted={dotCall.muted}
+              backchannelsEnabled={dotCall.backchannelsEnabled}
+              micAvailable={dotCall.micAvailable}
+              elapsedSec={dotCall.elapsedSec}
+              inputLevel={dotCall.inputLevel}
+              outputLevel={dotCall.outputLevel}
+              liveCaption={dotCall.liveCaption}
+              lastToolHint={dotCall.lastToolHint}
+              skydive={dotCall.skydiveState}
+              error={dotCall.error}
+              onToggleMute={dotCall.toggleMute}
+              onToggleBackchannels={dotCall.toggleBackchannels}
+              onToggleSkyDive={dotCall.toggleSkyDive}
+              onStopSkyDive={dotCall.stopSkyDive}
+              onInterrupt={dotCall.interrupt}
+              onHangup={dotCall.endCall}
+              onSwitchProvider={dotCall.switchProvider}
+              onSelectVoice={dotCall.selectVoice}
+              onRefreshStatus={() => void dotCall.refreshStatus()}
+            />
+          )}
           {dragging && (
             <div className="bot-drop-overlay" role="status">
               <Paperclip size={22} />
@@ -3155,17 +3583,28 @@ function BotConversation({
                 </button>
               </div>
             ) : (
-            <div className="bot-empty">
+            <div className={classNames("bot-empty", isDot && "dot-empty")}>
               <div className="bot-empty-stage">
                 <div className="bot-empty-halo">
-                  <BotFace appearance={appearance} working={working} size={64} />
+                  <BotFace appearance={appearance} working={working} size={isDot ? 78 : 64} />
                 </div>
                 <h3>{bot.name}</h3>
-                <p>{template.description}</p>
+                <p>
+                  {isDot
+                    ? "Твой личный оркестратор. Накидывай задачи в одном диалоге — я сам сделаю, раздам ботам в фоне и сберегу API-лимиты."
+                    : template.description}
+                </p>
               </div>
 
               <div className="bot-starter-pills" aria-label="Starter suggestions">
-                {template.starters.slice(0, 3).map((starter) => (
+                {(isDot
+                  ? [
+                      { title: "Разобрать задачи и приоритеты", prompt: "Проверь мои текущие задачи, открытые вопросы и команду ботов. Скажи, с чего лучше начать и что можешь забрать в фон.", kind: undefined },
+                      { title: "Проверить расходы и модели", prompt: "Проверь текущий расход API и какие модели стоят у ботов. Если где-то можно сэкономить без потери качества — оптимизируй и кратко отчитайся.", kind: undefined },
+                      { title: "Запустить мониторинг в фоне", prompt: "Помоги настроить тихий регулярный мониторинг на самой экономичной модели и пиши только когда реально что-то изменится.", kind: "routine" as const },
+                    ]
+                  : template.starters.slice(0, 3)
+                ).map((starter) => (
                   <button
                     key={starter.title}
                     type="button"
@@ -3179,7 +3618,7 @@ function BotConversation({
                       }
                     }}
                   >
-                    {starter.kind === "routine" ? <CalendarClock size={13} /> : <Sparkles size={13} />}
+                    {starter.kind === "routine" ? <IconRoutinesClock size={13} /> : <IconDotMark size={13} />}
                     <span>{starter.title}</span>
                   </button>
                 ))}
@@ -3280,6 +3719,8 @@ function BotConversation({
 
                 if (entry.kind === "user") {
                   const { message, attachments: msgAttachments, text } = entry;
+                  // Keep live spoken turns inside the expandable call summary card instead of cluttering Dot history.
+                  if (isDot && message.meta?.kind === "dot_voice") return null;
                   const next = idx + 1 < timelineTurns.length ? timelineTurns[idx + 1] : undefined;
                   const prevSameUser = Boolean(
                     !showStamp && prev?.kind === "user" && msgAttachments.length === 0 && prev.attachments.length === 0,
@@ -3324,9 +3765,12 @@ function BotConversation({
                         {text && (
                           <div className={classNames("bot-user-bubble", `cluster-${uPos}`)}>
                             <div className="bot-user-text">{formatMentionParts(text)}</div>
+                            {isDot && (
+                              <time className="bot-bubble-inline-time user">{formatThreadTime(message.createdAt)}</time>
+                            )}
                           </div>
                         )}
-                        {showUserTime && (
+                        {!isDot && showUserTime && (
                           <time className="bot-user-outer-time">{formatThreadTime(message.createdAt)}</time>
                         )}
                       </div>
@@ -3337,6 +3781,12 @@ function BotConversation({
                 const isLast = idx === timelineTurns.length - 1;
                 const hasActivity = entry.tools.length > 0 || entry.subagents.length > 0;
                 const socialSite = entry.tools.find((step) => step.name === "OfferChromeSocialTab" && !step.isError)?.metadata?.chromeSocialSite;
+                const hasIntegrationCards = entry.tools.some((step) => step.name === "RequestIntegration" && !step.isError && step.metadata?.integrationRequest);
+
+                // In Dot Telegram-style messenger mode, hide silent tool-only turns (the single status pill renders at the bottom while working).
+                if (isDot && entry.replies.length === 0 && !hasIntegrationCards && !socialSite) {
+                  return null;
+                }
 
                 const prevBareTurn = Boolean(
                   !showStamp
@@ -3363,31 +3813,78 @@ function BotConversation({
                       </div>
                     )}
                     <div className="bot-assistant-block">
-                      <BotTurnActivityCard
-                        sessionId={sessionId}
-                        summaryTitle={entry.promptSummary}
-                        tools={entry.tools}
-                        subagents={entry.subagents}
-                        progressNotes={entry.progressNotes}
-                        durationMs={entry.durationMs}
-                        running={entry.running}
-                        onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
-                        onOpenThread={onOpenChat}
-                      />
+                      {!isDot && (
+                        <BotTurnActivityCard
+                          sessionId={sessionId}
+                          summaryTitle={entry.promptSummary}
+                          tools={entry.tools}
+                          subagents={entry.subagents}
+                          progressNotes={entry.progressNotes}
+                          durationMs={entry.durationMs}
+                          running={entry.running}
+                          onOpenFile={sessionId ? () => onOpenChat(sessionId) : undefined}
+                          onOpenThread={onOpenChat}
+                        />
+                      )}
 
                       {typeof socialSite === "string" && socialSite.trim().length > 0 && (
                         <SocialTabOffer site={socialSite} onSetup={() => setShareChromeTab("install")} onShare={() => setShareChromeTab("share")} />
                       )}
 
+                      {entry.tools
+                        .filter((step) => step.name === "RequestIntegration" && !step.isError && step.metadata?.integrationRequest)
+                        .map((step) => {
+                          const req = step.metadata!.integrationRequest as IntegrationRequestMeta;
+                          const ctaLabel = req.kind === "browser_login"
+                            ? "Открыть браузер для входа"
+                            : req.kind === "connector"
+                              ? `Подключить (${req.access === "act" ? "чтение и действия" : "только чтение"})`
+                              : req.kind === "mcp"
+                                ? "Открыть настройки MCP"
+                                : "Открыть скиллы";
+                          return (
+                            <div key={step.id} className="dot-integration-card">
+                              <div className="dot-integration-icon">
+                                {req.kind === "browser_login" ? <Globe size={15} /> : <Link2 size={15} />}
+                              </div>
+                              <div className="dot-integration-body">
+                                <div className="dot-integration-title">
+                                  <strong>{req.target}</strong>
+                                  <span>{req.access === "act" ? "Read & Act" : "Read-only"}</span>
+                                </div>
+                                <p>{req.reason}</p>
+                              </div>
+                              <button
+                                type="button"
+                                className="primary-mini"
+                                onClick={() => {
+                                  if (req.kind === "browser_login") {
+                                    setInspector("browser");
+                                  } else if (req.kind === "connector") {
+                                    openDetails("accounts");
+                                  } else if (req.kind === "mcp") {
+                                    onOpenSettingsSection?.("mcp");
+                                  } else {
+                                    onOpenSettingsSection?.("skills");
+                                  }
+                                }}
+                              >
+                                {ctaLabel}
+                              </button>
+                            </div>
+                          );
+                        })}
+
                       {(() => {
-                        const collapseAutonomousReport = Boolean(
+                        const isCollapsibleAutonomous = Boolean(
                           entry.autonomous
                           && !isLast
                           && nextEntry?.kind === "turn"
                           && entry.replies.length === 1
-                          && entry.replies[0].text.trim().length > 260
-                          && !expandedOldReports.has(entry.key),
+                          && entry.replies[0].text.trim().length > 260,
                         );
+                        const isExpandedReport = isCollapsibleAutonomous && expandedOldReports.has(entry.key);
+                        const collapseAutonomousReport = isCollapsibleAutonomous && !isExpandedReport;
                         if (collapseAutonomousReport) {
                           const r = entry.replies[0];
                           const previewLine = r.text.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").trim() || r.text;
@@ -3403,7 +3900,55 @@ function BotConversation({
                             </button>
                           );
                         }
-                        return entry.replies.map(({ message, text, attachments: combinedAttachments }, rIdx) => {
+                        const collapseHeader = isExpandedReport ? (
+                          <button
+                            type="button"
+                            className="bot-archived-report is-expanded"
+                            onClick={() => setExpandedOldReports((cur) => {
+                              const next = new Set(cur);
+                              next.delete(entry.key);
+                              return next;
+                            })}
+                          >
+                            <span className="bot-archived-report-tag">{formatThreadTime(entry.replies[0].message.createdAt)}</span>
+                            <span className="bot-archived-report-text">Свернуть отчёт</span>
+                            <ChevronDown size={13} />
+                          </button>
+                        ) : null;
+                        return (
+                          <>
+                            {collapseHeader}
+                            {entry.replies.map(({ message, text, attachments: combinedAttachments }, rIdx) => {
+                        if (isDot && message.meta?.kind === "dot_voice") return null;
+                        if (message.meta?.kind === "dot_voice_work_launched") {
+                          const wMeta = message.meta as { workRef?: string; title?: string };
+                          const cleanTitle = wMeta.title?.trim() || "";
+                          const label = cleanTitle
+                            ? `Задача · ${cleanTitle}`
+                            : "Задача запущена";
+                          const tip = wMeta.workRef
+                            ? `Открыть задачи (#${wMeta.workRef})`
+                            : "Открыть задачи";
+                          return (
+                            <button
+                              key={message.id}
+                              type="button"
+                              className="dot-voice-work-chip"
+                              onClick={() => {
+                                setDotInspectTrace(null);
+                                setInspector("activity");
+                              }}
+                              title={tip}
+                            >
+                              <IconActivityPulse size={12} />
+                              <span>{label}</span>
+                              <ChevronRight size={12} className="dot-voice-work-chev" />
+                            </button>
+                          );
+                        }
+                        if (message.meta?.kind === "dot_call_summary") {
+                          return <CallSummaryCard key={message.id} message={message} fallbackText={text} assistantLabel="Dot" />;
+                        }
                         if (message.meta?.kind === "approval-decision") {
                           const approved = message.meta.approved !== false && message.meta.decision !== "deny";
                           return (
@@ -3431,7 +3976,7 @@ function BotConversation({
                             )}
                             {text && (
                               <div className={classNames("bot-assistant-bubble", `cluster-${rPos}`)}>
-                                {showHead && (
+                                {!isDot && showHead && (
                                   <div className="bot-reply-head">
                                     <BotFace appearance={appearance} size={18} />
                                     <strong>{bot.name}</strong>
@@ -3439,6 +3984,11 @@ function BotConversation({
                                       <span className="bot-proactive-badge">Proactive</span>
                                     )}
                                     <time>{formatThreadTime(message.createdAt)}</time>
+                                  </div>
+                                )}
+                                {isDot && (message.meta?.kind === "proactive_update" || message.meta?.kind === "proactive_intro") && (
+                                  <div className="dot-bubble-kicker">
+                                    <span className="bot-proactive-badge">Proactive</span>
                                   </div>
                                 )}
                                 <div className="bot-assistant-body">
@@ -3450,7 +4000,9 @@ function BotConversation({
                                     onFormSubmit={(sub) => sendMessage(sub.summaryText)}
                                   />
                                 </div>
-                                {!showHead && showFoot && <time className="bot-bubble-inline-time">{formatThreadTime(message.createdAt)}</time>}
+                                {(isDot || (!showHead && showFoot)) && (
+                                  <time className="bot-bubble-inline-time">{formatThreadTime(message.createdAt)}</time>
+                                )}
                               </div>
                             )}
                             {failure && (
@@ -3489,17 +4041,21 @@ function BotConversation({
                                   <button type="button" onClick={() => void handleCopy(message.id, text)}>
                                     {copiedId === message.id ? <><Check size={11} /> Copied</> : <><Copy size={11} /> Copy</>}
                                   </button>
-                                  <button type="button" onClick={() => openRoutineFromPrompt(`Continue & track: ${text.slice(0, 220)}`)}>
-                                    <CalendarClock size={11} /> Routine
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void saveMessageAsSkill(message.id, latestUserPrompt ? `${messageText(latestUserPrompt)}\n\nExpected workflow & format:\n${text}` : text)}
-                                  >
-                                    {savedSkillMsgId === message.id
-                                      ? <><BookmarkCheck size={11} /> Saved</>
-                                      : <><BookmarkPlus size={11} /> Save</>}
-                                  </button>
+                                  {!isDot && (
+                                    <>
+                                      <button type="button" onClick={() => openRoutineFromPrompt(`Continue & track: ${text.slice(0, 220)}`)}>
+                                        <CalendarClock size={11} /> Routine
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void saveMessageAsSkill(message.id, latestUserPrompt ? `${messageText(latestUserPrompt)}\n\nExpected workflow & format:\n${text}` : text)}
+                                      >
+                                        {savedSkillMsgId === message.id
+                                          ? <><BookmarkCheck size={11} /> Saved</>
+                                          : <><BookmarkPlus size={11} /> Save</>}
+                                      </button>
+                                    </>
+                                  )}
                                   {sessionId && (["👍", "👎", "❤️", "🔥"] as const).map((emoji) => (
                                     <button
                                       key={emoji}
@@ -3516,7 +4072,9 @@ function BotConversation({
                             )}
                           </div>
                         );
-                      });
+                      })}
+                          </>
+                        );
                       })()}
                     </div>
                   </article>
@@ -3532,7 +4090,7 @@ function BotConversation({
                       className="bot-suggestion-chip"
                       onClick={() => void sendMessage(suggestion.prompt)}
                     >
-                      <Sparkles size={12} />
+                      <IconDotMark size={12} />
                       <span>{suggestion.label}</span>
                     </button>
                   ))}
@@ -3542,6 +4100,33 @@ function BotConversation({
               {working && (() => {
                 const progressNow = liveProgress ?? detail?.progress;
                 const isIdleWait = progressNow?.phase === "waiting";
+                if (isDot) {
+                  const dotHasBg = Boolean(activeTool)
+                    || workers.some((w) => w.state === "running")
+                    || timelineTurns.some((item) => item.kind === "turn" && item.running && (item.tools.length > 0 || item.subagents.length > 0));
+                  const dotLabel = isIdleWait
+                    ? "Ждёт ответа…"
+                    : dotHasBg
+                      ? "Делает в фоне…"
+                      : "Думает…";
+                  return (
+                    <div className="dot-typing-row" role="status">
+                      <button
+                        type="button"
+                        className="dot-typing-bubble"
+                        onClick={() => setInspector("activity")}
+                        title="Открыть задачи"
+                      >
+                        {!isIdleWait && (
+                          <span className="dot-typing-dots" aria-hidden="true">
+                            <i /><i /><i />
+                          </span>
+                        )}
+                        <span>{dotLabel}</span>
+                      </button>
+                    </div>
+                  );
+                }
                 const statusLabel = isIdleWait
                   ? (progressNow?.detail || PHASE_LABELS.waiting)
                   : activeTool
@@ -3745,7 +4330,7 @@ function BotConversation({
                       aria-label="Attach files, media, or folder"
                       title="Attach photos, video, audio, PDF, documents, or folders"
                     >
-                      {uploading ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
+                      {uploading ? <Loader2 size={14} className="spin" /> : <IconPlusClean size={16} />}
                     </button>
                     {attachOpen && (
                       <div className="bot-attach-menu" role="menu" aria-label="Attach files or media">
@@ -3782,6 +4367,7 @@ function BotConversation({
                     globalRouting={globalRouting}
                     align="top"
                     compact
+                    iconOnly
                     openSignal={modelSignal}
                     onSelectModel={(pid, nextModel) => void patchBot({ providerId: pid ?? null, model: nextModel })}
                     onSelectEffort={(nextEffort) => void patchBot({ effort: nextEffort })}
@@ -3800,7 +4386,7 @@ function BotConversation({
                     aria-label={voice.recording ? "Stop dictation" : "Voice message"}
                     title={voice.recording ? "Stop dictation" : "Dictate message"}
                   >
-                    {voice.transcribing ? <Loader2 size={14} className="spin" /> : voice.recording ? <MicOff size={14} /> : <Mic size={14} />}
+                    {voice.transcribing ? <Loader2 size={14} className="spin" /> : voice.recording ? <IconMicMuted size={16} /> : <IconMicClean size={16} />}
                   </button>
                   <button
                     type="submit"
@@ -3809,7 +4395,7 @@ function BotConversation({
                     aria-label={working ? "Send message to running bot" : "Send message"}
                     title={working ? "Send & steer running bot" : "Send message"}
                   >
-                    <ArrowUp size={15} />
+                    <IconArrowSend size={16} />
                   </button>
                 </div>
               </div>
@@ -3934,22 +4520,62 @@ function BotConversation({
 
         {inspector && (
           <aside
-            className="bot-inspector morph-enter"
-            aria-label={inspector === "browser" ? "Live browser" : "Bot details"}
-            style={{ width: inspectorWidth, flex: `0 0 ${inspectorWidth}px` }}
+            className={classNames("bot-inspector morph-enter", inspector === "activity" && "is-activity")}
+            aria-label={inspector === "browser" ? "Live browser" : inspector === "activity" ? "Activity" : "Bot details"}
+            style={{ width: inspector === "activity" ? Math.min(inspectorWidth, 400) : inspectorWidth, flex: `0 0 ${inspector === "activity" ? Math.min(inspectorWidth, 400) : inspectorWidth}px` }}
           >
             <BotInspectorResize width={inspectorWidth} onWidthChange={setInspectorWidth} />
-            <div className="bot-inspector-head">
-              <strong>{inspector === "browser" ? `${bot.name} · Browser` : bot.name}</strong>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setInspector(null)}
-                aria-label="Close panel"
-              >
-                <X size={14} />
-              </button>
-            </div>
+            {inspector !== "activity" && (
+              <div className="bot-inspector-head">
+                <strong>{inspector === "browser" ? `${bot.name} · Browser` : bot.name}</strong>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setInspector(null)}
+                  aria-label="Close panel"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
+
+            {inspector === "activity" && (
+              dotInspectTrace ? (
+                <div className="dot-activity-trace-wrap">
+                  <div className="dot-activity-head">
+                    <button
+                      type="button"
+                      className="ghost-mini"
+                      onClick={() => setDotInspectTrace(null)}
+                    >
+                      <ArrowLeft size={12} /> Назад
+                    </button>
+                    <strong className="dot-trace-label">{dotInspectTrace.label ?? "Детали задачи"}</strong>
+                    <button type="button" className="icon-btn" onClick={() => setInspector(null)} aria-label="Close panel">
+                      <X size={14} />
+                    </button>
+                  </div>
+                  <div className="dot-activity-trace-body">
+                    <WorkerTraceInspector sessionId={dotInspectTrace.sessionId} onOpenThread={onOpenChat} />
+                  </div>
+                </div>
+              ) : (
+                <DotActivityDrawer
+                  dot={bot}
+                  refreshNonce={dotActivityNonce}
+                  onClose={() => setInspector(null)}
+                  onInspectTrace={(sid, label) => setDotInspectTrace({ sessionId: sid, label })}
+                  onOpenBotInCrew={onSwitchToCrew}
+                  onOpenUsage={onOpenUsage}
+                  onOpenAccounts={() => openDetails("accounts")}
+                  onRunProactiveCheck={runProactiveCheckNow}
+                  onWorkChanged={(activeCount, waitingCount) => {
+                    setDotActiveWorks(activeCount);
+                    setDotWaitingWorks(waitingCount);
+                  }}
+                />
+              )
+            )}
 
             {inspector === "browser" && (
               <div className="bot-inspector-stage morph-enter">
@@ -4009,6 +4635,62 @@ function BotConversation({
                         <span>{binding.providerLabel} · {binding.modelLabel}</span>
                       </div>
                       <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} compact />
+                    </div>
+
+                    <div className="bot-appearance-picker">
+                      <span className="bot-field-label">Внешность</span>
+                      <div className="bot-appearance-row">
+                        <div className="bot-shape-strip" role="group" aria-label="Shape">
+                          {BOT_SHAPES.map((shape) => (
+                            <button
+                              key={shape}
+                              type="button"
+                              className={classNames("bot-shape-btn", appearance.shape === shape && "active")}
+                              onClick={() => void patchBot({ appearance: { ...appearance, shape } })}
+                              title={shape}
+                              aria-pressed={appearance.shape === shape}
+                            >
+                              <BotFace appearance={{ ...appearance, shape }} size={22} />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="bot-appearance-row">
+                        <div className="bot-gaze-strip" role="group" aria-label="Eyes">
+                          {BOT_GAZES.map((gaze) => (
+                            <button
+                              key={gaze}
+                              type="button"
+                              className={classNames("bot-cap-chip", appearance.gaze === gaze && "active")}
+                              onClick={() => void patchBot({ appearance: { ...appearance, gaze } })}
+                              aria-pressed={appearance.gaze === gaze}
+                            >
+                              {gaze}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="bot-swatch-strip" role="group" aria-label="Color">
+                        {[218, 188, 158, 130, 42, 24, 344, 276].map((hue) => (
+                          <button
+                            key={hue}
+                            type="button"
+                            className={classNames("bot-swatch", Math.abs(appearance.hue - hue) < 10 && "active")}
+                            style={{ background: `hsl(${hue} 68% 62%)` }}
+                            onClick={() => void patchBot({ appearance: { ...appearance, hue } })}
+                            aria-label={`Color hue ${hue}`}
+                          />
+                        ))}
+                        <input
+                          type="range"
+                          className="bot-hue-slider"
+                          min={0}
+                          max={359}
+                          value={Math.round(appearance.hue)}
+                          aria-label="Custom color hue"
+                          onChange={(e) => void patchBot({ appearance: { ...appearance, hue: Number(e.target.value) } })}
+                        />
+                      </div>
                     </div>
 
                     <label>
@@ -4504,7 +5186,7 @@ function BotConversation({
 
 export function BotsShell(props: Props) {
   return (
-    <div className={classNames("bots", props.onShowSidebar && "no-sidebar")}>
+    <div className={classNames("bots", (props.onShowSidebar || props.surface === "dot") && "no-sidebar", props.surface === "dot" && "is-dot-surface")}>
       {props.creating ? (
         <CreateBot
           bots={props.bots}
@@ -4532,8 +5214,14 @@ export function BotsShell(props: Props) {
           onShowSidebar={props.onShowSidebar}
           onOpenChat={props.onOpenChat}
           onOpenSettings={props.onOpenSettings}
+          onOpenSettingsSection={props.onOpenSettingsSection}
+          onOpenUsage={props.onOpenUsage}
+          onSwitchToCrew={props.onSwitchToCrew}
           onRefreshBots={props.onRefreshBots}
           onRunResult={props.onRunResult}
+          surface={props.surface}
+          modeSwitcher={props.modeSwitcher}
+          externalCall={props.externalCall}
         />
       ) : (
         <div className="bot-room-empty">

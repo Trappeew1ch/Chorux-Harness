@@ -18,8 +18,8 @@ describe("Chorux Glide instant commands, parser, safety gate, and Esc kill switc
     expect(matchInstantCommand("приблизь")).toEqual({ kind: "press", keys: ["cmd", "="] });
     expect(matchInstantCommand("press cmd+t")).toEqual({ kind: "press", keys: ["cmd", "t"] });
     expect(matchInstantCommand("double click")).toEqual({ kind: "click", button: "left", count: 2 });
-    expect(matchInstantCommand("open Safari")).toEqual({ kind: "open", text: "Safari" });
-    expect(matchInstantCommand("открой Notes")).toEqual({ kind: "open", text: "Notes" });
+    expect(matchInstantCommand("open Safari")).toMatchObject({ kind: "open", text: "Safari", label: "Открываю Safari" });
+    expect(matchInstantCommand("открой Notes")).toMatchObject({ kind: "open", text: "Notes", label: "Открываю Заметки" });
     expect(matchInstantCommand("type hello")).toEqual({ kind: "type", text: "hello" });
 
     // Repeat within 15s of last scroll

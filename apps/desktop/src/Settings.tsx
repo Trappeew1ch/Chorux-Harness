@@ -39,6 +39,7 @@ interface Props {
   extensions?: Extensions;
   onConfigChanged?: () => void;
   onOpenSkillStudio?: () => void;
+  onOpenWelcome?: () => void;
   onOpenInAppBrowserLogin?: (connector: { id: string; label: string; loginUrl?: string }) => Promise<boolean>;
   bots?: BotProfile[];
   onOpenSession?: (sessionId: string) => void;
@@ -829,6 +830,9 @@ export function Settings(props: Props) {
           <header className="settings-pane-head">
             <h1 className="settings-title">{currentSection.label}</h1>
             <div className="settings-actions">
+              {section === "providers" && props.onOpenWelcome && (
+                <button className="ghost-mini" onClick={props.onOpenWelcome} disabled={busy}><SlidersHorizontal size={13} /> Quick setup</button>
+              )}
               {section === "providers" && (
                 <button className="ghost-mini" onClick={() => void importOpenCode()} disabled={busy}><Download size={13} /> Import OpenCode</button>
               )}

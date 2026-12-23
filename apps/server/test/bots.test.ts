@@ -7,7 +7,7 @@ import { BOT_SHAPES, availableBotAppearance } from "@chorux/core";
 import { AutomationsTool, ShareBrowserSessionTool, type ToolContext } from "@chorux/tools";
 import {
   BOTS_KV_KEY, allowedToolsForBot, botConversationHistory, botRunPrompt, botSystemContext, cleanBotInput,
-  createBotProfile, effectiveBotTools, listFromKv, mentionedTeammates, parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
+  createBotProfile, eagerBotTools, effectiveBotTools, listFromKv, mentionedTeammates, parseBotRunInput, patchBotProfile, resolveRunWorkspace, seedBots,
 } from "../src/bots";
 import { BotTeamService } from "../src/bot-team-service";
 import { buildProactivePrompt, prefersRussian, recentVisibleChatSummary } from "../src/bot-proactive";
@@ -406,6 +406,39 @@ describe("bot runs", () => {
 
       const blockedRes = await ShareBrowserSessionTool.execute({ to: "VaultPrivate" }, ctx);
       expect(blockedRes.isError).toBe(true);
+    } finally {
+      storage.close();
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("patchBotProfile updates appearance and eagerBotTools exposes Dot tools for Chief", () => {
+    const { folder, storage } = tempStorage();
+    try {
+      const store = adapter(storage);
+      const chief = createBotProfile(store, { name: "Dot", role: "chief", isChief: true });
+      expect("error" in chief).toBe(false);
+      if ("error" in chief) return;
+
+      const patched = patchBotProfile(store, chief.id, {
+        appearance: { hue: 158, shape: "clover", gaze: "bright" },
+      });
+      expect("error" in patched).toBe(false);
+      if ("error" in patched) return;
+      expect(patched.appearance).toEqual({ hue: 158, shape: "clover", gaze: "bright" });
+
+      const chiefTools = eagerBotTools(patched, [], { mode: "chat" });
+      expect(chiefTools).toContain("SpawnBackgroundWork");
+      expect(chiefTools).toContain("GetBudgetStatus");
+      expect(chiefTools).toContain("RequestIntegration");
+
+      const worker = createBotProfile(store, { name: "Helper", role: "research" });
+      expect("error" in worker).toBe(false);
+      if ("error" in worker) return;
+      const workerTools = eagerBotTools(worker, [], { mode: "chat" });
+      expect(workerTools).not.toContain("SpawnBackgroundWork");
+      expect(workerTools).not.toContain("GetBudgetStatus");
+      expect(workerTools).not.toContain("RequestIntegration");
     } finally {
       storage.close();
       rmSync(folder, { recursive: true, force: true });

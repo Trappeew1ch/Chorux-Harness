@@ -5,6 +5,7 @@ import { HTML_LANGUAGE, landingLanguage, LANGUAGE_KEY, localePath, pathLanguage 
 import { LANGS } from "./i18n/strings";
 import { pageMetadata } from "./data/seo";
 import { Nav } from "./components/Nav";
+import { ReleaseBanner } from "./components/ReleaseBanner";
 import { Footer } from "./components/Footer";
 import { Home } from "./pages/Home";
 import { Docs } from "./pages/Docs";
@@ -61,6 +62,7 @@ export function App() {
   return (
     <I18nProvider lang={lang}>
       <div className="shell" lang={HTML_LANGUAGE[lang]}>
+        <ReleaseBanner />
         <Nav />
         <main>
           <Routes>

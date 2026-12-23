@@ -149,7 +149,7 @@ export function parseCommandLine(rawLine: string): ParsedCommand | { error: stri
     return { verb: "open", raw, args: { target } };
   }
 
-  if (verb === "open" || verb === "type" || verb === "say" || verb === "done" || verb === "note") {
+  if (verb === "open" || verb === "type" || verb === "paste" || verb === "say" || verb === "done" || verb === "note") {
     let text = unquoteArg(rest);
     if (text === null && verb === "open" && rest.trim()) {
       text = rest.trim();
@@ -257,17 +257,17 @@ export class ComputerSafetyGate {
       return { action: "deny", reason: "guide_mode: Guide never acts; point, circle or say instead" };
     }
 
-    if (cmd.verb === "type" || cmd.verb === "el_type") {
+    if (cmd.verb === "type" || cmd.verb === "el_type" || cmd.verb === "paste") {
       const text = cmd.args.text ?? "";
       if (DENY_TEXT_RE.test(normalizeForDeny(text))) {
         return { action: "deny", reason: "dangerous shell text" };
       }
-      if (/[\r\n]/.test(text)) {
+      if (cmd.verb !== "paste" && /[\r\n]/.test(text)) {
         return confirmations
           ? { action: "confirm", reason: "multiline text presses Return" }
           : { action: "allow", reason: "confirmations disabled" };
       }
-      return { action: "allow", reason: "text input within active target" };
+      return { action: "allow", reason: cmd.verb === "paste" ? "clipboard paste within active target" : "text input within active target" };
     }
 
     if (cmd.verb === "press") {

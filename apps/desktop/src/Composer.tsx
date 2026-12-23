@@ -5,6 +5,7 @@ import {
   FolderOpen, FolderTree, GitBranch, Hash, History, Image, Loader2, Map, Maximize2, Mic, Minimize2, Paperclip, Pencil, Scissors, ArrowUp, ArrowUpDown,
   Square, Target, Terminal, X,
 } from "lucide-react";
+import { IconArrowSend, IconMicClean, IconPaperclipClean } from "./ChoruxIcons";
 import type { Attachment, ChatGptReasoning, CommandInfo, Effort, ModelConnection, PermissionMode, ProjectStat, VoiceStatus } from "./types";
 import { baseName, classNames, fitTextareaHeight } from "./util";
 import { api, attachmentUrl } from "./api";
@@ -849,7 +850,7 @@ export function Composer(props: Props) {
         <div className="composer-left">
           <div className="attach-wrap">
             <button className={classNames("bar-chip", attachOpen && "active")} title="Attach" onClick={(e) => { e.stopPropagation(); setAttachOpen((v) => !v); }} disabled={uploading}>
-              <Paperclip size={14} />
+              <IconPaperclipClean size={16} />
             </button>
             {attachOpen && (
               <div className="attach-menu" onClick={(e) => e.stopPropagation()}>
@@ -945,7 +946,7 @@ export function Composer(props: Props) {
             onClick={() => void toggleVoice()}
             title={recording ? "Stop recording" : "Voice input (Hex, on-device)"}
           >
-            {recording ? <Square size={10} fill="currentColor" /> : <Mic size={14} />}
+            {recording ? <Square size={10} fill="currentColor" /> : <IconMicClean size={16} />}
           </button>
           {props.running ? (
             <>
@@ -975,7 +976,7 @@ export function Composer(props: Props) {
             </>
           ) : (
             <button className="send-btn" onClick={() => void submit()} disabled={!text.trim() && !attachments.length} title="Send (Enter)" aria-label="Send message">
-              <ArrowUp size={16} strokeWidth={2.2} />
+              <IconArrowSend size={16} />
             </button>
           )}
         </div>

@@ -35,24 +35,45 @@ public enum AXSearch {
         role == "AXSecureTextField" || subrole == "AXSecureTextField"
     }
 
-    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
-        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+    public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000, query: String? = nil) -> (String?, [AXElementInfo]) {
+        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes, query: query)
         return (name, found.map(\.1))
     }
 
     /// The walk behind `elements` and the element table (`ElementReader`):
-    /// each listed element with its AX handle.
-    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
+    /// each listed element with its AX handle. When `query` is provided, matches
+    /// are collected into a priority list so dense web apps like Gmail never drop
+    /// target rows behind 150+ toolbar/sidebar controls.
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int, query: String? = nil) -> (String?, [(AXNode, AXElementInfo)]) {
         guard let a, let m = mapping else { return (nil, []) }
+        let tokens = (query ?? "")
+            .lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+            .filter { $0.count >= 2 }
+        let walkBudget = tokens.isEmpty ? max(maxNodes, 4500) : max(maxNodes, 6500)
+        let chromeCap = min(24, max(12, limit / 4))
+        let contentRoles: Set<String> = [
+            "AXLink", "AXHeading", "AXRow", "AXCell", "AXButton",
+            "AXTextField", "AXTextArea", "AXStaticText", "AXSearchField",
+        ]
+
         let root = AXNode.application(pid: a.processIdentifier)
-        var out: [(AXNode, AXElementInfo)] = []
-        var stack = root.allWindows
+        var priority: [(AXNode, AXElementInfo)] = []
+        var content: [(AXNode, AXElementInfo)] = []
+        var chrome: [(AXNode, AXElementInfo)] = []
+        // Track (node, inWebArea) so elements inside AXWebArea are always treated as page content.
+        var stack: [(AXNode, Bool)] = root.allWindows.map { ($0, false) }
         var seen = 0
-        while let n = stack.popLast(), seen < maxNodes, out.count < limit {
+        while let (n, parentInWeb) = stack.popLast(), seen < walkBudget {
+            if !tokens.isEmpty && priority.count >= limit { break }
+            if tokens.isEmpty && content.count >= limit { break }
             seen += 1
             let role = n.role
             if isSecure(role: role, subrole: n.subrole) { continue }  // and nothing under it
-            if roles.contains(role), let f = n.frame, f.width > 1, f.height > 1,
+            let inWeb = parentInWeb || role == "AXWebArea"
+            let isCandidateRole = roles.contains(role) || (!tokens.isEmpty && (role == "AXGroup" || role == "AXHeading"))
+            if isCandidateRole, let f = n.frame, f.width > 1, f.height > 1,
                let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
                                                                      min(f.maxY, m.display.y + m.display.heightPt - 0.5))
             {
@@ -60,15 +81,46 @@ public enum AXSearch {
                 let placeholder = n.string("AXPlaceholderValue") ?? ""
                 let value = String((n.value ?? "").prefix(120))
                 if !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty) {
-                    out.append((n, AXElementInfo(role: role, title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
-                                                 id: id.nilIfEmpty, value: value.nilIfEmpty,
-                                                 x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y))))
+                    let info = AXElementInfo(
+                        role: role,
+                        title: title.nilIfEmpty,
+                        label: label.nilIfEmpty,
+                        placeholder: placeholder.nilIfEmpty,
+                        id: id.nilIfEmpty,
+                        value: value.nilIfEmpty,
+                        x: p0.x,
+                        y: p0.y,
+                        w: max(1, p1.x - p0.x),
+                        h: max(1, p1.y - p0.y)
+                    )
+                    let isContentArea = (inWeb || f.minY >= 120) && (contentRoles.contains(role) || roles.contains(role))
+                    if !tokens.isEmpty {
+                        let hay = "\(title) \(label) \(placeholder) \(value)".lowercased()
+                        if tokens.contains(where: { hay.contains($0) }) {
+                            priority.append((n, info))
+                        } else if isContentArea && content.count < limit {
+                            content.append((n, info))
+                        } else if !isContentArea && chrome.count < chromeCap {
+                            chrome.append((n, info))
+                        }
+                    } else if isContentArea {
+                        if content.count < limit {
+                            content.append((n, info))
+                        }
+                    } else if chrome.count < chromeCap {
+                        chrome.append((n, info))
+                    }
                 }
             }
             // Text fields and buttons rarely hold more actionable children.
-            if !AXNode.textRoles.contains(role) { stack.append(contentsOf: n.children.reversed()) }
+            if !AXNode.textRoles.contains(role) {
+                for child in n.children.reversed() {
+                    stack.append((child, inWeb))
+                }
+            }
         }
-        return (a.localizedName, out)
+        let combined = Array((priority + content + chrome).prefix(limit))
+        return (a.localizedName, combined)
     }
 
     /// The app's on-screen window rectangles in frame pixels (the same

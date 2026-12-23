@@ -170,14 +170,10 @@ describe("Automations: runs", () => {
 
     expect(row.lastError).toContain("precheck failed");
 
-    // The automation's (empty) session exists, but no message was ever produced.
+    // A failed precheck must not create an empty automation session or invoke the model.
     const sessions = await api<Array<{ id: string; title: string }>>("/api/sessions");
     const automationSessions = sessions.filter((s) => s.title.startsWith("automation: "));
-    expect(automationSessions.length).toBeGreaterThan(0);
-    for (const s of automationSessions) {
-      const detail = await api<{ messages: unknown[] }>(`/api/sessions/${s.id}`);
-      expect(detail.messages.length).toBe(0);
-    }
+    expect(automationSessions.length).toBe(0);
   });
 
   test("a passing precheck runs the agent in a pinned automation session", async () => {

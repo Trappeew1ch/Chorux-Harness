@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.5.1",
+  version: "0.6.0",
   channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -259,6 +259,20 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.6.0",
+    date: "2026-12-23",
+    tag: "major release",
+    title: "Dot Orchestrator, Unified Live Voice & MacBook Notch Island, Glide v5 & Onboarding",
+    highlights: ["Dot Orchestrator", "Live Voice + Notch Island", "120-Step Glide v5", "Voice Approvals", "First-Run Onboarding", "UI Polish"],
+    items: [
+      "Dot — Always-On Personal Orchestrator: switch cleanly between Chorux, Bots, and a single Dot conversation that delegates to specialist bots, tracks spend, syncs two-way with Telegram, delivers rich Folder Pack attachments, and keeps an expandable Activity drawer.",
+      "Unified Live Voice & MacBook Notch Dynamic Island: call Dot, Chorux Harness, or any specialist Bot with Gemini Live, OpenAI Realtime, or optional Local Live Voice Pack. Molten Apple Liquid Glass wave capsule floats over chats with zero layout shift; native macOS Notch Dynamic Island fuses with hardware notches, surfaces Glide & multi-bot status, calls out aloud on blockers or finished muted-walkaway missions, and resolves Approvals (`ResolveApproval`) and Questions (`AnswerAgentQuestion`) by voice.",
+      "Chorux Glide v5 (120-Step Autonomous Missions): native `chorux-ax-helper` now ships inside Apple Silicon & Intel macOS DMGs. Adds Unicode `paste` input, content-first Accessibility search, reliable Telegram/Chrome/Gmail switching, `GlideSendScreenshot` real image attachments, Dock filtering, anti-loop guards, and deep workspace handoff (`ReadSessionContext`, `NavigateChoruxUI`, `RunChoruxTask`, `SendToDot`).",
+      "First-Run Provider Onboarding Modal: guides new users directly to connect Google Gemini (fast + unlocks Gemini Live & Glide), OpenCode / OpenCode Go (all frontier models + 1-click local import), ChatGPT Plus/Pro OAuth, Anthropic, OpenAI, OpenRouter, or local Ollama.",
+      "Flagship UI Polish & Inline Header Telemetry: folds live run status and clickable token/cost telemetry into `.chat-head` (removing the extra secondary status bar), unifies beveled pill styling across dark & Paper Light themes, and brings the green GitHub Release updater inline in the sidebar.",
+    ],
+  },
   {
     version: "0.5.1",
     date: "2026-12-17",

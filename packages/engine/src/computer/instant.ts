@@ -9,6 +9,7 @@ export interface InstantIntent {
   button?: "left" | "right" | "middle";
   count?: number;
   scale?: number;
+  label?: string;
 }
 
 export interface LastScrollRecord {
@@ -27,13 +28,85 @@ const MAX_TYPE_CHARS = 2_000;
 const TASKY_RE = /(?<![\p{L}\p{N}_])(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if|и|потом|затем|в|во|на|с|со|для|из|чтобы|если|когда)(?![\p{L}\p{N}_])|[,;:!?]/iu;
 const ARTICLE_RE = /^(a|an|the|my|some|this|that|new)\b/i;
 const OPEN_NAME_RE = /^[\p{L}\p{N}_ .'&+~/-]+$/u;
-const POLITE_RE = /^(?:please\s+|hey\s+glide[,\s]+|glide[,\s]+|chorux[,\s]+|can you\s+|could you\s+|пожалуйста[,\s]+|глайд[,\s]+|хорукс[,\s]+|можешь\s+)/i;
+const POLITE_RE = /^(?:(?:please|hey\s+glide|glide|chorux|can\s+you|could\s+you|now|okay|ok|alright|bro|пожалуйста|глайд|хорукс|можешь|сейчас|давай|ну|брат|братан|алё|але|так|слушай|слышь|короче|кстати|мне\s+там|мне|тут|там|вот|просто|быстро|блядь|бля|блин|похуй|пофиг|ладно|эй|смотри)[,\s]+)+/i;
+const NAV_PREFIX_RE = /^(?:зайди\s+(?:в|во|на)|перейди\s+(?:в|во|на)|зайти\s+(?:в|во|на)|открой|открыть|проверь|open|go\s+to|check)\s+(?:сайт\s+)?(.+)$/i;
+const SEARCH_PREFIX_RE = /^(?:погугли|загугли|найди\s+в\s+гугле|найди\s+в\s+интернете|google|search\s+(?:for\s+)?)(?:\s+(.+))$/i;
+const SPOKEN_KEY_RE = /^(?:нажми|press|hit)\s+(энтер|enter|ввод|эскейп|escape|esc|пробел|space)$/i;
+const DOMAIN_RE = /^(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:\/\S*)?)$/i;
+
+const SPOKEN_TARGETS: Array<{ re: RegExp; target: string; label: string }> = [
+  { re: /^(?:(?:свой|мой|в\s+)?браузер|browser)$/i, target: "__browser__", label: "Открываю браузер" },
+  { re: /^(?:(?:мою|свою)?\s*почт[уаы]|гмейл|джмейл|gmail|mail|my\s+(?:e?mail)|e?mail)$/i, target: "https://mail.google.com", label: "Открываю почту" },
+  { re: /^(?:яндекс[\s-]+почт[уа]|yandex\s+mail)$/i, target: "https://mail.yandex.ru", label: "Открываю Яндекс Почту" },
+  { re: /^(?:ютуб|ютьюб|youtube)$/i, target: "https://youtube.com", label: "Открываю YouTube" },
+  { re: /^(?:гугл|google)$/i, target: "https://google.com", label: "Открываю Google" },
+  { re: /^(?:гитхаб|github)$/i, target: "https://github.com", label: "Открываю GitHub" },
+  { re: /^(?:инстаграм|инсту|инста|instagram)$/i, target: "https://instagram.com", label: "Открываю Instagram" },
+  { re: /^(?:тредс|threads)$/i, target: "https://threads.net", label: "Открываю Threads" },
+  { re: /^(?:(?:мой\s+)?календарь|calendar)$/i, target: "https://calendar.google.com", label: "Открываю календарь" },
+  { re: /^(?:чат\s*гпт|чатгпт|chatgpt)$/i, target: "https://chatgpt.com", label: "Открываю ChatGPT" },
+  { re: /^(?:телеграм|телегу|тг|telegram)$/i, target: "Telegram", label: "Открываю Telegram" },
+  { re: /^(?:хром|гугл\s+хром|chrome|google\s+chrome)$/i, target: "Google Chrome", label: "Открываю Chrome" },
+  { re: /^(?:сафари|safari)$/i, target: "Safari", label: "Открываю Safari" },
+  { re: /^(?:арк|arc)$/i, target: "Arc", label: "Открываю Arc" },
+  { re: /^(?:фигм[уа]|figma)$/i, target: "Figma", label: "Открываю Figma" },
+  { re: /^(?:спотифай|spotify)$/i, target: "Spotify", label: "Открываю Spotify" },
+  { re: /^(?:файндер|finder)$/i, target: "Finder", label: "Открываю Finder" },
+  { re: /^(?:заметки|notes)$/i, target: "Notes", label: "Открываю Заметки" },
+  { re: /^(?:настройки|системные\s+настройки|settings|system\s+settings)$/i, target: "System Settings", label: "Открываю Настройки" },
+];
+
+const VOICE_STOP_RE = /^(?:стоп|стой|хватит|прекрати|остановись|останови|отмена|заморозь|stop|halt|cancel|freeze|abort)(?:\s+(?:glide|глайд|skydive|скайдайв|всё|все|сейчас|now|please|пожалуйста))?$/i;
+
+const SCREEN_ACTION_REQ_RE = /(?<![\p{L}\p{N}_])(зайди|открой|перейди|нажми|кликни|клик|прокрути|скролль|погугли|загугли|найди|введи|напечатай|скопируй|вставь|закрой|переключи|переключись|покажи|проверь|open|click|scroll|type|press|go\s+to|switch\s+to|navigate|search|google|close\s+tab|new\s+tab)(?![\p{L}\p{N}_])/iu;
+
+export function looksLikeScreenActionRequest(text: string): boolean {
+  if (typeof text !== "string") return false;
+  const s = text.trim();
+  if (s.length < 3 || s.length > 260) return false;
+  return SCREEN_ACTION_REQ_RE.test(s);
+}
 
 const SCROLL_RE = /^(?:scroll|прокрути|скролль|скролл)\s+(up|down|вверх|вниз)(?:\s+(?:by\s+|на\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines|раз|раза|строк))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more|чуть(?:-|\s+)?чуть|немного|сильно|больше))?$/i;
-const TAB_RE = /^(?:(?:go|switch)\s+to\s+|переключись\s+на\s+)?(?:the\s+)?(next|previous|prev|следующ(?:ая|ую)|предыдущ(?:ая|ую))\s+(?:tab|вкладк[ау])$/i;
+const TAB_RE = /^(?:(?:go|switch)\s+to\s+|переключи(?:сь)?\s+на\s+)?(?:the\s+)?(next|previous|prev|следующ(?:ая|ую)|предыдущ(?:ая|ую))\s+(?:tab|вкладк[ау])$/i;
+const TAB_NUM_RE = /^(?:(?:открой|переключи(?:сь)?\s+на|выбери|нажми|switch\s+to|open|go\s+to)\s+)?(?:the\s+)?(?:tab\s+([1-8])|(перв(?:ую|ая)|втор(?:ую|ая)|треть(?:ю|я)|четв[её]рт(?:ую|ая)|пят(?:ую|ая)|шест(?:ую|ая)|седьм(?:ую|ая)|восьм(?:ую|ая)|([1-8])(?:-?(?:ю|я|ую|ая))?|first|second|third|fourth|fifth|sixth|seventh|eighth)\s+(?:вкладк[ау]|иконк[ау]|tab))$/i;
+const TAB_ORDINAL_MAP: Record<string, string> = {
+  первую: "1", первая: "1", first: "1",
+  вторую: "2", вторая: "2", second: "2",
+  третью: "3", третья: "3", third: "3",
+  четвёртую: "4", четвёртая: "4", четвертую: "4", четвертая: "4", fourth: "4",
+  пятую: "5", пятая: "5", fifth: "5",
+  шестую: "6", шестая: "6", sixth: "6",
+  седьмую: "7", седьмая: "7", seventh: "7",
+  восьмую: "8", восьмая: "8", eighth: "8",
+};
+const SWITCH_APP_RE = /^(?:switch\s+to|переключи(?:сь)?\s+на)\s+(.+)$/i;
 const ZOOM_RE = /^(?:zoom\s+(in|out)|(?:приблизь|увеличь|отдали|уменьши)(?:\s+масштаб)?)$/i;
 const CLICK_RE = /^(double[\s-]?click|right[\s-]?click|click|двойной\s+клик|правый\s+клик|кликни|клик|нажми)(?:\s+(?:here|there|it|that|сюда|туда|там))?$/i;
 const REPEAT_RE = /^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more|ещё|еще|повтори|дальше)|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more|ещё\s+чуть(?:-|\s+)?чуть|еще\s+чуть(?:-|\s+)?чуть|чуть\s+больше))$/i;
+
+const SHORTCUT_PHRASES: Array<{ re: RegExp; keys: string[] }> = [
+  { re: /^(?:copy|скопируй|копируй)$/i, keys: ["cmd", "c"] },
+  { re: /^(?:paste|вставь|вставляй)$/i, keys: ["cmd", "v"] },
+  { re: /^(?:undo|отмени|отменить)$/i, keys: ["cmd", "z"] },
+  { re: /^(?:redo|верни|повтори\s+действие)$/i, keys: ["cmd", "shift", "z"] },
+  { re: /^(?:save|сохрани|сохранить)$/i, keys: ["cmd", "s"] },
+  { re: /^(?:select\s+all|выдели\s+вс[её])$/i, keys: ["cmd", "a"] },
+  { re: /^(?:go\s+back|back|назад)$/i, keys: ["cmd", "["] },
+  { re: /^(?:go\s+forward|forward|впер[её]д)$/i, keys: ["cmd", "]"] },
+  { re: /^(?:close\s+tab|закрой\s+вкладку)$/i, keys: ["cmd", "w"] },
+  { re: /^(?:new\s+tab|новая\s+вкладка|открой\s+новую\s+вкладку)$/i, keys: ["cmd", "t"] },
+  { re: /^(?:reload|refresh|reload\s+page|refresh\s+page|обнови|обнови\s+страницу|перезагрузи|перезагрузи\s+страницу)$/i, keys: ["cmd", "r"] },
+  { re: /^(?:address\s+bar|url\s+bar|адресная\s+строка|в\s+адресную\s+строку)$/i, keys: ["cmd", "l"] },
+  { re: /^(?:minimize|minimize\s+window|сверни|сверни\s+окно)$/i, keys: ["cmd", "m"] },
+];
+
+export function isVoiceStopCommand(text: string): boolean {
+  if (typeof text !== "string") return false;
+  const s = cleanPhrase(text);
+  if (!s || s.length > 48) return false;
+  return VOICE_STOP_RE.test(s);
+}
 
 const KEY_ALIASES: Record<string, string> = {
   command: "cmd",
@@ -120,6 +193,43 @@ export function matchInstantCommand(
     return { kind: "type", text: body };
   }
 
+  const searchM = SEARCH_PREFIX_RE.exec(s);
+  if (searchM && searchM[1]) {
+    const q = searchM[1].trim();
+    if (q.length >= 2 && q.length <= 160 && !/[<>]/.test(q)) {
+      return {
+        kind: "open",
+        text: `https://www.google.com/search?q=${encodeURIComponent(q)}`,
+        label: "Ищу в Google",
+      };
+    }
+  }
+
+  const navM = NAV_PREFIX_RE.exec(s);
+  if (navM && navM[1]) {
+    let rawTarget = navM[1]
+      .replace(/^(?:the|my|мою|свою|мой|свой)\s+/i, "")
+      .trim();
+    for (let i = 0; i < 3; i++) {
+      const stripped = rawTarget
+        .replace(/\s+(?:прямо\s+сейчас|на\s+десктопе|на\s+компе|на\s+маке|в\s+приложении|app|application|приложение|пожалуйста|please|быстро|сейчас)$/i, "")
+        .trim();
+      if (stripped === rawTarget) break;
+      rawTarget = stripped;
+    }
+    for (const entry of SPOKEN_TARGETS) {
+      if (entry.re.test(rawTarget) || entry.re.test(navM[1].trim())) {
+        return { kind: "open", text: entry.target, label: entry.label };
+      }
+    }
+    const domM = DOMAIN_RE.exec(rawTarget);
+    if (domM && domM[1] && !rawTarget.includes(" ")) {
+      const host = domM[1];
+      const url = /^https?:\/\//i.test(rawTarget) ? rawTarget : `https://${host}`;
+      return { kind: "open", text: url, label: `Открываю ${host.split("/")[0].slice(0, 18)}` };
+    }
+  }
+
   if ((verb === "open" || verb === "открой") && rest) {
     let name = rest.replace(/^(?:the|my)\s+/i, "").trim();
     name = name.replace(/\s+(?:app|application|приложение)$/i, "").trim();
@@ -153,16 +263,59 @@ export function matchInstantCommand(
     return { kind: "scroll", dx: 0, dy: sign * notches * NOTCH_PX };
   }
 
+  const tabNumM = TAB_NUM_RE.exec(low);
+  if (tabNumM) {
+    const rawNum = tabNumM[1] || tabNumM[3] || TAB_ORDINAL_MAP[tabNumM[2] ?? ""];
+    if (rawNum && /^[1-8]$/.test(rawNum)) {
+      return { kind: "press", keys: ["cmd", rawNum], label: `Вкладка ${rawNum}` };
+    }
+  }
+
   const tabM = TAB_RE.exec(low);
   if (tabM) {
     const isNext = tabM[1] === "next" || tabM[1].startsWith("следующ");
     return { kind: "press", keys: isNext ? ["control", "tab"] : ["control", "shift", "tab"] };
   }
 
+  for (const sc of SHORTCUT_PHRASES) {
+    if (sc.re.test(low)) {
+      return { kind: "press", keys: sc.keys };
+    }
+  }
+
+  const switchM = SWITCH_APP_RE.exec(s);
+  if (switchM) {
+    let appName = switchM[1].replace(/^(?:the|my)\s+/i, "").trim();
+    appName = appName.replace(/\s+(?:app|application|приложение)$/i, "").trim();
+    if (
+      appName
+      && appName.length <= MAX_OPEN_CHARS
+      && appName.split(/\s+/).length <= 4
+      && OPEN_NAME_RE.test(appName)
+      && !ARTICLE_RE.test(appName)
+      && !TASKY_RE.test(appName)
+      && !/^(?:tab|window|it|this|that|вкладку|окно)$/i.test(appName)
+    ) {
+      return { kind: "open", text: appName };
+    }
+  }
+
   const zoomM = ZOOM_RE.exec(low);
   if (zoomM) {
     const isIn = zoomM[1] === "in" || low.startsWith("приблизь") || low.startsWith("увеличь");
     return { kind: "press", keys: ["cmd", isIn ? "=" : "-"] };
+  }
+
+  const spokenKeyM = SPOKEN_KEY_RE.exec(low);
+  if (spokenKeyM) {
+    const rawKey = spokenKeyM[1].toLowerCase();
+    if (rawKey === "энтер" || rawKey === "enter" || rawKey === "ввод") {
+      return { kind: "press", keys: ["return"], label: "Подтверждаю" };
+    }
+    if (rawKey === "эскейп" || rawKey === "escape" || rawKey === "esc") {
+      return { kind: "press", keys: ["escape"], label: "Отмена" };
+    }
+    return { kind: "press", keys: ["space"], label: "Пробел" };
   }
 
   if ((verb === "press" || verb === "нажми") && rest && !/^(here|there|it|that|сюда|туда|там)$/i.test(rest)) {
@@ -200,6 +353,38 @@ export function matchInstantCommand(
     }
   }
 
+  return null;
+}
+
+/**
+ * Matches an instant command inside noisy multi-clause spoken utterances by checking
+ * the full phrase first, then the trailing sentence/comma clauses.
+ */
+export function matchInstantFromSpeech(
+  text: string,
+  opts: { lastScroll?: LastScrollRecord | null; nowMs?: number } = {},
+): InstantIntent | null {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  const direct = matchInstantCommand(trimmed, opts);
+  if (direct) return direct;
+
+  const sentences = trimmed
+    .split(/[.?!;\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (let i = sentences.length - 1; i >= Math.max(0, sentences.length - 2); i--) {
+    const s = sentences[i];
+    const hit = matchInstantCommand(s, opts);
+    if (hit) return hit;
+    const clauses = s.split(/,+/).map((c) => c.trim()).filter(Boolean);
+    for (let j = clauses.length - 1; j >= Math.max(0, clauses.length - 2); j--) {
+      const cHit = matchInstantCommand(clauses[j], opts);
+      if (cHit) return cHit;
+    }
+  }
   return null;
 }
 

@@ -6,20 +6,26 @@ import {
   FolderTree, GitBranch, Globe2, Image, Keyboard, Maximize2, Minimize2, Network, PanelLeft, PanelRight, PanelRightClose,
   Pause, Play, Plus, RotateCcw, RotateCw, SquareTerminal, Table2, Target, Terminal, Video, X,
 } from "lucide-react";
+import {
+  IconCanvasSplit, IconShortcutsKey, IconSidebarPane, IconVisibilityEye, IconVisibilityEyeOff, IconVoiceBars,
+} from "./ChoruxIcons";
+import { DotCallBar } from "./DotCallBar";
+import { useDotCall } from "./useDotCall";
 import type {
   ChoruxEvent, ApprovalRequest, AskRequest, BotGroup, BotGroupReplyMode, BotProfile, NewBotProfile, ChatGptReasoning, ChatMessage, Checkpoint, Config, DeliverableRecord, Effort, Extensions, Goal,
   Attachment, BackgroundTask, LiveTool, PermissionMode, RelatedSession, Session, SessionDetail, Stats,
   Suggestion, SwarmRun, SwarmWorker, UiPrefs, UsageWindow, LiveRunUsage, ModelRouteUse, RunProgress, RunSummary,
 } from "./types";
-import { api, attachmentUrl } from "./api";
+import { api, attachmentUrl, type UpdateStatus } from "./api";
 import { onClientResume, openResilientEventSource, useConnectionHealth } from "./resilience";
-import { AgentStatus, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
+import { AgentStatus, LiveUsageBadge, RunResult, ModelRoutes, type RunSection } from "./AgentStatus";
+import { WelcomeSetupModal, ONBOARDING_DISMISSED_KEY } from "./WelcomeSetupModal";
 import { ChatSearch, type PaletteAction } from "./ChatSearch";
 import { Sidebar, type WorkspaceMode } from "./Sidebar";
+import { WorkspaceModeSwitcher, type BotsSubMode } from "./WorkspaceModeSwitcher";
 import { BotGroupRoom } from "./BotGroupRoom";
 import { BotsAutomationsView } from "./BotsAutomationsView";
 import { BotsRoster, BotsShell, type BotsHubView } from "./BotsShell";
-import { ChiefOfStaffBoard } from "./ChiefOfStaffBoard";
 import { TasksBoard } from "./TasksBoard";
 import { MadeBoard } from "./MadeBoard";
 import { UsageBoard } from "./UsageBoard";
@@ -299,9 +305,29 @@ export default function App() {
   }, [prefs.theme]);
   const [sidebarOpen, setSidebarOpen] = useState(() => prefs.sidebar === "open");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("harness");
+  const uiNavigateRef = useRef<(ev: Extract<ChoruxEvent, { type: "ui.navigate" }>) => void>(() => {});
+  const [preferredBotMode, setPreferredBotMode] = useState<BotsSubMode>(() => {
+    try {
+      return localStorage.getItem("chorux:bots-submode") === "bots" ? "bots" : "dot";
+    } catch {
+      return "dot";
+    }
+  });
+  const [activeDotJobsCount, setActiveDotJobsCount] = useState(0);
   const [harnessId, setHarnessId] = useState<string>();
   const [showBotChat, setShowBotChat] = useState(false);
   const [bots, setBots] = useState<BotProfile[] | null>(null);
+  const liveDotBotId = bots?.find((b) => b.isDot)?.id;
+  const liveCall = useDotCall({
+    scope: workspaceMode === "dot" ? "dot" : "harness",
+    botId: liveDotBotId,
+    sessionId: activeId,
+    enabled: true,
+    onCallEnded: () => {
+      refreshTranscript.current();
+      void refreshBotsRef.current();
+    },
+  });
   const [botGroups, setBotGroups] = useState<BotGroup[]>([]);
   const [botBrowsers, setBotBrowsers] = useState<Record<string, BrowserLiveState>>({});
   const [botLoadError, setBotLoadError] = useState<string>();
@@ -319,17 +345,21 @@ export default function App() {
 
   const refreshBots = useCallback(async () => {
     try {
-      const [nextBots, nextGroups, nextBrowsers, nextAuto, chiefSnap] = await Promise.all([
+      const [nextBots, nextGroups, nextBrowsers, nextAuto, chiefSnap, dotSnap] = await Promise.all([
         api.bots(),
         api.botGroups().catch(() => [] as BotGroup[]),
         api.botBrowsers().catch(() => ({ browsers: {} as Record<string, BrowserLiveState> })),
         api.botAutomations().catch(() => ({ automations: [], proactive: [] })),
         api.chiefSnapshot().catch(() => null),
+        api.dotActivity().catch(() => null),
       ]);
       setBots(nextBots);
       setBotGroups(nextGroups);
       setBotBrowsers(nextBrowsers.browsers ?? {});
       if (chiefSnap) setChiefNeedsYouCount(chiefSnap.needsYouCount);
+      if (dotSnap) {
+        setActiveDotJobsCount(dotSnap.works.filter((w) => w.status === "running" || w.status === "queued" || w.status === "waiting").length);
+      }
       const counts: Record<string, number> = {};
       let activeTotal = 0;
       for (const item of nextAuto.automations) {
@@ -349,15 +379,19 @@ export default function App() {
   const connHealth = useConnectionHealth();
 
   useEffect(() => {
-    if (workspaceMode === "bots") void refreshBots();
+    if (workspaceMode === "bots" || workspaceMode === "dot") void refreshBots();
   }, [workspaceMode, refreshBots]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [welcomeOpen, setWelcomeOpen] = useState(() => {
+    try { return new URLSearchParams(window.location.search).get("welcome") === "1"; } catch { return false; }
+  });
+  const welcomeCheckedRef = useRef(false);
   const [sessionImportOpen, setSessionImportOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
   const [skillStudioOpen, setSkillStudioOpen] = useState(false);
-  const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [rewindOpen, setRewindOpen] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<Checkpoint | null>(null);
@@ -530,18 +564,56 @@ export default function App() {
     try { const roster = await api.accounts(); setAccounts(roster.accounts); } catch { /* roster is optional */ }
     try {
       const upd = await api.updateStatus();
-      setUpdateAvailableVersion(upd.updateAvailable ? upd.latestVersion : null);
+      setUpdateStatus(upd);
     } catch { /* update check is optional */ }
+  }, []);
+
+  const refreshUpdateStatus = useCallback(async () => {
+    try {
+      const upd = await api.updateStatus();
+      setUpdateStatus(upd);
+    } catch { /* update check is optional */ }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    try {
+      const next = await api.installUpdate();
+      setUpdateStatus(next);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  }, []);
+
+  const handleCheckUpdates = useCallback(async () => {
+    try {
+      const next = await api.checkForUpdates();
+      setUpdateStatus(next);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
   }, []);
 
   useEffect(() => {
     const timer = setInterval(() => {
-      void api.updateStatus()
-        .then((upd) => setUpdateAvailableVersion(upd.updateAvailable ? upd.latestVersion : null))
-        .catch(() => undefined);
-    }, 15 * 60_000);
+      void refreshUpdateStatus();
+    }, 5 * 60_000);
+    const unsubResume = onClientResume(() => {
+      void refreshUpdateStatus();
+    });
+    return () => {
+      clearInterval(timer);
+      unsubResume();
+    };
+  }, [refreshUpdateStatus]);
+
+  const updateInstallPhase = updateStatus?.install.phase;
+  useEffect(() => {
+    if (!updateInstallPhase || updateInstallPhase === "idle" || updateInstallPhase === "error") return;
+    const timer = setInterval(() => {
+      void refreshUpdateStatus();
+    }, 600);
     return () => clearInterval(timer);
-  }, []);
+  }, [updateInstallPhase, refreshUpdateStatus]);
 
   const refreshSessions = useCallback(async () => {
     try { setSessions(await api.sessions()); } catch { /* server may be restarting */ }
@@ -676,6 +748,17 @@ export default function App() {
   }, [activeId, running]);
 
   useEffect(() => {
+    if (!config || welcomeCheckedRef.current) return;
+    welcomeCheckedRef.current = true;
+    if (config.explicitMock) return;
+    if (config.hasRealProvider === false) {
+      let dismissed = false;
+      try { dismissed = localStorage.getItem(ONBOARDING_DISMISSED_KEY) === "1"; } catch { /* ignore */ }
+      if (!dismissed) setWelcomeOpen(true);
+    }
+  }, [config]);
+
+  useEffect(() => {
     void refreshConfig();
     void loadStats();
     void ensureNotificationPermission().catch(() => undefined);
@@ -700,7 +783,7 @@ export default function App() {
       onOpen: () => {
         void refreshConfig();
         void refreshSessions();
-        if (workspaceModeRef.current === "bots") void refreshBotsRef.current();
+        if (workspaceModeRef.current === "bots" || workspaceModeRef.current === "dot") void refreshBotsRef.current();
       },
       events: {
         chorux: (raw) => {
@@ -720,6 +803,16 @@ export default function App() {
             setChiefNeedsYouCount(event.needsYouCount);
             setChiefNonce((n) => n + 1);
             if (event.brief?.headline) toast(event.brief.headline, "info");
+            return;
+          }
+          if (event.type === "bot.work.updated") {
+            void api.dotActivity().then((snap) => {
+              setActiveDotJobsCount(snap.works.filter((w) => w.status === "running" || w.status === "queued" || w.status === "waiting").length);
+            }).catch(() => undefined);
+            return;
+          }
+          if (event.type === "ui.navigate") {
+            uiNavigateRef.current(event);
             return;
           }
           if (event.type !== "session.updated" || event.session.meta?.hidden || event.session.meta?.draft) return;
@@ -1568,12 +1661,20 @@ export default function App() {
     void api.patchSession(id, { unread: false }).catch(() => undefined);
   }
 
-  /** Switch between the ordinary harness chat and the bot crew, keeping the harness chat restorable. */
+  /** Switch between the ordinary harness chat, Dot, and the bot crew, keeping the harness chat restorable. */
   function changeWorkspaceMode(mode: WorkspaceMode) {
     if (mode === workspaceMode) return;
     setSessionImportOpen(false);
-    if (mode === "bots") {
-      setHarnessId(activeIdRef.current);
+    if (mode === "bots" || mode === "dot") {
+      if (workspaceMode === "harness") setHarnessId(activeIdRef.current);
+      setPreferredBotMode(mode);
+      try { localStorage.setItem("chorux:bots-submode", mode); } catch { /* ignore */ }
+      if (mode === "dot") {
+        setBotsHubView("none");
+        setSelectedGroupId(undefined);
+        setCreatingGroup(false);
+        void ensureDotBot().catch(() => undefined);
+      }
     } else {
       const ordinary = sessions.filter((session) => !isBotSession(session) && !session.meta?.hidden);
       const saved = harnessId ?? rememberedChat();
@@ -1656,6 +1757,11 @@ export default function App() {
     setCreatingGroup(false);
   }
 
+  async function ensureDotBot() {
+    await api.ensureDot();
+    await refreshBots();
+  }
+
   async function createBotGroup(input: {
     name?: string; members: string[]; adminId?: string; notice?: string; mode: BotGroupReplyMode; cwd?: string;
   }) {
@@ -1703,6 +1809,8 @@ export default function App() {
       cwd?: string | null; capabilities?: import("./types").BotCapability[]; isolated?: boolean; isChief?: boolean;
       notes?: string | null;
       proactive?: { enabled?: boolean; intervalMinutes?: import("./types").BotProactiveInterval; focus?: string | null };
+      routing?: import("./types").BotRoutingConfig | null;
+      appearance?: import("@chorux/core").BotAppearance;
     },
   ) {
     const updated = await api.patchBot(id, patch);
@@ -2498,10 +2606,53 @@ export default function App() {
     else if (activeId) void api.abort(activeId).catch((error) => toast(String(error), "error"));
   }
 
-  const workspaceSessions = sessions.filter((session) => isBotSession(session) === (workspaceMode === "bots"));
+  const dotBot = bots?.find((bot) => bot.isDot);
+  uiNavigateRef.current = (ev) => {
+    if (ev.workspaceMode) changeWorkspaceMode(ev.workspaceMode);
+    if (ev.sessionId) {
+      void refreshSessions().then(() => openAnySession(ev.sessionId!));
+    }
+    if (ev.botId) {
+      if (dotBot?.id === ev.botId) {
+        changeWorkspaceMode("dot");
+      } else {
+        changeWorkspaceMode("bots");
+        selectBot(ev.botId);
+      }
+    }
+    if (ev.panel === "browser" || ev.panel === "files" || ev.panel === "terminal" || ev.panel === "diff") {
+      setRightTab(ev.panel);
+      setRightOpen(true);
+    } else if (ev.panel === "none") {
+      setRightOpen(false);
+    } else if (ev.panel === "tasks") {
+      setBotsHubView("board");
+      changeWorkspaceMode("bots");
+    } else if (ev.panel === "usage") {
+      setBotsHubView("usage");
+      changeWorkspaceMode("bots");
+    } else if (ev.panel === "settings") {
+      openSettings("general");
+    }
+  };
+  useEffect(() => {
+    if (workspaceMode === "dot" && bots && !dotBot) {
+      void ensureDotBot().catch(() => undefined);
+    }
+  }, [workspaceMode, bots, dotBot]);
+  const workspaceSessions = sessions.filter((session) => isBotSession(session) === (workspaceMode === "bots" || workspaceMode === "dot"));
 
   const paletteActions: PaletteAction[] = searchOpen ? [
-    ...(workspaceMode === "bots"
+    { id: "quick-setup", title: "Quick provider setup", description: "Connect Gemini, OpenCode, ChatGPT or another model", kind: "action" as const, run: () => {
+      setSettingsOpen(false); setWelcomeOpen(true);
+    } },
+    { id: "switch-dot", title: "Switch to Dot", description: "Open single personal orchestrator chat", kind: "action" as const, run: () => {
+      setSettingsOpen(false); changeWorkspaceMode("dot");
+    } },
+    { id: "switch-bots", title: "Switch to Bots", description: "Open full bot crew & boards", kind: "action" as const, run: () => {
+      setSettingsOpen(false); changeWorkspaceMode("bots");
+    } },
+    ...(workspaceMode === "bots" || workspaceMode === "dot"
       ? [
           { id: "new-bot", title: "New chat", description: "Create a new bot", kind: "action" as const, run: () => {
             setSettingsOpen(false); openCreateBot();
@@ -2758,7 +2909,7 @@ export default function App() {
     )}
       style={{ "--agent-accent": prefs.agentAccent } as CSSProperties}
     >
-      {searchOpen && <ChatSearch sessions={workspaceSessions} actions={paletteActions} workspace={workspaceMode}
+      {searchOpen && <ChatSearch sessions={workspaceSessions} actions={paletteActions} workspace={workspaceMode === "harness" ? "harness" : "bots"}
         activeId={workspaceMode === "bots" && !showBotChat ? undefined : activeId}
         onFile={(path) => { setSettingsOpen(false); void openFileInCanvas(path); }}
         onClose={() => setSearchOpen(false)} onSelect={(id, messageId) => {
@@ -2773,9 +2924,21 @@ export default function App() {
         if (messageId) setJumpTarget({ sessionId: id, messageId });
         else if (sessions.find((session) => session.id === id)?.status === "attention") setAttentionSession(id);
       }} />}
+      {welcomeOpen && (
+        <WelcomeSetupModal
+          hasOpenCodeAuth={config?.hasOpenCodeAuth}
+          onClose={() => setWelcomeOpen(false)}
+          onConnected={async () => {
+            await refreshConfig();
+            await loadStats();
+          }}
+          onOpenSettings={() => openSettings("providers")}
+          onToast={toast}
+        />
+      )}
       {settingsOpen ? (
         <Settings key={settingsSection}
-          workspaceMode={workspaceMode}
+          workspaceMode={workspaceMode === "harness" ? "harness" : "bots"}
           initialSection={settingsSection}
           bots={bots ?? []}
           onOpenSession={(sid) => {
@@ -2791,6 +2954,7 @@ export default function App() {
           activeId={activeId}
           extensions={activeExtensions}
           onConfigChanged={() => { void refreshConfig(); void refreshExtensions(); }}
+          onOpenWelcome={() => { setSettingsOpen(false); setWelcomeOpen(true); }}
           onOpenSkillStudio={activeId ? () => setSkillStudioOpen(true) : undefined}
           onOpenInAppBrowserLogin={activeId ? async (connector) => {
             try {
@@ -2842,14 +3006,26 @@ export default function App() {
         </div>
       )}
       <div className="workspace">
-        {sidebarOpen && (
+        {(sidebarOpen || workspaceMode === "dot") && (
+          <div className="workspace-mode-dock">
+            <WorkspaceModeSwitcher
+              mode={workspaceMode}
+              preferredBotMode={preferredBotMode}
+              activeJobsCount={activeDotJobsCount}
+              onChange={changeWorkspaceMode}
+            />
+          </div>
+        )}
+        {sidebarOpen && workspaceMode !== "dot" && (
           <Sidebar
             sessions={workspaceSessions}
             activeId={activeId}
             activeCwd={composerWorkspace}
             config={config}
             stats={stats}
-            workspaceMode={workspaceMode}
+            workspaceMode={workspaceMode === "harness" ? "harness" : "bots"}
+            preferredBotMode={preferredBotMode}
+            activeDotJobsCount={activeDotJobsCount}
             onModeChange={changeWorkspaceMode}
             botRoster={workspaceMode === "bots" ? <BotsRoster {...botRosterProps} /> : undefined}
             onSelect={selectSession}
@@ -2879,7 +3055,9 @@ export default function App() {
             onToggle={() => setSidebarOpen(false)}
             onFork={forkSessionFromMenu}
             worktreeProgress={worktreeProgress}
-            updateAvailableVersion={updateAvailableVersion}
+            updateStatus={updateStatus}
+            onInstallUpdate={handleInstallUpdate}
+            onCheckUpdates={handleCheckUpdates}
             width={sidebarWidth}
             onChangeWidth={setSidebarWidth}
             onResetWidth={() => setSidebarWidth(252)}
@@ -2890,18 +3068,85 @@ export default function App() {
             }))}
           />
         )}
+        {workspaceMode === "dot" && (
+          <div className={classNames("bot-workspace-host dot-workspace-host", showBotChat ? "is-hidden" : "morph-enter")} aria-hidden={showBotChat || undefined}>
+            {!dotBot ? (
+              <div className="bot-empty dot-empty" role="status">
+                <p className="bot-loading-hint">Открываю твоего Dot…</p>
+              </div>
+            ) : (
+            <BotsShell
+              surface="dot"
+              bot={dotBot}
+              bots={bots ?? []}
+              groups={botGroups}
+              sessions={sessions}
+              config={config}
+              session={dotBot ? sessions.find((session) => session.id === dotBot.sessionId)
+                ?? sessions.find((session) => session.meta.kind === "bot" && session.meta.botId === dotBot.id) : undefined}
+              creating={false}
+              onCreate={createBotProfile}
+              onCloseCreate={() => setCreatingBot(false)}
+              onSave={saveBotNotes}
+              onPatch={patchBotProfile}
+              onRemove={removeBotProfile}
+              onSelectBot={selectBot}
+              onSelectGroup={selectGroup}
+              onOpenChat={openBotChat}
+              onOpenSettings={() => openSettings("providers")}
+              onOpenSettingsSection={(section) => openSettings(section as SettingsSection | undefined)}
+              onOpenUsage={() => {
+                setBotsHubView("usage");
+                changeWorkspaceMode("bots");
+              }}
+              onSwitchToCrew={(targetBotId) => {
+                if (targetBotId) setSelectedBotId(targetBotId);
+                setBotsHubView("none");
+                changeWorkspaceMode("bots");
+              }}
+              externalCall={liveCall}
+              onRefreshBots={() => void refreshBots()}
+              onRunResult={(id, sessionId) => {
+                setBots((previous) => previous?.map((bot) => bot.id === id ? { ...bot, sessionId } : bot) ?? previous);
+                void refreshSessions();
+              }}
+            />
+            )}
+          </div>
+        )}
         {workspaceMode === "bots" && (
           <div className={classNames("bot-workspace-host", showBotChat ? "is-hidden" : "morph-enter")} aria-hidden={showBotChat || undefined}>
-            {botsHubView === "chief" ? (
-              <ChiefOfStaffBoard
-                nonce={chiefNonce}
-                bots={bots ?? []}
-                onShowSidebar={!sidebarOpen ? () => setSidebarOpen(true) : undefined}
-                onOpenSession={openAnySession}
-                onToast={toast}
-                onCountChanged={setChiefNeedsYouCount}
-              />
-            ) : botsHubView === "board" ? (
+            {liveCall.callState !== "idle" && (
+              <div className="harness-call-dock">
+                <DotCallBar
+                  botName={dotBot?.name ?? "Chorux"}
+                  callState={liveCall.callState}
+                  activeProvider={liveCall.activeProvider}
+                  selectedVoices={liveCall.selectedVoices}
+                  status={liveCall.status}
+                  muted={liveCall.muted}
+                  backchannelsEnabled={liveCall.backchannelsEnabled}
+                  micAvailable={liveCall.micAvailable}
+                  elapsedSec={liveCall.elapsedSec}
+                  inputLevel={liveCall.inputLevel}
+                  outputLevel={liveCall.outputLevel}
+                  liveCaption={liveCall.liveCaption}
+                  lastToolHint={liveCall.lastToolHint}
+                  skydive={liveCall.skydiveState}
+                  error={liveCall.error}
+                  onToggleMute={liveCall.toggleMute}
+                  onToggleBackchannels={liveCall.toggleBackchannels}
+                  onToggleSkyDive={liveCall.toggleSkyDive}
+                  onStopSkyDive={liveCall.stopSkyDive}
+                  onInterrupt={liveCall.interrupt}
+                  onHangup={liveCall.endCall}
+                  onSwitchProvider={liveCall.switchProvider}
+                  onSelectVoice={liveCall.selectVoice}
+                  onRefreshStatus={() => void liveCall.refreshStatus()}
+                />
+              </div>
+            )}
+            {botsHubView === "board" ? (
               <TasksBoard
                 nonce={chiefNonce}
                 bots={bots ?? []}
@@ -2990,14 +3235,26 @@ export default function App() {
           <>
           <div className="chat-head" title={detail?.session.cwd}>
             {showBotChat ? (
-              <button className="icon-btn" aria-label="Back to bots" title="Back to bots" onClick={backToBots}><PanelLeft size={15} /></button>
+              <button className="icon-btn" aria-label="Back to bots" title="Back to bots" onClick={backToBots}><IconSidebarPane size={16} /></button>
             ) : !sidebarOpen && (
-              <button className="icon-btn" title="Show sessions" onClick={() => setSidebarOpen(true)}><PanelLeft size={15} /></button>
+              <button className="icon-btn" title="Show sessions" onClick={() => setSidebarOpen(true)}><IconSidebarPane size={16} /></button>
             )}
             <span className="crumb-project">{projectName}</span>
             <span className="crumb-sep">/</span>
             <span className="crumb-session">{sessionTitle}</span>
             <div className="chat-head-right">
+              {running && (
+                <AgentStatus
+                  inline
+                  progress={progress}
+                  tools={Object.values(liveTools)}
+                  waiting={Boolean(ask || approval)}
+                  swarm={swarm?.state === "running"}
+                />
+              )}
+              {((liveUsage?.run.totalTokens ?? 0) > 0 || (detail?.usage && (detail.usage.tokensIn + detail.usage.tokensOut) > 0)) && (
+                <LiveUsageBadge liveUsage={liveUsage} sessionUsage={detail?.usage} compact variant="ghost" />
+              )}
               {(!connHealth.online || connHealth.reconnecting) && (
                 <span className={classNames("conn-pill", !connHealth.online ? "offline" : "reconnecting")} role="status">
                   <span className="conn-dot" aria-hidden="true" />
@@ -3040,7 +3297,7 @@ export default function App() {
                 title={prefs.transcript === "casual" ? "Summary mode — click to show all agent actions" : "Detailed mode — click to collapse actions"}
                 onClick={() => setPrefs((prev) => ({ ...prev, transcript: prev.transcript === "casual" ? "detailed" : "casual" }))}
               >
-                {prefs.transcript === "casual" ? <EyeOff size={14} /> : <Eye size={14} />}
+                {prefs.transcript === "casual" ? <IconVisibilityEyeOff size={16} /> : <IconVisibilityEye size={16} />}
               </button>
               {!isSubagent && detail?.context && (
                 <ContextMeter
@@ -3075,31 +3332,65 @@ export default function App() {
               )}
               <button
                 type="button"
+                className={classNames("icon-btn", "harness-call-btn", liveCall.callState !== "idle" && "calling")}
+                title={liveCall.callState !== "idle" ? "Завершить голосовой звонок" : "Позвонить Chorux (обсудить ТЗ и Glide)"}
+                aria-label={liveCall.callState !== "idle" ? "End voice call" : "Start voice call with Chorux"}
+                aria-pressed={liveCall.callState !== "idle"}
+                disabled={!activeId}
+                onClick={() => {
+                  if (liveCall.callState !== "idle") liveCall.endCall();
+                  else void liveCall.startCall();
+                }}
+              >
+                <IconVoiceBars size={16} />
+              </button>
+              <button
+                type="button"
                 className="icon-btn"
                 title="Keyboard shortcuts (⌘/)"
                 aria-label="Keyboard shortcuts"
                 onClick={() => setShortcutsOpen(true)}
               >
-                <Keyboard size={14} />
+                <IconShortcutsKey size={16} />
               </button>
               <button className={classNames("canvas-btn", rightOpen && "active")} onClick={() => setRightOpen((v) => !v)}>
-                <PanelRight size={14} /> Canvas
+                <IconCanvasSplit size={15} /> Canvas
               </button>
             </div>
           </div>
+          {liveCall.callState !== "idle" && (
+            <div className="harness-call-dock">
+              <DotCallBar
+                botName={detail?.session.title ?? "Chorux"}
+                callState={liveCall.callState}
+                activeProvider={liveCall.activeProvider}
+                selectedVoices={liveCall.selectedVoices}
+                status={liveCall.status}
+                muted={liveCall.muted}
+                backchannelsEnabled={liveCall.backchannelsEnabled}
+                micAvailable={liveCall.micAvailable}
+                elapsedSec={liveCall.elapsedSec}
+                inputLevel={liveCall.inputLevel}
+                outputLevel={liveCall.outputLevel}
+                liveCaption={liveCall.liveCaption}
+                lastToolHint={liveCall.lastToolHint}
+                skydive={liveCall.skydiveState}
+                error={liveCall.error}
+                onToggleMute={liveCall.toggleMute}
+                onToggleBackchannels={liveCall.toggleBackchannels}
+                onToggleSkyDive={liveCall.toggleSkyDive}
+                onStopSkyDive={liveCall.stopSkyDive}
+                onInterrupt={liveCall.interrupt}
+                onHangup={liveCall.endCall}
+                onSwitchProvider={liveCall.switchProvider}
+                onSelectVoice={liveCall.selectVoice}
+                onRefreshStatus={() => void liveCall.refreshStatus()}
+              />
+            </div>
+          )}
           {chatLoadError && <button className="ghost-mini history-more" onClick={() => refreshTranscript.current()}>Retry loading chat</button>}
           {worktreeProgress && (
             <div className="worktree-live-progress"><GitBranch size={13} /><span>{worktreeProgress.message}</span><em>{worktreeProgress.jobId}</em></div>
-          )}
-          {running && (prefs.transcript !== "casual" || Boolean(ask || approval) || swarm?.state === "running" || Boolean(liveUsage && liveUsage.run.totalTokens > 0) || progress?.phase === "waiting") && (
-            <AgentStatus
-              progress={progress}
-              tools={Object.values(liveTools)}
-              waiting={Boolean(ask || approval)}
-              swarm={swarm?.state === "running"}
-              liveUsage={liveUsage}
-              sessionUsage={detail?.usage}
-            />
           )}
           <Chat
             key={activeId}

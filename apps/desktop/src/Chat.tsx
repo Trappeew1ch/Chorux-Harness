@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import type { BotAppearance } from "../../../packages/core/src/bot-identity";
 import { BotFace } from "./BotFace";
+import { CallSummaryCard } from "./CallSummaryCard";
 import type {
   ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, DeliverableRecord, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
 } from "./types";
@@ -1552,6 +1553,19 @@ export function Chat(props: Props) {
   }
 
   function renderMessage(message: ChatMessage, index: number) {
+    if (message.meta?.kind === "dot_voice") return null;
+
+    if (message.meta?.kind === "dot_call_summary") {
+      return (
+        <CallSummaryCard
+          key={message.id}
+          message={message}
+          fallbackText={messageText(message)}
+          assistantLabel="Chorux"
+        />
+      );
+    }
+
     if (message.meta?.kind === "compact-summary") {
       const text = messageText(message);
       return (

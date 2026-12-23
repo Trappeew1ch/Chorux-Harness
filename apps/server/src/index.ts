@@ -51,6 +51,9 @@ import { BotConnectorsManager } from "./connectors";
 import { paginateTranscriptMessages } from "./transcript";
 import { readSlot, slotPrompt, verifiedSlot } from "./slot-receipt";
 import { DEFAULT_GUARDRAILS, evaluateSpendGuard, readGuardrailsFromPlan, type PlanKv } from "./spend-guard";
+import { DotVoiceHub, wrapPcm16ToWav, type VoiceCallScope, type VoiceClientEvent } from "./dot-voice";
+import { GlideGoalAgent, createAxHeuristicPlanner, createGeminiVisionPlanner, createOpenAiVisionPlanner } from "./glide-goal-agent";
+import { VoicePackManager } from "./voice-pack-manager";
 import {
   analyzeVideo, folderAttachment, localTranscriber, mapFolder, prepareImage, textAttachment, videoAttachment,
 } from "@chorux/ingest";
@@ -154,6 +157,7 @@ const botStore = {
 };
 seedBots(botStore);
 let botTeamService!: BotTeamService;
+let dotVoiceHub!: DotVoiceHub;
 
 function sessionProviderSettings(session: Session) {
   const pinned = typeof session.meta?.providerId === "string" ? session.meta.providerId : undefined;
@@ -831,7 +835,7 @@ function eventVisibleToSession(event: ChoruxEvent, sessionId: string): boolean {
 }
 
 function sidebarEventData(event: ChoruxEvent, data: string): string | undefined {
-  if (event.type === "desktop.notify" || event.type === "power.updated" || event.type === "watcher.updated" || event.type === "inbox.updated") return data;
+  if (event.type === "desktop.notify" || event.type === "ui.navigate" || event.type === "power.updated" || event.type === "watcher.updated" || event.type === "inbox.updated") return data;
   if (event.type === "session.updated") return event.session.meta?.draft ? undefined : data;
   if (event.type !== "turn.start" && event.type !== "turn.end" && event.type !== "ask.request"
       && event.type !== "approval.request" && event.type !== "swarm.run") return undefined;
@@ -906,6 +910,26 @@ engine.onEvent((event) => {
       clearInFlightRun(storage, event.sessionId);
     }
     markFinished(event.sessionId, event.reason);
+  }
+  if (event.type === "approval.request") {
+    const summary = event.command ?? event.filePath ?? event.summary ?? event.detail ?? event.title;
+    void dotVoiceHub?.notifyPendingPrompt(event.sessionId, {
+      kind: "approval",
+      requestId: event.requestId,
+      title: event.title,
+      summary: String(summary),
+    });
+  }
+  if (event.type === "ask.request") {
+    const summary = event.question || "Agent needs your input";
+    const options = event.options?.map((o) => o.label).filter(Boolean);
+    void dotVoiceHub?.notifyPendingPrompt(event.sessionId, {
+      kind: "ask",
+      requestId: event.requestId,
+      title: event.header ?? "Question",
+      summary,
+      options,
+    });
   }
   broadcast(event);
 });
@@ -1127,7 +1151,12 @@ function isUntitledChat(session: Session): boolean {
 }
 
 function visibleSessions(startedOnly = false): SessionView[] {
-  return storage.listSessions(1000, { visible: true, started: startedOnly }).map(sessionView);
+  const list = storage.listSessions(1000, { visible: true, started: startedOnly });
+  if (startedOnly && !list.some((s) => isStandardChatSession(s))) {
+    const starter = storage.listSessions(50, { visible: true }).find((s) => isStandardChatSession(s));
+    if (starter) return [starter, ...list].map(sessionView);
+  }
+  return list.map(sessionView);
 }
 
 function archivedSessions(): SessionView[] {
@@ -2200,6 +2229,9 @@ app.get("/api/config", async (c) => {
   const modelContexts = connections.find((connection) => connection.id === configured?.id)?.modelContexts ?? {};
   return c.json({
   ...activeProviderInfo(),
+  explicitMock: process.env.CHORUX_PROVIDER === "mock" || process.env.CHORUX_MOCK === "1",
+  hasRealProvider: providerManager.hasRealProvider(),
+  hasOpenCodeAuth: providerManager.hasOpenCodeAuth(),
   efforts: EFFORTS,
   tools: registry.list().map((t) => ({ name: t.name, risk: t.risk, description: t.description.split("\n")[0], core: Boolean(t.core) })),
   ...extensions,
@@ -2420,6 +2452,45 @@ app.post("/api/computer/native/overlay-demo", async (c) => {
     error: err instanceof Error ? err.message : String(err),
   }));
   return c.json(res);
+});
+
+const glideRunGoalSchema = z.object({
+  goal: z.string().min(2).max(500),
+  targetText: z.string().max(160).optional(),
+  app: z.string().max(120).optional(),
+  model: z.string().max(120).optional(),
+  maxSteps: z.number().int().min(1).max(10).optional(),
+  dryRun: z.boolean().optional(),
+}).strict();
+
+app.post("/api/computer/glide/run-goal", async (c) => {
+  const host = c.req.header("host") ?? "";
+  if (!isAllowedLocalHost(host)) return c.json({ error: "Forbidden" }, 403);
+  const body = await c.req.json().catch(() => null);
+  const parsed = glideRunGoalSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid glide goal payload." }, 400);
+  }
+  const gKey = providerManager.resolveVoiceCredential("gemini")?.apiKey;
+  const oKey = providerManager.resolveVoiceCredential("openai")?.apiKey;
+  const planner = gKey
+    ? createGeminiVisionPlanner({ apiKey: gKey, model: parsed.data.model })
+    : oKey
+      ? createOpenAiVisionPlanner({ apiKey: oKey })
+      : createAxHeuristicPlanner();
+  const agent = new GlideGoalAgent({
+    axClient: getSharedNativeAXClient(),
+    getConfig: () => ({ ...computerUseConfig, flags: computerFlags.snapshot() }),
+    planner,
+    maxSteps: parsed.data.maxSteps ?? 6,
+  });
+  const result = await agent.run({
+    goal: parsed.data.goal,
+    targetText: parsed.data.targetText,
+    app: parsed.data.app,
+    dryRun: parsed.data.dryRun,
+  });
+  return c.json(result);
 });
 
 const localChatGptRequest = createMiddleware(async (c, next) => {
@@ -3751,10 +3822,145 @@ botTeamService = new BotTeamService({
     model: p.model,
     models: p.models,
   })),
+  defaultModelBinding: () => {
+    const cur = providerManager.currentProviderSettings();
+    if (cur && cur.enabled && cur.id !== "mock") {
+      return { providerId: cur.id, model: cur.model };
+    }
+    const firstEnabled = providerManager.get().providers.find((p) => p.enabled && p.id !== "mock");
+    return firstEnabled ? { providerId: firstEnabled.id, model: firstEnabled.model } : null;
+  },
   resolveBotTurnProvider: buildBotTurnProviderResolver,
   getGlobalBotRouting,
   setGlobalBotRouting,
   listProviderCatalog,
+  getBudgetStatus: () => {
+    const plan = readPlanKv();
+    const guardrails = readGuardrails();
+    const five = storage.usageWindow(5 * 3_600_000);
+    const week = storage.usageWindow(7 * 24 * 3_600_000);
+    const today = storage.todayUsage();
+    const spenders = storage.topSpenders(6, 7 * 24 * 3_600_000);
+    const bots = botStore.listBots();
+    const lines = [
+      "### API Usage & Spend Guardrails",
+      `- Today: $${today.costUsd.toFixed(4)} · ${today.tokens.toLocaleString()} tok · ${today.requests} requests${guardrails.dailyUsdLimit ? ` (daily limit $${guardrails.dailyUsdLimit.toFixed(2)})` : ""}`,
+      `- Last 5h: ${five.tokens.toLocaleString()} tok · $${five.costUsd.toFixed(4)}${plan.tokens5h ? ` (limit ${plan.tokens5h.toLocaleString()} tok)` : ""}`,
+      `- Last 7d: ${week.tokens.toLocaleString()} tok · $${week.costUsd.toFixed(4)}${plan.tokensWeek ? ` (limit ${plan.tokensWeek.toLocaleString()} tok)` : ""}`,
+      `- Guardrails: enforce=${guardrails.enforceLimits}, action=${guardrails.limitAction}, scope=${guardrails.limitScope}, economyMode=${guardrails.botEconomyMode}, maxTurns=${guardrails.botMaxTurns}`,
+      "",
+      "### Per-Bot Routing & Models",
+      ...bots.map((b) => `- **${b.name}** (${b.role}${b.isChief ? ", Dot/Primary" : ""}): mode=${b.routing?.mode ?? getGlobalBotRouting()?.mode ?? "balanced"}, model=${b.model ?? "auto"}, effort=${b.effort ?? "auto"}`),
+    ];
+    if (spenders.length) {
+      lines.push("", "### Top Spenders (7d)");
+      for (const s of spenders) {
+        lines.push(`- ${s.title || s.sessionId}: $${s.costUsd.toFixed(4)} · ${s.tokens.toLocaleString()} tok`);
+      }
+    }
+    return lines.join("\n");
+  },
+  onWorkChanged: ({ botId, work }) => {
+    broadcast({ type: "bot.work.updated", botId, work });
+  },
+  onAsyncWorkSettled: async ({ callerBot, targetBot, work, reply, error, question }) => {
+    if (work.status === "stopped") return;
+    void dotVoiceHub?.notifyWorkSettled(callerBot.id, {
+      workRef: work.workRef,
+      goal: work.goal,
+      summary: reply,
+      error,
+      question,
+    }).catch(() => undefined);
+    const workspace = callerBot.cwd && existsSync(callerBot.cwd) ? callerBot.cwd : defaultCwd();
+    const callerMain = botConversation(callerBot, workspace);
+    const ru = /[а-яА-ЯёЁ]{2,}/.test(`${work.goal}\n${reply ?? ""}\n${question ?? ""}\n${callerBot.notes ?? ""}`);
+    const isSelf = callerBot.id === targetBot.id;
+    const label = isSelf ? `фоновая задача #${work.workRef}` : `@${targetBot.name} (#${work.workRef})`;
+    const labelEn = isSelf ? `background task #${work.workRef}` : `@${targetBot.name} (#${work.workRef})`;
+
+    const directFallback = question
+      ? (ru
+          ? `**Нужно твоё уточнение по ${label}**\n\n${question}`
+          : `**Need your input on ${labelEn}**\n\n${question}`)
+      : reply
+        ? (ru
+            ? `**Готово · ${label}**\n\n${reply}`
+            : `**Done · ${labelEn}**\n\n${reply}`)
+        : (ru
+            ? `**Ошибка · ${label}**\n\n${error ?? "Задача завершилась с ошибкой."}`
+            : `**Failed · ${labelEn}**\n\n${error ?? "Background task failed."}`);
+
+    const synthesisPrompt = question
+      ? `[Background work #${work.workRef} from ${targetBot.name} needs operator input]\nGoal: ${work.goal}\nQuestion: ${question}\nWrite a short, friendly message asking the operator this exact question so they can answer in chat or in Activity.`
+      : reply
+        ? `[Background work #${work.workRef} from ${targetBot.name} finished]\nGoal: ${work.goal}\nVerified output:\n${reply.slice(0, 3500)}\n\nSummarize the verified result concisely for the operator in their language (do NOT re-launch #${work.workRef}, do NOT mention internal tool names).`
+        : `[Background work #${work.workRef} from ${targetBot.name} failed]\nGoal: ${work.goal}\nError: ${error ?? "unknown error"}\nReport briefly what failed, what remains undone, and a concrete next option.`;
+
+    if (engine.isRunning(callerMain.id)) {
+      engine.steer(callerMain.id, synthesisPrompt);
+      return;
+    }
+
+    const provider = sessionProvider(callerMain);
+    const guard = checkGlobalSpendGuard(callerMain);
+    if (guard.blocked || provider.id === "mock") {
+      emitAssistant(callerMain.id, directFallback, {
+        kind: "dot_work_update",
+        workRef: work.workRef,
+        botId: callerBot.id,
+      });
+      markFinished(callerMain.id, "watch_update");
+      void botTeamService.deliverToDotTelegram(callerBot.id, directFallback).catch(() => undefined);
+      return;
+    }
+
+    const split = botTeamService.splitContextForBot(callerBot, synthesisPrompt);
+    const conns = botConnectors.grantedForBot(callerBot.id);
+    const turnResolver = buildBotTurnProviderResolver(callerBot, callerMain, synthesisPrompt);
+    const lastIdBefore = storage.listRecentMessages(callerMain.id, 4, { includeHidden: false }).at(-1)?.id;
+    try {
+      await engine.run(callerMain.id, synthesisPrompt, {
+        provider,
+        ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+        effort: callerBot.effort && callerBot.effort !== "ultracode" ? callerBot.effort : "standard",
+        systemContext: split.systemContext,
+        turnContext: split.turnContext,
+        allowedTools: effectiveBotTools(callerBot, conns).filter((t) => t !== "SpawnBackgroundWork" && t !== "DelegateWork"),
+        eagerTools: eagerBotTools(callerBot, conns, { mode: "chat" }).filter((t) => t !== "SpawnBackgroundWork" && t !== "DelegateWork"),
+        hiddenPrompt: true,
+        suppressSuggestions: true,
+        finalizeOnBudget: true,
+        maxTurns: 4,
+      });
+      const latestMsgs = storage.listRecentMessages(callerMain.id, 6, { includeHidden: false });
+      const idxBefore = lastIdBefore ? latestMsgs.findIndex((m) => m.id === lastIdBefore) : -1;
+      const addedMsgs = idxBefore >= 0 ? latestMsgs.slice(idxBefore + 1) : (lastIdBefore ? [] : latestMsgs);
+      const addedAssistant = [...addedMsgs].reverse().find((m) => m.role === "assistant");
+      const synthText = addedAssistant?.parts
+        .filter((p) => p.type === "text")
+        .map((p) => (p as { text: string }).text)
+        .join("\n\n")
+        .trim();
+      if (!synthText) {
+        emitAssistant(callerMain.id, directFallback, {
+          kind: "dot_work_update",
+          workRef: work.workRef,
+          botId: callerBot.id,
+        });
+      }
+      markFinished(callerMain.id, "watch_update");
+      void botTeamService.deliverToDotTelegram(callerBot.id, synthText || directFallback).catch(() => undefined);
+    } catch {
+      emitAssistant(callerMain.id, directFallback, {
+        kind: "dot_work_update",
+        workRef: work.workRef,
+        botId: callerBot.id,
+      });
+      markFinished(callerMain.id, "watch_update");
+      void botTeamService.deliverToDotTelegram(callerBot.id, directFallback).catch(() => undefined);
+    }
+  },
   broadcast,
   markFinished: (sessionId, status) => markFinished(sessionId, status ?? "done"),
   importedSessionsForBot: (botId) => socialTabs.importedForBot(botId),
@@ -3982,6 +4188,15 @@ app.get("/api/bots/automations", (c) => {
 app.post("/api/bots/ensure-chief", (c) => {
   try {
     const bot = botTeamService.ensureChief();
+    return c.json({ bot });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/dot/ensure", (c) => {
+  try {
+    const bot = botTeamService.ensureDot();
     return c.json({ bot });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -5209,6 +5424,8 @@ function transcriptPage(sessionId: string, before?: string, through?: string, ar
               ? { chromeSocialSite: metadata.chromeSocialSite } : {}),
             ...(part.name === "CreateBot" && metadata.createdBot && typeof metadata.createdBot === "object"
               ? { createdBot: metadata.createdBot } : {}),
+            ...(part.name === "RequestIntegration" && metadata.integrationRequest && typeof metadata.integrationRequest === "object"
+              ? { integrationRequest: metadata.integrationRequest } : {}),
             toolInput: subject,
             ...(counts ? { diffCounts: counts } : {}),
             deferred: true, messageId: message.id,
@@ -8185,6 +8402,366 @@ const chiefOfStaff = new ChiefOfStaffService({
   onUpdated: (payload) => {
     broadcast({ type: "chief.updated", ...payload });
   },
+  onNotifyBrief: async (brief, needsYou) => {
+    const chief = botStore.listBots().find((b) => b.isDot) ?? botTeamService.ensureDot();
+    if (!chief) return;
+    const dedupeKey = `dot:chief-brief:${brief.id}`;
+    if (storage.getKV<boolean>(dedupeKey, false)) return;
+    storage.setKV(dedupeKey, true);
+    const dest = botConversation(chief, chief.cwd && existsSync(chief.cwd) ? chief.cwd : defaultCwd());
+    const topLines = needsYou.slice(0, 5).map((item) => `- **${item.title}**${item.summary ? ` — ${item.summary.slice(0, 140)}` : ""}`);
+    const digest = [
+      `**${brief.headline}**`,
+      ...(topLines.length ? ["", ...topLines] : []),
+    ].join("\n");
+    if (!sessionRunning(dest.id)) {
+      emitAssistant(dest.id, digest, { kind: "dot_brief", briefId: brief.id, briefKind: brief.kind });
+      markFinished(dest.id, "watch_update");
+    }
+    await botTeamService.deliverToDotTelegram(chief.id, digest).catch(() => undefined);
+  },
+});
+
+app.get("/api/dot/activity", (c) => {
+  const bots = botStore.listBots();
+  const dot = bots.find((b) => b.isDot) ?? botTeamService.ensureDot();
+  const allBots = botStore.listBots();
+  const byId = new Map(allBots.map((b) => [b.id, b]));
+  const rawWorks = botTeamService.coord.listWorks({ limit: 40 });
+  const works = rawWorks.map((w) => {
+    const execBot = byId.get(w.botId);
+    const callerBot = w.callerBotId ? byId.get(w.callerBotId) : undefined;
+    const usage = w.workerSessionId ? storage.sessionUsage(w.workerSessionId) : undefined;
+    return {
+      ...w,
+      botName: execBot?.name ?? w.botId,
+      botAppearance: execBot?.appearance,
+      callerName: callerBot?.name,
+      ...(usage ? { tokens: (usage.tokensIn ?? 0) + (usage.tokensOut ?? 0), costUsd: usage.costUsd ?? 0 } : {}),
+    };
+  });
+  const routines = allBots.flatMap((b) =>
+    botRoutineAutomations(b.id)
+      .filter((a) => a.enabled)
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        botId: b.id,
+        botName: b.name,
+        lastOutcome: a.lastOutcome,
+        lastRunAt: a.lastRunAt,
+      })),
+  );
+  const chiefSnap = chiefOfStaff.snapshot();
+  const plan = readPlanKv();
+  const guardrails = readGuardrails();
+  const five = storage.usageWindow(5 * 3_600_000);
+  const week = storage.usageWindow(7 * 24 * 3_600_000);
+  const today = storage.todayUsage();
+  const tg = botTeamService.getTelegramConfig();
+  return c.json({
+    dot,
+    bots: allBots,
+    works,
+    routines,
+    chiefItems: chiefSnap.items.needsYou.slice(0, 15),
+    needsYouCount: chiefSnap.needsYouCount,
+    budget: {
+      today: { tokens: today.tokens, costUsd: today.costUsd, requests: today.requests, limitUsd: guardrails.dailyUsdLimit ?? null },
+      fiveHour: { tokens: five.tokens, costUsd: five.costUsd, limit: plan.tokens5h ?? null },
+      week: { tokens: week.tokens, costUsd: week.costUsd, limit: plan.tokensWeek ?? null },
+      guardrails,
+    },
+    telegram: {
+      enabled: tg.enabled,
+      linked: Boolean(tg.chatId),
+      targetId: tg.targetId,
+    },
+  });
+});
+
+app.post("/api/bots/works/:workRef/stop", (c) => {
+  const workRef = c.req.param("workRef");
+  const stopped = botTeamService.stopWorkTree(workRef, "Stopped by operator", "Operator");
+  return c.json({
+    ok: true,
+    stoppedCount: stopped.length,
+    stoppedRefs: stopped.map((w) => w.workRef),
+  });
+});
+
+app.post("/api/bots/works/:workRef/answer", async (c) => {
+  const workRef = c.req.param("workRef");
+  const body = await c.req.json().catch(() => ({})) as { answer?: string };
+  const answer = typeof body.answer === "string" ? body.answer.trim() : "";
+  if (!answer) return c.json({ error: "Answer is required." }, 400);
+  const resumed = botTeamService.resumeWaitingWorkAsync(workRef, answer);
+  if ("error" in resumed) return c.json({ error: resumed.error }, 409);
+  return c.json({ ok: true, workRef: resumed.workRef }, 202);
+});
+
+const voicePackManager = new VoicePackManager({
+  repoRoot: process.cwd(),
+});
+
+dotVoiceHub = new DotVoiceHub({
+  storage,
+  botStore,
+  botTeamService,
+  botConversation,
+  defaultCwd,
+  attachmentsDir: attachmentsDir(),
+  logsDir: join(dataDir(), "logs"),
+  sessionProvider,
+  fastVoiceProvider: (session) => providerManager.resolveFastVoiceProvider(sessionProvider(session)),
+  resolveCloudKey: (kind) => providerManager.resolveVoiceCredential(kind),
+  broadcast,
+  hasLocalStt: () => Boolean(hexBinary() || Bun.which("whisper-cli") || Bun.which("whisper")),
+  voicePackManager,
+  getComputerConfig: () => ({
+    ...computerUseConfig,
+    flags: computerFlags.snapshot(),
+  }),
+  createHarnessSession: (opts) => storage.createSession({
+    title: opts.title?.trim() || "Голосовая задача",
+    cwd: opts.cwd && existsSync(opts.cwd) ? opts.cwd : defaultCwd(),
+    effort: "standard",
+    meta: { mode: "build" },
+  }),
+  listHarnessSessions: (query, limit = 12) => {
+    const q = (query ?? "").trim().toLowerCase();
+    return storage.listSessions(200, { visible: true })
+      .filter((s) => s.meta?.kind !== "bot" && !s.meta?.botId)
+      .filter((s) => !q || s.title.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q))
+      .slice(0, Math.min(30, Math.max(1, limit)))
+      .map((s) => ({ id: s.id, title: s.title, cwd: s.cwd, running: sessionRunning(s.id) }));
+  },
+  runHarnessTask: async (sessionId, instruction, title) => {
+    const session = storage.getSession(sessionId);
+    if (!session) return { ok: false, message: "Session not found." };
+    if (activeSwarms.has(sessionId)) {
+      return { ok: false, message: "A swarm run is already active in this session." };
+    }
+    if (engine.isRunning(sessionId)) {
+      const size = engine.steer(sessionId, instruction);
+      return { ok: true, steered: true, message: `Added steering instruction to the running task (queue #${size}).` };
+    }
+    const effort = session.effort ?? "standard";
+    const runMode = sessionMode(session.meta?.mode, "build");
+    launchTrackedEngineRun(
+      sessionId,
+      instruction,
+      { effort, mode: runMode },
+      { kind: "engine", prompt: instruction, effort, mode: runMode },
+      () => {
+        try {
+          const recent = storage.listRecentMessages(sessionId, 4, { includeHidden: false });
+          const lastAssistant = [...recent].reverse().find((m) => m.role === "assistant" && m.meta?.kind !== "dot_call_summary" && m.meta?.kind !== "dot_voice_note");
+          const summary = lastAssistant
+            ? lastAssistant.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join(" ").replace(/\s+/g, " ").trim().slice(0, 260)
+            : title;
+          void dotVoiceHub?.notifyHarnessRunSettled(sessionId, { summary });
+        } catch { /* ignore */ }
+      },
+    );
+    return { ok: true, queued: true, message: `Started task "${title}" in Chorux.` };
+  },
+  stopHarnessRun: async (sessionId) => {
+    const wasRunning = sessionRunning(sessionId);
+    resumedPendingHealth.delete(sessionId);
+    clearInFlightRun(storage, sessionId);
+    const swarm = swarmRuntimes.get(sessionId);
+    if (swarm) swarm.cancel(sessionId);
+    candidateChecks.get(sessionId)?.abort();
+    triageRuns.get(sessionId)?.abort();
+    if (loops.get(sessionId)?.running) stopLoop(sessionId);
+    engine.abort(sessionId);
+    return wasRunning;
+  },
+  checkHarnessStatus: async (sessionId) => {
+    const session = storage.getSession(sessionId);
+    if (!session) return "Session not found.";
+    const running = sessionRunning(sessionId);
+    const lines: string[] = [
+      `Session "${session.title}" · cwd: ${session.cwd} · status: ${running ? "RUNNING" : "IDLE"}`,
+    ];
+    const draft = inFlight.get(sessionId);
+    if (draft) {
+      const draftText = draft.parts
+        .filter((p) => p.type === "text")
+        .map((p) => (p as { text: string }).text)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(-200);
+      if (draftText) lines.push(`Live stream: ${draftText}`);
+    }
+    try {
+      const recent = storage.listRecentMessages(sessionId, 8, { includeHidden: false });
+      const toolHints: string[] = [];
+      let lastReply = "";
+      for (let i = recent.length - 1; i >= 0; i--) {
+        const m = recent[i];
+        if (!lastReply && m.role === "assistant" && m.meta?.kind !== "dot_call_summary" && m.meta?.kind !== "dot_voice_note") {
+          const txt = m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join(" ").replace(/\s+/g, " ").trim();
+          if (txt) lastReply = txt.slice(0, 220);
+        }
+        for (let j = m.parts.length - 1; j >= 0 && toolHints.length < 3; j--) {
+          const p = m.parts[j];
+          if (p.type === "tool_call") {
+            const inp = (p.input && typeof p.input === "object" ? p.input : {}) as Record<string, unknown>;
+            const target = typeof inp.path === "string"
+              ? inp.path.split("/").pop()
+              : typeof inp.command === "string"
+                ? inp.command.slice(0, 48)
+                : typeof inp.query === "string"
+                  ? inp.query.slice(0, 40)
+                  : "";
+            toolHints.push(target ? `${p.name}(${target})` : p.name);
+          }
+        }
+      }
+      if (toolHints.length > 0) lines.push(`Recent tools: ${toolHints.join(", ")}`);
+      if (lastReply) lines.push(`Latest output: ${lastReply}`);
+    } catch { /* ignore */ }
+    return lines.join("\n");
+  },
+  getPendingPrompt: (sessionId) => {
+    const candidateIds = sessionId
+      ? [sessionId]
+      : storage.listSessions(50, { visible: true }).map((s) => s.id);
+    for (const sid of candidateIds) {
+      const approval = engine.pendingApproval(sid);
+      if (approval) {
+        const s = storage.getSession(sid);
+        return {
+          sessionId: sid,
+          sessionTitle: s?.title ?? "Session",
+          kind: "approval" as const,
+          requestId: approval.requestId,
+          summary: `${approval.title}: ${approval.command ?? approval.filePath ?? approval.summary ?? approval.detail ?? ""}`.trim(),
+        };
+      }
+      const ask = engine.pendingAsk(sid);
+      if (ask) {
+        const s = storage.getSession(sid);
+        return {
+          sessionId: sid,
+          sessionTitle: s?.title ?? "Session",
+          kind: "ask" as const,
+          requestId: ask.requestId,
+          summary: ask.question || "Question",
+          options: ask.options?.map((o) => o.label).filter(Boolean),
+        };
+      }
+    }
+    return null;
+  },
+  resolveApproval: (sessionId, requestId, decision) => {
+    const pending = engine.pendingApproval(sessionId);
+    if (!pending || pending.requestId !== requestId) return false;
+    const approved = decision !== "deny";
+    const ok = engine.answerApproval(requestId, { requestId, approved, decision });
+    if (ok) {
+      const decisionVerb = decision === "deny"
+        ? "Denied"
+        : decision === "always"
+          ? "Always allowed"
+          : decision === "session"
+            ? "Allowed for session"
+            : "Approved once";
+      const target = pending.filePath ?? pending.command ?? pending.summary ?? pending.detail;
+      const record: ChatMessage = {
+        id: id("msg"),
+        sessionId,
+        role: "assistant",
+        createdAt: now(),
+        parts: [{ type: "text", text: target ? `${decisionVerb} (voice) · ${pending.title}: ${target}` : `${decisionVerb} (voice) · ${pending.title}` }],
+        meta: { kind: "approval-decision", excludeFromContext: true, requestId, decision, approved, title: pending.title, target, fromVoice: true },
+      };
+      storage.appendMessage(record);
+      broadcast({ type: "message.start", sessionId, message: record });
+      broadcast({ type: "message.end", sessionId, message: record });
+    }
+    return ok;
+  },
+  answerQuestion: (sessionId, requestId, answers) => {
+    const pending = engine.pendingAsk(sessionId);
+    if (!pending || pending.requestId !== requestId) return false;
+    return engine.answerQuestion(requestId, answers);
+  },
+  activeBackgroundSummary: () => {
+    const works = botTeamService.coord.listWorks({ activeOnly: true, limit: 50 });
+    const runningWorks = works.filter((w) => w.status === "running" || w.status === "queued").length;
+    const waitingWorks = works.filter((w) => w.status === "waiting").length;
+    const runningHarness = storage.listSessions(50, { visible: true })
+      .filter((s) => s.meta?.kind !== "bot" && !s.meta?.botId && sessionRunning(s.id)).length;
+    const label = runningWorks > 0
+      ? `В фоне · ${runningWorks} ${runningWorks === 1 ? "задача" : "задачи"}`
+      : runningHarness > 0
+        ? "Chorux работает"
+        : undefined;
+    return { runningWorks, waitingWorks, runningHarness, label };
+  },
+  createSkyDiveSession: undefined,
+  transcribePcm16: async (pcm16, sampleRate) => {
+    const bin = hexBinary();
+    const whisperCli = Bun.which("whisper-cli") ?? Bun.which("whisper");
+    if (!bin && !whisperCli) return "";
+    const dir = join(dataDir(), "voice");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const wavPath = join(dir, `${id("vcall")}.wav`);
+    writeFileSync(wavPath, wrapPcm16ToWav(pcm16, sampleRate), { mode: 0o600 });
+    try {
+      const metrics = analyzeWavPcm16(readFileSync(wavPath));
+      if (isWavSilent(metrics)) return "";
+      if (bin) {
+        const { stdout } = await execAsync(bin, ["transcribe", wavPath, "--json"], { timeout: 30_000 });
+        const start = stdout.indexOf("{");
+        const parsed = start >= 0 ? JSON.parse(stdout.slice(start)) as Record<string, unknown> : {};
+        const rawText = String(parsed.text ?? parsed.transcript ?? "").trim();
+        return isLikelyWhisperHallucination(rawText, metrics?.durationSec) ? "" : rawText;
+      }
+      const args = whisperCli!.endsWith("whisper-cli")
+        ? ["--file", wavPath, "--no-timestamps"]
+        : [wavPath, "--output_format", "txt", "--output_dir", dir];
+      const { stdout } = await execAsync(whisperCli!, args, { timeout: 30_000 });
+      const txtOut = wavPath.replace(/\.wav$/i, ".txt");
+      const rawText = existsSync(txtOut) ? readFileSync(txtOut, "utf8").trim() : stdout.trim();
+      try { if (existsSync(txtOut)) unlinkSync(txtOut); } catch { /* noop */ }
+      return isLikelyWhisperHallucination(rawText, metrics?.durationSec) ? "" : rawText;
+    } catch {
+      return "";
+    } finally {
+      try { if (existsSync(wavPath)) unlinkSync(wavPath); } catch { /* noop */ }
+    }
+  },
+});
+
+app.get("/api/dot/voice/status", async (c) => c.json(await dotVoiceHub.getStatusAsync()));
+
+app.get("/api/dot/voice-pack/status", async (c) => c.json(await voicePackManager.getStatus()));
+
+app.post("/api/dot/voice-pack/install", async (c) => {
+  const status = await voicePackManager.install();
+  return c.json(status, status.error && !status.installed ? 409 : 200);
+});
+
+app.post("/api/dot/voice-pack/start", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { profile?: string };
+  const status = await voicePackManager.start(body.profile ? { profile: body.profile } : undefined);
+  return c.json(status, status.error && !status.running ? 409 : 200);
+});
+
+app.post("/api/dot/voice-pack/stop", async (c) => c.json(await voicePackManager.stop()));
+
+app.post("/api/dot/voice/inject", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { botId?: string; sessionId?: string; text?: string; requestReply?: boolean };
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text) return c.json({ error: "text is required" }, 400);
+  const key = body.sessionId ? `session:${body.sessionId}` : body.botId;
+  const injected = await dotVoiceHub.injectText(key, text, body.requestReply !== false);
+  return c.json({ injected });
 });
 
 app.get("/api/chief", (c) => c.json(chiefOfStaff.snapshot()));
@@ -8527,9 +9104,9 @@ const automationTimer = setInterval(() => {
   try { morningMissionBrief(new Date(nowTick)); } catch (err) { console.error("Mission brief failed", err); }
   void automationRunner.tick(wokeByGap ? { wokeFromSleep: true } : {}).catch(() => undefined);
   void watcherRunner.tick().catch(() => undefined);
-  void chiefOfStaff.tick(nowTick).catch(() => undefined);
   void powerManager.canRunBot().then((power) => {
     if (!power.allowed) return;
+    void chiefOfStaff.tick(nowTick).catch(() => undefined);
     for (const bot of botStore.listBots()) {
       void botWatchRunner.check(bot.id).catch((err) => console.error("Bot watch failed:", err));
     }
@@ -8720,6 +9297,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     providerManager.chatGpt.dispose();
     integrations.close();
     botConnectors.close();
+    void dotVoiceHub.closeAll();
+    void voicePackManager.stop();
     void botTeamService.close();
     closeBrowsers();
     ptyManager.disposeAll();
@@ -8735,26 +9314,83 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 export default {
   port: PORT,
   hostname: process.env.CHORUX_HOST ?? "127.0.0.1",
-  fetch(request: Request, server: Bun.Server<{ authTimer?: ReturnType<typeof setTimeout> }>) {
-    if (new URL(request.url).pathname !== SOCIAL_TAB_PATH) return app.fetch(request);
+  fetch(request: Request, server: Bun.Server<{ kind?: "social-tab" | "dot-call"; authTimer?: ReturnType<typeof setTimeout>; scope?: VoiceCallScope; botId?: string; sessionId?: string; callKey?: string; callId?: string; provider?: string; voice?: string; skydive?: boolean }>) {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/dot/call/ws") {
+      if (!isAllowedLocalHost(request.headers.get("host") ?? undefined)
+          || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(server.requestIP(request)?.address ?? "")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const scope: VoiceCallScope = url.searchParams.get("scope") === "harness" ? "harness" : "dot";
+      const botId = url.searchParams.get("botId") || undefined;
+      const sessionId = url.searchParams.get("sessionId") || undefined;
+      const provider = url.searchParams.get("provider") || undefined;
+      const voice = url.searchParams.get("voice") || undefined;
+      const skydive = url.searchParams.get("skydive") === "1" || url.searchParams.get("skydive") === "true";
+      if (server.upgrade(request, { data: { kind: "dot-call", scope, botId, sessionId, provider, voice, skydive } })) return;
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+    if (url.pathname !== SOCIAL_TAB_PATH) return app.fetch(request);
     if (ephemeralRunner || !isAllowedLocalHost(request.headers.get("host") ?? undefined)
         || request.headers.get("origin") !== SOCIAL_EXTENSION_ORIGIN
         || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(server.requestIP(request)?.address ?? "")) {
       return new Response("Forbidden", { status: 403 });
     }
-    if (server.upgrade(request, { data: {} })) return;
+    if (server.upgrade(request, { data: { kind: "social-tab" } })) return;
     return new Response("Expected WebSocket", { status: 426 });
   },
   websocket: {
     maxPayloadLength: SOCIAL_TAB_MAX_PAYLOAD,
-    open(ws: Bun.ServerWebSocket<{ authTimer?: ReturnType<typeof setTimeout> }>) {
+    open(ws: Bun.ServerWebSocket<{ kind?: "social-tab" | "dot-call"; authTimer?: ReturnType<typeof setTimeout>; scope?: VoiceCallScope; botId?: string; sessionId?: string; callKey?: string; callId?: string; provider?: string; voice?: string; skydive?: boolean }>) {
+      if (ws.data.kind === "dot-call") {
+        void dotVoiceHub.openCall(
+          {
+            scope: ws.data.scope,
+            botId: ws.data.botId,
+            sessionId: ws.data.sessionId,
+            requestedProvider: ws.data.provider,
+            voice: ws.data.voice,
+            skydive: ws.data.skydive,
+          },
+          {
+            sendJson: (payload) => {
+              try { ws.send(JSON.stringify(payload)); } catch { /* ignore */ }
+            },
+            close: () => {
+              try { ws.close(); } catch { /* ignore */ }
+            },
+          },
+        ).then((rec) => {
+          if (rec) {
+            ws.data.botId = rec.botId;
+            ws.data.callKey = rec.callKey;
+            ws.data.callId = rec.callId;
+          }
+        });
+        return;
+      }
       ws.data.authTimer = setTimeout(() => ws.close(1008, "Pairing timed out"), 5_000);
     },
-    message(ws: Bun.ServerWebSocket<{ authTimer?: ReturnType<typeof setTimeout> }>, message: string | Buffer) {
+    message(ws: Bun.ServerWebSocket<{ kind?: "social-tab" | "dot-call"; authTimer?: ReturnType<typeof setTimeout>; callKey?: string; botId?: string; callId?: string; provider?: string }>, message: string | Buffer) {
+      if (ws.data.kind === "dot-call") {
+        const key = ws.data.callKey ?? ws.data.botId;
+        if (!key) return;
+        try {
+          const text = typeof message === "string" ? message : message.toString("utf8");
+          const event = JSON.parse(text) as VoiceClientEvent;
+          void dotVoiceHub.handleClientEvent(key, event);
+        } catch { /* ignore malformed frame */ }
+        return;
+      }
       clearTimeout(ws.data.authTimer);
       socialTabs.message(ws, message);
     },
-    close(ws: Bun.ServerWebSocket<{ authTimer?: ReturnType<typeof setTimeout> }>) {
+    close(ws: Bun.ServerWebSocket<{ kind?: "social-tab" | "dot-call"; authTimer?: ReturnType<typeof setTimeout>; callKey?: string; botId?: string; callId?: string; provider?: string }>) {
+      if (ws.data.kind === "dot-call") {
+        const key = ws.data.callKey ?? ws.data.botId;
+        if (key) void dotVoiceHub.endCall(key, ws.data.callId);
+        return;
+      }
       clearTimeout(ws.data.authTimer);
       socialTabs.disconnect(ws);
     },

@@ -1079,13 +1079,13 @@ export class Storage {
   }
 
   usageByAccount(sinceMs = 24 * 60 * 60_000): Record<string, { tokens: number; costUsd: number }> {
-    const rows = this.db.query(`SELECT provider_id, SUM(tokens_in+tokens_out+cached_tokens) AS tokens, SUM(cost_usd) AS cost
+    const rows = this.db.query(`SELECT provider_id, SUM(MAX(tokens_in, cached_tokens) + tokens_out) AS tokens, SUM(cost_usd) AS cost
       FROM usage_accounts WHERE ts >= ? GROUP BY provider_id`).all(Date.now() - sinceMs) as Array<{ provider_id: string; tokens: number; cost: number }>;
     return Object.fromEntries(rows.map((row) => [row.provider_id, { tokens: Number(row.tokens), costUsd: Number(row.cost) }]));
   }
 
   usageByAccountDetailed(sinceMs = 24 * 60 * 60_000): Record<string, { tokens: number; costUsd: number; requests: number }> {
-    const rows = this.db.query(`SELECT provider_id, SUM(tokens_in+tokens_out+cached_tokens) AS tokens, SUM(cost_usd) AS cost, SUM(requests) AS requests
+    const rows = this.db.query(`SELECT provider_id, SUM(MAX(tokens_in, cached_tokens) + tokens_out) AS tokens, SUM(cost_usd) AS cost, SUM(requests) AS requests
       FROM usage_accounts WHERE ts >= ? GROUP BY provider_id`).all(Date.now() - sinceMs) as Array<{ provider_id: string; tokens: number; cost: number; requests: number }>;
     return Object.fromEntries(rows.map((row) => [row.provider_id, { tokens: Number(row.tokens), costUsd: Number(row.cost), requests: Number(row.requests ?? 0) }]));
   }
@@ -1094,7 +1094,7 @@ export class Storage {
   usageWindow(windowMs: number): { tokens: number; costUsd: number } {
     const since = now() - windowMs;
     const row = this.db.query(
-      `SELECT SUM(tokens_in+tokens_out+cached_tokens) t, SUM(cost_usd) c FROM usage WHERE ts >= ?`,
+      `SELECT SUM(MAX(tokens_in, cached_tokens) + tokens_out) t, SUM(cost_usd) c FROM usage WHERE ts >= ?`,
     ).get(since) as { t?: number | null; c?: number | null } | null;
     return { tokens: Number(row?.t ?? 0), costUsd: Number(row?.c ?? 0) };
   }
@@ -1103,7 +1103,7 @@ export class Storage {
   todayUsage(): { tokens: number; costUsd: number; requests: number } {
     const day = new Date().toISOString().slice(0, 10);
     const row = this.db.query(
-      `SELECT SUM(tokens_in+tokens_out+cached_tokens) t, SUM(cost_usd) c, SUM(requests) r
+      `SELECT SUM(MAX(tokens_in, cached_tokens) + tokens_out) t, SUM(cost_usd) c, SUM(requests) r
        FROM usage_accounts WHERE day = ?`,
     ).get(day) as { t?: number | null; c?: number | null; r?: number | null } | null;
     return {
@@ -1125,7 +1125,7 @@ export class Storage {
     const rows = this.db.query(
       `SELECT u.session_id AS sessionId,
               COALESCE(s.title, u.session_id) AS title,
-              SUM(u.tokens_in + u.tokens_out + u.cached_tokens) AS tokens,
+              SUM(MAX(u.tokens_in, u.cached_tokens) + u.tokens_out) AS tokens,
               SUM(u.cost_usd) AS costUsd,
               SUM(u.requests) AS requests
        FROM usage_accounts u
@@ -2280,7 +2280,8 @@ export class Storage {
     const tokensIn = Number(totalsRow.tin ?? 0);
     const tokensOut = Number(totalsRow.tout ?? 0);
     const cachedTokens = Number(totalsRow.tc ?? 0);
-    const cacheHitRate = tokensIn + cachedTokens > 0 ? cachedTokens / (tokensIn + cachedTokens) : 0;
+    const totalInput = Math.max(tokensIn, cachedTokens);
+    const cacheHitRate = totalInput > 0 ? Math.min(1, cachedTokens / totalInput) : 0;
 
     const botRows = this.db.query(`
       SELECT COALESCE(NULLIF(json_extract(s.meta, '$.botId'), ''), 'direct') AS bot_id,

@@ -69,6 +69,7 @@ export interface BotProfile {
   approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
+  isDot?: boolean;
   managerBotId?: string;
   notes?: string;
   sessionId?: string;
@@ -240,7 +241,7 @@ export function eagerBotTools(
     "ConfigureBotRouting",
     "ReadOwnChat",
     "ToolSearch",
-    ...(bot.isChief ? ["CreateBot", "ListBotModels", "ShareBrowserSession"] : []),
+    ...(bot.isChief ? ["CreateBot", "ListBotModels", "ShareBrowserSession", "SpawnBackgroundWork", "GetBudgetStatus", "RequestIntegration"] : []),
     ...(opts.inGroup ? ["PostToGroup", "ReadGroupChat", "GroupTodo"] : []),
     ...(opts.includeRead ? ["Read"] : []),
     ...(opts.hasChromeOffer ? ["OfferChromeSocialTab"] : []),
@@ -375,6 +376,7 @@ export type CleanBotInput = {
   approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
+  isDot?: boolean;
   notes?: string;
   sessionId?: string;
   proactive?: BotProactiveConfig;
@@ -384,7 +386,7 @@ export type CleanBotResult = { error: string } | CleanBotInput;
 
 export function cleanBotInput(input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
-  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
+  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; isDot?: unknown; notes?: unknown; sessionId?: unknown;
   proactive?: unknown; routing?: unknown;
 }): CleanBotResult {
   const name = typeof input.name === "string" ? input.name.trim().slice(0, 60) : "";
@@ -415,8 +417,9 @@ export function cleanBotInput(input: {
     capabilities: capabilities ?? defaultCapabilitiesForRole(role),
     ...(approvalPolicy ? { approvalPolicy } : {}),
     ...(input.isolated === true ? { isolated: true } : {}),
-    ...(input.isChief === true || role === "chief" ? { isChief: true } : {}),
-    ...(proactive ? { proactive } : role === "chief" ? { proactive: { enabled: true, intervalMinutes: 180 } } : {}),
+    ...(input.isChief === true || input.isDot === true || role === "chief" || role === "dot" ? { isChief: true } : {}),
+    ...(input.isDot === true ? { isDot: true } : {}),
+    ...(proactive ? { proactive } : (role === "chief" || role === "dot") ? { proactive: { enabled: true, intervalMinutes: 180 } } : {}),
     ...(routing ? { routing } : {}),
     notes, sessionId,
   };
@@ -434,7 +437,7 @@ function readAppearance(value: unknown): BotAppearance | undefined {
 
 export function createBotProfile(store: BotStore, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
-  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; appearance?: unknown;
+  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; isDot?: unknown; notes?: unknown; appearance?: unknown;
   proactive?: unknown; routing?: unknown; managerBotId?: string;
 }): BotProfile | { error: string } {
   const cleaned = cleanBotInput(input);
@@ -450,6 +453,7 @@ export function createBotProfile(store: BotStore, input: {
     ...(cleaned.approvalPolicy ? { approvalPolicy: cleaned.approvalPolicy } : {}),
     ...(cleaned.isolated ? { isolated: true } : {}),
     ...(cleaned.isChief ? { isChief: true } : {}),
+    ...(cleaned.isDot ? { isDot: true } : {}),
     ...(managerBotId ? { managerBotId } : {}),
     ...(cleaned.proactive ? { proactive: cleaned.proactive } : {}),
     ...(cleaned.routing ? { routing: cleaned.routing } : cleaned.model ? { routing: { mode: "single" as const } } : {}),
@@ -467,8 +471,8 @@ export function createBotProfile(store: BotStore, input: {
 
 export function patchBotProfile(store: BotStore, botId: string, input: {
   name?: unknown; role?: unknown; model?: unknown; providerId?: unknown; effort?: unknown; cwd?: unknown;
-  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; notes?: unknown; sessionId?: unknown;
-  proactive?: unknown; routing?: unknown;
+  capabilities?: unknown; approvalPolicy?: unknown; isolated?: unknown; isChief?: unknown; isDot?: unknown; notes?: unknown; sessionId?: unknown;
+  proactive?: unknown; routing?: unknown; appearance?: unknown;
 }): BotProfile | { error: string } {
   const bot = store.getBot(botId);
   if (!bot) return { error: "Bot not found." };
@@ -507,6 +511,7 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
   else if (input.model !== undefined && bot.model) bot.routing = { ...bot.routing, mode: "single" };
   if (typeof input.isolated === "boolean") bot.isolated = input.isolated || undefined;
   if (typeof input.isChief === "boolean") bot.isChief = input.isChief || undefined;
+  if (typeof input.isDot === "boolean") bot.isDot = input.isDot || undefined;
   if (input.notes !== undefined) bot.notes = typeof input.notes === "string" && input.notes.trim() ? input.notes.trim().slice(0, 2_000) : undefined;
   if (input.sessionId !== undefined) {
     if (typeof input.sessionId !== "string" || !input.sessionId.trim()) bot.sessionId = undefined;
@@ -515,6 +520,10 @@ export function patchBotProfile(store: BotStore, botId: string, input: {
       if (!store.getSession(sessionId)) return { error: "Session not found." };
       bot.sessionId = sessionId;
     }
+  }
+  if (input.appearance !== undefined) {
+    const nextAppearance = readAppearance(input.appearance);
+    if (nextAppearance) bot.appearance = nextAppearance;
   }
   bot.updatedAt = now();
   store.saveBot(bot);
@@ -575,12 +584,22 @@ export function botSystemContext(
       `Proactive autopilot: enabled (every ${bot.proactive.intervalMinutes ?? 180}m).${bot.proactive.focus ? ` Focus: ${bot.proactive.focus}` : ""}`,
     );
   }
+  if (bot.isDot) {
+    lines.push(
+      "## Personal Dot Messenger format (STRICT)",
+      "- You are replying inside a clean Telegram-style personal chat with the user.",
+      "- Write ONLY the crisp, useful outcome, answer, or next question in short natural paragraphs or 1–4 tight bullets.",
+      "- NEVER paste bash commands, tool calls, JSON, file diffs, internal IDs, cron strings, exit codes, stack traces, or technical logs unless the user explicitly asks to see them.",
+      "- Attach screenshots/images whenever visual proof helps the user understand a result quickly.",
+    );
+  }
   if (bot.isChief) {
     lines.push(
-      "## Main Bot (Chief of Staff) powers",
-      "- You orchestrate the team end-to-end: when given a multi-track or ongoing goal (e.g. running accounts, content + research + engagement), check ListBots and ListBotModels first, spin up focused specialist bots with CreateBot, assign distinct missions via Automations to existing specialists first. DelegateWork is for separate one-off work.",
-      "- Browser session sharing across non-isolated crew bots: team profiles already work for eligible new bots. Never copy a team account into a private profile. You can also call ShareBrowserSession(to, from?, site?) anytime to copy signed-in browser sessions between non-isolated bots — Only share a verified matching account. Never overwrite another account or repeatedly copy a failed login.",
-      "- Organize the team and routines autonomously. Check the actual deliverable against the goal and intervene on blockers. Ask for the smallest necessary decision or manual step.",
+      "## Primary Orchestrator (Dot / Chief of Staff) powers",
+      "- Non-blocking conversation first: answer quick questions and 0–2 fast lookups directly. For multi-step research, browsing, analysis, or repo tasks, launch them asynchronously via `DelegateWork(..., async: true)` (to a matching specialist bot) or `SpawnBackgroundWork(...)` (detached ephemeral #W worker without cluttering the Bots roster with throwaway bots), then reply immediately in 1–3 crisp sentences confirming what is running in the background.",
+      "- Autonomous team & cost stewardship: check `GetBudgetStatus`, `ListBots`, and `ListBotModels` proactively. Always pick the most economical model tier that reliably handles the task (`economy`/`mechanical` for monitoring, scraping, clicking, simple checks; `balanced` for standard work; `quality`/`orchestrator` only for complex planning/synthesis). Create or reconfigure specialist bots and their routing autonomously without asking permission cards for internal team setup — then briefly report what you created/assigned and which model tier you chose to save API quota.",
+      "- Browser session sharing across non-isolated crew bots: team profiles already work for eligible new bots. Never copy a team account into a private profile. You can also call ShareBrowserSession(to, from?, site?) anytime to copy signed-in browser sessions between non-isolated bots — only share a verified matching account and never overwrite another account.",
+      "- Honest verification & self-service integrations: only report completion when backed by real worker output or evidence. When a required account, site sign-in, MCP server, or skill is missing, call `RequestIntegration` so the operator gets a 1-click inline card in chat.",
       "- You manage multi-bot Group Chats with CreateGroup, UpdateGroup, DeleteGroup, PostToGroup, and shared GroupTodo.",
       "- Assign models or thinking levels only from ListBotModels (or when explicitly named by the operator).",
     );

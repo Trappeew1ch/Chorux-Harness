@@ -1,14 +1,18 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreImage
 import Foundation
 import FreefallClient
 import FreefallCore
+import ImageIO
+import ScreenCaptureKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let protocolVersion = 1
 private let maxFrameBytes = 4 * 1024 * 1024
-private let activeOverlayIdleSeconds: Double = 25.0
+private let activeOverlayIdleSeconds: Double = 3.5
 
 private let excludedAppNames: Set<String> = [
     "1password", "bitwarden", "keepassxc", "keychain access", "passwords",
@@ -44,6 +48,26 @@ private func defaultDisplayMapping(for running: NSRunningApplication? = nil) -> 
         }
     }
     return Mapping(shotW: max(1, Int(display.widthPt)), shotH: max(1, Int(display.heightPt)), display: display)
+}
+
+/// Normalizes common Russian/English app & browser aliases so `observe` / `perform`
+/// never fail with `no_target_app` when the model passes `"Chrome"`, `"tg"`, or `"Gmail"`.
+private func normalizeAppAlias(_ raw: String?) -> String? {
+    guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    let low = raw.lowercased()
+    if ["chrome", "google chrome", "хром", "гугл хром"].contains(low) { return "Google Chrome" }
+    if ["telegram", "tg", "тг", "телеграм", "телега"].contains(low) { return "Telegram" }
+    if ["safari", "сафари"].contains(low) { return "Safari" }
+    if ["arc", "арк"].contains(low) { return "Arc" }
+    if ["brave", "brave browser", "брейв"].contains(low) { return "Brave Browser" }
+    if ["gmail", "mail", "почта", "гмейл", "browser", "браузер"].contains(low) {
+        let candidates = ["Google Chrome", "Arc", "Safari", "Brave Browser", "Firefox"]
+        for c in candidates where Apps.find(c) != nil {
+            return c
+        }
+        return "Google Chrome"
+    }
+    return raw
 }
 
 /// Enables Chromium / Electron web accessibility trees on demand before collecting elements.
@@ -104,12 +128,14 @@ private func openWebURL(_ rawTarget: String, inApp appName: String?, activate: B
 private final class OverlayBridge {
     let headless: Bool
     private var controller: OverlayController?
+    let callPill: CallPillController
     private var isShowing = false
     private var hideWork: DispatchWorkItem?
     var onStopRequested: (() -> Void)?
 
     init(headless: Bool) {
         self.headless = headless
+        self.callPill = CallPillController(headless: headless)
     }
 
     /// Must only run on DispatchQueue.main. Never tears down panels when already visible.
@@ -221,12 +247,12 @@ private final class OverlayBridge {
             }
 
             let dist = hypot(point.x - originPt.x, point.y - originPt.y)
-            // Fast enough to stay responsive (0.24s..0.52s) while giving clear ease-in acceleration & ease-out braking
-            let dur = dist < 4 ? 0.08 : min(max(Double(dist) / 1450.0, 0.24), 0.52)
+            // Snappy responsive glide (0.09s..0.20s) while keeping clear ease-in/out motion
+            let dur = dist < 4 ? 0.05 : min(max(Double(dist) / 3600.0, 0.09), 0.20)
             calculatedDuration = dur
 
             let now = BuddyModel.now
-            let inkLife = 2.8
+            let inkLife = 1.4
             if let r = rect, r.width > 1, r.height > 1 {
                 ctrl.model.draw(BuddyModel.Ink(
                     shape: "highlight",
@@ -332,6 +358,197 @@ private final class OverlayBridge {
             }
         }
     }
+
+    var ownWindowIDs: [CGWindowID] {
+        var ids: [CGWindowID] = []
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            if let nums = self.controller?.windowNumbers {
+                ids = nums.map { CGWindowID($0) }
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 0.15)
+        if let pillNum = callPill.windowNumber {
+            ids.append(CGWindowID(pillNum))
+        }
+        return ids
+    }
+}
+
+private func shortTargetName(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = trimmed.lowercased()
+    if lower.contains("mail.google.com") { return "почту" }
+    if lower.contains("mail.yandex.ru") { return "Яндекс Почту" }
+    if lower.contains("calendar.google.com") { return "календарь" }
+    if lower.contains("google.com/search") { return "Google" }
+    if lower.contains("youtube.com") { return "YouTube" }
+    if lower.contains("github.com") { return "GitHub" }
+    if lower.contains("instagram.com") { return "Instagram" }
+    if lower.contains("threads.net") { return "Threads" }
+    if lower.contains("chatgpt.com") { return "ChatGPT" }
+    var cleaned = trimmed
+    for prefix in ["https://", "http://", "www."] {
+        if cleaned.lowercased().hasPrefix(prefix) {
+            cleaned = String(cleaned.dropFirst(prefix.count))
+        }
+    }
+    if let slash = cleaned.firstIndex(of: "/") {
+        cleaned = String(cleaned[..<slash])
+    }
+    if cleaned.hasSuffix(".app") {
+        cleaned = String(cleaned.dropLast(4))
+    }
+    return String(cleaned.prefix(20))
+}
+
+private func humanLabelForCommand(_ cmd: Command, customLabel: String?) -> String {
+    if let c = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+        return String(c.prefix(28))
+    }
+    switch cmd {
+    case .click: return "Клик"
+    case .double: return "Двойной клик"
+    case .move: return "Курсор"
+    case .drag: return "Перетаскивание"
+    case .scroll(_, _, _, let dy):
+        return dy >= 0 ? "Прокрутка вниз" : "Прокрутка вверх"
+    case .type(let t):
+        return "Ввод: \(String(t.prefix(16)))"
+    case .paste:
+        return "Вставляю текст"
+    case .open(let target):
+        return "Открываю \(shortTargetName(target))"
+    case .press(let keys):
+        let norm = keys.map { $0.lowercased() }.joined(separator: "+")
+        switch norm {
+        case "return", "enter": return "Подтверждаю"
+        case "escape", "esc": return "Отмена"
+        case "space": return "Пробел"
+        case "cmd+l": return "Адресная строка"
+        case "cmd+t": return "Новая вкладка"
+        case "cmd+w": return "Закрываю вкладку"
+        case "cmd+r": return "Обновляю"
+        case "cmd+c": return "Копирую"
+        case "cmd+v": return "Вставляю"
+        case "cmd+z": return "Отменяю"
+        case "cmd+shift+z": return "Повторяю"
+        case "cmd+s": return "Сохраняю"
+        case "cmd+a": return "Выделяю всё"
+        case "cmd+[": return "Назад"
+        case "cmd+]": return "Вперёд"
+        case "cmd+m": return "Сворачиваю"
+        case "control+tab": return "След. вкладка"
+        case "control+shift+tab": return "Пред. вкладка"
+        default: return "Клавиша \(keys.joined(separator: "+"))"
+        }
+    default:
+        return String(cmd.verb.prefix(20))
+    }
+}
+
+private func readFrontmostBrowserUrl(for running: NSRunningApplication?) -> String? {
+    guard AXPermission.trusted, let running else { return nil }
+    let bid = running.bundleIdentifier?.lowercased() ?? ""
+    let isBrowser = ["chrome", "chromium", "safari", "arc", "brave", "firefox", "edge", "opera", "vivaldi"]
+        .contains { bid.contains($0) }
+    guard isBrowser else { return nil }
+    let appNode = AXNode.application(pid: running.processIdentifier)
+    guard let win = appNode.allWindows.first else { return nil }
+    if let doc = win.string("AXDocument"), !doc.isEmpty, doc.hasPrefix("http") {
+        return doc
+    }
+    // Quick shallow BFS in top toolbar (y < 140) for address bar AXTextField
+    var stack: [AXNode] = [win]
+    var seen = 0
+    while let node = stack.popLast(), seen < 120 {
+        seen += 1
+        let role = node.role
+        if (role == "AXTextField" || role == "AXComboBox"),
+           let f = node.frame, f.minY < 140, f.width > 160
+        {
+            let hint = "\(node.title) \(node.label) \(node.identifier) \(node.string("AXDescription") ?? "")".lowercased()
+            let val = (node.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if (hint.contains("address") || hint.contains("url") || hint.contains("адрес") || hint.contains("search"))
+                && !val.isEmpty
+                && (val.contains(".") || val.hasPrefix("http"))
+            {
+                return val
+            }
+        }
+        if role != "AXWebArea" && !AXNode.textRoles.contains(role) {
+            stack.append(contentsOf: node.children.reversed())
+        }
+    }
+    return nil
+}
+
+private func captureMainDisplayJpeg(
+    maxEdge: Int,
+    quality: Double,
+    excludeWindowIDs: [CGWindowID]
+) -> [String: Any]? {
+    guard ScreenCapturer.hasPermission else { return nil }
+    let main = Displays.all().first ?? Displays.geometry(for: CGMainDisplayID())
+    var resultDict: [String: Any]?
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        defer { sem.signal() }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == main.id }) ?? content.displays.first else {
+                return
+            }
+            let exclSet = Set(excludeWindowIDs)
+            let exclWindows = content.windows.filter { exclSet.contains($0.windowID) }
+            let filter = SCContentFilter(display: display, excludingWindows: exclWindows)
+            let (outW, outH) = Mapping.frameSize(
+                widthPt: main.widthPt,
+                heightPt: main.heightPt,
+                scale: main.scale,
+                maxEdge: max(320, min(1920, maxEdge))
+            )
+            let config = SCStreamConfiguration()
+            config.width = outW
+            config.height = outH
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+
+            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let mutableData = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(
+                mutableData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else { return }
+            let clampedQ = max(0.2, min(0.92, quality))
+            let props: CFDictionary = [kCGImageDestinationLossyCompressionQuality: clampedQ] as CFDictionary
+            CGImageDestinationAddImage(dest, cgImage, props)
+            guard CGImageDestinationFinalize(dest) else { return }
+            let front = Apps.frontmost
+            var dict: [String: Any] = [
+                "jpegBase64": (mutableData as Data).base64EncodedString(),
+                "widthPt": main.widthPt,
+                "heightPt": main.heightPt,
+                "widthPx": cgImage.width,
+                "heightPx": cgImage.height,
+                "frontmostApp": front?.localizedName as Any,
+            ]
+            if let url = readFrontmostBrowserUrl(for: front) {
+                dict["frontmostUrl"] = url
+            }
+            resultDict = dict
+        } catch {
+            resultDict = nil
+        }
+    }
+    if sem.wait(timeout: .now() + 2.0) == .timedOut {
+        return nil
+    }
+    return resultDict
 }
 
 private final class HelperState {
@@ -417,8 +634,12 @@ private func readFrame(_ fh: FileHandle) -> [String: Any]? {
     return obj
 }
 
+private let stdoutLock = NSLock()
+
 private func writeFrame(_ fh: FileHandle, payload: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
     if data.count > maxFrameBytes {
         let errPayload: [String: Any] = [
             "protocolVersion": protocolVersion,
@@ -440,6 +661,13 @@ private func writeFrame(_ fh: FileHandle, payload: [String: Any]) {
     let hdr = Data(bytes: &beLen, count: 4)
     fh.write(hdr)
     fh.write(data)
+}
+
+private func writeEvent(_ fh: FileHandle, event: String, payload: [String: Any]) {
+    var msg = payload
+    msg["protocolVersion"] = protocolVersion
+    msg["event"] = event
+    writeFrame(fh, payload: msg)
 }
 
 private func makeResponse(
@@ -556,7 +784,7 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
         return makeResponse(requestId: requestId, ok: false, error: "Missing method", code: "bad_request", startedAt: t0)
     }
     let reqEpoch = req["epoch"] as? Int ?? state.epoch
-    if method != "hello" && method != "capabilities" && method != "cancel" && method != "overlay" && method != "requestPermissions" && reqEpoch < state.epoch {
+    if method != "hello" && method != "capabilities" && method != "cancel" && method != "overlay" && method != "callPill" && method != "requestPermissions" && reqEpoch < state.epoch {
         return makeResponse(requestId: requestId, ok: false, error: "Stale epoch \(reqEpoch) < current \(state.epoch)", code: "stale_epoch", startedAt: t0)
     }
     if let deadlineMs = req["deadlineMs"] as? NSNumber {
@@ -585,6 +813,15 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
     case "capabilities":
         return makeResponse(requestId: requestId, ok: true, result: capabilitiesDict(), startedAt: t0)
 
+    case "capture":
+        let maxEdge = (params["maxEdge"] as? NSNumber)?.intValue ?? 1024
+        let quality = (params["quality"] as? NSNumber)?.doubleValue ?? 0.58
+        let excl = state.overlay.ownWindowIDs
+        guard let shot = captureMainDisplayJpeg(maxEdge: maxEdge, quality: quality, excludeWindowIDs: excl) else {
+            return makeResponse(requestId: requestId, ok: false, error: "Screen capture failed or permission denied", code: "capture_failed", startedAt: t0)
+        }
+        return makeResponse(requestId: requestId, ok: true, result: shot, startedAt: t0)
+
     case "requestPermissions":
         let askAcc = (params["accessibility"] as? Bool) ?? true
         let askScreen = (params["screenRecording"] as? Bool) ?? false
@@ -603,6 +840,13 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
     case "overlay":
         let res = handleOverlayRequest(params, overlay: state.overlay)
         return makeResponse(requestId: requestId, ok: true, result: res, startedAt: t0)
+
+    case "callPill":
+        state.overlay.callPill.update(params: params)
+        return makeResponse(requestId: requestId, ok: true, result: [
+            "ok": true,
+            "headless": state.overlay.headless,
+        ], startedAt: t0)
 
     case "listWindows":
         let includeExcluded = (params["includeExcluded"] as? Bool) ?? false
@@ -648,7 +892,7 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
         guard AXPermission.trusted else {
             return makeResponse(requestId: requestId, ok: false, error: "Accessibility permission not granted", code: "permission_denied", startedAt: t0)
         }
-        let appParam = params["app"] as? String
+        let appParam = normalizeAppAlias(params["app"] as? String)
         let pidParam = (params["pid"] as? NSNumber)?.int32Value
         if let appParam, state.isExcluded(name: appParam, bundleId: appParam, custom: customExcluded) {
             return makeResponse(requestId: requestId, ok: false, error: "Target app is excluded by privacy policy", code: "privacy_excluded", startedAt: t0)
@@ -663,12 +907,12 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
             return makeResponse(requestId: requestId, ok: false, error: "Could not bind process identity", code: "process_missing", startedAt: t0)
         }
         let appName = running.localizedName ?? appParam ?? "app"
-        state.overlay.showStatus("Working", detail: "Inspecting \(appName)", say: nil, autoHideAfter: activeOverlayIdleSeconds)
 
         enableWebAccessibilityIfNeeded(for: running)
         let mapping = defaultDisplayMapping(for: running)
         let limit = min(max((params["limit"] as? Int) ?? 80, 1), 200)
-        let (entries, truncated) = ElementReader.table(of: running, mapping: mapping, limit: limit)
+        let queryParam = params["query"] as? String
+        let (entries, truncated) = ElementReader.table(of: running, mapping: mapping, limit: limit, query: queryParam)
         var outElements: [[String: Any]] = []
         for entry in entries {
             let h = state.allocateHandle(node: entry.ref, identity: identity, appName: appName, bundleId: running.bundleIdentifier)
@@ -687,7 +931,6 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
             }
             outElements.append(item)
         }
-        state.overlay.showStatus("Working", detail: "\(appName): \(outElements.count) UI elements", say: nil, autoHideAfter: activeOverlayIdleSeconds)
         return makeResponse(requestId: requestId, ok: true, result: [
             "pid": Int(identity.pid),
             "startSec": identity.startSec,
@@ -916,7 +1159,10 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
             return makeResponse(requestId: requestId, ok: false, error: "Accessibility permission not granted", code: "permission_denied", startedAt: t0)
         }
 
-        let appParam = params["app"] as? String
+        let appParam = normalizeAppAlias(params["app"] as? String)
+        let restrictClicks = (params["restrictClicksToTarget"] as? Bool) ?? false
+        let customLabel = params["label"] as? String
+        let hudLabel = humanLabelForCommand(parsed, customLabel: customLabel)
         if case .open(let target) = parsed {
             if state.isExcluded(name: target, bundleId: target, custom: customExcluded) {
                 return makeResponse(requestId: requestId, ok: false, error: "Target app is excluded by privacy policy", code: "privacy_excluded", startedAt: t0)
@@ -925,7 +1171,7 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
             let looksLikeUrl = lower.hasPrefix("http://") || lower.hasPrefix("https://")
                 || (!target.contains(" ") && target.contains(".") && !target.hasSuffix(".app"))
             if looksLikeUrl {
-                state.overlay.showStatus("Working", detail: "Opening \(target)", say: nil, autoHideAfter: activeOverlayIdleSeconds)
+                state.overlay.showStatus("Working", detail: hudLabel, say: nil, autoHideAfter: activeOverlayIdleSeconds)
                 if mode == .dryRun {
                     return makeResponse(requestId: requestId, ok: true, result: ["via": "dry-run", "observed": ["open": "url", "url": target], "focusPreserved": true], startedAt: t0)
                 }
@@ -941,25 +1187,76 @@ private func handleRequest(_ req: [String: Any], state: HelperState) -> [String:
             }
         }
 
+        if case .paste(let text) = parsed {
+            state.overlay.showStatus("Working", detail: hudLabel, say: nil, autoHideAfter: activeOverlayIdleSeconds)
+            if mode == .dryRun {
+                return makeResponse(requestId: requestId, ok: true, result: ["via": "dry-run", "observed": ["paste": "\(text.count)"], "focusPreserved": true], startedAt: t0)
+            }
+            let pasteSem = DispatchSemaphore(value: 0)
+            var prevString: String?
+            var wroteCount: Int = 0
+            DispatchQueue.main.async {
+                let pb = NSPasteboard.general
+                prevString = pb.string(forType: .string)
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                wroteCount = pb.changeCount
+                pasteSem.signal()
+            }
+            _ = pasteSem.wait(timeout: .now() + 0.5)
+
+            state.executor.mode = mode
+            state.executor.targetApp = appParam.flatMap { Apps.find($0) != nil ? $0 : nil }
+            state.executor.restrictClicksToTarget = restrictClicks
+            let pasteTarget = state.findTargetApp(appName: appParam, pid: nil) ?? Apps.frontmost
+            let pasteMap = defaultDisplayMapping(for: pasteTarget)
+            let pasteOut = state.executor.execute(.press(keys: ["cmd", "v"]), mapping: pasteMap)
+            usleep(120_000)
+            if let restore = prevString {
+                DispatchQueue.main.async {
+                    let pb = NSPasteboard.general
+                    if pb.changeCount == wroteCount {
+                        pb.clearContents()
+                        pb.setString(restore, forType: .string)
+                    }
+                }
+            }
+            if !pasteOut.ok {
+                return makeResponse(requestId: requestId, ok: false, error: pasteOut.error ?? "Paste failed", code: "exec_failed", startedAt: t0)
+            }
+            return makeResponse(requestId: requestId, ok: true, result: [
+                "via": "clipboard-paste",
+                "observed": ["chars": "\(text.count)"],
+                "focusPreserved": frontBefore == Apps.frontmost?.processIdentifier,
+            ], startedAt: t0)
+        }
+
         let targetAppObj = state.findTargetApp(appName: appParam, pid: nil) ?? Apps.frontmost
         let mapping = defaultDisplayMapping(for: targetAppObj)
 
-        // Glide smoothly with ease-in-out BEFORE posting the OS click/scroll/drag
+        // Glide smoothly with snappy ease-in-out BEFORE posting the OS click/scroll/drag
         if let targetPt = targetPointForCommand(parsed, mapping: mapping) {
             let doRipple = (parsed.verb == "click" || parsed.verb == "double") && mode != .dryRun
             state.overlay.glideToTarget(
                 point: targetPt,
                 rect: nil,
-                label: parsed.verb,
+                label: hudLabel,
                 ripple: doRipple,
                 moveRealPointer: mode == .drive
             )
         } else {
-            state.overlay.showStatus("Working", detail: cmdLine, say: nil, autoHideAfter: activeOverlayIdleSeconds)
+            state.overlay.showStatus("Working", detail: hudLabel, say: nil, autoHideAfter: activeOverlayIdleSeconds)
         }
 
         state.executor.mode = mode
-        state.executor.targetApp = appParam
+        if case .open = parsed {
+            // App/folder switching must never be blocked by a stale targetApp (e.g. Chrome -> Telegram).
+            state.executor.targetApp = nil
+            state.executor.restrictClicksToTarget = false
+        } else {
+            state.executor.targetApp = appParam.flatMap { Apps.find($0) != nil ? $0 : nil }
+            state.executor.restrictClicksToTarget = restrictClicks
+        }
         let outcome = state.executor.execute(parsed, mapping: mapping)
         let frontAfter = Apps.frontmost?.processIdentifier
         if !outcome.ok {
@@ -1031,6 +1328,22 @@ private let stdoutHandle = FileHandle.standardOutput
 overlayBridge.onStopRequested = {
     state.epoch += 1
     _ = state.executor.releaseAll()
+}
+
+overlayBridge.callPill.onAction = { action in
+    if action == "focusChorux" {
+        DispatchQueue.main.async {
+            if let chorux = NSWorkspace.shared.runningApplications.first(where: { app in
+                let bid = app.bundleIdentifier?.lowercased() ?? ""
+                let name = app.localizedName?.lowercased() ?? ""
+                return bid.contains("chorux") || name.contains("chorux")
+            }) {
+                chorux.unhide()
+                chorux.activate(options: [.activateAllWindows])
+            }
+        }
+    }
+    writeEvent(stdoutHandle, event: "callPill.action", payload: ["action": action])
 }
 
 if isHeadless {

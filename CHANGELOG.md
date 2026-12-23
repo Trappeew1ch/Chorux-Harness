@@ -2,6 +2,15 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.6.0
+
+### Dot Orchestrator, Unified Live Voice & MacBook Notch Dynamic Island, Glide v5 & First-Run Onboarding
+- **Dot — Always-On Personal Orchestrator (`BotsShell`, `DotActivityDrawer`, `WorkspaceModeSwitcher`)**: switch seamlessly between `Chorux`, `Bots`, and a single continuous `Dot` conversation that orchestrates all specialist bots, handles tasks directly, controls model spend, syncs two-way with Telegram, renders Folder Pack rich attachments (tables, charts, PDFs, media, archives), and keeps an uncluttered stage with an on-demand **Activity** drawer (live background works, schedules, budget).
+- **Unified Live Voice & MacBook Notch Dynamic Island (`DotCallBar`, `CallPill.swift`, `dot-voice.ts`)**: call **Dot**, **Chorux Harness**, or **any specialist Bot** via **Gemini Live**, **OpenAI Realtime**, or optional **Local Live Voice Pack** with selectable voices, barge-in interruption, and proactive greeting/hangup. Features a molten Apple Liquid Glass wave capsule floating cleanly over every chat pane (zero layout shift), plus a native macOS **MacBook Notch Dynamic Island** that fuses into hardware notches, surfaces live Glide and multi-bot background status, calls out aloud on blockers or finished muted-walkaway missions, and lets you resolve tool **Approvals** (`ResolveApproval`) and **Questions** (`AnswerAgentQuestion`) by voice.
+- **Chorux Glide v5 — 120-Step Autonomous Screen Missions (`glide-goal-agent.ts`, `chorux-ax-helper`)**: native Swift `chorux-ax-helper` is now bundled inside both Apple Silicon and Intel macOS DMGs. Adds reliable Unicode `paste` input, content-first Accessibility search (so tabs/bookmarks never drown out Gmail or search results), automatic desktop app activation (Telegram, Chrome, Mail), `GlideSendScreenshot` real image drops, Dock filtering, anti-loop guards, up to **120-step** autonomous missions, and deep workspace handoff (`ReadSessionContext`, `NavigateChoruxUI`, `RunChoruxTask`, `SendToDot`).
+- **First-Run Provider Onboarding Modal (`WelcomeSetupModal`)**: guides brand-new users in one screen to connect **Google Gemini** (fast models + unlocks Gemini Live & Glide), **OpenCode / OpenCode Go** (all frontier models under one key + 1-click local import), **ChatGPT Plus/Pro OAuth**, **Anthropic Claude**, **OpenAI**, **OpenRouter**, or local **Ollama**.
+- **Flagship UI Polish & Inline Header Telemetry**: folds running status and clickable token/cost telemetry (`LiveUsageBadge`) directly into `.chat-head` (removing the extra secondary "Preparing context" bar), applies consistent beveled pills and rounded icon surfaces across both dark themes and **Paper Light**, updates the GitHub Release auto-updater button inline in the sidebar, and improves CI E2E reliability.
+
 ## 0.5.1
 
 ### Unified Work & Code Deliverables, Verified Cyrillic PDF/Charts & Reliability

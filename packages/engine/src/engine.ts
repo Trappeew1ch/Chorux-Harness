@@ -1012,15 +1012,16 @@ export class QueryEngine {
           : slimBotSession ? BOT_STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "")
           : STATIC_SYSTEM_PROMPT.replace(STATIC_PROMPT_BOUNDARY, "");
         const systemDynamic = frozenDynamicBase
-          + (repeatLoopWrapTurn
-            ? "\n\n[REPEAT LOOP GUARD] You called the same tool with identical input multiple times in a row. Tools are disabled for this reply. Explain what you already have, what blocked you, and stop."
-            : budgetWrapTurn
-              ? "\n\n[FINAL TURN — SYNTHESIZE NOW] Your step budget ends on this turn and tools are now disabled. Output your complete, evidence-backed final report right now using all sources, URLs, and results collected in earlier turns."
-              : budgetWarningTurn
-                ? "\n\n[STEP BUDGET NOTICE] Only 1 tool-using step remains before your final synthesis turn. Finish collecting essential facts now so you can write your full report next turn."
-                : toolDefs.length === 0
-                  ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
-                  : "");
+          + (!repeatLoopWrapTurn && !budgetWrapTurn && toolDefs.length === 0
+            ? "\n\n[NO TOOLS MODE] Zero tools are enabled in this turn. Reply directly in plain text or Markdown and NEVER emit XML or pseudo tool-call tags (such as <｜DSML｜>, <tool_call>, or invoke markup)."
+            : "");
+        const midRunBanner = repeatLoopWrapTurn
+          ? "[REPEAT LOOP GUARD] You called the same tool with identical input multiple times in a row. Tools are disabled for this reply. Explain what you already have, what blocked you, and stop."
+          : budgetWrapTurn
+            ? "[FINAL TURN — SYNTHESIZE NOW] Your step budget ends on this turn and tools are now disabled. Output your complete, evidence-backed final report right now using all sources, URLs, and results collected in earlier turns."
+            : budgetWarningTurn
+              ? "[STEP BUDGET NOTICE] Only 1 tool-using step remains before your final synthesis turn. Finish collecting essential facts now so you can write your full report next turn."
+              : "";
         const volatileTurnInput = {
           git: includeGitThisTurn ? gitInfo : undefined,
           plan,
@@ -1052,11 +1053,12 @@ export class QueryEngine {
         if (abort.signal.aborted) { reason = "aborted"; break; }
         let prunedMessages = compacted.messages;
         if (prunedMessages.length > 12) {
-          let prevIdx = rt.prunedThroughId ? prunedMessages.findIndex((m) => m.id === rt.prunedThroughId) : -1;
+          const foundIdx = rt.prunedThroughId ? prunedMessages.findIndex((m) => m.id === rt.prunedThroughId) : -1;
+          let prevIdx = foundIdx >= 0 ? foundIdx + 1 : -1;
           const targetCutoff = Math.max(0, prunedMessages.length - 10);
           if (prevIdx < 0 || targetCutoff - prevIdx >= 6) {
             prevIdx = targetCutoff;
-            rt.prunedThroughId = prunedMessages[Math.max(0, prevIdx - 1)]?.id;
+            rt.prunedThroughId = prevIdx > 0 ? prunedMessages[prevIdx - 1]?.id : undefined;
           }
           if (prevIdx > 0) {
             prunedMessages = pruneStaleToolResults(prunedMessages, 10, { cutoffIndex: prevIdx });
@@ -1120,7 +1122,7 @@ export class QueryEngine {
             rt.usageSnapshot = snapshot;
             this.emit({ type: "run.usage", sessionId, usage: snapshot });
             hasUsage = true;
-            const realContext = streamUsage.contextTokens ?? (streamUsage.inputTokens + (streamUsage.cachedTokens ?? 0));
+            const realContext = streamUsage.contextTokens ?? Math.max(streamUsage.inputTokens, streamUsage.cachedTokens ?? 0);
             rt.contextTokens = realContext;
             rt.contextAt = now();
             if (realContext > 0) this.saveContext(sessionId, { tokens: realContext, at: rt.contextAt, window, autoAt, through });
@@ -1141,7 +1143,7 @@ export class QueryEngine {
               ? "You are repeatedly inspecting one source and generating temporary scripts. Stop making probes. Use the existing evidence to make a focused fix or report the blocker."
               : loopGuard.warning ? "The same sequence of actions returned unchanged results three times. Do not repeat it. Change approach or report the blocker. Never replay an uncertain write." : "";
             const attemptReminder = buildVolatileTurnContext({
-              ...volatileTurnInput, repairHint: [repairHint, loopHint, slimBotSession && explicitBudget && iteration > 0 && iteration % 5 === 0
+              ...volatileTurnInput, repairHint: [midRunBanner, repairHint, loopHint, slimBotSession && explicitBudget && iteration > 0 && iteration % 5 === 0
                 ? "Remaining turns including final report: " + (maxTurns - iteration) + ". Finish the primary task and verify it before optional work. Reuse prior results." : ""].filter(Boolean).join("\n"),
             });
             const attemptMessages = appendTrailingReminder(preparedMessages, attemptReminder);

@@ -120,7 +120,7 @@ test("missing signatures, truncated tool calls, and unsupported Gemini output ca
       await expect(collect()).rejects.toMatchObject({ code });
       expect(events.some((event) => event.type === "tool_call" || event.type === "native_parts")).toBe(false);
       if (code === "partial_response") expect(events.find((event) => event.type === "usage"))
-        .toEqual({ type: "usage", inputTokens: 50, cachedTokens: 100, contextTokens: 150, outputTokens: 38 });
+        .toEqual({ type: "usage", inputTokens: 150, cachedTokens: 100, contextTokens: 150, outputTokens: 38 });
     }
   } finally { server.stop(true); }
 });

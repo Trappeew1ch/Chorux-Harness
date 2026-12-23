@@ -1523,6 +1523,7 @@ describe("Engine completion status", () => {
   test("finalizeOnBudget turns disable tools on the final step so workers synthesize cleanly instead of hitting max_turns", async () => {
     const toolCountsPerTurn: number[] = [];
     const seenDynamic: string[] = [];
+    const seenTailText: string[] = [];
     let call = 0;
     const provider: LlmProvider = {
       id: "budget-wrap-test",
@@ -1532,6 +1533,8 @@ describe("Engine completion status", () => {
         call++;
         toolCountsPerTurn.push(req.tools.length);
         seenDynamic.push(req.systemDynamic);
+        const lastMsg = req.messages.at(-1);
+        seenTailText.push(lastMsg?.content.map((b) => (b.type === "text" ? b.text : "")).join("\n") ?? "");
         if (req.tools.length > 0 && call <= 2) {
           yield { type: "tool_call", id: `tc_${call}`, name: "Glob", input: { pattern: "*" } };
           yield { type: "done", stopReason: "tool_calls" };
@@ -1555,8 +1558,10 @@ describe("Engine completion status", () => {
       expect(toolCountsPerTurn[0]).toBe(1);
       expect(toolCountsPerTurn[1]).toBe(1);
       expect(toolCountsPerTurn[2]).toBe(0);
-      expect(seenDynamic[1]).toContain("[STEP BUDGET NOTICE]");
-      expect(seenDynamic[2]).toContain("[FINAL TURN — SYNTHESIZE NOW]");
+      expect(seenDynamic[1]).toBe(seenDynamic[0]);
+      expect(seenDynamic[2]).toBe(seenDynamic[0]);
+      expect(seenTailText[1]).toContain("[STEP BUDGET NOTICE]");
+      expect(seenTailText[2]).toContain("[FINAL TURN — SYNTHESIZE NOW]");
       const reply = storage.listMessages(sessionId).findLast((m) => m.role === "assistant");
       expect(reply?.parts.map((p) => (p as { text?: string }).text).join("")).toContain("Final evidence-backed summary");
     } finally { engine.dispose(); }
@@ -1699,6 +1704,47 @@ describe("Engine completion status", () => {
     expect((sticky[1].parts[0] as { compacted?: boolean }).compacted).toBe(true);
     expect((sticky[3].parts[0] as { compacted?: boolean }).compacted).toBeUndefined();
     expect((sticky[5].parts[0] as { compacted?: boolean }).compacted).toBeUndefined();
+  });
+
+  test("sticky prunedThroughId does not un-prune the last pruned message on the next turn", async () => {
+    const files = Array.from({ length: 9 }, (_, i) => {
+      const f = join(dir, `prune_${i}.txt`);
+      writeFileSync(f, `FILE_${i}_` + "z".repeat(4000));
+      return f;
+    });
+    const snapshots: Array<LlmRequest["messages"]> = [];
+    let call = 0;
+    const provider: LlmProvider = {
+      id: "sticky-prune-test",
+      model: "mock-prune",
+      supportsVision: false,
+      async *stream(req: LlmRequest): AsyncGenerator<LlmStreamEvent> {
+        snapshots.push(req.messages);
+        const idx = call++;
+        if (idx < files.length) {
+          yield { type: "tool_call", id: `tc_p_${idx}`, name: "Read", input: { file_path: files[idx] } };
+          yield { type: "done", stopReason: "tool_calls" };
+          return;
+        }
+        yield { type: "text_delta", text: "Done reading." };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const engine = new QueryEngine({ storage, provider, retryBaseMs: 0 });
+    try {
+      const outcome = await engine.run(sessionId, "Read all prune test files", {
+        allowedTools: ["Read"],
+        verifyCompletion: false,
+      });
+      expect(outcome.reason).toBe("done");
+      // Snapshot index 6 has 13 messages (user + 6 assistant/tool_result pairs) -> triggers first prune with cutoff 3 (indices 0..2).
+      // Snapshot index 7 has 15 messages (targetCutoff 5, diff 2 < 6) -> must keep exact same pruned prefix 0..2!
+      expect(snapshots.length).toBe(10);
+      expect(snapshots[6].length).toBe(13);
+      expect(JSON.stringify(snapshots[6][2])).toContain("omitted");
+      expect(JSON.stringify(snapshots[7].slice(0, 3))).toBe(JSON.stringify(snapshots[6].slice(0, 3)));
+      expect(JSON.stringify(snapshots[8].slice(0, 3))).toBe(JSON.stringify(snapshots[6].slice(0, 3)));
+    } finally { engine.dispose(); }
   });
 
   test("autoCompactAt caps large 1M windows at working-context ceilings for chats, bots and routines", () => {

@@ -29,18 +29,27 @@ const COPY = {
   },
 };
 
+function renderInlineCode(text: string) {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2
+      ? <code className="log-item-code" key={idx}>{part.slice(1, -1)}</code>
+      : part,
+  );
+}
+
 function renderItemText(text: string) {
   const colonIdx = text.indexOf(": ");
   if (colonIdx > 0 && colonIdx <= 68) {
     return (
-      <>
-        <strong className="log-item-lead">{text.slice(0, colonIdx)}</strong>
+      <span className="log-item-content">
+        <strong className="log-item-lead">{renderInlineCode(text.slice(0, colonIdx))}</strong>
         <span className="log-item-sep"> — </span>
-        <span>{text.slice(colonIdx + 2)}</span>
-      </>
+        <span>{renderInlineCode(text.slice(colonIdx + 2))}</span>
+      </span>
     );
   }
-  return <span>{text}</span>;
+  return <span className="log-item-content">{renderInlineCode(text)}</span>;
 }
 
 export function Changelog() {

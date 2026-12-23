@@ -14,7 +14,8 @@ const execFileAsync = promisify(execFile);
 export const GITHUB_REPO = "Trappeew1ch/Chorux-Harness";
 export const APP_VERSION = String((rootPkg as { version?: string }).version || "0.3.0");
 const KV_KEY = "chorux:update-check:v1";
-const CHECK_INTERVAL_MS = 60 * 60_000;
+const CHECK_INTERVAL_MS = 30 * 60_000;
+const BOOT_CHECK_MIN_AGE_MS = 5 * 60_000;
 
 export interface GitHubReleaseAsset {
   name: string;
@@ -50,6 +51,7 @@ interface CachedReleaseInfo {
   assetUrl?: string;
   assetSize?: number;
   expectedSha256?: string;
+  etag?: string;
   checkedAt: number;
 }
 
@@ -119,20 +121,47 @@ export function parseSha256Sums(text: string): Record<string, string> {
   return map;
 }
 
-async function fetchLatestRelease(repo = GITHUB_REPO): Promise<GitHubRelease> {
-  const headers = {
+export function resolveMacTargetApp(execPath: string = process.execPath): string {
+  const match = /^(.*\.app)\/Contents\/MacOS\//.exec(execPath);
+  return match ? match[1] : "/Applications/Chorux.app";
+}
+
+type FetchReleaseResult =
+  | { notModified: true; etag?: string }
+  | { notModified: false; release: GitHubRelease; etag?: string };
+
+async function fetchLatestRelease(
+  repo = GITHUB_REPO,
+  opts: { fetchFn?: typeof fetch; etag?: string; currentVersion?: string } = {},
+): Promise<FetchReleaseResult> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const ver = opts.currentVersion ?? APP_VERSION;
+  const headers: Record<string, string> = {
     accept: "application/vnd.github+json",
-    "user-agent": `Chorux/${APP_VERSION}`,
+    "user-agent": `Chorux/${ver}`,
   };
-  const latestRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+  if (opts.etag) {
+    headers["if-none-match"] = opts.etag;
+  }
+  const latestRes = await fetchFn(`https://api.github.com/repos/${repo}/releases/latest`, {
     headers,
     signal: AbortSignal.timeout(15_000),
   });
-  if (latestRes.ok) {
-    return await latestRes.json() as GitHubRelease;
+  if (latestRes.status === 304) {
+    return { notModified: true, etag: latestRes.headers.get("etag") ?? opts.etag };
   }
-  const listRes = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=5`, {
-    headers,
+  if (latestRes.ok) {
+    return {
+      notModified: false,
+      release: await latestRes.json() as GitHubRelease,
+      etag: latestRes.headers.get("etag") ?? undefined,
+    };
+  }
+  const listRes = await fetchFn(`https://api.github.com/repos/${repo}/releases?per_page=5`, {
+    headers: {
+      accept: "application/vnd.github+json",
+      "user-agent": `Chorux/${ver}`,
+    },
     signal: AbortSignal.timeout(15_000),
   });
   if (!listRes.ok) {
@@ -141,7 +170,7 @@ async function fetchLatestRelease(repo = GITHUB_REPO): Promise<GitHubRelease> {
   const list = await listRes.json() as GitHubRelease[];
   const found = list.find((r) => !r.draft);
   if (!found) throw new Error("No published releases found on GitHub.");
-  return found;
+  return { notModified: false, release: found };
 }
 
 export class AppUpdater {
@@ -150,8 +179,17 @@ export class AppUpdater {
   private bootTimer: ReturnType<typeof setTimeout> | undefined;
   private checkInFlight: Promise<UpdateStatusResponse> | null = null;
   private installInFlight: Promise<void> | null = null;
+  private readonly fetchFn: typeof fetch;
+  private readonly currentVersion: string;
 
-  constructor(private readonly storage: Storage, private readonly repo = GITHUB_REPO) {}
+  constructor(
+    private readonly storage: Storage,
+    private readonly repo = GITHUB_REPO,
+    opts: { fetchFn?: typeof fetch; currentVersion?: string } = {},
+  ) {
+    this.fetchFn = opts.fetchFn ?? fetch;
+    this.currentVersion = opts.currentVersion ?? APP_VERSION;
+  }
 
   private cached(): CachedReleaseInfo | null {
     return this.storage.getKV<CachedReleaseInfo | null>(KV_KEY, null);
@@ -160,9 +198,9 @@ export class AppUpdater {
   status(): UpdateStatusResponse {
     const cached = this.cached();
     const latestVersion = cached?.latestVersion ?? null;
-    const updateAvailable = Boolean(latestVersion && compareSemver(latestVersion, APP_VERSION) > 0);
+    const updateAvailable = Boolean(latestVersion && compareSemver(latestVersion, this.currentVersion) > 0);
     return {
-      currentVersion: APP_VERSION,
+      currentVersion: this.currentVersion,
       latestVersion,
       updateAvailable,
       releaseName: cached?.releaseName ?? null,
@@ -179,10 +217,10 @@ export class AppUpdater {
   startBackgroundChecks(): void {
     const cached = this.cached();
     const ageMs = cached?.checkedAt ? Date.now() - cached.checkedAt : Infinity;
-    if (ageMs >= CHECK_INTERVAL_MS) {
+    if (ageMs >= BOOT_CHECK_MIN_AGE_MS) {
       this.bootTimer = setTimeout(() => {
         void this.checkNow().catch(() => undefined);
-      }, 15_000);
+      }, 10_000);
       this.bootTimer.unref?.();
     }
     this.timer = setInterval(() => {
@@ -204,7 +242,27 @@ export class AppUpdater {
         this.installState = { phase: "checking", message: "Checking GitHub Releases…" };
       }
       try {
-        const release = await fetchLatestRelease(this.repo);
+        const existing = this.cached();
+        const result = await fetchLatestRelease(this.repo, {
+          fetchFn: this.fetchFn,
+          etag: existing?.etag,
+          currentVersion: this.currentVersion,
+        });
+        if (result.notModified && existing) {
+          this.storage.setKV(KV_KEY, {
+            ...existing,
+            etag: result.etag ?? existing.etag,
+            checkedAt: Date.now(),
+          });
+          if (this.installState.phase === "checking") {
+            this.installState = { phase: "idle" };
+          }
+          return this.status();
+        }
+        if (result.notModified) {
+          throw new Error("GitHub returned 304 without cached release data.");
+        }
+        const release = result.release;
         const latestVersion = normalizeVersion(release.tag_name) || release.tag_name;
         const assets = Array.isArray(release.assets) ? release.assets : [];
         const asset = selectReleaseAsset(assets);
@@ -212,8 +270,8 @@ export class AppUpdater {
         const sumsAsset = assets.find((a) => /^SHA256SUMS$/i.test(a.name));
         if (asset && sumsAsset) {
           try {
-            const sumRes = await fetch(sumsAsset.browser_download_url, {
-              headers: { "user-agent": `Chorux/${APP_VERSION}` },
+            const sumRes = await this.fetchFn(sumsAsset.browser_download_url, {
+              headers: { "user-agent": `Chorux/${this.currentVersion}` },
               signal: AbortSignal.timeout(10_000),
             });
             if (sumRes.ok) {
@@ -234,6 +292,7 @@ export class AppUpdater {
           assetUrl: asset?.browser_download_url,
           assetSize: asset?.size,
           expectedSha256,
+          etag: result.etag,
           checkedAt: Date.now(),
         };
         this.storage.setKV(KV_KEY, entry);
@@ -274,11 +333,11 @@ export class AppUpdater {
 
   private async runInstall(): Promise<void> {
     let cached = this.cached();
-    if (!cached?.assetUrl || !compareSemver(cached.latestVersion, APP_VERSION)) {
+    if (!cached?.assetUrl || compareSemver(cached.latestVersion, this.currentVersion) <= 0) {
       await this.checkNow();
       cached = this.cached();
     }
-    if (!cached || compareSemver(cached.latestVersion, APP_VERSION) <= 0) {
+    if (!cached || compareSemver(cached.latestVersion, this.currentVersion) <= 0) {
       this.installState = { phase: "idle", message: "Already up to date." };
       return;
     }
@@ -292,8 +351,8 @@ export class AppUpdater {
     const filePath = join(workDir, cached.assetName);
 
     this.installState = { phase: "downloading", percent: 0, message: `Downloading ${cached.assetName}…` };
-    const res = await fetch(cached.assetUrl, {
-      headers: { "user-agent": `Chorux/${APP_VERSION}` },
+    const res = await this.fetchFn(cached.assetUrl, {
+      headers: { "user-agent": `Chorux/${this.currentVersion}` },
       signal: AbortSignal.timeout(10 * 60_000),
     });
     if (!res.ok || !res.body) {
@@ -360,7 +419,7 @@ export class AppUpdater {
     this.installState = { phase: "installing", message: "Mounting installer image…" };
     const mountDir = join(workDir, "mnt");
     mkdirSync(mountDir, { recursive: true });
-    const targetApp = "/Applications/Chorux.app";
+    const targetApp = resolveMacTargetApp();
     let writableApps = true;
     try {
       accessSync(existsSync(targetApp) ? targetApp : "/Applications", constants.W_OK);
@@ -393,10 +452,12 @@ export class AppUpdater {
       "sleep 1",
       "pkill -x chorux-desktop 2>/dev/null || true",
       "pkill -x chorux-server 2>/dev/null || true",
+      "pkill -x chorux-ax-helper 2>/dev/null || true",
       "sleep 1",
       `rm -rf "${targetApp}"`,
       `mv "${stagedApp}" "${targetApp}"`,
       `xattr -dr com.apple.quarantine "${targetApp}" 2>/dev/null || true`,
+      `rm -rf "${workDir}"`,
       `open -a "${targetApp}"`,
     ].join(" && ");
     const child = spawn("/bin/sh", ["-c", swapScript], { detached: true, stdio: "ignore" });

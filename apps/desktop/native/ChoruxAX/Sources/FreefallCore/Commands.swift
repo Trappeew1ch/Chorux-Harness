@@ -27,6 +27,7 @@ public enum Command: Equatable, Sendable {
     case drag(x1: Int, y1: Int, x2: Int, y2: Int)
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
     case type(text: String)
+    case paste(text: String)
     case press(keys: [String])
     case hold(key: String)
     case release(key: String)  // "all" releases everything
@@ -93,6 +94,7 @@ public enum Command: Equatable, Sendable {
         case .drag: return "drag"
         case .scroll: return "scroll"
         case .type: return "type"
+        case .paste: return "paste"
         case .press: return "press"
         case .hold, .holdMouse: return "hold"
         case .release, .releaseMouse: return "release"
@@ -115,7 +117,7 @@ public enum Command: Equatable, Sendable {
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "paste", "press", "hold", "scroll", "focus", "open"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -146,7 +148,7 @@ public enum CommandParser {
     public static let maxTypeChars = 2_000
     static let inkVerbs: Set<String> = ["circle", "arrow", "highlight", "clear"]
     static let verbs: Set<String> = Set([
-        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
+        "move", "click", "double", "drag", "scroll", "type", "paste", "press", "hold", "release",
         "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink",
     ]).union(inkVerbs)
     public static let maxElementID = 100_000
@@ -158,7 +160,7 @@ public enum CommandParser {
         "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
         "finish": "done", "write": "type",
     ]
-    static let stringVerbs: Set<String> = ["type", "say", "done", "note", "open"]
+    static let stringVerbs: Set<String> = ["type", "paste", "say", "done", "note", "open"]
 
     static func unquote(_ text: String) -> String {
         let s = text.trimmingCharacters(in: .whitespaces)
@@ -286,6 +288,10 @@ public enum CommandParser {
                 if text.isEmpty { return bad("type needs text") }
                 if text.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
                 return ok(.type(text: text))
+            case "paste":
+                if text.isEmpty { return bad("paste needs text") }
+                if text.count > maxTypeChars { return bad("paste text longer than \(maxTypeChars) chars") }
+                return ok(.paste(text: text))
             case "open":
                 let printable = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
                 guard !text.trimmingCharacters(in: .whitespaces).isEmpty, text.count <= maxOpenChars, printable else {

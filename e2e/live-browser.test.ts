@@ -284,7 +284,8 @@ describe("Live Built-in Canvas Browser E2E", () => {
         }
       }
 
-      await clickElement('button[title="Bots: your bot crew"]');
+      await clickElement('button[aria-label="Choose Dot or Bots mode"]');
+      await clickElement('button[role="menuitemradio"]:last-of-type');
       await clickElement('[aria-label="Open Pointer Preview"]');
       await clickElement('button[aria-label="Live browser"]');
       await clickFrame(".bot-inspector .live-browser-canvas-wrap img");

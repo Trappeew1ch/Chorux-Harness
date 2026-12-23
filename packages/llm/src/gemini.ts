@@ -245,7 +245,7 @@ export class GeminiProvider implements LlmProvider {
     if (use?.promptTokenCount !== undefined) {
       const input = tokens(use.promptTokenCount);
       const cached = Math.min(input, tokens(use.cachedContentTokenCount));
-      yield { type: "usage", inputTokens: input - cached, cachedTokens: cached, contextTokens: input,
+      yield { type: "usage", inputTokens: input, cachedTokens: cached, contextTokens: input,
         outputTokens: tokens(use.candidatesTokenCount) + tokens(use.thoughtsTokenCount) };
     }
     if (!finish || finish === "MAX_TOKENS") throw new ProviderFailure("partial_response", "Gemini stopped before completing its response.");

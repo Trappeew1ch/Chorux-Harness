@@ -107,9 +107,41 @@ export const api = {
     notes?: string | null; sessionId?: string | null;
     proactive?: { enabled?: boolean; intervalMinutes?: import("./types").BotProactiveInterval; focus?: string | null };
     routing?: import("./types").BotRoutingConfig | null;
+    appearance?: import("@chorux/core").BotAppearance;
   }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
       .then((r) => json<{ bot: BotProfile }>(r)).then((r) => r.bot),
+  dotActivity: (signal?: AbortSignal) =>
+    fetch("/api/dot/activity", { signal }).then((r) => json<import("./types").DotActivitySnapshot>(r)),
+  stopBotWork: (workRef: string) =>
+    fetch(`/api/bots/works/${encodeURIComponent(workRef)}/stop`, { method: "POST" })
+      .then((r) => json<{ ok: boolean; stoppedCount: number; stoppedRefs: string[] }>(r)),
+  answerBotWork: (workRef: string, answer: string) =>
+    fetch(`/api/bots/works/${encodeURIComponent(workRef)}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ answer }),
+    }).then((r) => json<{ ok: boolean; workRef: string }>(r)),
+  dotVoiceStatus: (signal?: AbortSignal) =>
+    fetch("/api/dot/voice/status", { signal }).then((r) => json<import("./types").DotVoiceStatus>(r)),
+  dotVoicePackStatus: (signal?: AbortSignal) =>
+    fetch("/api/dot/voice-pack/status", { signal }).then((r) => json<import("./types").VoicePackStatus>(r)),
+  dotVoicePackInstall: () =>
+    fetch("/api/dot/voice-pack/install", { method: "POST" }).then((r) => json<import("./types").VoicePackStatus>(r)),
+  dotVoicePackStart: (profile?: string) =>
+    fetch("/api/dot/voice-pack/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(profile ? { profile } : {}),
+    }).then((r) => json<import("./types").VoicePackStatus>(r)),
+  dotVoicePackStop: () =>
+    fetch("/api/dot/voice-pack/stop", { method: "POST" }).then((r) => json<import("./types").VoicePackStatus>(r)),
+  dotVoiceInject: (input: { botId?: string; text: string; requestReply?: boolean }) =>
+    fetch("/api/dot/voice/inject", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }).then((r) => json<{ injected: boolean }>(r)),
   triggerBotOnboarding: (botId: string, opts?: { force?: boolean; skipLlm?: boolean }) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/proactive/onboarding`, {
       method: "POST",
@@ -150,6 +182,9 @@ export const api = {
       .then((r) => json<{ sessionId: string; url?: string; mode?: string; steered?: boolean }>(r)),
   ensureChief: () =>
     fetch("/api/bots/ensure-chief", { method: "POST" })
+      .then((r) => json<{ bot: BotProfile }>(r)).then((res) => res.bot),
+  ensureDot: () =>
+    fetch("/api/dot/ensure", { method: "POST" })
       .then((r) => json<{ bot: BotProfile }>(r)).then((res) => res.bot),
   botMemory: (botId: string, signal?: AbortSignal) =>
     fetch(`/api/bots/${encodeURIComponent(botId)}/memory`, { signal })

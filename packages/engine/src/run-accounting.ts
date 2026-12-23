@@ -68,7 +68,7 @@ export class RunAccounting {
     const input = Math.max(0, usage.inputTokens);
     const output = Math.max(0, usage.outputTokens);
     const cached = Math.max(0, usage.cachedTokens ?? 0);
-    const context = Math.max(input, usage.contextTokens ?? input);
+    const context = Math.max(input, cached, usage.contextTokens ?? input);
     const localRuntime = provider.profile?.wire === "compatible" && provider.profile?.toolProfile === "compact";
     const cost = !localRuntime && provider.id !== "chatgpt" && provider.id !== "mock"
       ? estimateModelCost(provider.model, context, output, cached) : undefined;
@@ -76,18 +76,18 @@ export class RunAccounting {
       : (provider.id === "mock" || localRuntime) ? "offline"
       : cost === undefined ? "unavailable" : "estimated";
     this.totals.tokens += context + output;
-    this.totals.tokensIn = (this.totals.tokensIn ?? 0) + input;
+    this.totals.tokensIn = (this.totals.tokensIn ?? 0) + context;
     this.totals.tokensOut = (this.totals.tokensOut ?? 0) + output;
     this.totals.cachedTokens = (this.totals.cachedTokens ?? 0) + cached;
     this.totals.turns = (this.totals.turns ?? 0) + 1;
     this.totals.model = provider.model;
     this.totals.costUsd = (this.totals.costUsd ?? 0) + (cost ?? 0);
-    this.lastTurn = { tokensIn: input, tokensOut: output, cachedTokens: cached, contextTokens: context, costUsd: cost };
+    this.lastTurn = { tokensIn: context, tokensOut: output, cachedTokens: cached, contextTokens: context, costUsd: cost };
     if (this.totals.pricing !== price) {
       this.totals.pricing = this.totals.pricing === null ? price : "unavailable";
     }
     this.storage.db.transaction(() => {
-      this.storage.addUsage(this.sessionId, input, output, cost ?? 0, cached, connectionId);
+      this.storage.addUsage(this.sessionId, context, output, cost ?? 0, cached, connectionId);
       // Session summaries are overwritten and show only the last model after failover.
       // Keep aggregate receipts without prompts, account names or conversation IDs.
       if (this.trackBotUsage && ["deepseek-v4.1-flash", "subq-savant-1.4-free"].includes(provider.model)) {

@@ -33,9 +33,28 @@ describe("storage", () => {
     db.addUsage(s.id, 100, 20, 0.1, 10, "account-a");
     db.addUsage(s.id, 50, 10, 0.05, 5, "account-b");
     expect(db.usageByAccount()).toEqual({
-      "account-a": { tokens: 130, costUsd: 0.1 },
-      "account-b": { tokens: 65, costUsd: 0.05 },
+      "account-a": { tokens: 120, costUsd: 0.1 },
+      "account-b": { tokens: 60, costUsd: 0.05 },
     });
+    db.close();
+  });
+
+  test("analytics and token windows do not double-count cached tokens and handle legacy rows", () => {
+    const db = storage();
+    const s = db.createSession({ cwd: dir, title: "Cache Test" });
+    db.addUsage(s.id, 1000, 100, 0.5, 900, "acct-1");
+    const report = db.analyticsReport(7);
+    expect(report.totals.tokensIn).toBe(1000);
+    expect(report.totals.cachedTokens).toBe(900);
+    expect(report.totals.cacheHitRate).toBeCloseTo(0.9, 6);
+    expect(db.usageWindow(24 * 60 * 60_000)).toEqual({ tokens: 1100, costUsd: 0.5 });
+    expect(db.todayUsage()).toEqual({ tokens: 1100, costUsd: 0.5, requests: 1 });
+    expect(db.topSpenders(5, 24 * 60 * 60_000)[0]).toMatchObject({ sessionId: s.id, tokens: 1100, costUsd: 0.5, requests: 1 });
+
+    // Legacy row where tokens_in excluded cached_tokens (cached > in) still clamps safely
+    const legacy = db.createSession({ cwd: dir, title: "Legacy" });
+    db.addUsage(legacy.id, 200, 50, 0.25, 800, "acct-legacy");
+    expect(db.usageByAccount()["acct-legacy"]).toEqual({ tokens: 850, costUsd: 0.25 });
     db.close();
   });
 

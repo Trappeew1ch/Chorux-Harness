@@ -8,6 +8,7 @@ import {
   mentionSpans,
   querySessionArchive,
   resolveUserInvite,
+  type BotWorkRecord,
   type RoomReplyMode,
 } from "@chorux/bots";
 import {
@@ -91,6 +92,7 @@ export interface BotTeamServiceDeps {
   syncBotSession: (bot: BotProfile) => void;
   sessionRunning: (sessionId: string) => boolean;
   listProvidersPublic: () => Array<{ id: string; label: string; enabled: boolean; model: string; models: string[] }>;
+  defaultModelBinding?: () => { providerId?: string; model?: string } | null;
   broadcast: (event: ChoruxEvent) => void;
   markFinished: (sessionId: string, status?: string) => void;
   importedSessionsForBot?: (botId: string) => Array<{ site: string; host: string; url: string; cookieCount: number }>;
@@ -109,6 +111,16 @@ export interface BotTeamServiceDeps {
   getGlobalBotRouting?: () => BotRoutingConfig | undefined;
   setGlobalBotRouting?: (cfg: BotRoutingConfig) => BotRoutingConfig;
   listProviderCatalog?: () => ProviderCatalogEntry[];
+  getBudgetStatus?: () => string;
+  onWorkChanged?: (payload: { botId: string; work: BotWorkRecord }) => void;
+  onAsyncWorkSettled?: (payload: {
+    callerBot: BotProfile;
+    targetBot: BotProfile;
+    work: BotWorkRecord;
+    reply?: string;
+    error?: string;
+    question?: string;
+  }) => Promise<void>;
 }
 
 function resolveOptionalDir(raw?: string): { cwd?: string } | { error: string } {
@@ -144,6 +156,7 @@ export class BotTeamService {
   readonly memory: BotMemoryRepo;
   private readonly activeGroupRuns = new Map<string, { abort: AbortController; workingBotIds: Set<string> }>();
   private readonly activeWorkIdsBySession = new Map<string, string>();
+  private readonly activeWorkAborts = new Map<string, AbortController>();
   private telegramBridge?: TelegramLongPollBridge;
 
   constructor(private readonly deps: BotTeamServiceDeps) {
@@ -166,6 +179,131 @@ export class BotTeamService {
     const groups = this.listGroups();
     return groups.find((g) => g.id === key)
       ?? groups.find((g) => g.name.toLowerCase() === key.toLowerCase());
+  }
+
+  private emitWork(work: BotWorkRecord | undefined): void {
+    if (!work || !this.deps.onWorkChanged) return;
+    this.deps.onWorkChanged({ botId: work.botId, work });
+    if (work.callerBotId && work.callerBotId !== work.botId) {
+      this.deps.onWorkChanged({ botId: work.callerBotId, work });
+    }
+  }
+
+  /**
+   * Cascade-stop a #W work and all descendant child works, aborting their live
+   * worker sessions and closing any attached browser instances cleanly.
+   */
+  stopWorkTree(workIdOrRef: string, reason = "Stopped by operator", byName = "Operator"): BotWorkRecord[] {
+    const cancelled = this.coord.cancelWorkTree(workIdOrRef, reason, byName);
+    for (const work of cancelled) {
+      const ctrl = this.activeWorkAborts.get(work.workId);
+      if (ctrl) {
+        try { ctrl.abort(); } catch { /* ignore */ }
+        this.activeWorkAborts.delete(work.workId);
+      }
+      if (work.workerSessionId) {
+        this.deps.engine.abort(work.workerSessionId);
+        closeBrowsers(work.workerSessionId);
+      }
+      this.emitWork(work);
+    }
+    return cancelled;
+  }
+
+  /**
+   * Resume a paused AskBack #W work asynchronously in the background and report
+   * its verified result back through `onAsyncWorkSettled`.
+   */
+  resumeWaitingWorkAsync(workIdOrRef: string, answer: string): BotWorkRecord | { error: string } {
+    const updated = this.coord.answerWork(workIdOrRef, answer.trim());
+    if (!updated) return { error: `Work "${workIdOrRef}" is not waiting for an answer.` };
+    const target = this.deps.botStore.getBot(updated.botId);
+    if (!target) {
+      const failed = this.coord.settleWork(updated.workId, "failed", { error: "Target bot no longer exists." });
+      this.emitWork(failed);
+      return { error: "Target bot no longer exists." };
+    }
+    const callerBot = (updated.callerBotId ? this.deps.botStore.getBot(updated.callerBotId) : undefined) ?? target;
+    const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
+    const targetMain = this.deps.botConversation(target, workspace);
+    const conns = this.deps.botConnectors.grantedForBot(target.id);
+    const resumeEffort = target.effort && target.effort !== "ultracode" ? target.effort : "standard";
+    const workerSess = this.deps.storage.createSession({
+      cwd: workspace,
+      title: `work #${updated.workRef} resume: ${target.name}`,
+      effort: resumeEffort,
+      model: target.model,
+      meta: {
+        hidden: true,
+        botId: target.id,
+        parentSessionId: targetMain.id,
+        workRef: updated.workRef,
+        permissions: targetMain.meta?.permissions ?? "auto",
+        ...(target.providerId ? { providerId: target.providerId } : {}),
+      },
+    });
+    this.coord.attachWorkerSession(updated.workId, workerSess.id);
+    this.activeWorkIdsBySession.set(workerSess.id, updated.workId);
+    const detachedAbort = new AbortController();
+    this.activeWorkAborts.set(updated.workId, detachedAbort);
+    this.emitWork(this.coord.getWork(updated.workId));
+
+    const startedAt = Date.now();
+    void (async () => {
+      try {
+        const prompt = `[Work #${updated.workRef} answered by operator]\nOriginal goal: ${updated.goal}\nAnswer: ${answer.trim()}\nContinue and complete #${updated.workRef}.`;
+        const resumeCtx = this.splitContextForBot(target, answer);
+        const turnResolver = this.deps.resolveBotTurnProvider?.(target, workerSess, answer);
+        const outcome = await this.deps.engine.run(workerSess.id, prompt, {
+          provider: this.deps.sessionProvider(targetMain),
+          ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+          effort: resumeEffort,
+          systemContext: resumeCtx.systemContext,
+          turnContext: resumeCtx.turnContext,
+          allowedTools: effectiveBotTools(target, conns).filter((t) => t !== "SpawnBackgroundWork" && t !== "CreateBot"),
+          eagerTools: eagerBotTools(target, conns, { mode: "chat" }).filter((t) => t !== "SpawnBackgroundWork" && t !== "CreateBot"),
+          hiddenPrompt: true,
+          suppressSuggestions: true,
+          finalizeOnBudget: true,
+          signal: detachedAbort.signal,
+        });
+        const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(workerSess.id, 20, { includeHidden: true }));
+        const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
+        const durationMs = Math.max(1, Date.now() - startedAt);
+        const latest = this.coord.getWork(updated.workId);
+        if (latest?.status === "waiting" && latest.question) {
+          this.emitWork(latest);
+          await this.deps.onAsyncWorkSettled?.({ callerBot, targetBot: target, work: latest, question: latest.question }).catch(() => undefined);
+          return;
+        }
+        if (outcome.reason === "done" && reply) {
+          const settled = this.coord.settleWork(updated.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
+          this.emitWork(settled);
+          if (settled) {
+            await this.deps.onAsyncWorkSettled?.({ callerBot, targetBot: target, work: settled, reply }).catch(() => undefined);
+          }
+          return;
+        }
+        const err = outcome.error ?? outcome.reason;
+        const settled = this.coord.settleWork(updated.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err, durationMs, toolCount });
+        this.emitWork(settled);
+        if (settled && settled.status !== "stopped") {
+          await this.deps.onAsyncWorkSettled?.({ callerBot, targetBot: target, work: settled, error: err }).catch(() => undefined);
+        }
+      } catch {
+        const settled = this.coord.settleWork(updated.workId, "failed", { error: "Worker interrupted on resume." });
+        this.emitWork(settled);
+        if (settled) {
+          await this.deps.onAsyncWorkSettled?.({ callerBot, targetBot: target, work: settled, error: "Worker interrupted on resume." }).catch(() => undefined);
+        }
+      } finally {
+        this.activeWorkIdsBySession.delete(workerSess.id);
+        this.activeWorkAborts.delete(updated.workId);
+        closeBrowsers(workerSess.id);
+      }
+    })();
+
+    return this.coord.getWork(updated.workId) ?? updated;
   }
 
   private postWorkerActivity(targetMain: Session, target: BotProfile, text: string, meta: Record<string, unknown>): void {
@@ -242,6 +380,68 @@ export class BotTeamService {
     if (teamRoom && !teamRoom.members.includes(created.id)) {
       this.patchGroup(teamRoom.id, { addMembers: [created.id], adminId: created.id });
     }
+    return created;
+  }
+
+  /**
+   * Ensure ONE dedicated personal Dot orchestrator (`isDot: true`) exists,
+   * completely separate from project-level `isChief` bots (like Meridian, Vesper, etc.).
+   */
+  ensureDot(): BotProfile {
+    const existing = this.deps.botStore.listBots();
+    const binding = this.deps.defaultModelBinding?.() ?? null;
+    const existingDot = existing.find((b) => b.isDot);
+    if (existingDot) {
+      const needsModel = !existingDot.providerId && !existingDot.model && Boolean(binding?.providerId && binding?.model);
+      const hasStaleError = Boolean(existingDot.proactive?.lastError || existingDot.proactive?.lastOutcome === "error");
+      if (needsModel || hasStaleError) {
+        const nextProactive = existingDot.proactive
+          ? {
+              enabled: existingDot.proactive.enabled,
+              intervalMinutes: existingDot.proactive.intervalMinutes,
+              ...(existingDot.proactive.focus ? { focus: existingDot.proactive.focus } : {}),
+              ...(existingDot.proactive.onboardingDoneAt ? { onboardingDoneAt: existingDot.proactive.onboardingDoneAt } : {}),
+            }
+          : undefined;
+        const next: BotProfile = {
+          ...existingDot,
+          ...(needsModel ? {
+            providerId: binding!.providerId,
+            model: binding!.model,
+            routing: { mode: "single" as const },
+          } : {}),
+          ...(hasStaleError && nextProactive ? { proactive: nextProactive } : {}),
+          updatedAt: now(),
+        };
+        this.deps.botStore.saveBot(next);
+        this.deps.syncBotSession(next);
+        return next;
+      }
+      return existingDot;
+    }
+
+    const created = createBotProfile(this.deps.botStore, {
+      name: "Dot",
+      role: "dot",
+      isDot: true,
+      isChief: true,
+      effort: "high",
+      ...(binding?.providerId ? { providerId: binding.providerId } : {}),
+      ...(binding?.model ? { model: binding.model, routing: { mode: "single" as const } } : {}),
+      capabilities: ["web", "browser", "files", "terminal", "delegate"],
+      approvalPolicy: "auto",
+      appearance: { hue: 158, shape: "orb", gaze: "center" },
+      proactive: { enabled: true, intervalMinutes: 180 },
+      notes: [
+        "Личный оркестратор пользователя в формате спокойного Telegram-чата.",
+        "Отвечай коротко и по делу: только суть, вывод или готовый результат — без команд, логов и внутреннего мусора.",
+        "Тяжёлую работу делегируй фоновым ботам или ephemeral #W воркерам, сам следи за экономией API-лимитов и прикладывай скриншоты, когда нужен визуальный результат.",
+      ].join("\n"),
+    });
+    if ("error" in created) {
+      throw new Error(created.error);
+    }
+    this.deps.syncBotSession(created);
     return created;
   }
 
@@ -918,6 +1118,19 @@ export class BotTeamService {
       return {
         listBotsAndGroups,
         listBotModels,
+        getBudgetStatus: () => this.deps.getBudgetStatus?.() ?? "Budget telemetry is unavailable in this runtime.",
+        requestIntegration: async (input) => ({
+          content: `Requested ${input.kind} access for "${input.target}" (${input.access ?? "read"}): ${input.reason}`,
+          metadata: {
+            integrationRequest: {
+              kind: input.kind,
+              target: input.target,
+              reason: input.reason,
+              access: input.access ?? "read",
+              ...(input.url ? { url: input.url } : {}),
+            },
+          },
+        }),
         createBot: async (input) => {
           const bots = this.deps.botStore.listBots();
           if (bots.some((b) => b.name.toLowerCase() === input.name.trim().toLowerCase())) {
@@ -1081,6 +1294,137 @@ export class BotTeamService {
     return {
       listBotsAndGroups,
       listBotModels,
+      getBudgetStatus: () => this.deps.getBudgetStatus?.() ?? "Budget telemetry is unavailable in this runtime.",
+      requestIntegration: async (input) => ({
+        content: `Requested ${input.kind} access for "${input.target}" (${input.access ?? "read"}): ${input.reason}`,
+        metadata: {
+          integrationRequest: {
+            kind: input.kind,
+            target: input.target,
+            reason: input.reason,
+            access: input.access ?? "read",
+            ...(input.url ? { url: input.url } : {}),
+          },
+        },
+      }),
+
+      spawnBackgroundWork: async (input) => {
+        const me = caller();
+        if (!me?.isChief) return { content: "Only the primary orchestrator (Dot / Chief) can spawn detached background workers.", isError: true };
+        const reqId = input.request_id?.trim();
+        const fp = `self|${input.title.trim()}|${input.goal.trim()}`;
+        if (reqId) {
+          const admitted = this.coord.admitRequest(me.id, reqId, fp);
+          if (admitted.status === "replay") return { content: admitted.receipt, isError: false };
+          if (admitted.status === "conflict") {
+            return { content: `Refused: request_id "${reqId}" was already used with a different goal.`, isError: true };
+          }
+        }
+        const work = this.coord.openSelfTask({
+          botId: me.id,
+          goal: `${input.title.trim()} — ${input.goal.trim()}`,
+          parentWorkId,
+        });
+        const workspace = me.cwd && existsSync(me.cwd) ? me.cwd : this.deps.defaultCwd();
+        const meMain = this.deps.botConversation(me, workspace);
+        const conns = this.deps.botConnectors.grantedForBot(me.id);
+        const workerEffort = input.routing_mode === "economy"
+          ? "standard"
+          : (me.effort && me.effort !== "ultracode" ? me.effort : "standard");
+        const workerSess = this.deps.storage.createSession({
+          cwd: workspace,
+          title: `dot #${work.workRef}: ${input.title.trim().slice(0, 48)}`,
+          effort: workerEffort,
+          model: me.model,
+          meta: {
+            hidden: true,
+            botId: me.id,
+            parentSessionId: meMain.id,
+            kind: "dot-worker",
+            workRef: work.workRef,
+            workerRole: input.title.trim().slice(0, 48),
+            permissions: meMain.meta?.permissions ?? "auto",
+            ...(me.providerId ? { providerId: me.providerId } : {}),
+          },
+        });
+        this.coord.attachWorkerSession(work.workId, workerSess.id);
+        this.activeWorkIdsBySession.set(workerSess.id, work.workId);
+        const detachedAbort = new AbortController();
+        this.activeWorkAborts.set(work.workId, detachedAbort);
+        this.emitWork(this.coord.getWork(work.workId));
+
+        const requestedCaps = input.capabilities?.length
+          ? botCapabilities(me).filter((c) => input.capabilities!.includes(c))
+          : botCapabilities(me).filter((c) => c !== "delegate");
+        const workerProfile: BotProfile = {
+          ...me,
+          capabilities: requestedCaps.length ? requestedCaps : ["web", "browser"],
+          ...(input.routing_mode ? { routing: { ...(me.routing ?? {}), mode: input.routing_mode } } : {}),
+        };
+        const disallowed = new Set(["SpawnBackgroundWork", "CreateBot", "StopBot", "CreateGroup", "DeleteGroup"]);
+        const allowedTools = effectiveBotTools(workerProfile, conns).filter((t) => !disallowed.has(t));
+        const eagerTools = eagerBotTools(workerProfile, conns, { mode: "chat" }).filter((t) => !disallowed.has(t));
+        const prompt = `[Background Task #${work.workRef}: ${input.title.trim()}]\n\n${input.goal.trim()}\n\nWork thoroughly, verify outcomes with real tool evidence, and return a concise final summary. Call AskBack only if genuinely blocked on the operator.`;
+
+        const startedAt = Date.now();
+        void (async () => {
+          try {
+            const workerCtx = this.splitContextForBot(workerProfile, input.goal);
+            const turnResolver = this.deps.resolveBotTurnProvider?.(workerProfile, workerSess, input.goal);
+            const outcome = await this.deps.engine.run(workerSess.id, prompt, {
+              provider: this.deps.sessionProvider(meMain),
+              ...(turnResolver ? { resolveTurnProvider: turnResolver } : {}),
+              effort: workerEffort,
+              systemContext: workerCtx.systemContext,
+              turnContext: workerCtx.turnContext,
+              allowedTools,
+              eagerTools,
+              hiddenPrompt: true,
+              suppressSuggestions: true,
+              finalizeOnBudget: true,
+              maxTurns: 24,
+              signal: detachedAbort.signal,
+            });
+            const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(workerSess.id, 20, { includeHidden: true }));
+            const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
+            const durationMs = Math.max(1, Date.now() - startedAt);
+            const latestWork = this.coord.getWork(work.workId);
+            if (latestWork?.status === "waiting" && latestWork.question) {
+              this.emitWork(latestWork);
+              await this.deps.onAsyncWorkSettled?.({ callerBot: me, targetBot: me, work: latestWork, question: latestWork.question }).catch(() => undefined);
+              return;
+            }
+            if (outcome.reason === "done" && reply) {
+              const settled = this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
+              this.emitWork(settled);
+              if (settled) {
+                await this.deps.onAsyncWorkSettled?.({ callerBot: me, targetBot: me, work: settled, reply }).catch(() => undefined);
+              }
+              return;
+            }
+            const err = outcome.error || `Stopped (${outcome.reason})`;
+            const settled = this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err, durationMs, toolCount });
+            this.emitWork(settled);
+            if (settled && settled.status !== "stopped") {
+              await this.deps.onAsyncWorkSettled?.({ callerBot: me, targetBot: me, work: settled, error: err }).catch(() => undefined);
+            }
+          } catch {
+            const settled = this.coord.settleWork(work.workId, "failed", { error: "Background worker interrupted. Check partial results before retrying." });
+            this.emitWork(settled);
+            if (settled) {
+              await this.deps.onAsyncWorkSettled?.({ callerBot: me, targetBot: me, work: settled, error: "Background worker interrupted." }).catch(() => undefined);
+            }
+          } finally {
+            this.activeWorkIdsBySession.delete(workerSess.id);
+            this.activeWorkAborts.delete(work.workId);
+            closeBrowsers(workerSess.id);
+          }
+        })();
+
+        const receipt = `Launched background task #${work.workRef} ("${input.title.trim()}")${input.routing_mode ? ` on ${input.routing_mode} routing` : ""}. Confirm briefly to the user; you will receive the verified result automatically when it finishes.`;
+        if (reqId) this.coord.recordRequest(me.id, reqId, fp, receipt);
+        return { content: receipt };
+      },
 
       createBot: async (input) => {
         const me = caller();
@@ -1241,6 +1585,12 @@ export class BotTeamService {
           deliverTo,
           parentWorkId,
         });
+        this.emitWork(work);
+
+        const isDetachedAsync = deliverTo === "user" || input.async === true;
+        const detachedAbort = isDetachedAsync ? new AbortController() : undefined;
+        if (detachedAbort) this.activeWorkAborts.set(work.workId, detachedAbort);
+        const workerSignal = detachedAbort ? detachedAbort.signal : signal;
 
         const workspace = target.cwd && existsSync(target.cwd) ? target.cwd : this.deps.defaultCwd();
         const targetMain = this.deps.botConversation(target, workspace);
@@ -1249,7 +1599,7 @@ export class BotTeamService {
           ? `[Work #${work.workRef} from ${me.name} · deliver directly to user]\n\n${input.goal}`
           : `[Work #${work.workRef} from ${me.name} · reply closes work; call AskBack if blocked]\n\n${input.goal}`;
 
-        const runWorker = async (): Promise<string> => {
+        const runWorker = async (): Promise<{ text: string; reply?: string; error?: string; question?: string }> => {
           const startedAt = Date.now();
           const workerEffort = target.effort && target.effort !== "ultracode" ? target.effort : "standard";
           const workerSess = deliverTo === "user"
@@ -1263,12 +1613,14 @@ export class BotTeamService {
                   hidden: true,
                   botId: target.id,
                   parentSessionId: targetMain.id,
+                  workRef: work.workRef,
                   permissions: targetMain.meta?.permissions ?? "auto",
                   ...(target.providerId ? { providerId: target.providerId } : {}),
                 },
               });
           this.coord.attachWorkerSession(work.workId, workerSess.id);
           this.activeWorkIdsBySession.set(workerSess.id, work.workId);
+          this.emitWork(this.coord.getWork(work.workId));
           try {
             if (deliverTo === "user") {
               const userNotice: ChatMessage = {
@@ -1296,17 +1648,22 @@ export class BotTeamService {
               hiddenPrompt: true,
               suppressSuggestions: true,
               finalizeOnBudget: true,
-              signal,
+              signal: workerSignal,
             });
             const reply = extractAssistantReplyText(this.deps.storage.listRecentMessages(workerSess.id, 20, { includeHidden: true }));
             const toolCount = this.deps.storage.listToolCalls(workerSess.id).length;
             const durationMs = Math.max(1, Date.now() - startedAt);
             const latestWork = this.coord.getWork(work.workId);
             if (latestWork?.status === "waiting" && latestWork.question) {
-              return `[Work #${work.workRef} paused · ${target.name} asked via AskBack]: ${latestWork.question}\nCall AnswerWork(work_id: "${work.workRef}", answer: "...") to unblock or CancelWork(target: "${work.workRef}") to cancel.`;
+              this.emitWork(latestWork);
+              return {
+                text: `[Work #${work.workRef} paused · ${target.name} asked via AskBack]: ${latestWork.question}\nCall AnswerWork(work_id: "${work.workRef}", answer: "...") to unblock or CancelWork(target: "${work.workRef}") to cancel.`,
+                question: latestWork.question,
+              };
             }
             if (outcome.reason === "done" && reply) {
-              this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
+              const settled = this.coord.settleWork(work.workId, "done", { summary: reply.slice(0, 4000), durationMs, toolCount });
+              this.emitWork(settled);
               if (workerSess.id !== targetMain.id) {
                 const ru = /[а-яА-ЯёЁ]{2,}/.test(`${input.goal}\n${reply}\n${target.notes ?? ""}`);
                 const noticeText = ru
@@ -1319,10 +1676,11 @@ export class BotTeamService {
                   fromName: me.name,
                 });
               }
-              return `[Work #${work.workRef} completed by ${target.name}]\n\n${reply}`;
+              return { text: `[Work #${work.workRef} completed by ${target.name}]\n\n${reply}`, reply };
             }
             const err = outcome.error || `Stopped (${outcome.reason})`;
-            this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err, durationMs, toolCount });
+            const settled = this.coord.settleWork(work.workId, outcome.reason === "aborted" ? "stopped" : "failed", { error: err, durationMs, toolCount });
+            this.emitWork(settled);
             if (workerSess.id !== targetMain.id) {
               const ru = /[а-яА-ЯёЁ]{2,}/.test(`${input.goal}\n${target.notes ?? ""}`);
               const errNotice = ru
@@ -1336,9 +1694,10 @@ export class BotTeamService {
                 isError: true,
               });
             }
-            return `[Work #${work.workRef} failed (${target.name})]: ${err}`;
+            return { text: `[Work #${work.workRef} failed (${target.name})]: ${err}`, error: err };
           } finally {
             this.activeWorkIdsBySession.delete(workerSess.id);
+            this.activeWorkAborts.delete(work.workId);
             if (workerSess.id !== targetMain.id) closeBrowsers(workerSess.id);
           }
         };
@@ -1347,8 +1706,9 @@ export class BotTeamService {
           try { return await runWorker(); }
           catch {
             const error = "Worker interrupted. Check partial results before retrying.";
-            this.coord.settleWork(work.workId, "failed", {error});
-            return "[Work #" + work.workRef + " failed (" + target.name + ")]: " + error;
+            const settled = this.coord.settleWork(work.workId, "failed", { error });
+            this.emitWork(settled);
+            return { text: "[Work #" + work.workRef + " failed (" + target.name + ")]: " + error, error };
           }
         };
         if (deliverTo === "user") {
@@ -1357,10 +1717,27 @@ export class BotTeamService {
           if (reqId) this.coord.recordRequest(me.id, reqId, fp, receipt);
           return { content: receipt };
         }
+        if (input.async === true) {
+          void guardedWorker().then(async (outcome) => {
+            const latestWork = this.coord.getWork(work.workId);
+            if (!latestWork || latestWork.status === "stopped") return;
+            await this.deps.onAsyncWorkSettled?.({
+              callerBot: me,
+              targetBot: target,
+              work: latestWork,
+              reply: outcome.reply,
+              error: outcome.error,
+              question: outcome.question,
+            }).catch(() => undefined);
+          });
+          const receipt = `Launched #${work.workRef} in background on @${target.name}. Confirm briefly to the user; verified results or questions will be delivered back automatically.`;
+          if (reqId) this.coord.recordRequest(me.id, reqId, fp, receipt);
+          return { content: receipt };
+        }
 
-        const resultText = await guardedWorker();
-        if (reqId) this.coord.recordRequest(me.id, reqId, fp, resultText);
-        return { content: resultText, isError: /^\[Work #W\d+ failed /.test(resultText) };
+        const result = await guardedWorker();
+        if (reqId) this.coord.recordRequest(me.id, reqId, fp, result.text);
+        return { content: result.text, isError: /^\[Work #W\d+ failed /.test(result.text) };
       },
 
       askBack: async (input) => {
@@ -1462,20 +1839,19 @@ export class BotTeamService {
         const me = caller();
         const work = this.coord.getWork(input.target);
         if (work) {
-          this.coord.settleWork(work.workId, "stopped", { error: input.reason ?? "Cancelled" });
-          this.coord.appendNote({
-            botId: work.botId,
-            fromBotId: me?.id,
-            fromName: me?.name ?? "Caller",
-            kind: "cancelled",
-            workRef: work.workRef,
-            text: input.reason?.trim() || `Work #${work.workRef} was cancelled silently.`,
-          });
-          return { content: `Cancelled #${work.workRef} silently.` };
+          const stopped = this.stopWorkTree(work.workId, input.reason?.trim() || "Cancelled", me?.name ?? "Caller");
+          const refs = stopped.length ? stopped.map((w) => `#${w.workRef}`).join(", ") : `#${work.workRef}`;
+          return { content: `Cancelled ${refs} cleanly.` };
         }
         const target = this.deps.botStore.listBots().find((b) => b.name.toLowerCase() === input.target.trim().toLowerCase());
         if (!target) return { content: `No open work or bot matching "${input.target}".`, isError: true };
         const cancelled = this.coord.cancelBotWorks(target.id, input.reason?.trim() || "Cancelled by caller", me?.name ?? "Caller");
+        for (const w of cancelled) {
+          const ctrl = this.activeWorkAborts.get(w.workId);
+          if (ctrl) { try { ctrl.abort(); } catch { /* ignore */ } this.activeWorkAborts.delete(w.workId); }
+          if (w.workerSessionId) { this.deps.engine.abort(w.workerSessionId); closeBrowsers(w.workerSessionId); }
+          this.emitWork(w);
+        }
         return { content: cancelled.length ? `Cancelled ${cancelled.map((w) => `#${w.workRef}`).join(", ")} silently.` : `No open delegated works for ${target.name}.` };
       },
 
@@ -1700,6 +2076,22 @@ export class BotTeamService {
     return true;
   }
 
+  /** Proactively mirror Dot updates & briefs to the linked Telegram chat without requiring a mission record. */
+  async deliverToDotTelegram(botId: string, text: string): Promise<boolean> {
+    const cfg = this.getTelegramConfig();
+    if (!cfg.enabled || cfg.targetKind !== "bot" || cfg.targetId !== botId || !cfg.chatId || !this.telegramBridge) {
+      return false;
+    }
+    const clean = text.trim();
+    if (!clean) return false;
+    try {
+      await this.telegramBridge.sendMessage(cfg.chatId, clean.slice(0, 3900));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async restartTelegramBridge(): Promise<void> {
     if (this.telegramBridge) {
       await this.telegramBridge.stop();
@@ -1738,6 +2130,11 @@ export class BotTeamService {
         const workspace = bot.cwd && existsSync(bot.cwd) ? bot.cwd : this.deps.defaultCwd();
         const session = this.deps.botConversation(bot, workspace);
         const prompt = `[Telegram · ${msg.fromName}]: ${msg.text}`;
+        if (this.deps.sessionRunning(session.id)) {
+          this.deps.engine.steer(session.id, prompt);
+          await bridge.sendMessage(msg.chatId, "Принял — передал в текущий поток работы.");
+          return;
+        }
         const userMsg: ChatMessage = {
           id: id("msg"),
           sessionId: session.id,
@@ -1787,6 +2184,10 @@ export class BotTeamService {
       try { run.abort.abort(); } catch { /* ignore */ }
     }
     this.activeGroupRuns.clear();
+    for (const ctrl of this.activeWorkAborts.values()) {
+      try { ctrl.abort(); } catch { /* ignore */ }
+    }
+    this.activeWorkAborts.clear();
     await this.telegramBridge?.stop();
     this.telegramBridge = undefined;
   }

@@ -466,7 +466,7 @@ export function LiveBrowserPanel({
             type="text"
             value={address}
             onChange={(event) => setAddress(event.target.value)}
-            placeholder="Open URL in Chorux browser (e.g. threads.com)"
+            placeholder="Введите URL или поиск…"
             aria-label="Built-in browser URL"
           />
         </form>

@@ -1,10 +1,17 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
-  Archive, Bot, ChevronDown, ChevronRight, Download, GitBranch, Moon, MoreHorizontal, PanelLeft, Pin, Plus, Search, Settings, SquarePen, Sun, Terminal, Users,
+  Archive, ChevronDown, ChevronRight, ExternalLink, GitBranch, Loader2, MoreHorizontal, Pin, Plus,
 } from "lucide-react";
+import {
+  IconCloseClean, IconDownloadUpdate, IconGroupCrew, IconNewChat, IconSearchLens, IconSettingsGear, IconSidebarPane, IconThemeMoon, IconThemeSun,
+} from "./ChoruxIcons";
+import type { UpdateStatus } from "./api";
 import type { Config, Session, SessionStatus, Stats, UiPrefs } from "./types";
 import { baseName, classNames, formatDateTime } from "./util";
-import { useSlidingPill } from "./MotionPrimitives";
+import { type BotsSubMode, type WorkspaceMode } from "./WorkspaceModeSwitcher";
+
+export type { WorkspaceMode, BotsSubMode };
 
 interface Props {
   sessions: Session[];
@@ -13,6 +20,8 @@ interface Props {
   config: Config | null;
   stats: Stats | null;
   workspaceMode: WorkspaceMode;
+  preferredBotMode?: BotsSubMode;
+  activeDotJobsCount?: number;
   botRoster?: ReactNode;
   onModeChange: (mode: WorkspaceMode) => void;
   onSelect: (id: string) => void;
@@ -28,7 +37,9 @@ interface Props {
   onToggle: () => void;
   onFork: (id: string) => Promise<void>;
   worktreeProgress?: { jobId: string; message: string } | null;
-  updateAvailableVersion?: string | null;
+  updateStatus?: UpdateStatus | null;
+  onInstallUpdate?: () => Promise<void> | void;
+  onCheckUpdates?: () => Promise<void> | void;
   width?: number;
   onChangeWidth?: (width: number) => void;
   onResetWidth?: () => void;
@@ -39,7 +50,6 @@ interface Props {
 interface TreeNode { session: Session; depth: number }
 
 /** Two ways to run Chorux: the ordinary agent chat, or the bot crew. */
-export type WorkspaceMode = "harness" | "bots";
 
 interface MenuState {
   session: Session;
@@ -130,7 +140,6 @@ export function Sidebar(props: Props) {
   const stopProjectDrag = useRef<(() => void) | null>(null);
   const suppressNextProjectClick = useRef(false);
   const projectRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const modePill = useSlidingPill(props.workspaceMode);
 
   useEffect(() => () => {
     stopWidthDrag.current?.();
@@ -472,23 +481,9 @@ export function Sidebar(props: Props) {
         />
       )}
       <div className="sidebar-top">
-        <div className="workspace-mode" role="group" aria-label="Workspace mode" ref={modePill.containerRef}>
-          {(["harness", "bots"] as const).map((mode) => (
-            <button
-              key={mode}
-              ref={modePill.setItemRef(mode)}
-              className={classNames("workspace-mode-btn", props.workspaceMode === mode && "active")}
-              onClick={() => props.onModeChange(mode)}
-              aria-pressed={props.workspaceMode === mode}
-              title={mode === "harness" ? "Harness: your ordinary Chorux chats" : "Bots: your bot crew"}
-            >
-              {mode === "harness" ? <><Terminal size={14} /> Chorux</> : <><Bot size={14} /> Bots</>}
-            </button>
-          ))}
-          <span className="sliding-pill-indicator workspace-mode-indicator" style={modePill.pillStyle} aria-hidden="true" />
-        </div>
+        <div className="sidebar-mode-spacer" aria-hidden="true" />
         <button className="side-hide" onClick={props.onToggle} title="Hide sessions">
-          <PanelLeft size={15} />
+          <IconSidebarPane size={16} />
         </button>
       </div>
 
@@ -502,7 +497,7 @@ export function Sidebar(props: Props) {
                 disabled={busy}
                 title="New bot"
               >
-                <SquarePen size={14} />
+                <IconNewChat size={14} />
                 <span>New chat</span>
               </button>
               {props.onNewGroup && (
@@ -514,7 +509,7 @@ export function Sidebar(props: Props) {
                   title="New group chat"
                   aria-label="New group chat"
                 >
-                  <Users size={14} />
+                  <IconGroupCrew size={16} />
                 </button>
               )}
             </div>
@@ -523,7 +518,7 @@ export function Sidebar(props: Props) {
               onClick={props.onOpenSearch}
               title="Search chats (⌘K)"
             >
-              <Search size={14} /> <span>Search chats</span>
+              <IconSearchLens size={14} /> <span>Search chats</span>
             </button>
           </>
         ) : (
@@ -534,7 +529,7 @@ export function Sidebar(props: Props) {
               disabled={busy}
               title="New session"
             >
-              <SquarePen size={15} />
+              <IconNewChat size={15} />
               <span>New session</span>
             </button>
             <button
@@ -542,7 +537,7 @@ export function Sidebar(props: Props) {
               onClick={props.onOpenSearch}
               title="Command palette (⌘K)"
             >
-              <Search size={15} /> <span>Search or run a command</span>
+              <IconSearchLens size={15} /> <span>Search or run a command</span>
             </button>
           </>
         )}
@@ -779,33 +774,222 @@ export function Sidebar(props: Props) {
         </div>
       )}
       <div className="sidebar-footer">
-        {props.updateAvailableVersion && (
-          <button
-            className="side-action side-update-pill"
-            onClick={props.onOpenSettings}
-            title={`Chorux v${props.updateAvailableVersion} is available — click to install`}
-          >
-            <Download size={13} />
-            <span>Update v{props.updateAvailableVersion}</span>
-          </button>
-        )}
-        <div className="sidebar-footer-row">
-          <button className="side-action" onClick={props.onOpenSettings} title="Settings">
-            <Settings size={14} /> <span>Settings</span>
-          </button>
-          {props.onToggleTheme && (
-            <button
-              type="button"
-              className="side-theme-btn"
-              onClick={props.onToggleTheme}
-              title={props.theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
-              aria-label="Toggle theme"
-            >
-              {props.theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
-            </button>
-          )}
-        </div>
+        <SidebarUpdateFooter
+          updateStatus={props.updateStatus ?? null}
+          onInstallUpdate={props.onInstallUpdate}
+          onOpenSettings={props.onOpenSettings}
+          theme={props.theme}
+          onToggleTheme={props.onToggleTheme}
+        />
       </div>
     </aside>
+  );
+}
+
+function openExternalReleaseUrl(url: string) {
+  if (isTauri()) {
+    void invoke("open_external", { url }).catch(() => window.open(url, "_blank", "noopener"));
+    return;
+  }
+  window.open(url, "_blank", "noopener");
+}
+
+function summarizeReleaseNotes(raw?: string | null): string[] {
+  if (!raw) return ["Новая сборка готова к установке."];
+  const lines = raw
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((line) => line
+      .replace(/^#+\s*/, "")
+      .replace(/^[-*•]\s+/, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .trim())
+    .filter((line) => line && !/^(what'?s new|highlights|changelog)$/i.test(line))
+    .slice(0, 4);
+  if (lines.length === 0) return ["Новая сборка готова к установке."];
+  return lines.map((l) => (l.length > 96 ? `${l.slice(0, 93).trim()}…` : l));
+}
+
+function SidebarUpdateFooter({
+  updateStatus,
+  onInstallUpdate,
+  onOpenSettings,
+  theme,
+  onToggleTheme,
+}: {
+  updateStatus: UpdateStatus | null;
+  onInstallUpdate?: () => Promise<void> | void;
+  onOpenSettings: () => void;
+  theme?: UiPrefs["theme"];
+  onToggleTheme?: () => void;
+}) {
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!updateOpen) return;
+    const onDown = (ev: PointerEvent) => {
+      if (popRef.current && !popRef.current.contains(ev.target as Node)) {
+        setUpdateOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setUpdateOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [updateOpen]);
+
+  const phase = updateStatus?.install.phase ?? "idle";
+  const isBusy = phase === "downloading" || phase === "verifying" || phase === "installing" || phase === "restarting";
+  const isError = phase === "error";
+  const showUpdateBtn = Boolean(updateStatus?.updateAvailable) || isBusy || isError;
+  const percent = updateStatus?.install.percent ?? 0;
+
+  const shortVer = updateStatus?.latestVersion ? `v${updateStatus.latestVersion}` : "Обновить";
+  const btnLabel = phase === "downloading"
+    ? `${percent}%`
+    : isBusy
+      ? "…"
+      : isError
+        ? "Повтор"
+        : shortVer;
+
+  const releaseUrl = updateStatus?.releaseUrl || "https://github.com/Trappeew1ch/Chorux-Harness/releases";
+  const sizeMb = updateStatus?.assetSize ? `${(updateStatus.assetSize / (1024 * 1024)).toFixed(1)} МБ` : null;
+
+  return (
+    <div className="sidebar-footer-anchor" ref={popRef}>
+      {updateOpen && showUpdateBtn && updateStatus && (
+        <div className="side-update-popover" role="dialog" aria-label="Доступно обновление Chorux">
+          <div className="side-update-pop-head">
+            <div className="side-update-pop-title">
+              <strong>Chorux v{updateStatus.latestVersion ?? updateStatus.currentVersion}</strong>
+              <span className="side-update-pop-badge">
+                v{updateStatus.currentVersion} → v{updateStatus.latestVersion ?? updateStatus.currentVersion}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="side-update-pop-close"
+              onClick={() => setUpdateOpen(false)}
+              aria-label="Закрыть"
+            >
+              <IconCloseClean size={13} />
+            </button>
+          </div>
+
+          <ul className="side-update-pop-notes-list">
+            {summarizeReleaseNotes(updateStatus.notes).map((line, i) => (
+              <li key={i}>{line}</li>
+            ))}
+          </ul>
+
+          {sizeMb && !isBusy && !isError && (
+            <div className="side-update-pop-meta">{sizeMb} · GitHub Releases</div>
+          )}
+
+          {(isBusy || isError) && (
+            <div className={classNames("side-update-pop-status", isError && "is-error")}>
+              <span>{updateStatus.install.error || updateStatus.install.message || (isBusy ? "Обновление…" : "")}</span>
+              {phase === "downloading" && (
+                <div className="side-update-pop-bar">
+                  <div style={{ width: `${Math.max(4, Math.min(100, percent))}%` }} />
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className={classNames("side-update-install-btn", isBusy && "is-busy")}
+            disabled={isBusy}
+            onClick={() => {
+              if (updateStatus.assetName && onInstallUpdate) {
+                void onInstallUpdate();
+              } else {
+                openExternalReleaseUrl(releaseUrl);
+              }
+            }}
+          >
+            {isBusy ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <IconDownloadUpdate size={14} />
+            )}
+            <span>
+              {phase === "downloading"
+                ? `Загрузка ${percent}%`
+                : phase === "verifying"
+                  ? "Проверка…"
+                  : phase === "installing"
+                    ? "Установка…"
+                    : phase === "restarting"
+                      ? "Перезапуск…"
+                      : updateStatus.assetName
+                        ? "Установить обновление"
+                        : "Скачать с GitHub"}
+            </span>
+          </button>
+
+          <div className="side-update-pop-links">
+            <button type="button" onClick={() => openExternalReleaseUrl(releaseUrl)}>
+              <span>Что нового</span>
+              <ExternalLink size={11} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUpdateOpen(false);
+                onOpenSettings();
+              }}
+            >
+              Настройки
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className={classNames("sidebar-footer-row", showUpdateBtn && "has-update")}>
+        <button className="side-action" onClick={onOpenSettings} title="Settings">
+          <IconSettingsGear size={14} /> <span>Settings</span>
+        </button>
+        {showUpdateBtn && (
+          <button
+            type="button"
+            className={classNames("side-update-btn", isBusy && "is-busy", isError && "is-error")}
+            style={phase === "downloading" ? ({ "--update-progress": `${percent}%` } as CSSProperties) : undefined}
+            onClick={() => setUpdateOpen((v) => !v)}
+            title={
+              updateStatus?.latestVersion
+                ? `Доступно обновление Chorux v${updateStatus.latestVersion}`
+                : "Обновление Chorux"
+            }
+            aria-label="Доступно обновление Chorux"
+            aria-expanded={updateOpen}
+          >
+            {isBusy ? <Loader2 size={13} className="spin" /> : <IconDownloadUpdate size={14} />}
+            <span>{btnLabel}</span>
+          </button>
+        )}
+        {onToggleTheme && (
+          <button
+            type="button"
+            className="side-theme-btn"
+            onClick={onToggleTheme}
+            title={theme === "light" ? "Переключить на тёмную тему" : "Переключить на светлую тему"}
+            aria-label="Toggle theme"
+          >
+            {theme === "light" ? <IconThemeMoon size={16} /> : <IconThemeSun size={16} />}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }

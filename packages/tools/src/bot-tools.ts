@@ -53,7 +53,23 @@ export interface BotToolRuntime {
     goal: string;
     deliver_to?: "me" | "user";
     when?: "now" | "queue";
+    async?: boolean;
     request_id?: string;
+  }): Promise<ToolResult>;
+  spawnBackgroundWork?(input: {
+    title: string;
+    goal: string;
+    routing_mode?: "economy" | "balanced" | "quality";
+    capabilities?: string[];
+    request_id?: string;
+  }): Promise<ToolResult>;
+  getBudgetStatus?(): Promise<string> | string;
+  requestIntegration?(input: {
+    kind: "connector" | "browser_login" | "mcp" | "skill";
+    target: string;
+    reason: string;
+    access?: "read" | "act";
+    url?: string;
   }): Promise<ToolResult>;
   askBack(input: { question: string; work_id?: string }): Promise<ToolResult>;
   answerWork(input: { work_id: string; answer: string }): Promise<ToolResult>;
@@ -288,14 +304,15 @@ export const StopBotTool: ToolDefinition<typeof StopBotInput> = {
 const DelegateWorkInput = z.object({
   to: z.string().min(1).max(80).describe("Exact Bot name from ListBots"),
   goal: z.string().min(1).max(8000).describe("Self-contained task or specific question; the target bot cannot see your private thread"),
-  deliver_to: z.enum(["me", "user"]).optional().describe("'me' (default): waits for the answer and returns it directly to you; 'user': runs directly for the user in that bot's chat"),
+  deliver_to: z.enum(["me", "user"]).optional().describe("'me' (default): returns result directly to you; 'user': runs directly for the user in that bot's chat"),
   when: z.enum(["now", "queue"]).optional(),
+  async: z.boolean().optional().describe("When true, run in background and return immediately so your main conversation stays non-blocking; verified results or AskBack questions will be delivered back to your thread automatically."),
   request_id: z.string().max(120).optional().describe("Optional idempotency key so retries never duplicate this delegation"),
 });
 
 export const DelegateWorkTool: ToolDefinition<typeof DelegateWorkInput> = {
   name: "DelegateWork",
-  description: "Delegate a concrete task (#W…) to another Bot via DS-Bot Call & Return coordination with cycle checking and result settlement.",
+  description: "Delegate a concrete task (#W…) to another Bot via DS-Bot Call & Return coordination with cycle checking and result settlement. Set async=true to keep the main chat non-blocking.",
   schema: DelegateWorkInput,
   risk: "read-only",
   concurrency: "parallel",
@@ -303,6 +320,70 @@ export const DelegateWorkTool: ToolDefinition<typeof DelegateWorkInput> = {
     const rt = needRuntime(ctx);
     if ("content" in rt) return rt;
     return rt.delegateWork(input);
+  },
+};
+
+const SpawnBackgroundWorkInput = z.object({
+  title: z.string().min(1).max(80).describe("Short human-readable task label shown in Activity (e.g. 'Audit pricing page')"),
+  goal: z.string().min(1).max(8000).describe("Self-contained task instructions for the detached background worker"),
+  routing_mode: z.enum(["economy", "balanced", "quality"]).optional().describe("Model tier policy for this worker: prefer 'economy' for scraping/checks/monitoring, 'balanced' for normal work, 'quality' only for complex synthesis"),
+  capabilities: z.array(z.enum(["web", "browser", "files", "terminal"])).optional().describe("Optional subset of capabilities this worker needs"),
+  request_id: z.string().max(120).optional().describe("Optional idempotency key"),
+});
+
+export const SpawnBackgroundWorkTool: ToolDefinition<typeof SpawnBackgroundWorkInput> = {
+  name: "SpawnBackgroundWork",
+  description: "Chief / Dot only. Launch a detached ephemeral #W background worker session for a heavy one-off task without creating a permanent bot in the roster. Returns immediately so the main chat stays non-blocking; verified results arrive automatically.",
+  schema: SpawnBackgroundWorkInput,
+  risk: "read-only",
+  concurrency: "parallel",
+  async execute(input, ctx) {
+    const rt = needRuntime(ctx);
+    if ("content" in rt) return rt;
+    if (!rt.spawnBackgroundWork) {
+      return { content: "SpawnBackgroundWork is unavailable in this runtime.", isError: true };
+    }
+    return rt.spawnBackgroundWork(input);
+  },
+};
+
+export const GetBudgetStatusTool: ToolDefinition<typeof EmptyInput> = {
+  name: "GetBudgetStatus",
+  description: "Inspect live API usage (today, 5h, 7d), spend guardrails, top-spending bots/sessions, and each bot's current model routing tier so you can choose economical models and conserve quota.",
+  schema: EmptyInput,
+  risk: "read-only",
+  concurrency: "parallel",
+  async execute(_input, ctx) {
+    const rt = needRuntime(ctx);
+    if ("content" in rt) return rt;
+    if (!rt.getBudgetStatus) {
+      return { content: "Budget telemetry is unavailable in this runtime.", isError: true };
+    }
+    return { content: await rt.getBudgetStatus() };
+  },
+};
+
+const RequestIntegrationInput = z.object({
+  kind: z.enum(["connector", "browser_login", "mcp", "skill"]).describe("Type of integration or setup needed"),
+  target: z.string().min(1).max(120).describe("Account, service, MCP server, or skill name (e.g. 'Gmail', 'GitHub', 'linear-mcp')"),
+  reason: z.string().min(1).max(500).describe("Brief human explanation of why this access is needed and what you will do with it"),
+  access: z.enum(["read", "act"]).optional().describe("Requested scope: 'read' (default) or 'act'"),
+  url: z.string().max(1000).optional().describe("Optional login URL when kind='browser_login'"),
+});
+
+export const RequestIntegrationTool: ToolDefinition<typeof RequestIntegrationInput> = {
+  name: "RequestIntegration",
+  description: "Render an interactive 1-click card in chat asking the user to connect an account, sign into a site in Live Browser, or enable an MCP server/skill.",
+  schema: RequestIntegrationInput,
+  risk: "read-only",
+  concurrency: "serial",
+  async execute(input, ctx) {
+    const rt = needRuntime(ctx);
+    if ("content" in rt) return rt;
+    if (!rt.requestIntegration) {
+      return { content: "RequestIntegration is unavailable in this runtime.", isError: true };
+    }
+    return rt.requestIntegration(input);
   },
 };
 
@@ -599,6 +680,9 @@ export const DS_BOT_TOOLS = [
   ConfigureBotRoutingTool,
   StopBotTool,
   DelegateWorkTool,
+  SpawnBackgroundWorkTool,
+  GetBudgetStatusTool,
+  RequestIntegrationTool,
   AskBackTool,
   AnswerWorkTool,
   CancelWorkTool,
@@ -616,4 +700,4 @@ export const DS_BOT_TOOLS = [
 ] as const;
 
 export const DS_BOT_TOOL_NAMES = DS_BOT_TOOLS.map((t) => t.name);
-export const CHIEF_ONLY_BOT_TOOL_NAMES = ["CreateBot", "StopBot", "CreateGroup", "DeleteGroup"] as const;
+export const CHIEF_ONLY_BOT_TOOL_NAMES = ["CreateBot", "StopBot", "CreateGroup", "DeleteGroup", "SpawnBackgroundWork"] as const;

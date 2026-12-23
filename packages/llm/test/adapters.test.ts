@@ -106,7 +106,7 @@ describe("Anthropic wire protocol", () => {
     const call = events.find((e) => e.type === "tool_call");
     expect(call.name).toBe("Read");
     expect(call.input).toEqual({ file_path: "a.txt" });
-    expect(events.find((e) => e.type === "usage")).toMatchObject({ inputTokens: 120, outputTokens: 42, cachedTokens: 80 });
+    expect(events.find((e) => e.type === "usage")).toMatchObject({ inputTokens: 200, outputTokens: 42, cachedTokens: 80, contextTokens: 200 });
     expect(events.at(-1)).toEqual({ type: "done", stopReason: "tool_use" });
   });
 });

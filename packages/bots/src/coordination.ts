@@ -245,6 +245,29 @@ export class BotCoordinationDb implements OpenCallGraph {
     return { work: this.getWork(workId)!, callId };
   }
 
+  openSelfTask(input: {
+    botId: string;
+    goal: string;
+    parentWorkId?: string;
+  }): BotWorkRecord {
+    const now = Date.now();
+    const workId = `wrk_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const workRef = this.nextWorkRef();
+    const parentWorkId = input.parentWorkId || `root:${input.botId}:${now}`;
+    this.db.query(
+      `INSERT INTO bot_works (work_id, work_ref, bot_id, kind, status, caller_bot_id, parent_work_id, deliver_to, goal, created_at, updated_at)
+       VALUES (?, ?, ?, 'task', 'running', ?, ?, 'me', ?, ?, ?)`,
+    ).run(workId, workRef, input.botId, input.botId, parentWorkId, input.goal, now, now);
+    return this.getWork(workId)!;
+  }
+
+  listChildWorks(parentWorkId: string): BotWorkRecord[] {
+    const rows = this.db.query<Record<string, unknown>, [string]>(
+      `SELECT * FROM bot_works WHERE parent_work_id = ? ORDER BY created_at DESC`,
+    ).all(parentWorkId);
+    return rows.map((r) => this.mapWork(r)!);
+  }
+
   getWork(idOrRef: string): BotWorkRecord | undefined {
     const norm = idOrRef.trim().replace(/^#/, "");
     const row = this.db.query<Record<string, unknown>, [string, string]>(
@@ -280,7 +303,7 @@ export class BotCoordinationDb implements OpenCallGraph {
   recoverInterruptedDelegations(): number {
     return this.db.transaction(() => {
       const rows = this.db.query<{ work_id:string }, []>(
-        "SELECT work_id FROM bot_works WHERE kind='foreground' AND status='running'"
+        "SELECT work_id FROM bot_works WHERE kind IN ('foreground', 'task') AND status='running'"
       ).all();
       for (const row of rows) {
         const error = "Chorux restarted. Do not wait for this worker. Verify partial results before repeating any action.";
@@ -370,6 +393,37 @@ export class BotCoordinationDb implements OpenCallGraph {
       });
     }
     return active;
+  }
+
+  cancelWorkTree(idOrRef: string, reason: string, byName = "Operator"): BotWorkRecord[] {
+    const root = this.getWork(idOrRef);
+    if (!root) return [];
+    const queue: BotWorkRecord[] = [root];
+    const visited = new Set<string>();
+    const cancelled: BotWorkRecord[] = [];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (visited.has(current.workId)) continue;
+      visited.add(current.workId);
+      const children = this.listChildWorks(current.workId);
+      for (const child of children) {
+        if (!visited.has(child.workId)) queue.push(child);
+      }
+      if (current.status === "queued" || current.status === "running" || current.status === "waiting") {
+        const settled = this.settleWork(current.workId, "stopped", { error: reason }) ?? current;
+        cancelled.push(settled);
+        if (current.botId && current.botId !== current.callerBotId) {
+          this.appendNote({
+            botId: current.botId,
+            fromName: byName,
+            kind: "cancelled",
+            workRef: current.workRef,
+            text: reason,
+          });
+        }
+      }
+    }
+    return cancelled;
   }
 
   appendNote(input: Omit<BotInboxNote, "id" | "createdAt" | "readAt">): BotInboxNote {

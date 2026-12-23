@@ -269,3 +269,40 @@ test("restart ends orphan calls without resending; waiting questions survive and
     expect(ledger.answerWork(b,"today")).toBeUndefined();
   } finally {db.close();}
 });
+
+test("openSelfTask, cancelWorkTree cascades nested works, and restart recovers task works", () => {
+  const db = new Database(":memory:");
+  try {
+    const ledger = new BotCoordinationDb(db);
+    const parent = ledger.openSelfTask({ botId: "dot", goal: "Audit pricing & launch brief" });
+    expect(parent.kind).toBe("task");
+    expect(parent.status).toBe("running");
+    expect(parent.callerBotId).toBe("dot");
+
+    const child = ledger.openDelegation({
+      callerBotId: "dot",
+      targetBotId: "research",
+      goal: "Gather competitor prices",
+      deliverTo: "me",
+      parentWorkId: parent.workId,
+    }).work;
+
+    const grandchild = ledger.openSelfTask({
+      botId: "research",
+      goal: "Parse pricing table",
+      parentWorkId: child.workId,
+    });
+
+    const cancelled = ledger.cancelWorkTree(parent.workRef, "Cancelled by user", "Operator");
+    expect(cancelled.map((w) => w.workId).sort()).toEqual([parent.workId, child.workId, grandchild.workId].sort());
+    expect(ledger.getWork(parent.workId)?.status).toBe("stopped");
+    expect(ledger.getWork(child.workId)?.status).toBe("stopped");
+    expect(ledger.getWork(grandchild.workId)?.status).toBe("stopped");
+
+    const orphanTask = ledger.openSelfTask({ botId: "dot", goal: "Orphaned on crash" });
+    expect(ledger.recoverInterruptedDelegations()).toBe(1);
+    expect(ledger.getWork(orphanTask.workId)?.status).toBe("stopped");
+  } finally {
+    db.close();
+  }
+});

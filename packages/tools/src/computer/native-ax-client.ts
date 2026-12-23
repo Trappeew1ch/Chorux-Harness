@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const PROTOCOL_VERSION = 1;
@@ -68,7 +69,12 @@ export interface NativeAXObserveResult {
 }
 
 export function resolveNativeAxHelperPath(startDir?: string): string | null {
+  const localOverride = join(homedir(), "Library/Application Support/app.chorux.desktop/ax-helper/chorux-ax-helper");
   const envBin = process.env.CHORUX_AX_HELPER_BIN?.trim();
+  const isBundledDefaultEnv = envBin === "/Applications/Chorux.app/Contents/MacOS/chorux-ax-helper";
+  if (envBin && !isBundledDefaultEnv && existsSync(envBin)) return envBin;
+
+  if (existsSync(localOverride)) return localOverride;
   if (envBin && existsSync(envBin)) return envBin;
 
   // Bundled macOS app sidecar places chorux-ax-helper next to chorux-server in Contents/MacOS/
@@ -113,8 +119,14 @@ export class NativeAXHelperClient {
   private child: ChildProcess | null = null;
   private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private pending = new Map<string, PendingRpc>();
+  private eventHandlers = new Set<(ev: Record<string, unknown>) => void>();
   private epoch = 1;
   private closed = false;
+
+  onEvent(handler: (ev: Record<string, unknown>) => void): () => void {
+    this.eventHandlers.add(handler);
+    return () => this.eventHandlers.delete(handler);
+  }
 
   constructor(private readonly helperPath?: string) {}
 
@@ -190,6 +202,12 @@ export class NativeAXHelperClient {
       try {
         parsed = JSON.parse(body) as Record<string, unknown>;
       } catch {
+        continue;
+      }
+      if (typeof parsed.event === "string" && !parsed.requestId) {
+        for (const h of this.eventHandlers) {
+          try { h(parsed); } catch { /* ignore listener errors */ }
+        }
         continue;
       }
       const reqId = String(parsed.requestId ?? "");
@@ -299,6 +317,36 @@ export class NativeAXHelperClient {
     return this.call<NativeAXCapabilities>("capabilities", {}, { signal });
   }
 
+  capture(params: { maxEdge?: number; quality?: number } = {}, signal?: AbortSignal) {
+    return this.call<{
+      jpegBase64: string;
+      widthPt: number;
+      heightPt: number;
+      widthPx: number;
+      heightPx: number;
+      frontmostApp?: string;
+      frontmostUrl?: string;
+    }>("capture", params, { signal, timeoutMs: 2_500 });
+  }
+
+  callPill(
+    params: {
+      active: boolean;
+      alwaysShow?: boolean;
+      callState?: string;
+      muted?: boolean;
+      glideEnabled?: boolean;
+      statusText?: string;
+      attention?: string;
+      level?: number;
+      elapsedSec?: number;
+      botName?: string;
+    },
+    signal?: AbortSignal,
+  ) {
+    return this.call<{ ok: boolean; headless?: boolean }>("callPill", params, { signal, timeoutMs: 1_500 });
+  }
+
   requestPermissions(
     params: { accessibility?: boolean; screenRecording?: boolean } = {},
     signal?: AbortSignal,
@@ -327,7 +375,7 @@ export class NativeAXHelperClient {
     return this.call<{ windows: NativeAXWindowInfo[] }>("listWindows", params, { signal });
   }
 
-  observe(params: { app?: string; pid?: number; limit?: number; excludedApps?: string[] }, signal?: AbortSignal) {
+  observe(params: { app?: string; pid?: number; limit?: number; query?: string; excludedApps?: string[] }, signal?: AbortSignal) {
     return this.call<NativeAXObserveResult>("observe", params, { signal });
   }
 
@@ -352,6 +400,7 @@ export class NativeAXHelperClient {
       app?: string;
       handle?: string;
       command?: string;
+      label?: string;
       action?: "press" | "setValue" | "focus";
       value?: string;
       expectedPid?: number;

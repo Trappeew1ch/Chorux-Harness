@@ -621,9 +621,11 @@ export class AnthropicProvider implements LlmProvider {
       try { payload = JSON.parse(ev.data); } catch { continue; }
       switch (payload.type) {
         case "message_start": {
-          inputTokens = payload.message?.usage?.input_tokens ?? 0;
+          const rawInput = payload.message?.usage?.input_tokens ?? 0;
           cachedTokens = payload.message?.usage?.cache_read_input_tokens ?? 0;
-          contextTokens = inputTokens + cachedTokens + (payload.message?.usage?.cache_creation_input_tokens ?? 0);
+          const cacheCreation = payload.message?.usage?.cache_creation_input_tokens ?? 0;
+          contextTokens = rawInput + cachedTokens + cacheCreation;
+          inputTokens = contextTokens;
           break;
         }
         case "content_block_start": {

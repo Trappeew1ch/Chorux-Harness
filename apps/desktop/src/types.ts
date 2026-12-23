@@ -308,6 +308,7 @@ export interface BotProfile {
   approvalPolicy?: BotApprovalPolicy;
   isolated?: boolean;
   isChief?: boolean;
+  isDot?: boolean;
   notes?: string;
   sessionId?: string;
   appearance?: BotAppearance;
@@ -521,6 +522,9 @@ export interface Config extends Extensions {
   providerLabel: string;
   model: string;
   mock: boolean;
+  explicitMock?: boolean;
+  hasRealProvider?: boolean;
+  hasOpenCodeAuth?: boolean;
   efforts: Effort[];
   tools: ToolInfo[];
   pluginSkills?: Array<{ name: string; description: string; path: string; pluginId: string }>;
@@ -747,8 +751,146 @@ export type ChoruxEvent =
     }
   | { type: "hook.fired"; sessionId: string; record: HookExecutionRecord }
   | { type: "desktop.notify"; sessionId?: string; title: string; message: string; subtitle?: string; sound?: string }
+  | {
+      type: "ui.navigate";
+      workspaceMode?: "harness" | "bots" | "dot";
+      sessionId?: string;
+      botId?: string;
+      panel?: "chat" | "browser" | "files" | "terminal" | "diff" | "tasks" | "usage" | "activity" | "settings" | "none";
+      focusApp?: boolean;
+    }
   | { type: "chief.updated"; needsYouCount: number; item?: import("@chorux/core").ChiefItemRecord; brief?: import("@chorux/core").ChiefBriefRecord }
+  | {
+      type: "bot.work.updated";
+      botId: string;
+      work: DotWorkEntry;
+    }
   | { type: "error"; sessionId?: string; message: string; failure?: RuntimeFailure };
+
+export interface IntegrationRequestMeta {
+  kind: "connector" | "browser_login" | "mcp" | "skill";
+  target: string;
+  reason: string;
+  access: "read" | "act";
+  url?: string;
+}
+
+export interface DotWorkEntry {
+  workId: string;
+  workRef: string;
+  botId: string;
+  callerBotId?: string;
+  kind: string;
+  status: "queued" | "running" | "waiting" | "done" | "failed" | "stopped" | string;
+  goal: string;
+  question?: string;
+  resultSummary?: string;
+  error?: string;
+  workerSessionId?: string;
+  durationMs?: number;
+  toolCount?: number;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  botName?: string;
+  botAppearance?: import("@chorux/core").BotAppearance;
+  callerName?: string;
+  tokens?: number;
+  costUsd?: number;
+}
+
+export interface DotActivitySnapshot {
+  dot: BotProfile;
+  bots: BotProfile[];
+  works: DotWorkEntry[];
+  routines: Array<{
+    id: string;
+    name: string;
+    botId: string;
+    botName?: string;
+    lastOutcome?: string;
+    nextRunAt?: number;
+  }>;
+  chiefItems: import("@chorux/core").ChiefItemRecord[];
+  needsYouCount: number;
+  budget: {
+    today: { tokens: number; costUsd: number; requests: number; limitUsd: number | null };
+    fiveHour: { tokens: number; costUsd: number; limit: number | null };
+    week: { tokens: number; costUsd: number; limit: number | null };
+    guardrails: {
+      enforceLimits: boolean;
+      limitAction: string;
+      limitScope: string;
+      botEconomyMode: boolean;
+    };
+  };
+  telegram: {
+    enabled: boolean;
+    linked: boolean;
+    targetId: string;
+  };
+}
+
+export type VoiceProviderId = "gemini-live" | "openai-realtime" | "local" | "local-live";
+export type DotCallState = "idle" | "connecting" | "listening" | "thinking" | "speaking" | "error";
+
+export interface SkyDiveCallState {
+  enabled: boolean;
+  status: "off" | "watching" | "acting" | "paused_privacy" | "stopped" | "error";
+  frontmostApp?: string;
+  lastAction?: string;
+  lastActionMs?: number;
+  fps?: number;
+  error?: string;
+}
+
+export interface VoicePackStatus {
+  state: "not_installed" | "installed" | "installing" | "starting" | "warming" | "ready" | "error";
+  installed: boolean;
+  running: boolean;
+  ready: boolean;
+  url: string;
+  port: number;
+  packDir: string | null;
+  profile: string;
+  version: string | null;
+  downloadSizeMb: number;
+  error: string | null;
+  health?: {
+    protocol: number;
+    version: string;
+    state: string;
+    profile: string;
+    cuesReady?: boolean;
+    tts?: { engine: string; model: string; speaker: string; sampleRate: number; instruct: boolean; warm: boolean };
+    stt?: { engine: string; model: string; warm: boolean };
+  } | null;
+}
+
+export interface DotVoiceOption {
+  id: string;
+  label: string;
+  tone?: string;
+}
+
+export interface DotVoiceProviderOption {
+  id: VoiceProviderId;
+  label: string;
+  model: string;
+  available: boolean;
+  optIn?: boolean;
+  voices?: DotVoiceOption[];
+  hint: string;
+}
+
+export interface DotVoiceStatus {
+  providers: DotVoiceProviderOption[];
+  defaultProvider: VoiceProviderId;
+  localSttAvailable: boolean;
+  localTtsAvailable: boolean;
+  voicePack?: VoicePackStatus | null;
+  activeCall: { callId?: string; botId: string; provider: VoiceProviderId; model: string; startedAt: number } | null;
+}
 
 export interface LiveTool {
   id: string;

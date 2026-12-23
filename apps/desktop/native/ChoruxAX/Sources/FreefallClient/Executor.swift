@@ -390,9 +390,22 @@ public final class Executor {
         cfg.activates = activate
         let done = DispatchSemaphore(value: 0)
         var failed = false
+        var matchedRunning: NSRunningApplication?
         switch target {
         case .app(let path):
-            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
+            let appURL = URL(fileURLWithPath: path)
+            let stdPath = appURL.standardizedFileURL.path
+            let bundleId = Bundle(url: appURL)?.bundleIdentifier?.lowercased()
+            matchedRunning = ws.runningApplications.first { app in
+                if app.bundleURL?.standardizedFileURL.path == stdPath { return true }
+                if let bid = bundleId, app.bundleIdentifier?.lowercased() == bid { return true }
+                return false
+            }
+            if activate, let running = matchedRunning {
+                running.unhide()
+                running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            }
+            ws.openApplication(at: appURL, configuration: cfg) { _, e in
                 failed = e != nil
                 done.signal()
             }
@@ -405,6 +418,23 @@ public final class Executor {
             }
         }
         if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+        if case .app(let path) = target, activate, let running = matchedRunning {
+            usleep(80_000)
+            if Apps.frontmost?.processIdentifier != running.processIdentifier {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-a", path]
+                try? proc.run()
+                let waitEnd = Date().addingTimeInterval(3.0)
+                while proc.isRunning && Date() < waitEnd {
+                    usleep(20_000)
+                }
+                if proc.isRunning { proc.terminate() }
+                running.unhide()
+                running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                failed = false
+            }
+        }
         return failed ? "open_failed" : nil
     }
 

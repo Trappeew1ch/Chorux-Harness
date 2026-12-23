@@ -266,6 +266,20 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU: ChangelogEntry[] = [
   {
+    version: "0.6.0",
+    date: "2026-12-23",
+    tag: "крупный релиз",
+    title: "Dot, единый Live-голос и Dynamic Island в чёлке MacBook, Glide v5 и быстрый старт",
+    highlights: ["Dot-оркестратор", "Live-голос + Dynamic Island", "Glide v5 (120 шагов)", "Голосовые аппрувы", "Мастер первого запуска", "Редизайн UI"],
+    items: [
+      "Dot — личный постоянный оркестратор: плавное переключение между Chorux, Bots и единым диалогом с Dot, который сам управляет ботами, следит за бюджетом, синхронизируется с Telegram, присылает папки с отчётами и держит задачи в раскрываемой панели Activity.",
+      "Единый Live-голос и MacBook Notch Dynamic Island: звонки с Dot, Chorux Harness и любым ботом через Gemini Live, OpenAI Realtime или опциональный Local Live Voice Pack. Капсула с жидкими волнами Apple Liquid Glass плавает поверх чата без сдвига интерфейса; нативный Dynamic Island в чёлке MacBook показывает статус Glide и фоновых задач, зовёт голосом при блокерах или завершении миссий в муте и даёт подтверждать разрешения (`ResolveApproval`) и отвечать на вопросы (`AnswerAgentQuestion`) голосом.",
+      "Chorux Glide v5 (автономные миссии до 120 шагов): нативный `chorux-ax-helper` теперь встроен прямо в macOS DMG (Apple Silicon и Intel). Добавлен ввод Unicode через `paste`, приоритетный Accessibility-поиск по контенту (Gmail, Chrome, поиск), надёжное переключение Telegram и других приложений, реальные скриншоты `GlideSendScreenshot`, антилуп-защита и глубокая связка со всеми разделами Chorux.",
+      "Мастер первого запуска (`WelcomeSetupModal`): сразу при первом входе предлагает подключить Google Gemini (быстро + открывает Gemini Live и Glide), OpenCode / OpenCode Go (все модели одним ключом + импорт в 1 клик), подписку ChatGPT (OAuth), Anthropic, OpenAI, OpenRouter или локальный Ollama.",
+      "Флагманская полировка UI и встроенная телеметрия: статус выполнения и кликабельные токены/стоимость перенесены прямо в верхнюю шапку `.chat-head` без лишней полосы; единый стиль объёмных пилюль в тёмной и светлой (Paper Light) темах; встроенная зелёная кнопка обновлений с GitHub Releases.",
+    ],
+  },
+  {
     version: "0.5.1",
     date: "2026-12-17",
     tag: "релиз",
