@@ -2,7 +2,7 @@ import { REPOSITORY, REPOSITORY_URL } from "./github";
 
 export const SITE = {
   name: "Chorux",
-  version: "0.6.0",
+  version: "0.6.1",
   channel: "release",
   tagline: "The harness is the product.",
   repo: REPOSITORY,
@@ -259,6 +259,18 @@ export interface ChangelogEntry {
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: "0.6.1",
+    date: "2026-12-24",
+    tag: "patch",
+    title: "Visible Reports Fix in Summary & Dot Views + Preview Polish",
+    highlights: ["Reports Always Visible", "Voice Note Fix", "Dot Preview Polish", "Unit Tests"],
+    items: [
+      "Fixed disappearing reports swallowed into Thinking (`chat-grouping.ts`, `Chat.tsx`, `BotsShell.tsx`): standalone messages (`dot_voice_note`, `dot_call_summary`, `proactive_update`, `worker_routine_report`, `routine_attention`, `approval-decision`), hidden background triggers, and completed terminal replies now always stay directly visible in chat instead of folding into collapsed `Note` steps.",
+      "Attachment-only replies visible in Summary mode: assistant messages containing only screenshots or files (e.g. `GlideSendScreenshot`) are no longer skipped.",
+      "Clean Dot/Bots collapsed report previews: stripped inline markdown markers (`**`, `__`, `` ` ``) from `.bot-archived-report-text`.",
+    ],
+  },
   {
     version: "0.6.0",
     date: "2026-12-23",

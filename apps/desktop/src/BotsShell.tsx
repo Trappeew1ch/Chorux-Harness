@@ -33,6 +33,7 @@ import { BotWatchPanel } from "./BotWatchPanel";
 import { BotInspectorResize, BotWorkspacePanel, type BotWorkspaceTab } from "./BotWorkspacePanel";
 import { DotActivityDrawer } from "./DotActivityDrawer";
 import { CallSummaryCard } from "./CallSummaryCard";
+import { STANDALONE_ASSISTANT_KINDS } from "./chat-grouping";
 import { DotCallBar } from "./DotCallBar";
 import { useDotCall } from "./useDotCall";
 import { ConnectorBrandIcon, ProviderBrandIcon } from "./BrandIcons";
@@ -2005,17 +2006,31 @@ function buildBotTimelineTurns(params: {
       const carriedAttachments: Attachment[] = [];
       for (let i = 0; i < splitIndex; i++) {
         const stepReply = rawReplies[i];
-        if (stepReply.text.trim()) {
-          progressNotes.push({
-            id: stepReply.message.id,
-            text: stepReply.text.trim(),
-            createdAt: stepReply.message.createdAt,
-          });
-        }
-        for (const att of stepReply.attachments) {
-          if (!carriedAttachments.some((x) => (x.path ?? x.id) === (att.path ?? att.id))) {
-            carriedAttachments.push(att);
+        const isStandalone = typeof stepReply.message.meta?.kind === "string"
+          && STANDALONE_ASSISTANT_KINDS.has(stepReply.message.meta.kind);
+        // Only collapse genuine pre-tool narration into progressNotes; never hide standalone reports or finished replies.
+        if (stepReply.hasToolCall && !isStandalone) {
+          if (stepReply.text.trim()) {
+            progressNotes.push({
+              id: stepReply.message.id,
+              text: stepReply.text.trim(),
+              createdAt: stepReply.message.createdAt,
+            });
           }
+          for (const att of stepReply.attachments) {
+            if (!carriedAttachments.some((x) => (x.path ?? x.id) === (att.path ?? att.id))) {
+              carriedAttachments.push(att);
+            }
+          }
+        } else {
+          const mergedStepAtts = [...carriedAttachments];
+          for (const att of stepReply.attachments) {
+            if (!mergedStepAtts.some((x) => (x.path ?? x.id) === (att.path ?? att.id))) {
+              mergedStepAtts.push(att);
+            }
+          }
+          carriedAttachments.length = 0;
+          replies.push({ message: stepReply.message, text: stepReply.text, attachments: mergedStepAtts });
         }
       }
 
@@ -2063,6 +2078,7 @@ function buildBotTimelineTurns(params: {
     if (startIdx >= endIdx) return;
     const splitStarts: number[] = [startIdx];
     let sawTerminalReply = false;
+    let splitOnNext = false;
     let lastTerminalTs = 0;
 
     const followsToolResults = (idx: number): boolean => {
@@ -2076,15 +2092,20 @@ function buildBotTimelineTurns(params: {
 
     for (let i = startIdx; i < endIdx; i++) {
       const m = messages[i];
+      if (m.role === "user" && m.meta?.hidden && m.meta?.kind !== "tool_results") {
+        if (sawTerminalReply) splitOnNext = true;
+        continue;
+      }
       if (m.meta?.hidden && m.meta?.kind !== "tool_results") continue;
       if (m.meta?.kind === "tool_results") continue;
       if (m.role === "assistant") {
-        const isTerminal = !m.parts.some((p) => p.type === "tool_call") && !followsToolResults(i);
+        const isStandalone = typeof m.meta?.kind === "string" && STANDALONE_ASSISTANT_KINDS.has(m.meta.kind);
+        const isTerminal = isStandalone || (!m.parts.some((p) => p.type === "tool_call") && !followsToolResults(i));
         const hasText = Boolean(messageText(m).trim());
-        // Only split when a completed answer was followed later (>= 45s) by a separate proactive wake/run
-        if (sawTerminalReply && m.createdAt - lastTerminalTs >= 45_000) {
+        if (splitOnNext || (isStandalone && i > splitStarts[splitStarts.length - 1]) || (sawTerminalReply && m.createdAt - lastTerminalTs >= 45_000)) {
           splitStarts.push(i);
           sawTerminalReply = false;
+          splitOnNext = false;
         }
         if (isTerminal && hasText) {
           sawTerminalReply = true;
@@ -3887,7 +3908,12 @@ function BotConversation({
                         const collapseAutonomousReport = isCollapsibleAutonomous && !isExpandedReport;
                         if (collapseAutonomousReport) {
                           const r = entry.replies[0];
-                          const previewLine = r.text.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").trim() || r.text;
+                          const rawPreview = r.text.split("\n").find((l) => l.trim())?.replace(/^#+\s*/, "").trim() || r.text;
+                          const previewLine = rawPreview
+                            .replace(/\*\*([^*]+)\*\*/g, "$1")
+                            .replace(/__([^_]+)__/g, "$1")
+                            .replace(/`([^`]+)`/g, "$1")
+                            .trim();
                           return (
                             <button
                               type="button"

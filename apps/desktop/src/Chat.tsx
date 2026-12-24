@@ -9,6 +9,7 @@ import {
 import type { BotAppearance } from "../../../packages/core/src/bot-identity";
 import { BotFace } from "./BotFace";
 import { CallSummaryCard } from "./CallSummaryCard";
+import { buildCasualView, type CasualStep, type CasualViewItem } from "./chat-grouping";
 import type {
   ApprovalRequest, AskRequest, AttachmentRef, ChatMessage, Checkpoint, DeliverableRecord, LiveTool, RunProgress, RunSummary, Suggestion, Stats, WorkRun,
 } from "./types";
@@ -156,20 +157,6 @@ function casualStepLabel(name: string, input: unknown, live: boolean): string {
   const verb = (live ? CASUAL_VERB_LIVE[name] : CASUAL_VERB[name]) ?? name.toLowerCase().replace(/[_/]/g, " ");
   const subject = shortSubject(name, input);
   return subject ? `${verb} ${subject}` : verb;
-}
-
-interface CasualStep {
-  key: string;
-  kind: "thinking" | "tool";
-  name: string;
-  input?: unknown;
-  label: string;
-  liveLabel?: string;
-  isError?: boolean;
-  live?: boolean;
-  thinkingText?: string;
-  toolResult?: ToolResultPart;
-  liveTool?: LiveTool;
 }
 
 function summarizeSteps(steps: CasualStep[], live: boolean, progress?: RunProgress | null): string {
@@ -799,10 +786,6 @@ type ViewItem =
   | { kind: "message"; message: ChatMessage; index: number }
   | { kind: "tools"; key: string; results: ToolResultPart[]; checkpoints: Checkpoint[] };
 
-type CasualViewItem =
-  | { kind: "message"; message: ChatMessage; index: number; isLastUser?: boolean }
-  | { kind: "activity"; key: string; steps: CasualStep[]; checkpoints: Checkpoint[]; startAt: number; endAt?: number; live?: boolean; hasTrailingReply?: boolean };
-
 const EXPLORE_TOOLS = new Set(["Read", "Glob", "Grep", "WebSearch", "WebFetch", "Lsp", "RepoMap", "Spotlight"]);
 
 function ReadExploreCluster({
@@ -1225,164 +1208,15 @@ export function Chat(props: Props) {
 
   const casualView = useMemo<CasualViewItem[]>(() => {
     if (!casual) return [];
-    const out: CasualViewItem[] = [];
-
-    // Group everything within one user-prompt turn into a single activity summary
-    // followed by only the final assistant answer for that turn.
-    type TurnBucket = {
-      key: string;
-      steps: CasualStep[];
-      cps: Checkpoint[];
-      startAt?: number;
-      endAt?: number;
-      trailingAssistant?: { message: ChatMessage; index: number; text: string };
-    };
-    let turn: TurnBucket | null = null;
-    let lastUserAt: number | undefined;
-
-    const ensureTurn = (key: string): TurnBucket => {
-      if (!turn) turn = { key, steps: [], cps: [], startAt: lastUserAt };
-      return turn;
-    };
-    const noteTime = (bucket: TurnBucket, ts?: number) => {
-      if (!ts) return;
-      if (bucket.startAt === undefined || ts < bucket.startAt) bucket.startAt = ts;
-      if (bucket.endAt === undefined || ts > bucket.endAt) bucket.endAt = ts;
-    };
-    const demoteTrailingText = (bucket: TurnBucket) => {
-      if (!bucket.trailingAssistant) return;
-      const prev = bucket.trailingAssistant;
-      bucket.trailingAssistant = undefined;
-      const preview = prev.text.replace(/\s+/g, " ").trim().slice(0, 72);
-      bucket.steps.push({
-        key: `note-${prev.message.id}`,
-        kind: "thinking",
-        name: "Note",
-        label: preview.length === 72 ? preview + "…" : preview,
-        thinkingText: prev.text,
-      });
-    };
-    const flushTurn = (live: boolean) => {
-      if (!turn) return;
-      const bucket = turn;
-      turn = null;
-      // While the run is still active and tools are running (or phase isn't responding yet),
-      // fold any intermediate assistant text into the activity log instead of rendering multiple bubbles.
-      if (live && bucket.trailingAssistant && (props.liveTools.some((t) => !t.result) || props.progress?.phase !== "responding")) {
-        demoteTrailingText(bucket);
-      }
-      if (bucket.steps.length > 0 || live) {
-        out.push({
-          kind: "activity",
-          key: bucket.key,
-          steps: bucket.steps,
-          checkpoints: bucket.cps,
-          startAt: bucket.startAt ?? props.progress?.startedAt ?? Date.now(),
-          endAt: live ? undefined : bucket.endAt ?? bucket.startAt,
-          live,
-          hasTrailingReply: Boolean(bucket.trailingAssistant),
-        });
-      }
-      if (bucket.trailingAssistant) {
-        out.push({ kind: "message", message: bucket.trailingAssistant.message, index: bucket.trailingAssistant.index });
-      }
-    };
-
-    props.messages.forEach((message, index) => {
-      if (message.meta?.kind === "re-injected-context") return;
-
-      // IMPORTANT: tool_results messages have role === "user" in storage — handle BEFORE role === "user"!
-      if (message.meta?.kind === "tool_results") {
-        const results = message.parts.filter((p) => p.type === "tool_result" && p.name !== "UpdatePlan") as ToolResultPart[];
-        if (!results.length) return;
-        const bucket = ensureTurn(message.id);
-        demoteTrailingText(bucket);
-        noteTime(bucket, message.createdAt);
-        bucket.cps.push(...props.checkpoints.filter((c) => c.turn === message.turn));
-        for (const r of results) {
-          const toolInput = (r.metadata as Record<string, unknown> | undefined)?.toolInput;
-          bucket.steps.push({
-            key: `res-${r.id}`,
-            kind: "tool",
-            name: r.name,
-            input: toolInput,
-            label: casualStepLabel(r.name, toolInput, false),
-            liveLabel: casualStepLabel(r.name, toolInput, true),
-            isError: Boolean(r.isError),
-            toolResult: r,
-          });
-        }
-        return;
-      }
-
-      if (message.meta?.kind === "compact-summary" || message.meta?.kind === "orchestration") {
-        flushTurn(false);
-        out.push({ kind: "message", message, index });
-        return;
-      }
-
-      if (message.role === "user") {
-        const text = message.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("").trim();
-        const hasAttachments = message.parts.some((p) => p.type === "attachment");
-        if ((!text && !hasAttachments) || message.meta?.hidden) return;
-        flushTurn(false);
-        lastUserAt = message.createdAt;
-        out.push({ kind: "message", message, index });
-        return;
-      }
-
-      const bucket = ensureTurn(message.id);
-      const thinking = message.parts.filter((p) => p.type === "thinking").map((p) => (p as { text: string }).text).join("\n").trim();
-      const text = stripLeakedToolMarkup(
-        message.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n"),
-      ).trim();
-      if (thinking) {
-        noteTime(bucket, message.createdAt);
-        bucket.steps.push({
-          key: `think-${message.id}`,
-          kind: "thinking",
-          name: "Thinking",
-          label: "Thinking",
-          thinkingText: thinking,
-        });
-      }
-      if (text) {
-        demoteTrailingText(bucket);
-        noteTime(bucket, message.createdAt);
-        bucket.trailingAssistant = { message, index, text };
-      }
+    return buildCasualView({
+      messages: props.messages,
+      checkpoints: props.checkpoints,
+      liveTools: props.liveTools,
+      running: props.running,
+      progress: props.progress,
+      stripMarkup: stripLeakedToolMarkup,
+      stepLabel: casualStepLabel,
     });
-
-    const visibleLiveTools = props.liveTools.filter((t) => t.name !== "UpdatePlan");
-    if (visibleLiveTools.length > 0 || props.running) {
-      const bucket = ensureTurn(visibleLiveTools[0] ? `live-${visibleLiveTools[0].id}` : `live-${props.progress?.startedAt ?? Date.now()}`);
-      if (visibleLiveTools.length > 0) demoteTrailingText(bucket);
-      for (const t of visibleLiveTools) {
-        noteTime(bucket, t.startedAt);
-        bucket.steps.push({
-          key: `live-${t.id}`,
-          kind: "tool",
-          name: t.name,
-          input: t.input,
-          label: casualStepLabel(t.name, t.input, false),
-          liveLabel: casualStepLabel(t.name, t.input, true),
-          isError: Boolean(t.result?.isError),
-          live: !t.result,
-          liveTool: t,
-        });
-      }
-      if (props.progress?.startedAt) noteTime(bucket, props.progress.startedAt);
-    }
-    flushTurn(props.running);
-
-    for (let i = out.length - 1; i >= 0; i--) {
-      const item = out[i];
-      if (item.kind === "message" && item.message.role === "user") {
-        item.isLastUser = true;
-        break;
-      }
-    }
-    return out;
   }, [casual, props.messages, props.checkpoints, props.liveTools, props.running, props.progress]);
 
   const artifactsByReply = useMemo(() => {

@@ -2,6 +2,14 @@
 
 Download installers and find checksums on [GitHub Releases](https://github.com/Trappeew1ch/Chorux-Harness/releases).
 
+## 0.6.1
+
+### Visible Reports Fix in Summary/Casual & Dot Views + Markdown Preview Polish
+- **Fixed disappearing reports swallowed into `"Thinking"` (`chat-grouping.ts`, `Chat.tsx`, `BotsShell.tsx`)**: standalone assistant messages (`dot_voice_note`, `dot_call_summary`, `proactive_update`, `proactive_intro`, `worker_routine_report`, `routine_attention`, `approval-decision`, `compact-summary`, `orchestration`), hidden background `user` triggers, and completed terminal replies (no `tool_call` parts) now always flush as separate visible messages instead of being demoted into a collapsed `"Note"` inside `CasualActivityGroup` or hidden inside `progressNotes`.
+- **Attachment-only replies visible in Summary mode**: assistant messages containing screenshots or files without text (e.g. `GlideSendScreenshot`) are no longer dropped in compact transcript view.
+- **Clean collapsed report previews in Dot & Bots**: stripped inline markdown (`**bold**`, `__bold__`, `` `code` ``) from `.bot-archived-report-text` so collapsed autonomous reports no longer show literal `**` markers.
+- **Added unit tests**: `apps/desktop/test/chat-grouping.test.ts` covers standalone voice/call reports, hidden background triggers, pre-tool narration folding, and attachment-only replies.
+
 ## 0.6.0
 
 ### Dot Orchestrator, Unified Live Voice & MacBook Notch Dynamic Island, Glide v5 & First-Run Onboarding

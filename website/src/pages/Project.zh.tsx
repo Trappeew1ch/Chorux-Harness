@@ -34,6 +34,7 @@ const PAGES = {
     title: "更新记录",
     description: "当前源码版本及 Bots Beta 公开发布记录。",
     sections: [
+      ["0.6.1 · 修复报告被折叠进 Thinking 的问题与预览优化", "提取 `chat-grouping.ts` 并在 `Chat.tsx` 与 `BotsShell.tsx` 中将语音报告、通话摘要、主动更新、审批记录、隐藏后台触发器及已完成的最终回复独立渲染，避免被折叠进 Thinking / `Note`；修复 Summary 模式下纯附件消息不可见的问题，并清理 Dot/Bots 折叠报告预览中的原始 markdown 标记（`**` / `__` / `` ` ``）。"],
       ["0.6.0 · Dot 个人总控、统一实时语音与 MacBook 刘海灵动岛、Glide v5 与快速引导", "新增单线程个人总控 Dot（统一管理专家 Bot、预算、Telegram 双向同步、文件夹交付包与 Activity 抽屉）；为 Dot、Chorux Harness 与任意 Bot 接入统一实时语音（Gemini Live / OpenAI Realtime / 可选 Local Live），液体玻璃波浪胶囊悬浮在聊天上方且不挤压布局；原生 MacBook 刘海灵动岛显示 Glide 与多任务状态，支持静音离席语音提醒及语音处理权限确认与提问（`ResolveApproval` / `AnswerAgentQuestion`）；macOS DMG 内置 `chorux-ax-helper`，Glide v5 支持 120 步自主任务与 Unicode 粘贴；新增首次启动模型引导弹窗并整合顶部运行与用量指示器。"],
       ["0.2.6 · Bot 执行过程全透明、子智能体追踪与群聊界面升级", "修复 Bot 对话中 `tool_results` 中间步骤合并展示问题并接入 `tool.start`/`tool.end` 实时流式展示，提供可展开查看完整入参、输出与报错的 `ToolCard` 进度条；为 `#W` 委派任务、子智能体与群聊发言/跳过（`[-] Skipped`）持久化 `workerSessionId` 与耗时统计，并新增 `WorkerTraceInspector` 逐步追溯内部工具调用；同步升级顶部头像快捷切换栏与高对比度消息气泡。"],
       ["0.2.5 · DS-Bot 团队协作、群聊、结构化记忆与双向 Telegram 桥接", "集成 Fei-Craft/DS-Bot（Apache-2.0）核心团队编排架构到 `@chorux/bots`，新增 Chief 主管机器人与 `#W` SQLite Call & Return 任务委派（含循环等待检测与 `request_id` 幂等）；推出多机器人群聊室（`Team Room`、管理员分诊 / 全员讨论与 `[PASS]` 跳过、多语言 `@提及` 与共享待办）；内置基于 `MEMORY.md` 与 `[[topics]]` 的结构化 Markdown 记忆及 BM25 检索、对话工具归档查询，并支持将 Telegram 双向绑定至任意机器人或群聊。"],

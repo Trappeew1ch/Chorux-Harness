@@ -3,26 +3,26 @@ import { Link } from "react-router-dom";
 import { ArrowRight, Sparkles, X } from "lucide-react";
 import { useI18n } from "../i18n/I18n";
 
-const DISMISS_KEY = "chorux:release-banner-dismissed:0.6.0";
+const DISMISS_KEY = "chorux:release-banner-dismissed:0.6.1";
 
 const COPY = {
   en: {
-    badge: "v0.6.0",
-    text: "Major update — Dot orchestrator, unified Live Voice & MacBook Notch Island, 120-step Glide v5, and instant setup.",
+    badge: "v0.6.1",
+    text: "Patch update — visible reports fix in Summary/Dot, plus Dot orchestrator, Live Voice, Notch Island & Glide v5.",
     cta: "What’s new",
     dismiss: "Dismiss release announcement",
-    to: "/changelog#v0.6.0",
+    to: "/changelog#v0.6.1",
   },
   ru: {
-    badge: "v0.6.0",
-    text: "Большое обновление — Dot, единый Live-голос и Dynamic Island в чёлке MacBook, Glide v5 и быстрый старт.",
+    badge: "v0.6.1",
+    text: "Обновление — фикс отображения отчётов в Summary и Dot, плюс Live-голос, Dynamic Island и Glide v5.",
     cta: "Что нового",
     dismiss: "Скрыть уведомление о релизе",
-    to: "/changelog#v0.6.0",
+    to: "/changelog#v0.6.1",
   },
   zh: {
-    badge: "v0.6.0",
-    text: "重磅更新 — Dot 个人总控、统一实时语音与 MacBook 刘海灵动岛、120 步 Glide v5 与快速引导。",
+    badge: "v0.6.1",
+    text: "更新 — 修复 Summary 与 Dot 报告显示问题，包含统一实时语音、灵动岛与 Glide v5。",
     cta: "查看更新",
     dismiss: "关闭版本公告",
     to: "/changelog",

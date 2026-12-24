@@ -266,6 +266,18 @@ export const HONEST_RU = [
 
 export const CHANGELOG_RU: ChangelogEntry[] = [
   {
+    version: "0.6.1",
+    date: "2026-12-24",
+    tag: "патч",
+    title: "Исправление скрытых отчётов в Summary и Dot + чистые превью",
+    highlights: ["Отчёты всегда видны", "Фикс голосовых сводок", "Превью без **", "Юнит-тесты"],
+    items: [
+      "Исправлено пропадание отчётов внутрь «Thinking» (`chat-grouping.ts`, `Chat.tsx`, `BotsShell.tsx`): самостоятельные сообщения (`dot_voice_note`, `dot_call_summary`, `proactive_update`, `worker_routine_report`, `routine_attention`, `approval-decision`), скрытые фоновые триггеры и завершённые ответы без `tool_call` теперь всегда остаются видны прямо в ленте чата вместо сворачивания в шаг `Note`.",
+      "Сообщения только с вложениями в режиме Summary: ответы со скриншотами или файлами без текста (например, `GlideSendScreenshot`) больше не скрываются.",
+      "Чистые превью свёрнутых отчётов в Dot и Bots: из `.bot-archived-report-text` убраны сырые маркеры markdown (`**`, `__`, `` ` ``).",
+    ],
+  },
+  {
     version: "0.6.0",
     date: "2026-12-23",
     tag: "крупный релиз",
